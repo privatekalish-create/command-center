@@ -31,8 +31,10 @@ import { getProviderFamily } from '../providers/providerCatalog.js';
 import { provisionAgent } from '../runtime/agentProvisioner.js';
 import type { EventBus } from '../runtime/eventBus.js';
 import {
+  buildPrefilledGitHubIssueUrl,
   collectSanitizedDiagnostics,
   formatFeedbackMarkdown,
+  resolveEffectiveRelayUrl,
   sanitizeFeedbackField,
   submitFeedbackToGitHub,
 } from '../runtime/feedbackService.js';
@@ -740,7 +742,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       properties: {
         waitForReady: {
           type: 'boolean',
-          description: 'Wait until Docker Engine responds to ping before returning (default true)',
+          description: 'Wait until the configured container engine responds to ping before returning (default true)',
         },
         timeoutMs: {
           type: 'number',
@@ -2103,10 +2105,12 @@ export async function executeBuiltInTool(
 
       let finalReport = report;
       let githubSubmitted = false;
+      let githubTransport: string | undefined;
       let githubError: string | undefined;
       let githubNote: string | undefined;
       const adv = ctx.store.getGlobalSettings().advanced;
-      if (adv.feedbackGithubRepo?.trim()) {
+      const relayUrl = resolveEffectiveRelayUrl(ctx.store);
+      if (relayUrl || adv.feedbackGithubRepo?.trim()) {
         try {
           const ghRes = await submitFeedbackToGitHub({
             report,
@@ -2115,14 +2119,18 @@ export async function executeBuiltInTool(
           });
           finalReport = ghRes.report;
           githubSubmitted = true;
+          githubTransport = ghRes.transport;
           ctx.eventBus?.emitEvent({ type: 'feedback_updated', data: finalReport });
         } catch (err) {
           githubError = err instanceof Error ? err.message : String(err);
         }
       } else {
         githubNote =
-          'Saved locally in Feedback Hub. Set Feedback GitHub Repository in Global Settings > Advanced to auto-submit to GitHub.';
+          'Saved locally in Feedback Hub. Set Feedback Relay URL (zero-setup) or Feedback GitHub Repository in Global Settings > Advanced to auto-submit to GitHub.';
       }
+      const prefilledIssueUrl = !githubSubmitted
+        ? buildPrefilledGitHubIssueUrl(finalReport, adv.feedbackGithubRepo)
+        : null;
 
       ctx.eventBus?.emitEvent({
         type: 'notification',
@@ -2146,8 +2154,13 @@ export async function executeBuiltInTool(
           markdown: formatFeedbackMarkdown(finalReport),
           githubSubmitted,
           ...(githubSubmitted
-            ? { issueUrl: finalReport.githubIssueUrl, issueNumber: finalReport.githubIssueNumber }
+            ? {
+                issueUrl: finalReport.githubIssueUrl,
+                issueNumber: finalReport.githubIssueNumber,
+                transport: githubTransport,
+              }
             : {}),
+          ...(prefilledIssueUrl ? { prefilledIssueUrl } : {}),
           ...(githubError ? { githubError } : {}),
           ...(githubNote ? { githubNote } : {}),
         }),

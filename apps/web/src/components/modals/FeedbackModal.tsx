@@ -25,6 +25,7 @@ interface FeedbackModalProps {
   open: boolean;
   reports: FeedbackReportRecord[];
   defaultGithubRepo: string;
+  defaultRelayUrl?: string;
   githubSubmitMode?: 'auto' | 'manual';
   onClose: () => void;
   onRefresh: () => Promise<void>;
@@ -58,6 +59,7 @@ export function FeedbackModal({
   open,
   reports,
   defaultGithubRepo,
+  defaultRelayUrl = '',
   githubSubmitMode = 'auto',
   onClose,
   onRefresh,
@@ -175,7 +177,8 @@ export function FeedbackModal({
 
   const handlePushGitHub = async (report: FeedbackReportRecord, repoOverride?: string) => {
     const repo = (repoOverride ?? defaultGithubRepo).trim();
-    if (!repo) {
+    const relay = defaultRelayUrl.trim();
+    if (!relay && !repo) {
       setInlineRepoId(report.id);
       setInlineRepoValue('');
       return;
@@ -184,7 +187,7 @@ export function FeedbackModal({
     setError(null);
     setNotice(null);
     try {
-      const res = await api.submitFeedbackToGitHub(report.id, repo);
+      const res = await api.submitFeedbackToGitHub(report.id, repo || undefined);
       onReportUpdated(res.report);
       setInlineRepoId(null);
       setNotice(`GitHub issue created: ${res.issueUrl}`);
@@ -193,6 +196,22 @@ export function FeedbackModal({
     } finally {
       setPushingId(null);
     }
+  };
+
+  const buildPrefilledUrl = (r: FeedbackReportRecord): string | null => {
+    const cleanRepo = defaultGithubRepo
+      .trim()
+      .replace(/^https?:\/\/github\.com\//i, '')
+      .replace(/\.git$/i, '')
+      .replace(/\/+$/, '');
+    if (!cleanRepo || !/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(cleanRepo)) return null;
+    const prefix = r.kind === 'bug' ? '[Bug]' : '[Feature]';
+    const params = new URLSearchParams({
+      title: `${prefix} ${r.title}`.slice(0, 200),
+      body: formatReportForClipboard(r).slice(0, 4000),
+      labels: r.kind === 'bug' ? 'bug' : 'enhancement',
+    });
+    return `https://github.com/${cleanRepo}/issues/new?${params.toString()}`;
   };
 
   const handleDelete = async (id: string) => {
@@ -239,6 +258,18 @@ export function FeedbackModal({
                 >
                   {githubSubmitMode === 'auto' ? 'AUTO-SUBMIT' : 'APPROVAL CARD'}
                 </span>
+                {defaultRelayUrl.trim() && (
+                  <span
+                    className="px-1.5 py-0.5 border control-radius font-mono-tech text-[9px] font-semibold tracking-wider"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-default)',
+                      color: 'var(--accent-primary)',
+                    }}
+                  >
+                    RELAY
+                  </span>
+                )}
               </div>
               <p className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
                 Agent & user bug reports and feature requests (sanitized diagnostics, optional GitHub export)
@@ -669,16 +700,34 @@ export function FeedbackModal({
                           ISSUE #{r.githubIssueNumber ?? 'LINK'}
                         </a>
                       ) : (
-                        <button
-                          type="button"
-                          disabled={pushingId === r.id}
-                          onClick={() => void handlePushGitHub(r)}
-                          className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-110 disabled:opacity-60"
-                          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}
-                        >
-                          <Send className="w-3 h-3" />
-                          {pushingId === r.id ? 'PUSHING...' : 'PUSH TO GITHUB'}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            disabled={pushingId === r.id}
+                            onClick={() => void handlePushGitHub(r)}
+                            className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-110 disabled:opacity-60"
+                            style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}
+                          >
+                            <Send className="w-3 h-3" />
+                            {pushingId === r.id ? 'PUSHING...' : 'PUSH TO GITHUB'}
+                          </button>
+                          {(() => {
+                            const prefill = buildPrefilledUrl(r);
+                            return prefill ? (
+                              <a
+                                href={prefill}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] hover:brightness-110"
+                                style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                                title="Open a pre-filled GitHub issue in your browser"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                OPEN ON GITHUB
+                              </a>
+                            ) : null;
+                          })()}
+                        </>
                       )}
 
                       {confirmDeleteId === r.id ? (

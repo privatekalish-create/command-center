@@ -22,6 +22,37 @@ if [[ -f /etc/xdg/tint2/tint2rc ]]; then
   fi
 fi
 
+# Ensure persistent desktop-home folders default plain text/code to mousepad (not LibreOffice).
+if [[ -f /etc/xdg/mimeapps.list ]]; then
+  if [[ ! -f "$HOME/.config/mimeapps.list" ]] || ! grep -q "cc-desktop-mimeapps-v1" "$HOME/.config/mimeapps.list"; then
+    cp /etc/xdg/mimeapps.list "$HOME/.config/mimeapps.list"
+  fi
+fi
+
+# Clear stale LibreOffice locks & Document Recovery entries left by prior container stops.
+rm -f "$HOME/.config/libreoffice/4/.lock" \
+      "$HOME/Desktop"/".~lock."*# \
+      "$HOME/Documents"/".~lock."*# \
+      "$HOME/Downloads"/".~lock."*# 2>/dev/null || true
+rm -rf "$HOME/.config/libreoffice/4/user/backup/"* 2>/dev/null || true
+LO_REG="$HOME/.config/libreoffice/4/user/registrymodifications.xcu"
+if [[ -f "$LO_REG" ]] && command -v python3 >/dev/null 2>&1; then
+  python3 - "$LO_REG" <<'PY' 2>/dev/null || true
+import re, sys
+p = sys.argv[1]
+try:
+    with open(p, "r", encoding="utf-8", errors="ignore") as f:
+        text = f.read()
+    cleaned = re.sub(r'<item[^>]*oor:path="/org\.openoffice\.Office\.Recovery/RecoveryList"[^>]*>.*?</item>', '', text, flags=re.S)
+    cleaned = re.sub(r'<item[^>]*oor:path="/org\.openoffice\.Office\.Recovery/RecoveryInfo"[^>]*>.*?</item>', '', cleaned, flags=re.S)
+    if cleaned != text:
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(cleaned)
+except Exception:
+    pass
+PY
+fi
+
 SHUTTING_DOWN=0
 CHROME_SUP_PID=""
 SOCAT_PID=""

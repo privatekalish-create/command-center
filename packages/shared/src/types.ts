@@ -2009,6 +2009,13 @@ export type NotificationsBackupSettings = z.infer<typeof NotificationsBackupSett
 export const FeedbackSubmitModeSchema = z.enum(['auto', 'manual']);
 export type FeedbackSubmitMode = z.infer<typeof FeedbackSubmitModeSchema>;
 
+/**
+ * Optional built-in relay URL baked into distributed builds so testers can
+ * auto-submit bug reports to GitHub Issues with zero setup or tokens.
+ * Override per-install via Global Settings > Advanced or CC_FEEDBACK_RELAY_URL.
+ */
+export const DEFAULT_FEEDBACK_RELAY_URL = 'https://command-center-feedback-relay.cc-feedback-relay.workers.dev';
+
 export const AdvancedSettingsSchema = z.object({
   screencastMaxFps: z.number().int().min(1).max(30).default(15),
   screencastQuality: z.number().int().min(20).max(95).default(72),
@@ -2018,6 +2025,7 @@ export const AdvancedSettingsSchema = z.object({
   feedbackGithubRepo: z.string().trim().max(200).default(''),
   feedbackGithubSubmitMode: FeedbackSubmitModeSchema.default('auto'),
   feedbackGithubVaultHandle: z.string().trim().max(120).default(''),
+  feedbackRelayUrl: z.string().trim().max(500).default(''),
 });
 export type AdvancedSettings = z.infer<typeof AdvancedSettingsSchema>;
 

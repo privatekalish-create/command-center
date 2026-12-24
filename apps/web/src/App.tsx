@@ -1363,6 +1363,7 @@ export function App() {
         open={feedbackModalOpen}
         reports={feedbackReports}
         defaultGithubRepo={globalSettings.advanced.feedbackGithubRepo ?? ''}
+        defaultRelayUrl={globalSettings.advanced.feedbackRelayUrl ?? ''}
         githubSubmitMode={globalSettings.advanced.feedbackGithubSubmitMode ?? 'auto'}
         onClose={() => setFeedbackModalOpen(false)}
         onRefresh={refreshFeedback}

@@ -26,6 +26,7 @@ import {
   type DockerEngineTransport,
   type DockerExecResult,
 } from './dockerClient.js';
+import type { OciEngineKind } from './ociTransport.js';
 import type {
   EnvironmentFileContent,
   EnvironmentRuntime,
@@ -141,6 +142,7 @@ interface DesktopMeta {
   status: DesktopContainerStatus;
   containerId: string | null;
   containerName: string;
+  engineKind: OciEngineKind | null;
   vncPort: number | null;
   cdpPort: number | null;
   controlMode: 'agent' | 'human_takeover';
@@ -378,6 +380,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         status: this.lastDockerOnline ? 'asleep' : 'engine_offline',
         containerId: null,
         containerName: this.getContainerName(agent.id),
+        engineKind: null,
         vncPort: null,
         cdpPort: null,
         controlMode: 'agent',
@@ -441,6 +444,17 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       }
     }
     return state;
+  }
+
+  private getPinnedTransport(m: DesktopMeta | undefined | null): DockerEngineTransport {
+    if (m?.engineKind && this.transport.getTransportForKind) {
+      return this.transport.getTransportForKind(m.engineKind) ?? this.transport;
+    }
+    return this.transport;
+  }
+
+  private getPinnedTransportForAgent(agentId: string): DockerEngineTransport {
+    return this.getPinnedTransport(this.metas.get(agentId));
   }
 
   private touch(agentId: string): void {
@@ -665,7 +679,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     engineName: string;
     engineInstalled: boolean;
     engineVersion: string | null;
-    dockerVersion: string | null;
+    dockerVersion?: string | null;
     imagePresent: boolean;
     elapsedMs: number;
     message: string;
@@ -687,17 +701,18 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
     if (await this.transport.ping()) {
       const health = await this.getDockerHealth();
+      const resolvedKind = health.engineKind ?? engineKind;
       const ver = health.engineVersion ?? health.dockerVersion ?? null;
       return {
         ok: true,
         alreadyRunning: true,
         started: false,
         ready: true,
-        engineKind: health.engineKind ?? engineKind,
+        engineKind: resolvedKind,
         engineName: health.engineName ?? engineName,
         engineInstalled: true,
         engineVersion: ver,
-        dockerVersion: ver,
+        ...(resolvedKind === 'oci-docker' ? { dockerVersion: ver } : {}),
         imagePresent: health.imagePresent,
         elapsedMs: Date.now() - startTs,
         message: `${health.engineName ?? engineName} is already running.`,
@@ -714,7 +729,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         engineName,
         engineInstalled: false,
         engineVersion: null,
-        dockerVersion: null,
+        ...(engineKind === 'oci-docker' ? { dockerVersion: null } : {}),
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
         message:
@@ -732,7 +747,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         engineName,
         engineInstalled: false,
         engineVersion: null,
-        dockerVersion: null,
+        ...(engineKind === 'oci-docker' ? { dockerVersion: null } : {}),
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
         message: `${engineName} is not installed on this machine. Install Podman (Apache 2.0, recommended) in Global Settings > Environments, or switch this agent to Native (Tier 1) mode.`,
@@ -763,7 +778,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         engineName,
         engineInstalled,
         engineVersion: null,
-        dockerVersion: null,
+        ...(engineKind === 'oci-docker' ? { dockerVersion: null } : {}),
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
         message: launch.error ?? `Unable to launch ${engineName}.`,
@@ -790,7 +805,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         engineName,
         engineInstalled: true,
         engineVersion: null,
-        dockerVersion: null,
+        ...(engineKind === 'oci-docker' ? { dockerVersion: null } : {}),
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
         message: `Launched ${engineName} (not waiting for readiness).`,
@@ -804,17 +819,18 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       }
       if (await this.transport.ping()) {
         const health = await this.getDockerHealth();
+        const resolvedKind = health.engineKind ?? engineKind;
         const ver = health.engineVersion ?? health.dockerVersion ?? null;
         return {
           ok: true,
           alreadyRunning: false,
           started: true,
           ready: true,
-          engineKind: health.engineKind ?? engineKind,
+          engineKind: resolvedKind,
           engineName: health.engineName ?? engineName,
           engineInstalled: true,
           engineVersion: ver,
-          dockerVersion: ver,
+          ...(resolvedKind === 'oci-docker' ? { dockerVersion: ver } : {}),
           imagePresent: health.imagePresent,
           elapsedMs: Date.now() - startTs,
           message: `${health.engineName ?? engineName} started and is ready.`,
@@ -841,7 +857,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       engineName,
       engineInstalled: true,
       engineVersion: null,
-      dockerVersion: null,
+      ...(engineKind === 'oci-docker' ? { dockerVersion: null } : {}),
       imagePresent: false,
       elapsedMs: Date.now() - startTs,
       message: `Launched ${engineName}, but it did not respond within ${Math.round(timeoutMs / 1000)}s.`,
@@ -1187,10 +1203,12 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     }
 
     if (m.status === 'running' && m.containerId && m.cdpPort && m.vncPort) {
-      // Pre-flight verify live container state & image freshness (handles crashed/exited containers & rebuilt images)
-      const live = await this.transport.inspectContainer(m.containerId);
+      // Pre-flight verify live container state & image freshness ON THE PINNED ENGINE
+      // so a different OCI engine coming online mid-session never breaks or orphans this container.
+      const pinned = this.getPinnedTransport(m);
+      const live = await pinned.inspectContainer(m.containerId);
       const settingsCheck = this.store.getGlobalSettings().desktopEnvironments;
-      const latestImg = await this.transport.inspectImage(settingsCheck.imageName);
+      const latestImg = await pinned.inspectImage(settingsCheck.imageName);
       const imageMatches = !latestImg || !live?.imageId || live.imageId === latestImg.id;
       if (live?.state.running && imageMatches) {
         this.touch(agent.id);
@@ -1212,12 +1230,33 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       throw new Error(m.lastError);
     }
 
+    const activeKind = this.transport.engineKind ?? null;
     const img = await this.transport.inspectImage(settings.imageName);
     if (!img) {
       m.status = 'error';
-      m.lastError = `Desktop image "${settings.imageName}" not built yet. Open Global Settings > Environments and click Build / Update Desktop Image.`;
+      const engName = this.transport.displayName ?? 'your container engine';
+      m.lastError = `Desktop image "${settings.imageName}" is not built in ${engName} yet. Open Global Settings > Environments and click Build / Update Desktop Image.`;
       this.emitState(agent);
       throw new Error(m.lastError);
+    }
+
+    // If switching from an older engine that still had a container, clean it up so it is never orphaned.
+    if (m.engineKind && activeKind && m.engineKind !== activeKind && m.containerId) {
+      const oldTransport = this.transport.getTransportForKind?.(m.engineKind);
+      if (oldTransport) {
+        try {
+          await oldTransport.stopContainer(m.containerId, 5);
+        } catch {
+          // ignore if old engine offline
+        }
+        try {
+          await oldTransport.removeContainer(m.containerId, true);
+        } catch {
+          // ignore
+        }
+      }
+      m.containerId = null;
+      m.engineKind = null;
     }
 
     await this.enforceConcurrentCap(agent.id, settings.maxConcurrentDesktops);
@@ -1296,6 +1335,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       await this.waitForDesktopReady(containerId, cdpPortRaw ? Number(cdpPortRaw) : null, 18_000);
 
       m.containerId = containerId;
+      m.engineKind = activeKind;
       m.vncPort = vncPortRaw ? Number(vncPortRaw) : null;
       m.cdpPort = cdpPortRaw ? Number(cdpPortRaw) : null;
       m.status = 'running';
@@ -1347,7 +1387,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
     try {
       if (m.containerId) {
-        await this.transport.stopContainer(m.containerId, 8);
+        await this.getPinnedTransport(m).stopContainer(m.containerId, 8);
       }
     } catch {
       // ignore if already stopped
@@ -1389,10 +1429,11 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     const m = this.metas.get(agentId);
     if (m?.containerId) {
       try {
-        await this.transport.removeContainer(m.containerId, true);
+        await this.getPinnedTransport(m).removeContainer(m.containerId, true);
       } catch {
         // ignore
       }
+      m.engineKind = null;
     }
     this.metas.delete(agentId);
     this.terminalSessions.delete(agentId);
@@ -1436,9 +1477,10 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
   private captureAndBroadcastFrame(agent: AgentRecord): void {
     const m = this.ensureMeta(agent);
     if (m.watchers.size === 0 || m.status !== 'running' || !m.containerId || m.capturingFrame) return;
-    if (!this.transport.captureScreenshot) return;
+    const pinned = this.getPinnedTransport(m);
+    if (!pinned.captureScreenshot) return;
     m.capturingFrame = true;
-    void this.transport
+    void pinned
       .captureScreenshot(m.containerId)
       .then((buf) => {
         const payload = JSON.stringify({
@@ -1882,10 +1924,11 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     const state = await this.wakeDesktop(agent);
     if (!state.containerId) throw new Error('Container unavailable');
     this.touch(agent.id);
-    if (!this.transport.captureScreenshot) {
-      throw new Error('Screenshot capture unsupported by current Docker transport.');
+    const pinned = this.getPinnedTransportForAgent(agent.id);
+    if (!pinned.captureScreenshot) {
+      throw new Error('Screenshot capture unsupported by current container engine transport.');
     }
-    return this.transport.captureScreenshot(state.containerId);
+    return pinned.captureScreenshot(state.containerId);
   }
 
   async desktopOpenFile(agent: AgentRecord, relPath: string): Promise<{ ok: boolean; containerPath: string }> {
@@ -1894,7 +1937,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       throw new SandboxViolationError(`Invalid desktop file path: ${relPath}`);
     }
 
-    // Verify existence inside the agent's allowed host mount before waking/launching xdg-open.
+    // Verify existence inside the agent's allowed host mount before waking/launching.
     if (normalized === 'Shared' || normalized.startsWith('Shared/')) {
       const { cfg } = this.getEffectiveLimits(agent);
       if (cfg.mountSharedFolder === 'none') {
@@ -1923,11 +1966,33 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     const state = await this.wakeDesktop(agent);
     if (!state.containerId) throw new Error('Container unavailable');
     const containerPath = `/home/agent/${normalized}`;
-    const res = await this.transport.execCommand(state.containerId, {
+    const ext = path.extname(normalized).toLowerCase();
+    const TEXT_EXTS = new Set([
+      '.txt', '.md', '.markdown', '.log', '.json', '.yaml', '.yml', '.toml', '.ini', '.conf',
+      '.cfg', '.csv', '.js', '.ts', '.tsx', '.jsx', '.py', '.sh', '.css', '.html', '.xml',
+    ]);
+    const OFFICE_EXTS = new Set([
+      '.odt', '.ods', '.odp', '.docx', '.xlsx', '.pptx', '.doc', '.xls', '.ppt', '.rtf',
+    ]);
+    let launchSnippet = 'nohup xdg-open "$1" >/dev/null 2>&1 &';
+    let launcherLabel = 'xdg-open';
+    if (TEXT_EXTS.has(ext)) {
+      launchSnippet = 'if command -v mousepad >/dev/null 2>&1; then nohup mousepad "$1" >/dev/null 2>&1 & else nohup xdg-open "$1" >/dev/null 2>&1 & fi';
+      launcherLabel = 'mousepad';
+    } else if (OFFICE_EXTS.has(ext)) {
+      launchSnippet = 'if command -v libreoffice >/dev/null 2>&1; then nohup libreoffice --norestore --nologo "$1" >/dev/null 2>&1 & else nohup xdg-open "$1" >/dev/null 2>&1 & fi';
+      launcherLabel = 'libreoffice --norestore';
+    } else if (ext === '.pdf') {
+      launchSnippet = 'if command -v evince >/dev/null 2>&1; then nohup evince "$1" >/dev/null 2>&1 & else nohup xdg-open "$1" >/dev/null 2>&1 & fi';
+      launcherLabel = 'evince';
+    }
+
+    const pinned = this.getPinnedTransportForAgent(agent.id);
+    const res = await pinned.execCommand(state.containerId, {
       cmd: [
         '/bin/sh',
         '-c',
-        'if [ ! -e "$1" ]; then echo "File not found: $1" >&2; exit 44; fi; nohup xdg-open "$1" >/dev/null 2>&1 &',
+        `if [ ! -e "$1" ]; then echo "File not found: $1" >&2; exit 44; fi; ${launchSnippet}`,
         '_',
         containerPath,
       ],
@@ -1945,7 +2010,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       agentId: agent.id,
       category: 'file',
       title: `Opened ${normalized}`,
-      detail: 'xdg-open in isolated desktop',
+      detail: `${launcherLabel} in isolated desktop`,
       status: 'ok',
     });
     return { ok: true, containerPath };
@@ -1961,7 +2026,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     if (!state.containerId) throw new Error('Container unavailable');
     const btn = params.button === 'right' ? '3' : params.button === 'middle' ? '2' : '1';
     const repeat = Math.max(1, Math.min(3, params.clickCount ?? 1));
-    await this.transport.execCommand(state.containerId, {
+    await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
       cmd: ['xdotool', 'mousemove', String(Math.round(params.x)), String(Math.round(params.y)), 'click', '--repeat', String(repeat), btn],
       env: ['DISPLAY=:1'],
       signal,
@@ -1975,7 +2040,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     await this.waitForAgentControl(agent, signal);
     const state = await this.wakeDesktop(agent);
     if (!state.containerId) throw new Error('Container unavailable');
-    await this.transport.execCommand(state.containerId, {
+    await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
       cmd: ['xdotool', 'type', '--delay', '12', '--', text],
       env: ['DISPLAY=:1'],
       signal,
@@ -2004,7 +2069,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         return k;
       })
       .join('+');
-    await this.transport.execCommand(state.containerId, {
+    await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
       cmd: ['xdotool', 'key', xdoKeys],
       env: ['DISPLAY=:1'],
       signal,
@@ -2177,7 +2242,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       `${opts.initiatedBy === 'agent' ? '\x1b[32m' : '\x1b[36m'}[${opts.initiatedBy.toUpperCase()}@container] $\x1b[0m ${trimmed}\r\n`,
     );
 
-    const res = await this.transport.execCommand(state.containerId, {
+    const res = await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
       cmd: ['/bin/sh', '-c', trimmed],
       cwd: sess.cwd,
       user: 'agent',
@@ -2224,7 +2289,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     const containerId = this.metas.get(agentId)?.containerId;
     sess.runningAbort.abort();
     if (pidTag && containerId) {
-      void this.transport.killExec(containerId, pidTag);
+      void this.getPinnedTransportForAgent(agentId).killExec(containerId, pidTag);
     }
     sess.runningCommand = null;
     sess.runningPidTag = null;
@@ -2426,7 +2491,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     for (const m of this.metas.values()) {
       this.stopFrameLoop(m);
       if (m.containerId) {
-        void this.transport.stopContainer(m.containerId, 5).catch(() => {});
+        void this.getPinnedTransport(m).stopContainer(m.containerId, 5).catch(() => {});
       }
     }
   }

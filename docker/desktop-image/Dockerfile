@@ -88,10 +88,17 @@ RUN groupadd -g 1000 agent \
     && mkdir -p /var/lib/openbox && ([ -f /var/lib/openbox/debian-menu.xml ] || printf '<openbox_menu/>\n' > /var/lib/openbox/debian-menu.xml)
 
 COPY tint2rc /etc/xdg/tint2/tint2rc
+COPY mimeapps.list /etc/xdg/mimeapps.list
 COPY openbox-autostart /etc/xdg/openbox/autostart
 COPY entrypoint.sh /usr/local/bin/cc-desktop-entrypoint.sh
 RUN cp /etc/xdg/tint2/tint2rc /home/agent/.config/tint2/tint2rc \
-    && chown agent:agent /home/agent/.config/tint2/tint2rc \
+    && cp /etc/xdg/mimeapps.list /home/agent/.config/mimeapps.list \
+    && chown agent:agent /home/agent/.config/tint2/tint2rc /home/agent/.config/mimeapps.list \
+    && printf '#!/bin/sh\nexec /usr/bin/libreoffice --norestore --nologo "$@"\n' > /usr/local/bin/libreoffice \
+    && chmod +x /usr/local/bin/libreoffice \
+    && for f in /usr/share/applications/libreoffice-*.desktop; do \
+         [ -f "$f" ] && sed -i 's|^Exec=libreoffice |Exec=libreoffice --norestore --nologo |g' "$f" || true; \
+       done \
     && chmod +x /etc/xdg/openbox/autostart /usr/local/bin/cc-desktop-entrypoint.sh
 
 USER agent

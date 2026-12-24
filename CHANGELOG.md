@@ -4,6 +4,16 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.3] - 2026-12-24 — Zero-Setup Feedback Relay, Mid-Session OCI Engine Pinning & Desktop File Associations
+### Added
+- **Zero-Setup Cloudflare Workers Feedback Relay (`relay/feedback-worker/`):** Deployed live serverless relay (`wrangler.jsonc`, Workers Logs/Traces/Issues observability, streaming `32 KB` body cap, `15/hr` per-IP rate limiting, server-side secret scrubbing) so testers auto-submit bugs and feature requests to GitHub Issues with zero login, token, or setup required.
+- **Baked Default Relay URL & Fallback Link:** Set `DEFAULT_FEEDBACK_RELAY_URL` (`https://command-center-feedback-relay.cc-feedback-relay.workers.dev`), added `advanced.feedbackRelayUrl`, `RELAY` badge in `FeedbackModal.tsx`, and 1-click pre-filled GitHub Issue link fallback (`buildPrefilledGitHubIssueUrl`, `OPEN ON GITHUB`).
+- **Expanded Verification:** Expanded `verify:feedback-oci` to **6/6** checks covering mid-session engine pinning, `mousepad` / `libreoffice --norestore` launchers, and zero-setup relay delivery.
+
+### Fixed
+- **Mid-Session Engine Switch Pinning (`fb-26086b65-049`):** Pinned running desktop containers (`containerEngineMap`, `DesktopMeta.engineKind`, `getTransportForKind()`) to their launch OCI engine so another engine coming online mid-session never breaks active desktops or orphans containers; omitted `dockerVersion` on non-Docker responses and cleaned up `desktop_start_docker` parameter description.
+- **Plain-Text & LibreOffice Recovery (`fb-7d862b5a-e53`):** Added `docker/desktop-image/mimeapps.list` (`.txt`/code → `mousepad`, PDFs → `evince`, images → `ristretto`), `/usr/local/bin/libreoffice` `--norestore --nologo` wrapper + `.desktop` patches, boot-time recovery/lock cleanup in `entrypoint.sh`, and immediate extension-aware launchers inside `desktopOpenFile()`.
+
 ## [0.15.2] - 2026-12-24 — 1-Click Podman Installer, Tier 2 OCI Engine Fixes & Feedback Hub
 ### Added
 - **Feedback Hub (Bug Reports & Feature Requests From Chat):** Added `feedback_reports` SQLite table, `feedbackService.ts` (secret redaction, sanitized non-secret diagnostics, Markdown formatting, automatic/manual GitHub Issue export via Encrypted Vault PAT handle, `gh` CLI, or `GITHUB_TOKEN`), `feedback_submit_report` / `feedback_list_reports` agent tools, global **GitHub Bug Report Submission Mode** (`auto` by default vs. `manual` with Approval Card), 6 `/api/feedback` routes, `FeedbackModal.tsx`, `REPORTS` top-bar badge, and `verify:feedback-oci` (**4/4** passed).

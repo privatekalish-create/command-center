@@ -559,6 +559,7 @@ export class Tier2OciSelector {
    */
   createDynamicTransport(): OciEngineTransport {
     const selector = this;
+    const containerEngineMap = new Map<string, OciEngineKind>();
 
     const getFallbackKind = (): OciEngineKind => {
       const candidates = selector.getCandidateOrder();
@@ -575,6 +576,20 @@ export class Tier2OciSelector {
       if (active) return active;
       const pref = await selector.resolvePreferredProviderForStart();
       return pref ?? selector.providers[getFallbackKind()];
+    };
+
+    const pickForContainer = async (idOrName: string): Promise<Tier2OciProvider | null> => {
+      const pinned = containerEngineMap.get(idOrName);
+      if (pinned) {
+        try {
+          if (await selector.providers[pinned].transport.ping()) {
+            return selector.providers[pinned];
+          }
+        } catch {
+          // fall through to active engine lookup
+        }
+      }
+      return selector.resolveActiveProvider();
     };
 
     const pickOnline = async (): Promise<Tier2OciProvider> => {
@@ -640,6 +655,9 @@ export class Tier2OciSelector {
         const p = await pickForRead();
         return p.transport.getVersion();
       },
+      getTransportForKind(kind: OciEngineKind) {
+        return selector.providers[kind]?.transport ?? null;
+      },
       async inspectImage(imageName) {
         const p = await pickOnline();
         return p.transport.inspectImage(imageName);
@@ -654,45 +672,70 @@ export class Tier2OciSelector {
         return active.transport.listContainers(filters);
       },
       async inspectContainer(idOrName) {
+        const pinned = containerEngineMap.get(idOrName);
+        if (pinned) {
+          try {
+            if (await selector.providers[pinned].transport.ping()) {
+              const found = await selector.providers[pinned].transport.inspectContainer(idOrName);
+              if (found) {
+                containerEngineMap.set(found.id, pinned);
+                containerEngineMap.set(idOrName, pinned);
+                return found;
+              }
+            }
+          } catch {
+            // fall through to active engine
+          }
+        }
         const active = await selector.resolveActiveProvider();
         if (!active) return null;
-        return active.transport.inspectContainer(idOrName);
+        const found = await active.transport.inspectContainer(idOrName);
+        if (found) {
+          containerEngineMap.set(found.id, active.engineKind);
+          containerEngineMap.set(idOrName, active.engineKind);
+        }
+        return found;
       },
       async createContainer(opts) {
         const p = await pickOnline();
-        return p.transport.createContainer(opts);
+        const created = await p.transport.createContainer(opts);
+        containerEngineMap.set(created.id, p.engineKind);
+        containerEngineMap.set(opts.name, p.engineKind);
+        return created;
       },
       async startContainer(id) {
-        const p = await pickOnline();
+        const p = (await pickForContainer(id)) ?? (await pickOnline());
         return p.transport.startContainer(id);
       },
       async stopContainer(id, timeoutSec) {
-        const active = await selector.resolveActiveProvider();
-        if (!active) return;
-        return active.transport.stopContainer(id, timeoutSec);
+        const target = await pickForContainer(id);
+        if (!target) return;
+        return target.transport.stopContainer(id, timeoutSec);
       },
       async removeContainer(id, force) {
-        const active = await selector.resolveActiveProvider();
-        if (!active) return;
-        return active.transport.removeContainer(id, force);
+        const target = await pickForContainer(id);
+        if (target) {
+          await target.transport.removeContainer(id, force);
+        }
+        containerEngineMap.delete(id);
       },
       async execCommand(containerId, opts) {
-        const p = await pickOnline();
+        const p = (await pickForContainer(containerId)) ?? (await pickOnline());
         return p.transport.execCommand(containerId, opts);
       },
       async killExec(containerId, pidTag) {
-        const active = await selector.resolveActiveProvider();
-        if (!active) return;
-        return active.transport.killExec(containerId, pidTag);
+        const target = await pickForContainer(containerId);
+        if (!target) return;
+        return target.transport.killExec(containerId, pidTag);
       },
       hasContainerLogs() {
         const k = getEffectiveKind();
         return Boolean(selector.providers[k].transport.getContainerLogs);
       },
       async getContainerLogs(containerId, tail) {
-        const active = await selector.resolveActiveProvider();
-        if (!active?.transport.getContainerLogs) return '';
-        return active.transport.getContainerLogs(containerId, tail);
+        const target = await pickForContainer(containerId);
+        if (!target?.transport.getContainerLogs) return '';
+        return target.transport.getContainerLogs(containerId, tail);
       },
       async checkWslStatus() {
         const p = await pickForRead();
@@ -703,7 +746,7 @@ export class Tier2OciSelector {
         return selector.providers[k].transport.getVncProxyTarget(container);
       },
       async captureScreenshot(containerId) {
-        const p = await pickOnline();
+        const p = (await pickForContainer(containerId)) ?? (await pickOnline());
         if (!p.transport.captureScreenshot) {
           throw new Error(`${p.capabilities.displayName} does not support screenshots.`);
         }

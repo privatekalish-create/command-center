@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "command-center-feedback-relay",
+  "main": "src/index.ts",
+  "upload_source_maps": true,
+  "compatibility_date": "2026-12-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.05
+    },
+    "issues": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    // Replace with your repository (owner/repo) before deploying.
+    // Store GITHUB_TOKEN as a secret (NEVER in this file): npx wrangler secret put GITHUB_TOKEN
+    "GITHUB_REPO": "YOUR_GITHUB_USER/command-center"
+  }
+}

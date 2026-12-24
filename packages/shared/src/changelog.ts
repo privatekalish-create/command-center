@@ -9,9 +9,25 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.2';
+export const APP_VERSION = '0.15.3';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.3',
+    date: '2026-12-24',
+    title: 'Zero-Setup Feedback Relay, Mid-Session OCI Engine Pinning & Desktop File Associations',
+    changes: {
+      added: [
+        '**Zero-Setup Cloudflare Workers Feedback Relay (`relay/feedback-worker/`):** Deployed live serverless relay (`wrangler.jsonc`, Workers Logs/Traces/Issues observability, streaming `32 KB` body cap, `15/hr` per-IP rate limiting, server-side secret scrubbing) so testers auto-submit bugs and feature requests to GitHub Issues with zero login or tokens required.',
+        'Baked `DEFAULT_FEEDBACK_RELAY_URL` (`https://command-center-feedback-relay.cc-feedback-relay.workers.dev`), added `advanced.feedbackRelayUrl`, `RELAY` badge in `FeedbackModal.tsx`, and 1-click pre-filled GitHub Issue link fallback (`buildPrefilledGitHubIssueUrl`, `OPEN ON GITHUB`).',
+        'Expanded `verify:feedback-oci` to **6/6** checks covering mid-session engine pinning, `mousepad` / `libreoffice --norestore` launchers, and zero-setup relay delivery.',
+      ],
+      fixed: [
+        '**Mid-Session Engine Switch Pinning (`fb-26086b65-049`):** Pinned running desktop containers (`containerEngineMap`, `DesktopMeta.engineKind`, `getTransportForKind()`) to their launch OCI engine so another engine coming online mid-session never breaks active desktops or orphans containers; omitted `dockerVersion` on non-Docker responses and cleaned up `desktop_start_docker` parameter description.',
+        '**Plain-Text & LibreOffice Recovery (`fb-7d862b5a-e53`):** Added `docker/desktop-image/mimeapps.list` (`.txt`/code → `mousepad`, PDFs → `evince`, images → `ristretto`), `/usr/local/bin/libreoffice` `--norestore --nologo` wrapper + `.desktop` patches, boot-time recovery/lock cleanup in `entrypoint.sh`, and immediate extension-aware launchers inside `desktopOpenFile()`.',
+      ],
+    },
+  },
   {
     version: '0.15.2',
     date: '2026-12-24',

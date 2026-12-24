@@ -75,8 +75,10 @@ import { probeCliRuntime } from '../providers/processUtils.js';
 import { AgentProvisionError, provisionAgent } from '../runtime/agentProvisioner.js';
 import type { EventBus } from '../runtime/eventBus.js';
 import {
+  buildPrefilledGitHubIssueUrl,
   collectSanitizedDiagnostics,
   formatFeedbackMarkdown,
+  resolveEffectiveRelayUrl,
   sanitizeFeedbackField,
   submitFeedbackToGitHub,
 } from '../runtime/feedbackService.js';
@@ -2377,12 +2379,14 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
 
     let finalReport = report;
     let githubSubmitted = false;
+    let githubTransport: string | undefined;
     let githubError: string | undefined;
     const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as { skipGithubAuto?: boolean };
     const adv = store.getGlobalSettings().advanced;
+    const relayUrl = resolveEffectiveRelayUrl(store);
     if (
       adv.feedbackGithubSubmitMode === 'auto' &&
-      adv.feedbackGithubRepo?.trim() &&
+      (relayUrl || adv.feedbackGithubRepo?.trim()) &&
       !rawBody.skipGithubAuto
     ) {
       try {
@@ -2393,16 +2397,22 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         });
         finalReport = ghRes.report;
         githubSubmitted = true;
+        githubTransport = ghRes.transport;
         eventBus.emitEvent({ type: 'feedback_updated', data: finalReport });
       } catch (err) {
         githubError = err instanceof Error ? err.message : String(err);
       }
     }
+    const prefilledIssueUrl = !githubSubmitted
+      ? buildPrefilledGitHubIssueUrl(finalReport, adv.feedbackGithubRepo)
+      : null;
 
     return reply.code(201).send({
       report: finalReport,
       markdown: formatFeedbackMarkdown(finalReport),
       githubSubmitted,
+      ...(githubTransport ? { transport: githubTransport } : {}),
+      ...(prefilledIssueUrl ? { prefilledIssueUrl } : {}),
       ...(githubError ? { githubError } : {}),
     });
   });
@@ -2444,18 +2454,29 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const { id } = req.params as { id: string };
     const report = store.getFeedbackReport(id);
     if (!report) return reply.code(404).send({ error: 'Feedback report not found' });
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { repo?: string };
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      repo?: string;
+      relayUrl?: string;
+    };
     try {
       const res = await submitFeedbackToGitHub({
         report,
         repo: body.repo,
+        relayUrl: body.relayUrl,
         store,
         vaultService,
       });
       eventBus.emitEvent({ type: 'feedback_updated', data: res.report });
       return res;
     } catch (err) {
-      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      const prefilledIssueUrl = buildPrefilledGitHubIssueUrl(
+        report,
+        body.repo || store.getGlobalSettings().advanced.feedbackGithubRepo,
+      );
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : String(err),
+        ...(prefilledIssueUrl ? { prefilledIssueUrl } : {}),
+      });
     }
   });
 }

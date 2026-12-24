@@ -2178,6 +2178,20 @@ export function GlobalSettingsModal({
                         <option value="manual">Manual — Pause with an Approval Card before sending</option>
                       </select>
                     </label>
+                    <label className="space-y-1 sm:col-span-2">
+                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        FEEDBACK RELAY URL (ZERO-SETUP FOR TESTERS — RECOMMENDED)
+                      </span>
+                      <input
+                        data-testid="feedback-relay-url"
+                        type="url"
+                        value={draft.advanced.feedbackRelayUrl ?? ''}
+                        onChange={(e) => updateSection('advanced', { feedbackRelayUrl: e.target.value })}
+                        placeholder="https://command-center-feedback-relay.<account>.workers.dev"
+                        className="w-full px-2 py-1.5 border outline-none font-mono-tech text-[11px]"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                      />
+                    </label>
                     <label className="space-y-1">
                       <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
                         FEEDBACK GITHUB REPOSITORY (OWNER/REPO)

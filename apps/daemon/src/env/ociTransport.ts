@@ -145,6 +145,7 @@ export interface OciEngineTransport {
   checkWslStatus(): Promise<WslStatusInfo>;
   getVncProxyTarget(container: OciContainerInspect): string | null;
   captureScreenshot?(containerId: string): Promise<Buffer>;
+  getTransportForKind?(kind: OciEngineKind): OciEngineTransport | null;
 }
 
 export function resolveDesktopImageDir(): string {

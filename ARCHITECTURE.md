@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the runtime architecture, monorepo layout, provider abstraction, token-efficiency pipeline, execution environments, and SQLite schema of **Command Center** (`v0.15.2`).
+This document describes the runtime architecture, monorepo layout, provider abstraction, token-efficiency pipeline, execution environments, and SQLite schema of **Command Center** (`v0.15.3`).
 
 ---
 

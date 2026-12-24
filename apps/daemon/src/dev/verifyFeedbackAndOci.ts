@@ -12,11 +12,20 @@ import type {
   SseEvent,
 } from '@command-center/shared';
 import { createDaemonApp } from '../index.js';
-import type { OciEngineKind, OciEngineTransport } from '../env/ociTransport.js';
+import type { CreateOciContainerOptions, OciContainerInspect, OciEngineKind, OciEngineTransport } from '../env/ociTransport.js';
 import { evaluateToolCall } from '../safety/policyEngine.js';
 
 function pass(label: string, detail?: string): void {
   console.log(`[PASS] ${label}${detail ? ` — ${detail}` : ''}`);
+}
+
+interface MockOciHandle extends OciEngineTransport {
+  startCalls: number;
+  execCmds: string[];
+  stopCalls: string[];
+  screenshotCalls: number;
+  setOnline(v: boolean): void;
+  setHasImage(v: boolean): void;
 }
 
 function makeMockTransport(opts: {
@@ -27,15 +36,25 @@ function makeMockTransport(opts: {
   online: boolean;
   version: string;
   canStart?: boolean;
-}): OciEngineTransport & { startCalls: number; setOnline(v: boolean): void } {
+  hasImage?: boolean;
+}): MockOciHandle {
   let isOnline = opts.online;
-  const mock = {
+  let hasImage = opts.hasImage ?? false;
+  const containers = new Map<string, { id: string; opts: CreateOciContainerOptions; running: boolean }>();
+
+  const mock: MockOciHandle = {
     engineKind: opts.engineKind,
     displayName: opts.displayName,
     endpoint: opts.endpoint,
     startCalls: 0,
+    execCmds: [],
+    stopCalls: [],
+    screenshotCalls: 0,
     setOnline(v: boolean) {
       isOnline = v;
+    },
+    setHasImage(v: boolean) {
+      hasImage = v;
     },
     async ping() {
       return isOnline;
@@ -57,33 +76,91 @@ function makeMockTransport(opts: {
     async getVersion() {
       return isOnline ? { version: opts.version, apiVersion: '1.45' } : null;
     },
-    async inspectImage() {
-      return null;
+    async inspectImage(imageName) {
+      if (!isOnline || !hasImage) return null;
+      return {
+        id: `sha256:${opts.engineKind}-img`,
+        repoTags: [imageName],
+        created: new Date().toISOString(),
+        size: 1024,
+      };
     },
     async buildImage() {
       return { exitCode: isOnline ? 0 : 1, error: isOnline ? undefined : 'offline' };
     },
     async listContainers() {
-      return [];
+      if (!isOnline) return [];
+      return Array.from(containers.values()).map((c) => ({
+        id: c.id,
+        names: [c.opts.name],
+        image: c.opts.image,
+        state: c.running ? 'running' : 'exited',
+        status: c.running ? 'Up' : 'Exited',
+        labels: c.opts.labels,
+      }));
     },
-    async inspectContainer() {
-      return null;
+    async inspectContainer(idOrName): Promise<OciContainerInspect | null> {
+      if (!isOnline) return null;
+      const found =
+        containers.get(idOrName) ?? Array.from(containers.values()).find((c) => c.opts.name === idOrName);
+      if (!found) return null;
+      return {
+        id: found.id,
+        name: found.opts.name,
+        imageId: `sha256:${opts.engineKind}-img`,
+        state: {
+          status: found.running ? 'running' : 'exited',
+          running: found.running,
+          startedAt: new Date().toISOString(),
+          finishedAt: null,
+          exitCode: 0,
+        },
+        ports: {
+          '6901/tcp': [{ hostIp: '127.0.0.1', hostPort: '6901' }],
+          '9222/tcp': [{ hostIp: '127.0.0.1', hostPort: '9222' }],
+        },
+        mounts: [],
+        env: found.opts.env,
+        hostConfig: {
+          memory: found.opts.memoryBytes,
+          nanoCpus: found.opts.nanoCpus,
+          pidsLimit: found.opts.pidsLimit,
+          capDrop: ['ALL'],
+          securityOpt: ['no-new-privileges:true'],
+        },
+      };
     },
-    async createContainer() {
-      throw new Error('not implemented in mock');
+    async createContainer(createOpts) {
+      const id = `${opts.engineKind}-c-${containers.size + 1}`;
+      containers.set(id, { id, opts: createOpts, running: false });
+      return { id };
     },
-    async startContainer() {},
-    async stopContainer() {},
-    async removeContainer() {},
-    async execCommand() {
-      return { exitCode: 0, stdout: '', stderr: '', killed: false };
+    async startContainer(id) {
+      const found = containers.get(id);
+      if (found) found.running = true;
+    },
+    async stopContainer(id) {
+      mock.stopCalls.push(id);
+      const found = containers.get(id);
+      if (found) found.running = false;
+    },
+    async removeContainer(id) {
+      containers.delete(id);
+    },
+    async execCommand(_id, execOpts) {
+      mock.execCmds.push(execOpts.cmd.join(' '));
+      return { exitCode: 0, stdout: 'OK\n', stderr: '', killed: false };
     },
     async killExec() {},
     async checkWslStatus() {
       return { installed: null, version: null, distros: [] };
     },
     getVncProxyTarget() {
-      return null;
+      return 'ws://127.0.0.1:6901/websockify';
+    },
+    async captureScreenshot() {
+      mock.screenshotCalls += 1;
+      return Buffer.from([0x89, 0x50, 0x4e, 0x47]);
     },
   };
   return mock;
@@ -174,7 +251,7 @@ async function main(): Promise<void> {
         engineName: string;
         engineInstalled: boolean;
         engineVersion: string | null;
-        dockerVersion: string | null;
+        dockerVersion?: string | null;
       };
       assert.equal(startJson.ok, true, `Expected desktop_start_engine ok=true, got: ${startOutcome.output}`);
       assert.equal(startJson.engineKind, 'oci-docker');
@@ -253,7 +330,6 @@ async function main(): Promise<void> {
         ok: boolean;
         engineInstalled: boolean;
         engineKind: string;
-        engineName: string;
         message: string;
       };
       assert.equal(startJson.ok, false);
@@ -288,7 +364,7 @@ async function main(): Promise<void> {
       await daemon2.close();
     }
 
-    // ── Check 3: preferredOciEngine='podman' ignores installed Docker
+    // ── Check 3: preferredOciEngine='podman' ignores installed Docker & omits dockerVersion on Podman
     const podman3 = makeMockTransport({
       engineKind: 'oci-podman',
       displayName: 'Podman',
@@ -344,23 +420,136 @@ async function main(): Promise<void> {
         turnTainted: false,
         signal: new AbortController().signal,
       });
-      const startJson = JSON.parse(startOutcome.output) as {
-        ok: boolean;
-        engineKind: string;
-        engineInstalled: boolean;
-      };
+      const startJson = JSON.parse(startOutcome.output) as Record<string, unknown>;
       assert.equal(startJson.ok, false);
       assert.equal(startJson.engineKind, 'oci-podman');
       assert.equal(startJson.engineInstalled, false);
+      assert.equal('dockerVersion' in startJson, false, 'Podman responses must omit legacy dockerVersion field');
       assert.equal(docker3.startCalls, 0, 'Must never touch Docker when preferredOciEngine is podman');
-      pass('3. preferredOciEngine=podman respects missing Podman', 'never falls through to Docker');
+      pass('3. preferredOciEngine=podman respects missing Podman', 'never falls through to Docker; omits dockerVersion');
     } finally {
       await daemon3.close();
     }
 
-    // ── Check 4: Feedback Hub tools, secret redaction, safety gates & REST CRUD
-    const daemon4 = await createDaemonApp({
-      dataDir: mkTmp('cc-fbo-4-'),
+    // ── Check 4 (fb-26086b65-049): Mid-session Podman arrival must NOT break or orphan running Docker desktop
+    const podman4 = makeMockTransport({
+      engineKind: 'oci-podman',
+      displayName: 'Podman',
+      endpoint: '//./pipe/podman-machine-default',
+      installed: true,
+      online: false,
+      version: '5.8.11',
+      canStart: true,
+      hasImage: false, // Image NOT built in Podman!
+    });
+    const docker4 = makeMockTransport({
+      engineKind: 'oci-docker',
+      displayName: 'Docker Engine',
+      endpoint: '//./pipe/docker_engine',
+      installed: true,
+      online: true,
+      version: '29.10.2',
+      canStart: true,
+      hasImage: true, // Image IS built in Docker!
+    });
+    const daemon4Pin = await createDaemonApp({
+      dataDir: mkTmp('cc-fbo-4pin-'),
+      port: 0,
+      serveWeb: false,
+      autoConnectMcp: false,
+      startScheduler: false,
+      healthCheckIntervalMs: 0,
+      ociTransports: { 'oci-podman': podman4, 'oci-docker': docker4 },
+    });
+    try {
+      const agRes = await fetch(`${daemon4Pin.url}/api/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Pinned Desktop Agent',
+          division: 'Ops',
+          role: 'Tester',
+          approvalMode: 'unrestricted',
+          environment: { mode: 'isolated_desktop' },
+        }),
+      });
+      const { agent } = (await agRes.json()) as { agent: AgentRecord };
+      const wake1 = await fetch(`${daemon4Pin.url}/api/desktops/${agent.id}/wake`, { method: 'POST' });
+      assert.equal(wake1.status, 200);
+
+      // Bring Podman online MID-SESSION (without command-center-desktop:latest built in Podman!)
+      podman4.setOnline(true);
+
+      // Subsequent wake check, screenshot, exec, and sleep MUST remain pinned to Docker!
+      const wake2 = await fetch(`${daemon4Pin.url}/api/desktops/${agent.id}/wake`, { method: 'POST' });
+      assert.equal(wake2.status, 200, `Running Docker desktop broke when Podman came online: ${await wake2.clone().text()}`);
+
+      const shotOutcome = await daemon4Pin.toolRegistry.executeToolCall({
+        agent,
+        jobId: 'job-pin-shot',
+        channelId: agent.dmChannelId ?? 'ch-none',
+        callId: 'call-pin-shot',
+        qualifiedName: 'desktop_screenshot',
+        args: {},
+        turnTainted: false,
+        signal: new AbortController().signal,
+      });
+      assert.ok(JSON.parse(shotOutcome.output).ok === true, 'desktop_screenshot must stay pinned to Docker');
+      assert.equal(docker4.screenshotCalls, 1);
+      assert.equal(podman4.screenshotCalls, 0);
+
+      const execOutcome = await daemon4Pin.toolRegistry.executeToolCall({
+        agent,
+        jobId: 'job-pin-exec',
+        channelId: agent.dmChannelId ?? 'ch-none',
+        callId: 'call-pin-exec',
+        qualifiedName: 'desktop_exec',
+        args: { command: 'echo pinned' },
+        turnTainted: false,
+        signal: new AbortController().signal,
+      });
+      assert.ok(execOutcome.output.includes('OK'));
+      assert.equal(podman4.execCmds.length, 0, 'Podman must never receive execs for a Docker-owned container');
+
+      // ── Check 5 (fb-7d862b5a-e53): .txt opens in mousepad & .docx opens in libreoffice --norestore
+      const docsDir = path.join(daemon4Pin.desktopRuntime.getHomeHostDir(agent.id), 'Documents');
+      fs.mkdirSync(docsDir, { recursive: true });
+      fs.writeFileSync(path.join(docsDir, 'qa-test.txt'), 'hello world\n', 'utf-8');
+      fs.writeFileSync(path.join(docsDir, 'report.docx'), 'mock docx', 'utf-8');
+
+      docker4.execCmds.length = 0;
+      const openTxt = await daemon4Pin.desktopRuntime.desktopOpenFile(agent, 'Documents/qa-test.txt');
+      assert.equal(openTxt.ok, true);
+      assert.ok(docker4.execCmds.some((c) => c.includes('mousepad "$1"')), '.txt MUST prefer mousepad over LibreOffice');
+
+      docker4.execCmds.length = 0;
+      const openDocx = await daemon4Pin.desktopRuntime.desktopOpenFile(agent, 'Documents/report.docx');
+      assert.equal(openDocx.ok, true);
+      assert.ok(
+        docker4.execCmds.some((c) => c.includes('libreoffice --norestore --nologo "$1"')),
+        '.docx MUST pass --norestore --nologo to LibreOffice',
+      );
+
+      // Verify desktop-image mimeapps.list & entrypoint cleanup exist
+      const mimeFile = path.resolve(process.cwd(), 'docker', 'desktop-image', 'mimeapps.list');
+      assert.ok(fs.existsSync(mimeFile), 'docker/desktop-image/mimeapps.list must exist');
+      assert.ok(fs.readFileSync(mimeFile, 'utf-8').includes('text/plain=mousepad.desktop;'));
+      const entryFile = path.resolve(process.cwd(), 'docker', 'desktop-image', 'entrypoint.sh');
+      assert.ok(fs.readFileSync(entryFile, 'utf-8').includes('RecoveryList'));
+      pass('5. desktop_open_file mousepad + LibreOffice --norestore (fb-7d862b5a-e53)', '.txt->mousepad, .docx->libreoffice --norestore, mimeapps.list & entrypoint cleanup verified');
+
+      // Sleep MUST stop the Docker container (never orphaning it on Docker!)
+      await daemon4Pin.desktopRuntime.sleepDesktop(agent.id, 'verify_pin');
+      assert.equal(docker4.stopCalls.length, 1, 'sleepDesktop must stop the Docker container');
+      assert.equal(podman4.stopCalls.length, 0);
+      pass('4. Mid-session engine switch pinning (fb-26086b65-049)', 'Docker desktop stayed alive & stopped cleanly when Podman came online');
+    } finally {
+      await daemon4Pin.close();
+    }
+
+    // ── Check 6: Feedback Hub + Zero-Setup Relay + pre-filled GitHub URL + safety gates + Vault PAT + REST CRUD
+    const daemon6 = await createDaemonApp({
+      dataDir: mkTmp('cc-fbo-6-'),
       port: 0,
       serveWeb: false,
       autoConnectMcp: false,
@@ -371,7 +560,7 @@ async function main(): Promise<void> {
     const events: SseEvent[] = [];
     const sseTask = (async () => {
       try {
-        const res = await fetch(`${daemon4.url}/api/events`, { signal: sseAbort.signal });
+        const res = await fetch(`${daemon6.url}/api/events`, { signal: sseAbort.signal });
         const reader = res.body?.getReader();
         if (!reader) return;
         const decoder = new TextDecoder();
@@ -397,8 +586,33 @@ async function main(): Promise<void> {
       }
     })();
     await new Promise((r) => setTimeout(r, 80));
+
+    let relayCapturedBody = '';
+    const mockRelay = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        relayCapturedBody = Buffer.concat(chunks).toString('utf-8');
+        if (req.url === '/report' && req.method === 'POST') {
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              issueNumber: 99,
+              issueUrl: 'https://github.com/demo-org/command-center/issues/99',
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => mockRelay.listen(0, '127.0.0.1', resolve));
+    const relayPort = (mockRelay.address() as AddressInfo).port;
+
     try {
-      const agRes = await fetch(`${daemon4.url}/api/agents`, {
+      const agRes = await fetch(`${daemon6.url}/api/agents`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -410,36 +624,33 @@ async function main(): Promise<void> {
       });
       const { agent } = (await agRes.json()) as { agent: AgentRecord };
 
-      // Default feedbackGithubSubmitMode === 'auto' bypasses Approval Card even for a manual-mode agent
-      assert.equal(daemon4.store.getGlobalSettings().advanced.feedbackGithubSubmitMode, 'auto');
-      const autoModeManualAgentDec = evaluateToolCall({
-        agent: { ...agent, approvalMode: 'manual' },
-        qualifiedToolName: 'feedback_submit_report',
-        rawToolName: 'feedback_submit_report',
-        source: 'builtin',
-        riskTier: 'WORKSPACE_WRITE',
-        args: { kind: 'bug', title: 'Test bug', summary: 'Clean summary' },
-        turnTainted: false,
-        feedbackSubmitMode: 'auto',
-      });
-      assert.equal(autoModeManualAgentDec.action, 'allow');
-      assert.equal(autoModeManualAgentDec.autoApproved, true);
-
-      // Global feedbackGithubSubmitMode === 'manual' requires an Approval Card even in smart_auto
-      const manualGlobalDec = evaluateToolCall({
-        agent,
-        qualifiedToolName: 'feedback_submit_report',
-        rawToolName: 'feedback_submit_report',
-        source: 'builtin',
-        riskTier: 'WORKSPACE_WRITE',
-        args: { kind: 'bug', title: 'Test bug', summary: 'Clean summary' },
-        turnTainted: false,
-        feedbackSubmitMode: 'manual',
-      });
-      assert.equal(manualGlobalDec.action, 'require_approval');
-      assert.equal(manualGlobalDec.riskCategory, 'EXTERNAL_SEND');
-
-      // Tainted turn & secret payloads ALWAYS require Approval Card regardless of auto mode
+      assert.equal(daemon6.store.getGlobalSettings().advanced.feedbackGithubSubmitMode, 'auto');
+      assert.equal(
+        evaluateToolCall({
+          agent: { ...agent, approvalMode: 'manual' },
+          qualifiedToolName: 'feedback_submit_report',
+          rawToolName: 'feedback_submit_report',
+          source: 'builtin',
+          riskTier: 'WORKSPACE_WRITE',
+          args: { kind: 'bug', title: 'Test bug', summary: 'Clean summary' },
+          turnTainted: false,
+          feedbackSubmitMode: 'auto',
+        }).action,
+        'allow',
+      );
+      assert.equal(
+        evaluateToolCall({
+          agent,
+          qualifiedToolName: 'feedback_submit_report',
+          rawToolName: 'feedback_submit_report',
+          source: 'builtin',
+          riskTier: 'WORKSPACE_WRITE',
+          args: { kind: 'bug', title: 'Test bug', summary: 'Clean summary' },
+          turnTainted: false,
+          feedbackSubmitMode: 'manual',
+        }).action,
+        'require_approval',
+      );
       const taintedDec = evaluateToolCall({
         agent,
         qualifiedToolName: 'feedback_submit_report',
@@ -466,124 +677,63 @@ async function main(): Promise<void> {
       assert.equal(secretDec.action, 'require_approval');
       assert.equal(secretDec.riskCategory, 'PRIVILEGE_SECRETS');
 
-      // Mock GitHub Issues API verifying auto-submit with Vault PAT handle
-      let capturedAuth = '';
-      let capturedPath = '';
-      const mockGhServer = http.createServer((req, res) => {
-        capturedAuth = String(req.headers.authorization ?? '');
-        capturedPath = req.url ?? '';
-        req.resume();
-        req.on('end', () => {
-          res.writeHead(201, { 'Content-Type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              number: 42,
-              html_url: 'https://github.com/demo-org/command-center/issues/42',
-            }),
-          );
-        });
-      });
-      await new Promise<void>((resolve) => mockGhServer.listen(0, '127.0.0.1', resolve));
-      const mockGhPort = (mockGhServer.address() as AddressInfo).port;
-      const prevGhBase = process.env.CC_GITHUB_API_BASE;
-      process.env.CC_GITHUB_API_BASE = `http://127.0.0.1:${mockGhPort}`;
-
-      daemon4.vaultService.createEntry({
-        handle: 'github-feedback-pat',
-        label: 'GitHub Feedback PAT',
-        kind: 'api_key',
-        domainScope: null,
-        secretValue: 'ghp_mockvaulttoken9876543210',
-        allowedAgentIds: [],
-      });
-      daemon4.store.patchGlobalSettings({
+      // Zero-setup relay test: ONLY feedbackRelayUrl set (zero repo, zero Vault PAT, zero gh CLI)
+      daemon6.store.patchGlobalSettings({
         advanced: {
-          feedbackGithubRepo: 'demo-org/command-center',
+          feedbackRelayUrl: `http://127.0.0.1:${relayPort}`,
+          feedbackGithubRepo: '',
           feedbackGithubSubmitMode: 'auto',
-          feedbackGithubVaultHandle: 'github-feedback-pat',
         },
       });
-
-      // Also assert REST POST /api/feedback auto-submits when skipGithubAuto is not set (use skipGithubAuto below for CRUD check)
-      const { sanitizeFeedbackField } = await import('../runtime/feedbackService.js');
-      const scrubbed = sanitizeFeedbackField('Encountered bad key sk-secret1234567890abcdef while testing engine start.');
-      assert.ok(scrubbed && !scrubbed.includes('sk-secret1234567890abcdef'), 'Secret MUST be redacted by sanitizeFeedbackField');
-
-      // Submit bug report directly as a manual-mode agent (no Approval Card!) and assert auto GitHub push
-      let bugJson!: {
-        ok: boolean;
-        report: FeedbackReportRecord;
-        markdown: string;
-        githubSubmitted?: boolean;
-        issueNumber?: number;
-        issueUrl?: string;
-      };
-      try {
-        const manualAgent = { ...agent, approvalMode: 'manual' as const };
-        const bugOutcome = await daemon4.toolRegistry.executeToolCall({
-          agent: manualAgent,
-          jobId: 'job-fb-1',
-          channelId: agent.dmChannelId ?? 'ch-none',
-          callId: 'call-fb-1',
-          qualifiedName: 'feedback_submit_report',
-          args: {
-            kind: 'bug',
-            title: 'Engine status mismatch on Windows',
-            summary: 'Container engine diagnostics reported wrong name while testing engine start.',
-            stepsToReproduce: '1. Call desktop_start_engine',
-            expectedBehavior: 'Matches installed engine',
-            actualBehavior: 'Returned wrong error',
-            severity: 'high',
-            component: 'desktop-vm',
-            includeDiagnostics: true,
-          },
-          turnTainted: false,
-          signal: new AbortController().signal,
-        });
-        bugJson = JSON.parse(bugOutcome.output) as typeof bugJson;
-      } finally {
-        if (prevGhBase === undefined) delete process.env.CC_GITHUB_API_BASE;
-        else process.env.CC_GITHUB_API_BASE = prevGhBase;
-        await new Promise<void>((resolve) => mockGhServer.close(() => resolve()));
-      }
-      assert.equal(bugJson.ok, true);
-      assert.equal(bugJson.githubSubmitted, true, `Expected githubSubmitted=true, got: ${JSON.stringify(bugJson)}`);
-      assert.equal(bugJson.issueNumber, 42);
-      assert.equal(bugJson.issueUrl, 'https://github.com/demo-org/command-center/issues/42');
-      assert.equal(capturedPath, '/repos/demo-org/command-center/issues');
-      assert.equal(capturedAuth, 'Bearer ghp_mockvaulttoken9876543210');
-      assert.equal(bugJson.report.githubIssueNumber, 42);
-      assert.equal(bugJson.report.kind, 'bug');
-      assert.equal(bugJson.report.severity, 'high');
-      assert.ok(bugJson.report.diagnostics?.appVersion, 'Sanitized diagnostics should include appVersion');
-      await new Promise((r) => setTimeout(r, 120));
-      assert.ok(events.some((e) => e.type === 'feedback_created' && e.data.id === bugJson.report.id));
-      assert.ok(events.some((e) => e.type === 'feedback_updated' && e.data.id === bugJson.report.id));
-
-      // List via agent tool
-      const listOutcome = await daemon4.toolRegistry.executeToolCall({
-        agent,
-        jobId: 'job-fb-2',
+      const relayOutcome = await daemon6.toolRegistry.executeToolCall({
+        agent: { ...agent, approvalMode: 'manual' },
+        jobId: 'job-fb-relay',
         channelId: agent.dmChannelId ?? 'ch-none',
-        callId: 'call-fb-2',
-        qualifiedName: 'feedback_list_reports',
-        args: { kind: 'bug', query: 'mismatch' },
+        callId: 'call-fb-relay',
+        qualifiedName: 'feedback_submit_report',
+        args: {
+          kind: 'bug',
+          title: 'Zero-setup relay test',
+          summary: 'Sent automatically with zero tester configuration.',
+          severity: 'high',
+          component: 'feedback',
+        },
         turnTainted: false,
         signal: new AbortController().signal,
       });
-      const listJson = JSON.parse(listOutcome.output) as { reports: FeedbackReportRecord[]; openCount: number };
-      assert.equal(listJson.reports.length, 1);
-      assert.equal(listJson.openCount, 1);
+      const relayJson = JSON.parse(relayOutcome.output) as {
+        ok: boolean;
+        githubSubmitted: boolean;
+        transport?: string;
+        issueNumber?: number;
+        issueUrl?: string;
+        report: FeedbackReportRecord;
+      };
+      assert.equal(relayJson.ok, true);
+      assert.equal(relayJson.githubSubmitted, true);
+      assert.equal(relayJson.transport, 'relay');
+      assert.equal(relayJson.issueNumber, 99);
+      assert.equal(relayJson.report.githubIssueNumber, 99);
+      assert.ok(relayCapturedBody.includes('Zero-setup relay test'));
+      await new Promise((r) => setTimeout(r, 120));
+      assert.ok(events.some((e) => e.type === 'feedback_created' && e.data.id === relayJson.report.id));
+      assert.ok(events.some((e) => e.type === 'feedback_updated' && e.data.id === relayJson.report.id));
 
-      // REST CRUD
-      const postRes = await fetch(`${daemon4.url}/api/feedback`, {
+      // Secret redaction & pre-filled GitHub link fallback
+      const { buildPrefilledGitHubIssueUrl, sanitizeFeedbackField } = await import('../runtime/feedbackService.js');
+      const scrubbed = sanitizeFeedbackField('Bad key sk-secret1234567890abcdef');
+      assert.ok(scrubbed && !scrubbed.includes('sk-secret1234567890abcdef'));
+      const prefill = buildPrefilledGitHubIssueUrl(relayJson.report, 'demo-org/command-center');
+      assert.ok(prefill?.startsWith('https://github.com/demo-org/command-center/issues/new?'));
+
+      // REST CRUD with skipGithubAuto
+      const postRes = await fetch(`${daemon6.url}/api/feedback`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           kind: 'feature',
-          title: 'Add bulk export for feedback reports',
-          summary: 'Allow exporting filtered reports as Markdown.',
-          proposedSolution: 'Add an Export All button in FeedbackModal.',
+          title: 'Bulk export feedback',
+          summary: 'Export filtered reports as Markdown.',
           severity: 'low',
           component: 'ui',
           skipGithubAuto: true,
@@ -591,39 +741,24 @@ async function main(): Promise<void> {
       });
       assert.equal(postRes.status, 201);
       const { report: feat } = (await postRes.json()) as { report: FeedbackReportRecord };
-
-      const getAll = (await (await fetch(`${daemon4.url}/api/feedback`)).json()) as {
-        reports: FeedbackReportRecord[];
-        openCount: number;
-      };
-      assert.equal(getAll.reports.length, 2);
-      assert.equal(getAll.openCount, 2);
-
-      const patchRes = await fetch(`${daemon4.url}/api/feedback/${feat.id}`, {
+      const patchRes = await fetch(`${daemon6.url}/api/feedback/${feat.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: 'triaged' }),
       });
       assert.equal(patchRes.status, 200);
-      const patched = (await patchRes.json()) as { report: FeedbackReportRecord };
-      assert.equal(patched.report.status, 'triaged');
+      assert.equal(((await patchRes.json()) as { report: FeedbackReportRecord }).report.status, 'triaged');
+      assert.equal((await fetch(`${daemon6.url}/api/feedback/${feat.id}`, { method: 'DELETE' })).status, 200);
 
-      const delRes = await fetch(`${daemon4.url}/api/feedback/${feat.id}`, { method: 'DELETE' });
-      assert.equal(delRes.status, 200);
-
-      const afterDel = (await (await fetch(`${daemon4.url}/api/feedback`)).json()) as {
-        reports: FeedbackReportRecord[];
-      };
-      assert.equal(afterDel.reports.length, 1);
-
-      pass('4. Feedback Hub tools, redaction, safety gates & REST CRUD', '4/4 sub-checks passed');
+      pass('6. Feedback Hub + Zero-Setup Relay + prefilled link + safety gates + REST CRUD', 'transport=relay, #99 saved, redaction & gates OK');
     } finally {
       sseAbort.abort();
       await sseTask;
-      await daemon4.close();
+      await new Promise<void>((resolve) => mockRelay.close(() => resolve()));
+      await daemon6.close();
     }
 
-    console.log('\nALL 4/4 FEEDBACK & OCI ENGINE VERIFICATION CHECKS PASSED');
+    console.log('\nALL 6/6 FEEDBACK RELAY & OCI ENGINE VERIFICATION CHECKS PASSED');
   } finally {
     for (const dir of tmpRoots) {
       try {

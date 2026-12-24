@@ -1,0 +1,10 @@
+{
+  "name": "command-center-feedback-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-setup Cloudflare Worker relay that forwards sanitized Command Center bug reports and feature requests to GitHub Issues.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  }
+}

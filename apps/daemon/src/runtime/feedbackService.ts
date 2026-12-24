@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { promisify } from 'node:util';
 import {
   APP_VERSION,
+  DEFAULT_FEEDBACK_RELAY_URL,
   type AgentRecord,
   type FeedbackDiagnostics,
   type FeedbackReportRecord,
@@ -16,6 +17,36 @@ import type { VaultService } from '../vault/vaultService.js';
 const execFileAsync = promisify(execFile);
 
 const REPO_RE = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/;
+
+export type FeedbackSubmitTransport = 'relay' | 'vault_api' | 'gh_cli' | 'env_api';
+
+export function normalizeGithubRepo(raw: string | null | undefined): string {
+  if (!raw) return '';
+  return raw
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/, '');
+}
+
+export function resolveEffectiveRelayUrl(
+  store: CommandCenterStore,
+  override?: string | null,
+): string {
+  const candidates = [
+    override,
+    store.getGlobalSettings().advanced.feedbackRelayUrl,
+    process.env.CC_FEEDBACK_RELAY_URL,
+    DEFAULT_FEEDBACK_RELAY_URL,
+  ];
+  for (const raw of candidates) {
+    const cleaned = (raw ?? '').trim().replace(/\/+$/, '');
+    if (cleaned && /^https?:\/\/.+/i.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return '';
+}
 
 export function sanitizeFeedbackField(
   value: string | null | undefined,
@@ -123,6 +154,20 @@ export function formatFeedbackMarkdown(report: FeedbackReportRecord): string {
   return lines.join('\n');
 }
 
+export function buildPrefilledGitHubIssueUrl(
+  report: FeedbackReportRecord,
+  repo: string | null | undefined,
+): string | null {
+  const targetRepo = normalizeGithubRepo(repo);
+  if (!targetRepo || !REPO_RE.test(targetRepo)) return null;
+  const prefix = report.kind === 'bug' ? '[Bug]' : '[Feature]';
+  const title = `${prefix} ${report.title}`.slice(0, 200);
+  const body = formatFeedbackMarkdown(report).slice(0, 4000);
+  const label = report.kind === 'bug' ? 'bug' : 'enhancement';
+  const params = new URLSearchParams({ title, body, labels: label });
+  return `https://github.com/${targetRepo}/issues/new?${params.toString()}`;
+}
+
 async function postIssueViaRestApi(params: {
   apiBase: string;
   targetRepo: string;
@@ -171,19 +216,63 @@ function resolveGhBinary(): string {
 export async function submitFeedbackToGitHub(params: {
   report: FeedbackReportRecord;
   repo?: string | null;
+  relayUrl?: string | null;
   store: CommandCenterStore;
   vaultService?: VaultService;
   apiBaseUrl?: string;
-}): Promise<{ report: FeedbackReportRecord; issueUrl: string; issueNumber: number | null }> {
+}): Promise<{
+  report: FeedbackReportRecord;
+  issueUrl: string;
+  issueNumber: number | null;
+  transport: FeedbackSubmitTransport;
+}> {
   const adv = params.store.getGlobalSettings().advanced;
-  const configured = adv.feedbackGithubRepo?.trim() ?? '';
-  const targetRepo = (params.repo?.trim() || configured)
-    .replace(/^https?:\/\/github\.com\//i, '')
-    .replace(/\.git$/i, '')
-    .replace(/\/+$/, '');
+  const effectiveRelay = resolveEffectiveRelayUrl(params.store, params.relayUrl);
+  const targetRepo = normalizeGithubRepo(params.repo || adv.feedbackGithubRepo);
+
+  // Path 0: Zero-Setup Serverless Relay (highest priority — testers need no GitHub login/token)
+  if (effectiveRelay && !params.apiBaseUrl) {
+    const relayRes = await fetch(`${effectiveRelay}/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        reportId: params.report.id,
+        kind: params.report.kind,
+        title: params.report.title,
+        summary: params.report.summary,
+        severity: params.report.severity,
+        component: params.report.component,
+        stepsToReproduce: params.report.stepsToReproduce,
+        expectedBehavior: params.report.expectedBehavior,
+        actualBehavior: params.report.actualBehavior,
+        proposedSolution: params.report.proposedSolution,
+        appVersion: params.report.diagnostics?.appVersion ?? APP_VERSION,
+        diagnostics: params.report.diagnostics,
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!relayRes.ok) {
+      const txt = await relayRes.text().catch(() => '');
+      throw new Error(`Feedback relay error (HTTP ${relayRes.status}): ${txt.slice(0, 220) || relayRes.statusText}`);
+    }
+    const relayData = (await relayRes.json()) as { issueUrl?: string; issueNumber?: number | null };
+    if (!relayData.issueUrl) {
+      throw new Error('Feedback relay succeeded without returning an issueUrl.');
+    }
+    const issueNumber = typeof relayData.issueNumber === 'number' ? relayData.issueNumber : null;
+    const updated = params.store.updateFeedbackReport(params.report.id, {
+      githubIssueUrl: relayData.issueUrl,
+      githubIssueNumber: issueNumber,
+    });
+    if (!updated) {
+      throw new Error('Feedback report was deleted while submitting through relay.');
+    }
+    return { report: updated, issueUrl: relayData.issueUrl, issueNumber, transport: 'relay' };
+  }
+
   if (!targetRepo || !REPO_RE.test(targetRepo)) {
     throw new Error(
-      'No valid GitHub repository configured. Set "Feedback GitHub Repository" (owner/repo) in Global Settings > Advanced or enter one directly.',
+      'No Feedback Relay URL or valid GitHub repository configured. Set "Feedback Relay URL" (zero-setup for testers) or "Feedback GitHub Repository" (owner/repo) in Global Settings > Advanced.',
     );
   }
 
@@ -195,8 +284,9 @@ export async function submitFeedbackToGitHub(params: {
 
   let issueUrl: string | null = null;
   let issueNumber: number | null = null;
+  let transport: FeedbackSubmitTransport = 'env_api';
 
-  // Path 1: Encrypted Vault GitHub token (preferred when explicitly configured; never logged)
+  // Path 1: Encrypted Vault GitHub token (never logged)
   const vaultHandle = adv.feedbackGithubVaultHandle?.trim() ?? '';
   if (vaultHandle && params.vaultService) {
     const vaultToken = params.vaultService.resolveInternalSecret(vaultHandle);
@@ -213,6 +303,7 @@ export async function submitFeedbackToGitHub(params: {
     });
     issueUrl = created.issueUrl;
     issueNumber = created.issueNumber;
+    transport = 'vault_api';
   }
 
   // Path 2: Official GitHub CLI (`gh`) if installed & authenticated (skipped when targeting a custom test API base)
@@ -249,6 +340,7 @@ export async function submitFeedbackToGitHub(params: {
       if (urlMatch) {
         issueUrl = urlMatch[0];
         issueNumber = Number(urlMatch[1]);
+        transport = 'gh_cli';
       }
     } catch {
       // Fall through to official REST API with GITHUB_TOKEN env var
@@ -260,7 +352,7 @@ export async function submitFeedbackToGitHub(params: {
     const token = process.env.GITHUB_TOKEN?.trim() || '';
     if (!token) {
       throw new Error(
-        'Could not create GitHub issue automatically. Configure a GitHub Token Vault handle in Global Settings > Advanced, log in with the official `gh` CLI, or set GITHUB_TOKEN.',
+        'Could not create GitHub issue automatically. Set a Feedback Relay URL (zero-setup for testers), add a GitHub Token Vault handle, log in with `gh`, or set GITHUB_TOKEN.',
       );
     }
     const created = await postIssueViaRestApi({
@@ -273,6 +365,7 @@ export async function submitFeedbackToGitHub(params: {
     });
     issueUrl = created.issueUrl;
     issueNumber = created.issueNumber;
+    transport = 'env_api';
   }
 
   const updated = params.store.updateFeedbackReport(params.report.id, {
@@ -282,5 +375,5 @@ export async function submitFeedbackToGitHub(params: {
   if (!updated) {
     throw new Error('Feedback report was deleted while submitting to GitHub.');
   }
-  return { report: updated, issueUrl, issueNumber };
+  return { report: updated, issueUrl, issueNumber, transport };
 }

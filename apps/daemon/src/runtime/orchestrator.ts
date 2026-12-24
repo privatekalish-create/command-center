@@ -35,6 +35,11 @@ import {
   truncateActivityOutput,
 } from './activityFormatter.js';
 import type { ContextBuilder } from './contextBuilder.js';
+import {
+  buildStructuredCompactionSummary,
+  estimateSessionTokens,
+  sliceUncompactedMessages,
+} from './sessionCompactor.js';
 import type { EventBus } from './eventBus.js';
 import type { WorkspaceManager } from './workspaceManager.js';
 
@@ -715,13 +720,23 @@ export class AgentOrchestrator {
           globalSettings,
           selection.provider.kind === 'openai_compat',
         );
-        const recent = this.store.listMessages(channelId, effectiveCompact.autoCompactEnabled ? 80 : 20);
-        let userAndAgent = recent.filter((m) => m.senderType === 'user' || m.senderType === 'agent');
-        let compactedSummaryMessage: NormalizedMessage | null = null;
+        const activeDmSession =
+          this.store.getChannel(channelId)?.kind === 'dm' ? this.store.ensureActiveSessionForAgent(agent.id) : null;
+        const recent = activeDmSession
+          ? this.store.listMessagesForSession(channelId, activeDmSession.id, 120)
+          : this.store.listMessages(channelId, effectiveCompact.autoCompactEnabled ? 80 : 20);
+        let userAndAgent = activeDmSession
+          ? sliceUncompactedMessages(recent, activeDmSession.compactedUpToMsgId)
+          : recent.filter((m) => m.senderType === 'user' || m.senderType === 'agent');
+        let compactedSummaryMessage: NormalizedMessage | null = activeDmSession?.compactedSummary
+          ? {
+              role: 'user',
+              content: `<compacted_context_summary source="session_compaction" compactedTurns="${activeDmSession.compactedTurnCount}">\n${activeDmSession.compactedSummary}\n</compacted_context_summary>`,
+            }
+          : null;
 
         if (effectiveCompact.autoCompactEnabled && userAndAgent.length > effectiveCompact.keepRecentTurns) {
-          const totalChars = userAndAgent.reduce((sum, m) => sum + (m.contentMd?.length ?? 0), 0);
-          const estTokens = Math.ceil(totalChars / 4);
+          const estTokens = estimateSessionTokens(userAndAgent, activeDmSession?.compactedSummary);
           const cfgCtx =
             typeof selection.provider.config.contextWindow === 'number'
               ? selection.provider.config.contextWindow
@@ -734,10 +749,27 @@ export class AgentOrchestrator {
             const splitAt = Math.max(0, userAndAgent.length - effectiveCompact.keepRecentTurns);
             const older = userAndAgent.slice(0, splitAt);
             userAndAgent = userAndAgent.slice(splitAt);
-            const digest = older
-              .map((m) => `- ${m.senderType === 'user' ? 'User' : 'Agent'}: ${(m.contentMd ?? '').replace(/\s+/g, ' ').slice(0, 180)}`)
-              .join('\n')
-              .slice(0, 3200);
+            const digest = buildStructuredCompactionSummary({
+              priorSummary: activeDmSession?.compactedSummary,
+              messages: older,
+            });
+            if (activeDmSession) {
+              const upToMsgId = older[older.length - 1]?.id ?? null;
+              this.store.saveSessionCompaction(activeDmSession.id, {
+                summary: digest,
+                upToMsgId,
+                compactedTurnCount: activeDmSession.compactedTurnCount + older.length,
+              });
+              this.eventBus.emitEvent({
+                type: 'session_changed',
+                data: {
+                  agentId: agent.id,
+                  channelId,
+                  sessionId: activeDmSession.id,
+                  action: 'compact',
+                },
+              });
+            }
             compactedSummaryMessage = {
               role: 'user',
               content: `<compacted_context_summary source="${effectiveCompact.source}" droppedTurns="${older.length}" estTokens="${estTokens}" threshold="${thresholdTokens}">\nEarlier turns summarized automatically (full transcript archived in SQLite):\n${digest}\n</compacted_context_summary>`,

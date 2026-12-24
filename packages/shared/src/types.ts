@@ -1853,6 +1853,15 @@ export type SseEvent =
   | { type: 'desktop_image_build'; data: DesktopImageBuildStatus }
   | { type: 'desktop_takeover_requested'; data: { agentId: string; agentName: string; reason: string; channelId?: string | null } }
   | { type: 'settings_updated'; data: GlobalSettings }
+  | {
+      type: 'session_changed';
+      data: {
+        agentId: string;
+        channelId: string;
+        sessionId: string;
+        action: 'fresh' | 'compact' | 'activate' | 'delete';
+      };
+    }
   | { type: 'error'; data: { channelId?: string; jobId?: string; agentId?: string; providerId?: string; code: string; message: string } };
 
 // ============================================================================
@@ -2119,6 +2128,72 @@ export interface AgentCompactionStatus {
   mode: 'inherit' | 'custom';
   isLocalProvider: boolean;
   effective: EffectiveCompactionPolicy;
+}
+
+export const AgentSessionStatusSchema = z.enum(['active', 'archived']);
+export type AgentSessionStatus = z.infer<typeof AgentSessionStatusSchema>;
+
+export interface AgentSessionRecord {
+  id: string;
+  agentId: string;
+  channelId: string;
+  title: string;
+  status: AgentSessionStatus;
+  compactedSummary: string | null;
+  compactedUpToMsgId: string | null;
+  compactedAt: string | null;
+  compactedTurnCount: number;
+  messageCount: number;
+  preview: string | null;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
+}
+
+export interface AgentContextUsage {
+  agentId: string;
+  sessionId: string | null;
+  currentTokens: number;
+  thresholdTokens: number;
+  maxContextTokens: number;
+  percentUsed: number;
+  level: 'green' | 'amber' | 'red';
+  policySource: 'global' | 'provider_default' | 'custom';
+  autoCompactEnabled: boolean;
+  keepRecentTurns: number;
+  uncompactedMessageCount: number;
+  totalMessageCount: number;
+  compactedTurnCount: number;
+  hasCompactedSummary: boolean;
+}
+
+export interface AgentSessionsSnapshot {
+  activeSession: AgentSessionRecord;
+  archivedSessions: AgentSessionRecord[];
+  contextUsage: AgentContextUsage;
+}
+
+export const FreshChatInputSchema = z.object({
+  carryOverSummary: z.boolean().default(false),
+  title: z.string().max(120).optional(),
+});
+export type FreshChatInput = z.infer<typeof FreshChatInputSchema>;
+
+export const CompactSessionInputSchema = z.object({
+  keepRecentTurns: z.number().int().min(0).max(50).optional(),
+  focusNote: z.string().max(400).optional(),
+});
+export type CompactSessionInput = z.infer<typeof CompactSessionInputSchema>;
+
+export interface CompactSessionResult {
+  compacted: boolean;
+  session: AgentSessionRecord;
+  droppedMessages: number;
+  keptMessages: number;
+  beforeTokens: number;
+  afterTokens: number;
+  summary: string | null;
+  contextUsage: AgentContextUsage;
 }
 
 export function resolveEffectiveCompactionPolicy(

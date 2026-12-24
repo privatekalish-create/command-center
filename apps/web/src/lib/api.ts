@@ -62,7 +62,12 @@ import type {
   TeachRecordingRecord,
   TelemetryAnalytics,
   AgentApprovalMode,
+  AgentSessionRecord,
+  AgentSessionsSnapshot,
+  CompactSessionInput,
+  CompactSessionResult,
   EffectiveApprovalMode,
+  FreshChatInput,
   TelemetrySnapshot,
   TerminalSessionState,
   UpdateAgentInput,
@@ -643,6 +648,44 @@ export const api = {
     apiFetch<{ settings: GlobalSettings; compactionStatus: AgentCompactionStatus[] }>('/api/settings/global/import', {
       method: 'POST',
       body: JSON.stringify({ settings }),
+    }),
+
+  // Per-Agent Fresh Chat, Session History, Delete Chat & Manual Compaction
+  getAgentSessions: (agentId: string, q?: string) => {
+    const qs = q?.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
+    return apiFetch<AgentSessionsSnapshot>(`/api/agents/${encodeURIComponent(agentId)}/sessions${qs}`);
+  },
+  startFreshChat: (agentId: string, input?: Partial<FreshChatInput>) =>
+    apiFetch<{
+      activeSession: AgentSessionRecord;
+      archivedSession: AgentSessionRecord | null;
+      contextUsage: AgentSessionsSnapshot['contextUsage'];
+    }>(`/api/agents/${encodeURIComponent(agentId)}/sessions/fresh`, {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    }),
+  compactAgentSession: (agentId: string, input?: Partial<CompactSessionInput>) =>
+    apiFetch<CompactSessionResult>(`/api/agents/${encodeURIComponent(agentId)}/sessions/current/compact`, {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    }),
+  getSessionMessages: (agentId: string, sessionId: string) =>
+    apiFetch<{ session: AgentSessionRecord; messages: MessageRecord[] }>(
+      `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
+    ),
+  activateAgentSession: (agentId: string, sessionId: string) =>
+    apiFetch<{ activeSession: AgentSessionRecord; contextUsage: AgentSessionsSnapshot['contextUsage'] }>(
+      `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/activate`,
+      { method: 'POST' },
+    ),
+  deleteAgentSession: (agentId: string, sessionId: string) =>
+    apiFetch<{
+      ok: boolean;
+      deleted: boolean;
+      activeSession: AgentSessionRecord;
+      contextUsage: AgentSessionsSnapshot['contextUsage'];
+    }>(`/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
     }),
 
   // Pluggable Sandbox Providers (Tier 1 / Tier 2 / Tier 3)

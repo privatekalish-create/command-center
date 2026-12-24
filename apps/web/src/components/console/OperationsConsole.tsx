@@ -6,6 +6,7 @@ import {
   type AgentActivityPhase,
   type AgentApprovalMode,
   type AgentRecord,
+  type AgentSessionsSnapshot,
   type ApprovalRecord,
   type BrowserTakeoverCardPayload,
   type ChannelWithMembers,
@@ -29,12 +30,16 @@ import {
   Eye,
   FileText,
   Hash,
+  History,
   Loader2,
   Lock,
+  MessageSquarePlus,
+  Minimize2,
   Send,
   Server,
   Settings2,
   Square,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -102,6 +107,11 @@ interface OperationsConsoleProps {
   onTeachSkillSaved: (agentId: string) => Promise<void>;
   onDismissTeachDraft: (recordingId: string, channelId: string) => Promise<void>;
   onEditAgent: () => void;
+  sessionSnapshot?: AgentSessionsSnapshot | null;
+  onCompactSession?: () => Promise<void>;
+  onFreshChat?: (carryOverSummary: boolean) => Promise<void>;
+  onDeleteCurrentSession?: () => Promise<void>;
+  onOpenSessionHistory?: () => void;
   globalDefaultApprovalMode?: EffectiveApprovalMode;
   onSetAgentApprovalMode?: (agentId: string, mode: AgentApprovalMode) => Promise<void>;
   verboseMode?: boolean;
@@ -189,6 +199,11 @@ export function OperationsConsole({
   onTeachSkillSaved,
   onDismissTeachDraft,
   onEditAgent,
+  sessionSnapshot = null,
+  onCompactSession,
+  onFreshChat,
+  onDeleteCurrentSession,
+  onOpenSessionHistory,
   globalDefaultApprovalMode = 'manual',
   onSetAgentApprovalMode,
   verboseMode = false,
@@ -209,6 +224,12 @@ export function OperationsConsole({
   const [previewAttachment, setPreviewAttachment] = useState<MessageAttachmentRecord | null>(null);
   const [teachNameDraft, setTeachNameDraft] = useState('');
   const [teachBusy, setTeachBusy] = useState(false);
+  const [freshMenuOpen, setFreshMenuOpen] = useState(false);
+  const [carryOverSummary, setCarryOverSummary] = useState(false);
+  const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
+  const [sessionBusy, setSessionBusy] = useState<'compact' | 'fresh' | 'delete' | null>(null);
+  const [sessionToast, setSessionToast] = useState<string | null>(null);
+  const freshMenuRef = useRef<HTMLDivElement>(null);
   const dragCounterRef = useRef(0);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -232,8 +253,34 @@ export function OperationsConsole({
     }
     setPendingItems([]);
     setAttachError(null);
+    setFreshMenuOpen(false);
+    setConfirmDeleteActive(false);
+    setCarryOverSummary(false);
+    setSessionToast(null);
     isNearBottomRef.current = true;
   }, [activeChannelId]);
+
+  useEffect(() => {
+    if (!freshMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (freshMenuRef.current && !freshMenuRef.current.contains(e.target as Node)) {
+        setFreshMenuOpen(false);
+        setConfirmDeleteActive(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setFreshMenuOpen(false);
+        setConfirmDeleteActive(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [freshMenuOpen]);
 
   useEffect(() => {
     if (!isNearBottomRef.current) return;
@@ -550,7 +597,228 @@ export function OperationsConsole({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {!activeRoom && sessionSnapshot && (() => {
+            const u = sessionSnapshot.contextUsage;
+            const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : String(n));
+            const dotColor =
+              u.level === 'red'
+                ? 'var(--status-danger)'
+                : u.level === 'amber'
+                  ? '#d9a441'
+                  : 'var(--status-success)';
+            const archivedCount = sessionSnapshot.archivedSessions.length;
+            return (
+              <>
+                <button
+                  type="button"
+                  data-testid="context-usage-meter"
+                  onClick={() => onOpenSessionHistory?.()}
+                  title={`Context: ~${u.currentTokens.toLocaleString()} / ${u.thresholdTokens.toLocaleString()} threshold / ${u.maxContextTokens.toLocaleString()} max (${u.policySource}). Click for Session History.`}
+                  className="inline-flex items-center gap-1.5 px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer hover:brightness-115"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: dotColor }} />
+                  <span>{fmt(u.currentTokens)}/{fmt(u.thresholdTokens)}</span>
+                </button>
+
+                {onCompactSession && (
+                  <button
+                    type="button"
+                    data-testid="compact-now-btn"
+                    disabled={sending || Boolean(streaming) || sessionBusy !== null || u.uncompactedMessageCount < 2}
+                    title={
+                      u.uncompactedMessageCount < 2
+                        ? 'Need at least 2 uncompacted messages to compact'
+                        : `Compact older turns for ${agent.name} now`
+                    }
+                    onClick={() => {
+                      setSessionBusy('compact');
+                      setSessionToast(null);
+                      void onCompactSession()
+                        .then(() => {
+                          setSessionToast('Context compacted');
+                          setTimeout(() => setSessionToast(null), 3000);
+                        })
+                        .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
+                        .finally(() => setSessionBusy(null));
+                    }}
+                    className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115 disabled:opacity-40"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: 'var(--accent-primary)',
+                    }}
+                  >
+                    {sessionBusy === 'compact' ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Minimize2 className="w-3 h-3" />
+                    )}
+                    COMPACT
+                  </button>
+                )}
+
+                {onFreshChat && (
+                  <div className="relative" ref={freshMenuRef}>
+                    <button
+                      type="button"
+                      data-testid="fresh-chat-btn"
+                      disabled={sending || Boolean(streaming) || sessionBusy !== null}
+                      onClick={() => {
+                        setFreshMenuOpen((v) => !v);
+                        setConfirmDeleteActive(false);
+                      }}
+                      className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115 disabled:opacity-40"
+                      style={{
+                        borderColor: freshMenuOpen ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-primary)',
+                      }}
+                      title={`Start a fresh chat, browse history, or delete current chat for ${agent.name}`}
+                    >
+                      <MessageSquarePlus className="w-3 h-3" />
+                      FRESH CHAT
+                    </button>
+
+                    {freshMenuOpen && (
+                      <div
+                        className="absolute right-0 top-full mt-1.5 w-72 z-50 border panel-radius p-3 shadow-2xl space-y-2.5 text-xs"
+                        style={{
+                          backgroundColor: 'var(--bg-panel)',
+                          borderColor: 'var(--border-default)',
+                          color: 'var(--text-primary)',
+                        }}
+                        data-testid="fresh-chat-popover"
+                      >
+                        <div className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                          SESSION · {agent.name.toUpperCase()}
+                        </div>
+                        <label className="flex items-center gap-2 text-[11px] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={carryOverSummary}
+                            onChange={(e) => setCarryOverSummary(e.target.checked)}
+                          />
+                          <span style={{ color: 'var(--text-secondary)' }}>Carry over short handoff summary</span>
+                        </label>
+                        <button
+                          type="button"
+                          data-testid="confirm-fresh-chat-btn"
+                          disabled={sessionBusy !== null}
+                          onClick={() => {
+                            setSessionBusy('fresh');
+                            void onFreshChat(carryOverSummary)
+                              .then(() => {
+                                setFreshMenuOpen(false);
+                                setCarryOverSummary(false);
+                                setSessionToast(carryOverSummary ? 'Fresh chat started with handoff' : 'Fresh chat started');
+                                setTimeout(() => setSessionToast(null), 3000);
+                              })
+                              .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
+                              .finally(() => setSessionBusy(null));
+                          }}
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                          style={{
+                            backgroundColor: 'var(--status-success-bg)',
+                            borderColor: 'var(--status-success)',
+                            color: 'var(--status-success)',
+                          }}
+                        >
+                          {sessionBusy === 'fresh' ? <Loader2 className="w-3 h-3 animate-spin" /> : <MessageSquarePlus className="w-3 h-3" />}
+                          START FRESH CHAT
+                        </button>
+
+                        <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                          {onOpenSessionHistory && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFreshMenuOpen(false);
+                                onOpenSessionHistory();
+                              }}
+                              className="w-full flex items-center justify-between px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                            >
+                              <span className="inline-flex items-center gap-1.5">
+                                <History className="w-3 h-3" />
+                                SESSION HISTORY
+                              </span>
+                              <span>{archivedCount}</span>
+                            </button>
+                          )}
+
+                          {onDeleteCurrentSession && (
+                            !confirmDeleteActive ? (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteActive(true)}
+                                className="w-full flex items-center gap-1.5 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                                style={{ borderColor: 'var(--border-subtle)', color: 'var(--status-danger)' }}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                DELETE CURRENT CHAT...
+                              </button>
+                            ) : (
+                              <div
+                                className="p-2 border control-radius space-y-1.5"
+                                style={{ backgroundColor: 'var(--status-danger-bg)', borderColor: 'var(--status-danger)' }}
+                              >
+                                <div className="text-[10.5px]" style={{ color: 'var(--text-primary)' }}>
+                                  Permanently delete <strong>{agent.name}</strong>&rsquo;s current chat? Workspace &amp; memories stay safe.
+                                </div>
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteActive(false)}
+                                    className="px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                                  >
+                                    CANCEL
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={sessionBusy !== null}
+                                    onClick={() => {
+                                      setSessionBusy('delete');
+                                      void onDeleteCurrentSession()
+                                        .then(() => {
+                                          setFreshMenuOpen(false);
+                                          setConfirmDeleteActive(false);
+                                          setSessionToast('Current chat deleted');
+                                          setTimeout(() => setSessionToast(null), 3000);
+                                        })
+                                        .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
+                                        .finally(() => setSessionBusy(null));
+                                    }}
+                                    className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                                    style={{ backgroundColor: 'var(--status-danger)', borderColor: 'var(--status-danger)', color: '#fff' }}
+                                  >
+                                    {sessionBusy === 'delete' ? 'DELETING...' : 'DELETE'}
+                                  </button>
+                                </div>
+                              </div>
+                            )
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {sessionToast && (
+                  <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--status-success)' }}>
+                    {sessionToast}
+                  </span>
+                )}
+              </>
+            );
+          })()}
+
           <button
             type="button"
             onClick={() => onJumpToTab('soul')}

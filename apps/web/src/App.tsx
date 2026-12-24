@@ -7,6 +7,7 @@ import {
   type AgentBrainSnapshot,
   type AgentCompactionStatus,
   type AgentRecord,
+  type AgentSessionsSnapshot,
   type ApprovalRecord,
   type AuditLogRecord,
   type BackgroundAssetRecord,
@@ -46,6 +47,7 @@ import { DashboardModal } from './components/modals/DashboardModal.js';
 import { GlobalSettingsModal, type SettingsTabId } from './components/modals/GlobalSettingsModal.js';
 import { McpHubModal } from './components/modals/McpHubModal.js';
 import { ProvidersModal } from './components/modals/ProvidersModal.js';
+import { SessionHistoryModal } from './components/modals/SessionHistoryModal.js';
 import { TablesModal } from './components/modals/TablesModal.js';
 import { TelemetryModal } from './components/modals/TelemetryModal.js';
 import { VaultModal } from './components/modals/VaultModal.js';
@@ -133,6 +135,8 @@ export function App() {
   const [globalSettings, setGlobalSettings] = useState<GlobalSettings>(() => GlobalSettingsSchema.parse({}));
   const [settingsBackgrounds, setSettingsBackgrounds] = useState<BackgroundAssetRecord[]>([]);
   const [compactionStatus, setCompactionStatus] = useState<AgentCompactionStatus[]>([]);
+  const [sessionsByAgent, setSessionsByAgent] = useState<Record<string, AgentSessionsSnapshot>>({});
+  const [sessionHistoryOpen, setSessionHistoryOpen] = useState(false);
   const [desktopImageBuild, setDesktopImageBuild] = useState<DesktopImageBuildStatus | null>(null);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('appearance');
@@ -228,6 +232,15 @@ export function App() {
     setMessagesByChannel((prev) => ({ ...prev, [channelId]: msgs }));
   }, []);
 
+  const refreshAgentSessions = useCallback(async (agentId: string) => {
+    try {
+      const snap = await api.getAgentSessions(agentId);
+      setSessionsByAgent((prev) => ({ ...prev, [agentId]: snap }));
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
   const refreshRoutinesCount = useCallback(async () => {
     const list = await api.listRoutines();
     setScheduledRoutines(list.filter((r) => r.enabled).length);
@@ -308,10 +321,11 @@ export function App() {
       return;
     }
     void refreshBrain(selectedAgent.id);
+    void refreshAgentSessions(selectedAgent.id);
     void api.listEnvActivity(selectedAgent.id).then((items) => {
       setEnvActivityByAgent((prev) => ({ ...prev, [selectedAgent.id]: items }));
     }).catch(() => {});
-  }, [selectedAgent?.id, refreshBrain]);
+  }, [selectedAgent?.id, refreshBrain, refreshAgentSessions]);
 
   useEffect(() => {
     if (!activeChannelId) return;
@@ -613,6 +627,9 @@ export function App() {
           if (ev.data.metadata?.mutatedBrain && ev.data.senderAgentId) {
             void refreshBrain(ev.data.senderAgentId);
           }
+          if (ev.data.senderAgentId) {
+            void refreshAgentSessions(ev.data.senderAgentId);
+          }
           break;
 
         case 'job_updated':
@@ -759,6 +776,11 @@ export function App() {
           setGlobalSettings(ev.data);
           break;
 
+        case 'session_changed':
+          void refreshAgentSessions(ev.data.agentId);
+          void refreshMessages(ev.data.channelId);
+          break;
+
         case 'error':
           setStreaming((prev) => (prev && prev.jobId === ev.data.jobId ? null : prev));
           if (
@@ -783,7 +805,7 @@ export function App() {
     };
 
     return subscribeSse(handleEvent, setConnected);
-  }, [refreshBrain, refreshRoutinesCount]);
+  }, [refreshBrain, refreshRoutinesCount, refreshAgentSessions, refreshMessages]);
 
   const handleSendMessage = async (content: string, attachmentIds: string[] = []) => {
     if (!activeChannelId) return;
@@ -985,6 +1007,43 @@ export function App() {
               setEditingAgent(selectedAgent);
               setAgentModalOpen(true);
             }}
+            sessionSnapshot={!activeRoom && selectedAgent ? sessionsByAgent[selectedAgent.id] ?? null : null}
+            onCompactSession={
+              !activeRoom && selectedAgent
+                ? async () => {
+                    await api.compactAgentSession(selectedAgent.id);
+                    await Promise.all([
+                      refreshAgentSessions(selectedAgent.id),
+                      selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+                    ]);
+                  }
+                : undefined
+            }
+            onFreshChat={
+              !activeRoom && selectedAgent
+                ? async (carryOverSummary) => {
+                    await api.startFreshChat(selectedAgent.id, { carryOverSummary });
+                    await Promise.all([
+                      refreshAgentSessions(selectedAgent.id),
+                      selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+                    ]);
+                  }
+                : undefined
+            }
+            onDeleteCurrentSession={
+              !activeRoom && selectedAgent
+                ? async () => {
+                    const snap = sessionsByAgent[selectedAgent.id];
+                    if (!snap) return;
+                    await api.deleteAgentSession(selectedAgent.id, snap.activeSession.id);
+                    await Promise.all([
+                      refreshAgentSessions(selectedAgent.id),
+                      selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+                    ]);
+                  }
+                : undefined
+            }
+            onOpenSessionHistory={!activeRoom && selectedAgent ? () => setSessionHistoryOpen(true) : undefined}
             globalDefaultApprovalMode={globalSettings.security.defaultApprovalMode ?? 'manual'}
             onSetAgentApprovalMode={async (agentId, nextMode) => {
               const res = await api.setAgentApprovalMode(agentId, nextMode);
@@ -1231,6 +1290,45 @@ export function App() {
       <TablesModal open={tablesModalOpen} onClose={() => setTablesModalOpen(false)} />
 
       <TelemetryModal open={telemetryModalOpen} onClose={() => setTelemetryModalOpen(false)} />
+
+      <SessionHistoryModal
+        open={sessionHistoryOpen}
+        agent={selectedAgent}
+        snapshot={selectedAgent ? sessionsByAgent[selectedAgent.id] ?? null : null}
+        onClose={() => setSessionHistoryOpen(false)}
+        onFreshChat={async (carryOverSummary) => {
+          if (!selectedAgent) return;
+          await api.startFreshChat(selectedAgent.id, { carryOverSummary });
+          await Promise.all([
+            refreshAgentSessions(selectedAgent.id),
+            selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+          ]);
+        }}
+        onCompact={async (focusNote) => {
+          if (!selectedAgent) return;
+          await api.compactAgentSession(selectedAgent.id, { focusNote });
+          await Promise.all([
+            refreshAgentSessions(selectedAgent.id),
+            selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+          ]);
+        }}
+        onActivateSession={async (sessionId) => {
+          if (!selectedAgent) return;
+          await api.activateAgentSession(selectedAgent.id, sessionId);
+          await Promise.all([
+            refreshAgentSessions(selectedAgent.id),
+            selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+          ]);
+        }}
+        onDeleteSession={async (sessionId) => {
+          if (!selectedAgent) return;
+          await api.deleteAgentSession(selectedAgent.id, sessionId);
+          await Promise.all([
+            refreshAgentSessions(selectedAgent.id),
+            selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+          ]);
+        }}
+      />
 
       <ChangelogModal
         open={changelogModalOpen}

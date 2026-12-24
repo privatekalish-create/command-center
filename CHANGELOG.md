@@ -4,6 +4,17 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.1] - 2026-12-24 — Per-Agent Fresh Chat, Manual Compaction, Context Usage Meter & Session History
+### Added
+- **Per-Agent Session Threads (`agent_sessions` + `messages.session_id`):** Added SQLite-backed session tracking strictly scoped per `agentId` with idempotent legacy DM backfill, search, reopen, and scoped delete (never touching workspace files, `AGENTS.md`, `SOUL.md`, `MEMORY.md`, skills, memories, Vault, or other agents).
+- **Manual & Automatic Compaction (`sessionCompactor.ts`):** Added `computeAgentContextUsage()` (`green`/`amber`/`red`, `global`/`global_provider`/`custom`), `buildStructuredCompactionSummary()`, and `compactActiveSession()`, invalidating warm provider/ACP pooled sessions, recording a receipt message + `context_compacted` audit entry, and emitting `session_changed` SSE events.
+- **Session REST API (6 endpoints):** Added `GET /api/agents/:agentId/sessions?q=`, `POST /api/agents/:agentId/sessions/fresh`, `POST /api/agents/:agentId/sessions/current/compact`, `GET /api/agents/:agentId/sessions/:sessionId/messages`, `POST /api/agents/:agentId/sessions/:sessionId/activate`, and `DELETE /api/agents/:agentId/sessions/:sessionId`.
+- **Header Context Meter & `SessionHistoryModal.tsx`:** Added a live Context Usage Meter pill, one-click `COMPACT` button, and `FRESH CHAT` dropdown popover (carry-over handoff toggle, Session History launcher, and inline Delete Current Chat confirmation) in `OperationsConsole.tsx`, backed by `SessionHistoryModal.tsx` with search, summary inspection, optional focus note, `REOPEN`, and scoped delete confirmation.
+- **Verification:** Added `verify:sessions` (`apps/daemon/src/dev/verifySessions.ts`, **5/5** passed), alongside `verify:activity` (**5/5**), `verify:tokens` (**3/3**), and `verify:settings` (**8/8**).
+
+### Changed
+- **Scoped DM Turn Loading (`orchestrator.ts`):** DM turns now load active session messages strictly after `compactedUpToMsgId`, prepend `<compacted_context_summary>`, and persist auto-compaction via `saveSessionCompaction`.
+
 ## [0.15.0] - 2026-12-24 — Pluggable 3-Tier Sandbox Provider Layer (Docker Desktop No Longer Required)
 ### Added
 - **Tier 1 Built-in Sandbox (`tier1BuiltinProvider.ts`, `wasmRunner.ts`, `nativeOsIsolator.ts`):** Zero-install default requiring no Docker, WSL2, or VM. Combines Wasmtime / built-in Node `worker_threads` + `node:wasi` Preview1 execution (capability-scoped `/workspace`, zero sockets, memory/timeout Kill Switch) with native OS isolation (`bubblewrap`, Seatbelt, or secret-scrubbed scoped Windows subprocess).

@@ -8,6 +8,7 @@ import {
   ApprovalStatusSchema,
   BrowserInteractInputSchema,
   CHANGELOG,
+  CompactSessionInputSchema,
   CreateAgentInputSchema,
   CreateApprovalGrantInputSchema,
   CreateBrowserProfileInputSchema,
@@ -20,6 +21,7 @@ import {
   CreateSharedTableInputSchema,
   CreateVaultEntryInputSchema,
   CreateWebhookInputSchema,
+  FreshChatInputSchema,
   GlobalSettingsPatchSchema,
   GlobalSettingsSchema,
   GlobalSettingsSectionSchema,
@@ -69,6 +71,12 @@ import { probeCliRuntime } from '../providers/processUtils.js';
 import { AgentProvisionError, provisionAgent } from '../runtime/agentProvisioner.js';
 import type { EventBus } from '../runtime/eventBus.js';
 import type { AgentOrchestrator } from '../runtime/orchestrator.js';
+import {
+  buildStructuredCompactionSummary,
+  compactActiveSession,
+  computeAgentContextUsage,
+  sliceUncompactedMessages,
+} from '../runtime/sessionCompactor.js';
 import { extractSafeTextPreview, SandboxViolationError, type WorkspaceManager } from '../runtime/workspaceManager.js';
 import type { ApprovalGate } from '../safety/approvalGate.js';
 import {
@@ -577,6 +585,153 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     }
     store.deleteEmptyOrphanedRooms();
     return { ok: true };
+  });
+
+  // ── Per-Agent Fresh Chat, Session History, Delete Chat & Manual Compaction ─
+  app.get('/api/agents/:agentId/sessions', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const { q } = req.query as { q?: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const { activeSession, archivedSessions } = store.listAgentSessions(agentId, q);
+    const contextUsage = computeAgentContextUsage(store, agent, activeSession);
+    return { activeSession, archivedSessions, contextUsage };
+  });
+
+  app.post('/api/agents/:agentId/sessions/fresh', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const input = FreshChatInputSchema.parse(req.body ?? {});
+
+    let carrySummary: string | null = null;
+    if (input.carryOverSummary) {
+      const current = store.ensureActiveSessionForAgent(agentId);
+      const msgs = store.listMessagesForSession(current.channelId, current.id, 200);
+      const uncompacted = sliceUncompactedMessages(msgs, current.compactedUpToMsgId);
+      if (current.compactedSummary || uncompacted.length > 0) {
+        carrySummary = buildStructuredCompactionSummary({
+          priorSummary: current.compactedSummary,
+          messages: uncompacted,
+        });
+      }
+    }
+
+    const { archivedSession, activeSession } = store.startFreshSession(agentId, {
+      carryOverSummary: carrySummary,
+      title: input.title,
+    });
+    await router.invalidateAgentSessions(agentId);
+
+    if (carrySummary) {
+      const note = store.createMessage({
+        channelId: activeSession.channelId,
+        sessionId: activeSession.id,
+        senderType: 'system',
+        contentMd:
+          'Started a fresh chat with a short handoff summary carried over from the previous archived thread.',
+        metadata: { kind: 'session_fresh_handoff', archivedSessionId: archivedSession?.id ?? null },
+      });
+      eventBus.emitEvent({ type: 'message_created', data: note });
+    }
+
+    const audit = store.logAudit({
+      agentId,
+      actionType: 'session_fresh_chat',
+      inputSummary: `carryOverSummary=${Boolean(carrySummary)} archived=${archivedSession?.id ?? 'none'}`,
+      outputSummary: `Opened fresh session ${activeSession.id}`,
+      decision: 'completed',
+    });
+    eventBus.emitEvent({ type: 'audit_logged', data: audit });
+    eventBus.emitEvent({
+      type: 'session_changed',
+      data: {
+        agentId,
+        channelId: activeSession.channelId,
+        sessionId: activeSession.id,
+        action: 'fresh',
+      },
+    });
+    const contextUsage = computeAgentContextUsage(store, agent, activeSession);
+    return { activeSession, archivedSession, contextUsage };
+  });
+
+  app.post('/api/agents/:agentId/sessions/current/compact', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const input = CompactSessionInputSchema.parse(req.body ?? {});
+    const result = await compactActiveSession({
+      store,
+      router,
+      eventBus,
+      agentId,
+      keepRecentTurns: input.keepRecentTurns,
+      focusNote: input.focusNote,
+      source: 'manual',
+    });
+    return result;
+  });
+
+  app.get('/api/agents/:agentId/sessions/:sessionId/messages', async (req, reply) => {
+    const { agentId, sessionId } = req.params as { agentId: string; sessionId: string };
+    const session = store.getSession(agentId, sessionId);
+    if (!session) return reply.code(404).send({ error: 'Session not found' });
+    const messages = store.listMessagesForSession(session.channelId, session.id, 500);
+    return { session, messages };
+  });
+
+  app.post('/api/agents/:agentId/sessions/:sessionId/activate', async (req, reply) => {
+    const { agentId, sessionId } = req.params as { agentId: string; sessionId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    let activeSession;
+    try {
+      activeSession = store.activateSession(agentId, sessionId);
+    } catch (err) {
+      return reply.code(404).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+    await router.invalidateAgentSessions(agentId);
+    eventBus.emitEvent({
+      type: 'session_changed',
+      data: {
+        agentId,
+        channelId: activeSession.channelId,
+        sessionId: activeSession.id,
+        action: 'activate',
+      },
+    });
+    const contextUsage = computeAgentContextUsage(store, agent, activeSession);
+    return { activeSession, contextUsage };
+  });
+
+  app.delete('/api/agents/:agentId/sessions/:sessionId', async (req, reply) => {
+    const { agentId, sessionId } = req.params as { agentId: string; sessionId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const res = store.deleteSession(agentId, sessionId);
+    if (!res.deleted) return reply.code(404).send({ error: 'Session not found' });
+    await router.invalidateAgentSessions(agentId);
+    const activeSession = res.newActiveSession ?? store.ensureActiveSessionForAgent(agentId);
+    const audit = store.logAudit({
+      agentId,
+      actionType: 'session_deleted',
+      inputSummary: `sessionId=${sessionId} wasActive=${res.wasActive}`,
+      outputSummary: `Permanently deleted single thread for ${agent.name} (workspace/memories untouched)`,
+      decision: 'deleted',
+    });
+    eventBus.emitEvent({ type: 'audit_logged', data: audit });
+    eventBus.emitEvent({
+      type: 'session_changed',
+      data: {
+        agentId,
+        channelId: activeSession.channelId,
+        sessionId: activeSession.id,
+        action: 'delete',
+      },
+    });
+    const contextUsage = computeAgentContextUsage(store, agent, activeSession);
+    return { ok: true, deleted: true, activeSession, contextUsage };
   });
 
   app.get('/api/agents/:id/brain', async (req, reply) => {

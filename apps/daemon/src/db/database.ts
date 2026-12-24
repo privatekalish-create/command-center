@@ -10,6 +10,8 @@ import {
   type AgentIconId,
   type AgentMcpBindingRecord,
   type AgentRecord,
+  type AgentSessionRecord,
+  type AgentSessionStatus,
   type DashboardRecord,
   type DashboardWidget,
   type DashboardWidgetInput,
@@ -132,6 +134,7 @@ interface RawChannelRow {
 interface RawMessageRow {
   id: string;
   channel_id: string;
+  session_id?: string | null;
   job_id: string | null;
   sender_type: string;
   sender_agent_id: string | null;
@@ -708,6 +711,23 @@ export class CommandCenterStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_attachments_message ON message_attachments(message_id);
+
+      CREATE TABLE IF NOT EXISTS agent_sessions (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        title TEXT NOT NULL DEFAULT 'New Chat',
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+        compacted_summary TEXT,
+        compacted_up_to_msg_id TEXT,
+        compacted_at TEXT,
+        compacted_turn_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        archived_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_sessions_agent_status ON agent_sessions(agent_id, status, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_agent_sessions_channel_status ON agent_sessions(channel_id, status);
       CREATE INDEX IF NOT EXISTS idx_attachments_agent_channel ON message_attachments(agent_id, channel_id, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS schema_meta (
@@ -847,6 +867,16 @@ export class CommandCenterStore {
     if (!vaultCols.has('meta_json')) {
       this.db.exec("ALTER TABLE vault_handles ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}';");
     }
+
+    const msgCols = new Set(
+      (this.db.prepare('PRAGMA table_info(messages)').all() as unknown as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!msgCols.has('session_id')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN session_id TEXT;');
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_messages_channel_session ON messages(channel_id, session_id, created_at);',
+    );
 
     // One-time backfill granting dashboard_* built-in tools to existing agents
     const dashMig = this.db
@@ -1667,7 +1697,301 @@ export class CommandCenterStore {
     return out;
   }
 
+  private mapAgentSession(row: Record<string, unknown>): AgentSessionRecord {
+    return {
+      id: String(row.id),
+      agentId: String(row.agent_id),
+      channelId: String(row.channel_id),
+      title: String(row.title ?? 'New Chat'),
+      status: String(row.status) as AgentSessionStatus,
+      compactedSummary: row.compacted_summary ? String(row.compacted_summary) : null,
+      compactedUpToMsgId: row.compacted_up_to_msg_id ? String(row.compacted_up_to_msg_id) : null,
+      compactedAt: row.compacted_at ? String(row.compacted_at) : null,
+      compactedTurnCount: Number(row.compacted_turn_count ?? 0),
+      messageCount: Number(row.message_count ?? 0),
+      preview: row.preview ? String(row.preview) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      archivedAt: row.archived_at ? String(row.archived_at) : null,
+    };
+  }
+
+  private deriveSessionTitle(text: string): string {
+    const clean = text.replace(/\s+/g, ' ').trim();
+    if (!clean) return 'New Chat';
+    return clean.length > 64 ? `${clean.slice(0, 61)}...` : clean;
+  }
+
+  private loadSessionWithStats(sessionId: string): AgentSessionRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT s.*,
+           (SELECT COUNT(*) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id) AS message_count,
+           (SELECT substr(m.content_md, 1, 140) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id ORDER BY m.created_at DESC LIMIT 1) AS preview
+         FROM agent_sessions s
+         WHERE s.id = ?`,
+      )
+      .get(sessionId) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapAgentSession(row) : null;
+  }
+
+  getActiveSessionByChannel(channelId: string): AgentSessionRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT s.*,
+           (SELECT COUNT(*) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id) AS message_count,
+           (SELECT substr(m.content_md, 1, 140) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id ORDER BY m.created_at DESC LIMIT 1) AS preview
+         FROM agent_sessions s
+         WHERE s.channel_id = ? AND s.status = 'active'
+         ORDER BY s.updated_at DESC
+         LIMIT 1`,
+      )
+      .get(channelId) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapAgentSession(row) : null;
+  }
+
+  private ensureActiveSessionForDmChannel(channelId: string, agentId: string): AgentSessionRecord {
+    const existing = this.getActiveSessionByChannel(channelId);
+    if (existing) {
+      // Attach any unlinked legacy messages on this DM channel to the active session
+      const legacy = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM messages WHERE channel_id = ? AND session_id IS NULL')
+        .get(channelId) as unknown as { cnt: number };
+      if ((legacy?.cnt ?? 0) > 0) {
+        this.db
+          .prepare('UPDATE messages SET session_id = ? WHERE channel_id = ? AND session_id IS NULL')
+          .run(existing.id, channelId);
+        return this.loadSessionWithStats(existing.id) ?? existing;
+      }
+      return existing;
+    }
+
+    const id = genId('ses');
+    const now = nowIso();
+    const firstUser = this.db
+      .prepare(
+        `SELECT content_md FROM messages WHERE channel_id = ? AND session_id IS NULL AND sender_type = 'user' ORDER BY created_at ASC LIMIT 1`,
+      )
+      .get(channelId) as unknown as { content_md: string } | undefined;
+    const title = firstUser?.content_md ? this.deriveSessionTitle(firstUser.content_md) : 'New Chat';
+
+    this.db
+      .prepare(
+        `INSERT INTO agent_sessions (id, agent_id, channel_id, title, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+      )
+      .run(id, agentId, channelId, title, now, now);
+
+    // Backfill legacy messages on this DM channel into the newly created active session
+    this.db
+      .prepare('UPDATE messages SET session_id = ? WHERE channel_id = ? AND session_id IS NULL')
+      .run(id, channelId);
+
+    return this.loadSessionWithStats(id)!;
+  }
+
+  ensureActiveSessionForAgent(agentId: string): AgentSessionRecord {
+    const agent = this.getAgent(agentId);
+    if (!agent) throw new Error(`Agent not found: ${agentId}`);
+    if (!agent.dmChannelId) throw new Error(`Agent "${agent.name}" has no DM channel.`);
+    return this.ensureActiveSessionForDmChannel(agent.dmChannelId, agent.id);
+  }
+
+  getSession(agentId: string, sessionId: string): AgentSessionRecord | null {
+    const sess = this.loadSessionWithStats(sessionId);
+    if (!sess || sess.agentId !== agentId) return null;
+    return sess;
+  }
+
+  listAgentSessions(
+    agentId: string,
+    search?: string,
+  ): { activeSession: AgentSessionRecord; archivedSessions: AgentSessionRecord[] } {
+    const activeSession = this.ensureActiveSessionForAgent(agentId);
+    const trimmed = search?.trim();
+    const rows = trimmed
+      ? (this.db
+          .prepare(
+            `SELECT s.*,
+               (SELECT COUNT(*) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id) AS message_count,
+               (SELECT substr(m.content_md, 1, 140) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id ORDER BY m.created_at DESC LIMIT 1) AS preview
+             FROM agent_sessions s
+             WHERE s.agent_id = ? AND s.status = 'archived'
+               AND (
+                 s.title LIKE ?
+                 OR COALESCE(s.compacted_summary, '') LIKE ?
+                 OR EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.channel_id = s.channel_id AND m.session_id = s.id AND m.content_md LIKE ?
+                 )
+               )
+             ORDER BY COALESCE(s.archived_at, s.updated_at) DESC`,
+          )
+          .all(agentId, `%${trimmed}%`, `%${trimmed}%`, `%${trimmed}%`) as unknown as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT s.*,
+               (SELECT COUNT(*) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id) AS message_count,
+               (SELECT substr(m.content_md, 1, 140) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id ORDER BY m.created_at DESC LIMIT 1) AS preview
+             FROM agent_sessions s
+             WHERE s.agent_id = ? AND s.status = 'archived'
+             ORDER BY COALESCE(s.archived_at, s.updated_at) DESC`,
+          )
+          .all(agentId) as unknown as Array<Record<string, unknown>>);
+
+    return {
+      activeSession,
+      archivedSessions: rows.map((r) => this.mapAgentSession(r)),
+    };
+  }
+
+  saveSessionCompaction(
+    sessionId: string,
+    data: { summary: string; upToMsgId: string | null; compactedTurnCount: number },
+  ): AgentSessionRecord {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE agent_sessions
+         SET compacted_summary = ?, compacted_up_to_msg_id = ?, compacted_at = ?, compacted_turn_count = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(data.summary, data.upToMsgId, now, data.compactedTurnCount, now, sessionId);
+    const updated = this.loadSessionWithStats(sessionId);
+    if (!updated) throw new Error(`Session not found: ${sessionId}`);
+    return updated;
+  }
+
+  startFreshSession(
+    agentId: string,
+    opts?: { carryOverSummary?: string | null; title?: string },
+  ): { archivedSession: AgentSessionRecord | null; activeSession: AgentSessionRecord } {
+    const current = this.ensureActiveSessionForAgent(agentId);
+    const now = nowIso();
+    const carrySummary = opts?.carryOverSummary?.trim() || null;
+
+    // If current session is completely empty and has no summary, keep it clean in place
+    if (current.messageCount === 0 && !current.compactedSummary && !carrySummary) {
+      return { archivedSession: null, activeSession: current };
+    }
+
+    let archivedSession: AgentSessionRecord | null = null;
+    if (current.messageCount > 0 || current.compactedSummary) {
+      this.db
+        .prepare(`UPDATE agent_sessions SET status = 'archived', archived_at = ?, updated_at = ? WHERE id = ?`)
+        .run(now, now, current.id);
+      archivedSession = this.loadSessionWithStats(current.id);
+    } else {
+      this.db.prepare(`DELETE FROM agent_sessions WHERE id = ?`).run(current.id);
+    }
+
+    const newId = genId('ses');
+    const title = opts?.title?.trim() || 'New Chat';
+    this.db
+      .prepare(
+        `INSERT INTO agent_sessions (
+           id, agent_id, channel_id, title, status, compacted_summary, compacted_at, compacted_turn_count, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, 'active', ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        newId,
+        agentId,
+        current.channelId,
+        title,
+        carrySummary,
+        carrySummary ? now : null,
+        now,
+        now,
+      );
+
+    return {
+      archivedSession,
+      activeSession: this.loadSessionWithStats(newId)!,
+    };
+  }
+
+  activateSession(agentId: string, sessionId: string): AgentSessionRecord {
+    const target = this.getSession(agentId, sessionId);
+    if (!target) throw new Error(`Session not found for agent: ${sessionId}`);
+    if (target.status === 'active') return target;
+
+    const current = this.ensureActiveSessionForAgent(agentId);
+    const now = nowIso();
+    if (current.id !== target.id) {
+      if (current.messageCount > 0 || current.compactedSummary) {
+        this.db
+          .prepare(`UPDATE agent_sessions SET status = 'archived', archived_at = ?, updated_at = ? WHERE id = ?`)
+          .run(now, now, current.id);
+      } else {
+        this.db.prepare(`DELETE FROM agent_sessions WHERE id = ?`).run(current.id);
+      }
+    }
+
+    this.db
+      .prepare(`UPDATE agent_sessions SET status = 'active', archived_at = NULL, updated_at = ? WHERE id = ? AND agent_id = ?`)
+      .run(now, sessionId, agentId);
+    return this.loadSessionWithStats(sessionId)!;
+  }
+
+  deleteSession(
+    agentId: string,
+    sessionId: string,
+  ): { deleted: boolean; wasActive: boolean; newActiveSession: AgentSessionRecord | null } {
+    const target = this.getSession(agentId, sessionId);
+    if (!target) return { deleted: false, wasActive: false, newActiveSession: null };
+
+    const wasActive = target.status === 'active';
+    // Strictly scoped to this single agent's DM channel + session_id.
+    // Never touches workspace files, AGENTS.md, SOUL.md, MEMORY.md, skills, memories, Vault, or other agents.
+    this.db
+      .prepare('DELETE FROM messages WHERE channel_id = ? AND session_id = ?')
+      .run(target.channelId, target.id);
+    this.db
+      .prepare('DELETE FROM agent_sessions WHERE id = ? AND agent_id = ?')
+      .run(target.id, agentId);
+
+    let newActiveSession: AgentSessionRecord | null = null;
+    if (wasActive) {
+      const id = genId('ses');
+      const now = nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO agent_sessions (id, agent_id, channel_id, title, status, created_at, updated_at)
+           VALUES (?, ?, ?, 'New Chat', 'active', ?, ?)`,
+        )
+        .run(id, agentId, target.channelId, now, now);
+      newActiveSession = this.loadSessionWithStats(id);
+    }
+    return { deleted: true, wasActive, newActiveSession };
+  }
+
+  listMessagesForSession(channelId: string, sessionId: string, limit = 200): MessageRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM messages WHERE channel_id = ? AND session_id = ? ORDER BY created_at DESC LIMIT ?
+         ) ORDER BY created_at ASC`,
+      )
+      .all(channelId, sessionId, limit) as unknown as RawMessageRow[];
+    const messages = rows.map((r) => this.mapMessage(r));
+    const stepMap = this.listMessageStepsByMessageIds(messages.map((m) => m.id));
+    for (const msg of messages) {
+      const steps = stepMap.get(msg.id);
+      if (steps && steps.length > 0) {
+        msg.metadata = { ...msg.metadata, activitySteps: steps };
+      }
+    }
+    return messages;
+  }
+
   listMessages(channelId: string, limit = 100): MessageRecord[] {
+    const ch = this.db
+      .prepare('SELECT kind, agent_id FROM channels WHERE id = ?')
+      .get(channelId) as unknown as { kind: string; agent_id: string | null } | undefined;
+    if (ch?.kind === 'dm' && ch.agent_id) {
+      const active = this.ensureActiveSessionForDmChannel(channelId, ch.agent_id);
+      return this.listMessagesForSession(channelId, active.id, limit);
+    }
     const rows = this.db
       .prepare(
         `SELECT * FROM (
@@ -1689,6 +2013,7 @@ export class CommandCenterStore {
   createMessage(input: {
     id?: string;
     channelId: string;
+    sessionId?: string | null;
     jobId?: string | null;
     senderType: MessageSenderType;
     senderAgentId?: string | null;
@@ -1699,16 +2024,26 @@ export class CommandCenterStore {
   }): MessageRecord {
     const id = input.id ?? genId('msg');
     const now = nowIso();
+
+    let resolvedSessionId: string | null = input.sessionId ?? null;
+    const ch = this.db
+      .prepare('SELECT kind, agent_id FROM channels WHERE id = ?')
+      .get(input.channelId) as unknown as { kind: string; agent_id: string | null } | undefined;
+    if (!resolvedSessionId && ch?.kind === 'dm' && ch.agent_id) {
+      resolvedSessionId = this.ensureActiveSessionForDmChannel(input.channelId, ch.agent_id).id;
+    }
+
     this.db
       .prepare(
         `INSERT INTO messages (
-           id, channel_id, job_id, sender_type, sender_agent_id,
+           id, channel_id, session_id, job_id, sender_type, sender_agent_id,
            provider_id, model_used, content_md, metadata_json, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         input.channelId,
+        resolvedSessionId,
         input.jobId ?? null,
         input.senderType,
         input.senderAgentId ?? null,
@@ -1718,6 +2053,24 @@ export class CommandCenterStore {
         JSON.stringify(input.metadata ?? {}),
         now,
       );
+
+    if (resolvedSessionId) {
+      if (input.senderType === 'user') {
+        const sRow = this.db
+          .prepare('SELECT title FROM agent_sessions WHERE id = ?')
+          .get(resolvedSessionId) as unknown as { title: string } | undefined;
+        if (sRow && sRow.title === 'New Chat') {
+          this.db
+            .prepare('UPDATE agent_sessions SET title = ?, updated_at = ? WHERE id = ?')
+            .run(this.deriveSessionTitle(input.contentMd), now, resolvedSessionId);
+        } else {
+          this.db.prepare('UPDATE agent_sessions SET updated_at = ? WHERE id = ?').run(now, resolvedSessionId);
+        }
+      } else {
+        this.db.prepare('UPDATE agent_sessions SET updated_at = ? WHERE id = ?').run(now, resolvedSessionId);
+      }
+    }
+
     const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as RawMessageRow;
     return this.mapMessage(row);
   }

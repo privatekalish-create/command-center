@@ -9,9 +9,26 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.0';
+export const APP_VERSION = '0.15.1';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.1',
+    date: '2026-12-24',
+    title: 'Per-Agent Fresh Chat, Manual Compaction, Context Usage Meter & Session History',
+    changes: {
+      added: [
+        '**Per-Agent Session Threads (`agent_sessions` + `messages.session_id`):** Added SQLite-backed session tracking scoped strictly per `agentId` with idempotent legacy DM backfill, `ensureActiveSessionForAgent`, `startFreshSession`, `activateSession`, `listAgentSessions` (search), and scoped `deleteSession` (never touching workspace files, `AGENTS.md`, `SOUL.md`, `MEMORY.md`, skills, memories, Vault, or other agents).',
+        '**Manual & Automatic Compaction (`sessionCompactor.ts`):** Added `computeAgentContextUsage()` (`green`/`amber`/`red`, `global`/`global_provider`/`custom`), `buildStructuredCompactionSummary()`, and `compactActiveSession()`, invalidating warm provider/ACP pooled sessions, recording a receipt message plus `context_compacted` audit entry, and emitting `session_changed` SSE events.',
+        '**Session REST API (6 endpoints):** Added `GET /api/agents/:agentId/sessions?q=`, `POST /api/agents/:agentId/sessions/fresh`, `POST /api/agents/:agentId/sessions/current/compact`, `GET /api/agents/:agentId/sessions/:sessionId/messages`, `POST /api/agents/:agentId/sessions/:sessionId/activate`, and `DELETE /api/agents/:agentId/sessions/:sessionId`.',
+        '**Header Context Meter & `SessionHistoryModal.tsx`:** Added a live Context Usage Meter pill, one-click `COMPACT` button, and `FRESH CHAT` dropdown popover (carry-over handoff toggle, Session History launcher, and inline Delete Current Chat confirmation) in `OperationsConsole.tsx`, backed by `SessionHistoryModal.tsx` with search, summary inspection, optional focus note, `REOPEN`, and scoped delete confirmation.',
+        'Added `verify:sessions` (`apps/daemon/src/dev/verifySessions.ts`, **5/5** passed).',
+      ],
+      changed: [
+        'Updated `orchestrator.ts` DM turns to load active session messages strictly after `compactedUpToMsgId`, prepend `<compacted_context_summary>`, and persist auto-compaction via `saveSessionCompaction`.',
+      ],
+    },
+  },
   {
     version: '0.15.0',
     date: '2026-12-24',

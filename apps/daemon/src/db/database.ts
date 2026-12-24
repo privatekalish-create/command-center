@@ -1218,12 +1218,11 @@ export class CommandCenterStore {
         .run('migration_agent_creation_tools_v1', now);
     }
 
-    // One-time backfill adding desktop_start_docker to existing agents' allowedBuiltInTools
-    // (runtime access remains strictly restricted to environment.mode === 'isolated_desktop' agents).
-    const dockerStartMig = this.db
+    // Idempotent cleanup removing legacy Docker tool/engine entries from existing DBs
+    const removeDockerMig = this.db
       .prepare('SELECT value FROM schema_meta WHERE key = ?')
-      .get('migration_desktop_start_docker_v1') as unknown as { value: string } | undefined;
-    if (!dockerStartMig) {
+      .get('migration_remove_docker_v1') as unknown as { value: string } | undefined;
+    if (!removeDockerMig) {
       const agentRows = this.db
         .prepare('SELECT id, tool_policy_json FROM agents')
         .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
@@ -1232,17 +1231,78 @@ export class CommandCenterStore {
       for (const ar of agentRows) {
         const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
         if (Array.isArray(policy.allowedBuiltInTools)) {
-          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
-          if (!list.has('desktop_start_docker')) {
-            list.add('desktop_start_docker');
+          const filtered = policy.allowedBuiltInTools
+            .map((x) => String(x))
+            .filter((x) => x !== 'desktop_start_docker');
+          const list = new Set(filtered);
+          const hadRemoved = filtered.length !== policy.allowedBuiltInTools.length;
+          const needsEngine = !list.has('desktop_start_engine');
+          if (needsEngine) list.add('desktop_start_engine');
+          if (hadRemoved || needsEngine) {
             policy.allowedBuiltInTools = Array.from(list);
             upd.run(JSON.stringify(policy), now, ar.id);
           }
         }
       }
+      const settingsRow = this.db
+        .prepare(`SELECT desktop_environments_json FROM global_settings WHERE id = 'default'`)
+        .get() as unknown as { desktop_environments_json?: string } | undefined;
+      if (settingsRow?.desktop_environments_json) {
+        const de = safeJsonParse<Record<string, unknown>>(settingsRow.desktop_environments_json, {});
+        const sp =
+          de.sandboxPolicy && typeof de.sandboxPolicy === 'object'
+            ? (de.sandboxPolicy as Record<string, unknown>)
+            : null;
+        if (sp) {
+          let changed = false;
+          if (sp.preferredOciEngine === 'docker') {
+            sp.preferredOciEngine = 'auto_podman_first';
+            changed = true;
+          }
+          if (Array.isArray(sp.blockedProviders)) {
+            const nextBlocked = sp.blockedProviders.filter((x) => x !== 'oci-docker');
+            if (nextBlocked.length !== sp.blockedProviders.length) {
+              sp.blockedProviders = nextBlocked;
+              changed = true;
+            }
+          }
+          if (changed) {
+            de.sandboxPolicy = sp;
+            this.db
+              .prepare(`UPDATE global_settings SET desktop_environments_json = ?, updated_at = ? WHERE id = 'default'`)
+              .run(JSON.stringify(de), now);
+          }
+        }
+      }
       this.db
         .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
-        .run('migration_desktop_start_docker_v1', now);
+        .run('migration_remove_docker_v1', now);
+    }
+
+    // Idempotent cleanup removing legacy prebuilt themed starter agents from existing DBs
+    const removeLegacyAgentsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_remove_legacy_40k_agents_v1') as unknown as { value: string } | undefined;
+    if (!removeLegacyAgentsMig) {
+      const legacyRows = this.db
+        .prepare(
+          `SELECT id FROM agents
+           WHERE LOWER(slug) IN ('strategos-prime', 'magos-dev', 'archivist-vex')
+              OR LOWER(name) IN ('strategos prime', 'magos-dev', 'archivist-vex')`,
+        )
+        .all() as unknown as Array<{ id: string }>;
+      const delDm = this.db.prepare(`DELETE FROM channels WHERE kind = 'dm' AND agent_id = ?`);
+      const delAgent = this.db.prepare(`DELETE FROM agents WHERE id = ?`);
+      for (const lr of legacyRows) {
+        delDm.run(lr.id);
+        delAgent.run(lr.id);
+      }
+      if (legacyRows.length > 0) {
+        this.deleteEmptyOrphanedRooms();
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_remove_legacy_40k_agents_v1', nowIso());
     }
 
     // One-time backfill adding engine-agnostic desktop_start_engine to existing agents' allowedBuiltInTools
@@ -1448,6 +1508,7 @@ export class CommandCenterStore {
       approvalMode: (AgentApprovalModeSchema.safeParse(row.approval_mode).success
         ? row.approval_mode
         : 'inherit_global') as AgentApprovalMode,
+      deploymentProfile: toolPolicy.deploymentProfile === 'enterprise' ? 'enterprise' : 'personal',
       status: row.status as AgentStatus,
       toolPolicy,
       environment: normalizeAgentEnvironmentConfig(toolPolicy.environment),

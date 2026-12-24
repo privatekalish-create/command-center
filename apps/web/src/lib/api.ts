@@ -32,7 +32,7 @@ import type {
   DesktopContainerState,
   DesktopImageBuildStatus,
   DiskUsageBreakdown,
-  DockerHealthStatus,
+  ContainerEngineHealthStatus,
   EnvActivityItem,
   EnvironmentFileEntry,
   FeedbackKind,
@@ -749,7 +749,7 @@ export const api = {
       '/api/sandboxes/tier3/test',
       { method: 'POST' },
     ),
-  startContainerEngine: (providerId?: 'oci-podman' | 'oci-containerd' | 'oci-docker') =>
+  startContainerEngine: (providerId?: 'oci-podman' | 'oci-containerd') =>
     apiFetch<{ started: boolean; providerId: string | null; error?: string }>(
       '/api/environments/engine/start',
       {
@@ -759,7 +759,7 @@ export const api = {
     ),
 
   // On-Demand Isolated Desktop Containers
-  getDockerHealth: () => apiFetch<DockerHealthStatus>('/api/desktops/health'),
+  getContainerEngineHealth: () => apiFetch<ContainerEngineHealthStatus>('/api/desktops/health'),
   listDesktops: () => apiFetch<{ desktops: DesktopContainerState[] }>('/api/desktops').then((r) => r.desktops),
   getDesktopState: (agentId: string) =>
     apiFetch<{ desktop: DesktopContainerState }>(`/api/desktops/${encodeURIComponent(agentId)}`).then((r) => r.desktop),
@@ -786,8 +786,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ overwrite }),
     }),
-  startDockerDesktop: () =>
-    apiFetch<{ started: boolean; error?: string }>('/api/environments/setup/start-docker', { method: 'POST' }),
   launchPrerequisitesSetup: () =>
     apiFetch<{ launched: boolean; scriptPath?: string; error?: string }>('/api/environments/setup/prerequisites', {
       method: 'POST',

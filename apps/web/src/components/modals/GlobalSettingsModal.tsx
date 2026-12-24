@@ -9,10 +9,11 @@ import {
   type BackgroundSource,
   type BaseTheme,
   type ChatDensity,
+  type ContainerEngineHealthStatus,
+  type DeploymentProfile,
   type DesktopContainerState,
   type DesktopImageBuildStatus,
   type DiskUsageBreakdown,
-  type DockerHealthStatus,
   type GlobalSettings,
   type GlobalSettingsSection,
   type MemoryCapBehavior,
@@ -29,6 +30,7 @@ import {
 import {
   Bell,
   Brain,
+  Building2,
   Check,
   Database,
   Download,
@@ -45,6 +47,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  User,
   X,
 } from 'lucide-react';
 import { api } from '../../lib/api.js';
@@ -126,7 +129,7 @@ export function GlobalSettingsModal({
   const [backingUp, setBackingUp] = useState(false);
   const [diskUsage, setDiskUsage] = useState<DiskUsageBreakdown | null>(null);
   const [remoteAccess, setRemoteAccess] = useState<RemoteAccessSettings | null>(null);
-  const [dockerHealth, setDockerHealth] = useState<DockerHealthStatus | null>(null);
+  const [engineHealth, setEngineHealth] = useState<ContainerEngineHealthStatus | null>(null);
   const [sandboxSnapshot, setSandboxSnapshot] = useState<SandboxRegistrySnapshot | null>(null);
   const [desktopsList, setDesktopsList] = useState<DesktopContainerState[]>([]);
   const [imageBuild, setImageBuild] = useState<DesktopImageBuildStatus | null>(null);
@@ -149,7 +152,7 @@ export function GlobalSettingsModal({
     setNotice(null);
     void api.getDiskUsage().then(setDiskUsage).catch(() => {});
     void api.getRemoteAccess().then(setRemoteAccess).catch(() => {});
-    void api.getDockerHealth().then(setDockerHealth).catch(() => {});
+    void api.getContainerEngineHealth().then(setEngineHealth).catch(() => {});
     void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
     void api.listDesktops().then(setDesktopsList).catch(() => {});
     void api.getDesktopImageStatus().then(setImageBuild).catch(() => {});
@@ -187,7 +190,7 @@ export function GlobalSettingsModal({
         .then((st) => {
           setImageBuild(st);
           if (!st.running) {
-            void api.getDockerHealth().then(setDockerHealth).catch(() => {});
+            void api.getContainerEngineHealth().then(setEngineHealth).catch(() => {});
             void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
           }
         })
@@ -1226,8 +1229,39 @@ export function GlobalSettingsModal({
             )}
 
             {/* ── TAB 5: VAULT & SECURITY ────────────────────────────── */}
-            {activeTab === 'security' && (
+            {activeTab === 'security' && (() => {
+              const activeProfile: DeploymentProfile =
+                draft.desktopEnvironments.sandboxPolicy?.deploymentProfile ?? 'personal';
+              const isEnterpriseGlobal = activeProfile === 'enterprise';
+              return (
               <div className="space-y-4">
+                <div
+                  className="p-2.5 border control-radius flex items-center justify-between gap-2 flex-wrap"
+                  style={{
+                    backgroundColor: isEnterpriseGlobal ? 'var(--accent-bg)' : 'var(--bg-elevated)',
+                    borderColor: isEnterpriseGlobal ? 'var(--border-focus)' : 'var(--border-subtle)',
+                  }}
+                >
+                  <div className="flex items-center gap-2 font-mono-tech text-[10px]">
+                    {isEnterpriseGlobal ? (
+                      <Building2 className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                    ) : (
+                      <User className="w-3.5 h-3.5" style={{ color: 'var(--text-secondary)' }} />
+                    )}
+                    <span style={{ color: 'var(--text-primary)' }}>
+                      ACTIVE GLOBAL SETUP: <strong>{isEnterpriseGlobal ? 'ENTERPRISE' : 'PERSONAL'}</strong>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('desktopEnvironments')}
+                    className="px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                    style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                  >
+                    CHANGE IN ENVIRONMENTS
+                  </button>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="space-y-1">
                     <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>WEB SESSION TIMEOUT (MIN)</span>
@@ -1274,8 +1308,15 @@ export function GlobalSettingsModal({
                     >
                       <option value="manual">Manual (ask before every mutating action)</option>
                       <option value="smart_auto">Smart Auto-Approve (auto-run safe work; pause on unsafe rules)</option>
-                      <option value="unrestricted">Unrestricted (auto-run all allowed tools; payment cards stay gated)</option>
+                      <option value="unrestricted" disabled={isEnterpriseGlobal}>
+                        Unrestricted {isEnterpriseGlobal ? '(Disabled in Enterprise setup)' : '(auto-run all allowed tools; payment cards stay gated)'}
+                      </option>
                     </select>
+                    {isEnterpriseGlobal && (
+                      <span className="block text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        Unrestricted mode is disabled while Global Setup Profile is set to Enterprise.
+                      </span>
+                    )}
                   </label>
                   <div className="space-y-1.5 pt-1">
                     <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
@@ -1358,7 +1399,8 @@ export function GlobalSettingsModal({
                   </button>
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* ── TAB 6: NOTIFICATIONS & BACKUPS ─────────────────────── */}
             {activeTab === 'notificationsBackup' && (
@@ -1478,9 +1520,10 @@ export function GlobalSettingsModal({
               const t1 = providers.find((p) => p.capabilities.tier === 'tier1_builtin');
               const t2List = providers.filter((p) => p.capabilities.tier === 'tier2_local_oci');
               const t3List = providers.filter((p) => p.capabilities.tier === 'tier3_remote_microvm');
-              const anyTier2Online = Boolean(sandboxSnapshot?.activeTier2ProviderId || dockerHealth?.available);
+              const anyTier2Online = Boolean(sandboxSnapshot?.activeTier2ProviderId || engineHealth?.available);
               const lockedFields = new Set(sandboxSnapshot?.lockedFields ?? []);
               const policy = draft.desktopEnvironments.sandboxPolicy ?? {
+                deploymentProfile: 'personal' as DeploymentProfile,
                 preferredOciEngine: 'auto_podman_first' as PreferredOciEngine,
                 fallbackToTier1: true,
                 blockedProviders: [],
@@ -1498,10 +1541,32 @@ export function GlobalSettingsModal({
                 remoteRunnerTlsKeyPath: '',
                 allowedRemoteEndpoints: [],
               };
+              const deploymentProfile: DeploymentProfile = policy.deploymentProfile ?? 'personal';
+              const isEnterprise = deploymentProfile === 'enterprise';
+              const hostLockedEnterprise = Boolean(
+                sandboxSnapshot?.enterprisePolicyLocked &&
+                  ((lockedFields.has('deploymentProfile') && sandboxSnapshot.effectivePolicy.deploymentProfile === 'enterprise') ||
+                    (lockedFields.has('forceTier') && sandboxSnapshot.effectivePolicy.forceTier === 'tier3_remote_microvm')),
+              );
               const updatePolicy = (patch: Partial<typeof policy>) => {
                 updateSection('desktopEnvironments', {
                   sandboxPolicy: { ...policy, ...patch },
                 });
+              };
+              const selectDeploymentProfile = (next: DeploymentProfile) => {
+                if (next === 'personal' && hostLockedEnterprise) return;
+                if (next === 'enterprise') {
+                  const tightenedNet = policy.defaultNetworkPolicy === 'full' ? ('loopback-only' as NetworkPolicyMode) : policy.defaultNetworkPolicy;
+                  updatePolicy({ deploymentProfile: 'enterprise', defaultNetworkPolicy: tightenedNet });
+                  if (draft.security.defaultApprovalMode === 'unrestricted') {
+                    updateSection('security', { defaultApprovalMode: 'manual' });
+                    setNotice('Switched to Enterprise setup: tightened default approval mode to Manual and default network policy to Loopback Only.');
+                  } else if (policy.defaultNetworkPolicy === 'full') {
+                    setNotice('Switched to Enterprise setup: tightened default network policy to Loopback Only.');
+                  }
+                } else {
+                  updatePolicy({ deploymentProfile: 'personal' });
+                }
               };
               const statusBadge = (st: SandboxProviderSummary['health']['status']) => {
                 if (st === 'ready') return { label: 'READY', color: 'var(--status-success)', bg: 'var(--status-success-bg)' };
@@ -1512,7 +1577,7 @@ export function GlobalSettingsModal({
                 return { label: 'NOT INSTALLED', color: 'var(--text-muted)', bg: 'var(--bg-input)' };
               };
               const podmanInstallCmd =
-                dockerHealth?.platform === 'win32'
+                engineHealth?.platform === 'win32'
                   ? 'winget install -e --id RedHat.Podman; podman machine init; podman machine start'
                   : 'sudo apt install -y podman';
               const podmanEntry = t2List.find((p) => p.capabilities.providerId === 'oci-podman');
@@ -1534,59 +1599,14 @@ export function GlobalSettingsModal({
                   .finally(() => setInstallingPodman(false));
               };
 
-              return (
-              <div className="space-y-4">
-                {/* Header & Refresh */}
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div>
-                    <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      PLUGGABLE SANDBOX PROVIDERS (NO DOCKER DESKTOP REQUIRED)
-                    </div>
-                    <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                      Command Center runs safely out of the box on Tier 1. Tier 2 (Podman-first OCI) and Tier 3 (Enterprise remote microVM) are optional.
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
-                        void api.getDockerHealth().then(setDockerHealth).catch(() => {});
-                        void api.listDesktops().then(setDesktopsList).catch(() => {});
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
-                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      RECHECK
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="build-desktop-image-btn"
-                      disabled={!anyTier2Online || Boolean(imageBuild?.running)}
-                      title={!anyTier2Online ? 'No Tier 2 OCI container engine is online' : 'Build or update the local desktop base image'}
-                      onClick={() => {
-                        void api
-                          .buildDesktopImage()
-                          .then((st) => setImageBuild(st))
-                          .catch((err) => setError(err instanceof Error ? err.message : String(err)));
-                      }}
-                      className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
-                      style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
-                    >
-                      {imageBuild?.running ? 'BUILDING...' : 'BUILD / UPDATE DESKTOP IMAGE'}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Tier 1: Built-in Zero-Install Sandbox */}
+              const tier1Section = (
                 <section className="p-3.5 border control-radius space-y-2" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--status-success-muted)' }}>
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-2">
                       <Shield className="w-4 h-4" style={{ color: 'var(--status-success)' }} />
                       <div>
                         <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--status-success)' }}>
-                          TIER 1 · BUILT-IN SANDBOX (DEFAULT · ZERO-INSTALL)
+                          {isEnterprise ? 'TIER 1 · ZERO-VM WORKSTATION BASELINE' : 'TIER 1 · BUILT-IN SANDBOX (DEFAULT · ZERO-INSTALL)'}
                         </div>
                         <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
                           {t1?.capabilities.license ?? 'Apache-2.0 (Wasmtime / WASI) + Native OS Isolation'}
@@ -1598,7 +1618,7 @@ export function GlobalSettingsModal({
                     </span>
                   </div>
                   <div className="text-[10.5px]" style={{ color: 'var(--text-secondary)' }}>
-                    {t1?.health.detail ?? 'Ready out of the box with zero Docker, WSL2, VM, or paid license required.'}
+                    {t1?.health.detail ?? 'Ready out of the box with zero external container engine, WSL2, VM, or paid license required.'}
                   </div>
                   {t1?.health.isolationDetails && t1.health.isolationDetails.length > 0 && (
                     <ul className="text-[10px] font-mono-tech space-y-0.5 pl-3 list-disc" style={{ color: 'var(--text-muted)' }}>
@@ -1608,8 +1628,9 @@ export function GlobalSettingsModal({
                     </ul>
                   )}
                 </section>
+              );
 
-                {/* Tier 2: Local OCI Container Runner (Podman-First) */}
+              const tier2Section = (
                 <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: anyTier2Online ? 'var(--status-success-muted)' : 'var(--border-subtle)' }}>
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-2">
@@ -1619,13 +1640,13 @@ export function GlobalSettingsModal({
                           TIER 2 · LOCAL OCI CONTAINER RUNNER (PODMAN-FIRST · OPTIONAL)
                         </div>
                         <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                          Active: {dockerHealth?.engineName ? `${dockerHealth.engineName} (${sandboxSnapshot?.activeTier2ProviderId ?? dockerHealth.engineKind})` : sandboxSnapshot?.activeTier2ProviderId ?? 'None'} · Image: {dockerHealth?.imagePresent ? 'READY' : 'NOT BUILT'} · Running: {dockerHealth?.runningDesktops ?? 0}/{draft.desktopEnvironments.maxConcurrentDesktops}
+                          Active: {engineHealth?.engineName ? `${engineHealth.engineName} (${sandboxSnapshot?.activeTier2ProviderId ?? engineHealth.engineKind})` : sandboxSnapshot?.activeTier2ProviderId ?? 'None'} · Image: {engineHealth?.imagePresent ? 'READY' : 'NOT BUILT'} · Running: {engineHealth?.runningDesktops ?? 0}/{draft.desktopEnvironments.maxConcurrentDesktops}
                         </div>
                       </div>
                     </div>
                     {!anyTier2Online && (
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        {dockerHealth?.platform === 'win32' && podmanNotInstalled && (
+                        {engineHealth?.platform === 'win32' && podmanNotInstalled && (
                           <button
                             type="button"
                             data-testid="install-podman-btn"
@@ -1654,7 +1675,7 @@ export function GlobalSettingsModal({
                       </div>
                     )}
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {t2List.map((p) => {
                       const badge = statusBadge(p.health.status);
                       return (
@@ -1670,7 +1691,7 @@ export function GlobalSettingsModal({
                           <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                             {p.health.detail ?? p.capabilities.license}
                           </div>
-                          {p.capabilities.providerId === 'oci-podman' && p.health.status === 'not_installed' && dockerHealth?.platform === 'win32' && (
+                          {p.capabilities.providerId === 'oci-podman' && p.health.status === 'not_installed' && engineHealth?.platform === 'win32' && (
                             <button
                               type="button"
                               disabled={installingPodman}
@@ -1685,7 +1706,7 @@ export function GlobalSettingsModal({
                             <button
                               type="button"
                               onClick={() => {
-                                const pid = p.capabilities.providerId as 'oci-podman' | 'oci-containerd' | 'oci-docker';
+                                const pid = p.capabilities.providerId as 'oci-podman' | 'oci-containerd';
                                 void api
                                   .startContainerEngine(pid)
                                   .then((r) => {
@@ -1695,7 +1716,7 @@ export function GlobalSettingsModal({
                                       setError(r.error ?? `Failed to start ${p.capabilities.displayName}.`);
                                     }
                                     void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
-                                    void api.getDockerHealth().then(setDockerHealth).catch(() => {});
+                                    void api.getContainerEngineHealth().then(setEngineHealth).catch(() => {});
                                   })
                                   .catch((err) => setError(err instanceof Error ? err.message : String(err)));
                               }}
@@ -1709,13 +1730,13 @@ export function GlobalSettingsModal({
                       );
                     })}
                   </div>
-                  {dockerHealth?.platform === 'win32' && (
+                  {engineHealth?.platform === 'win32' && (
                     <div className="p-2.5 border text-[10.5px] space-y-2" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}>
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <div className="font-mono-tech text-[10px]" style={{ color: 'var(--accent-primary)' }}>
                           OPTIONAL WSL2 MEMORY CAP (%USERPROFILE%\.wslconfig)
                         </div>
-                        {!dockerHealth.wslConfigExists && (
+                        {!engineHealth.wslConfigExists && (
                           <button
                             type="button"
                             onClick={() => {
@@ -1723,7 +1744,7 @@ export function GlobalSettingsModal({
                                 .writeRecommendedWslConfig(false)
                                 .then((r) => {
                                   setNotice(r.wrote ? `Created ${r.path}` : `${r.path} already exists.`);
-                                  return api.getDockerHealth().then(setDockerHealth);
+                                  return api.getContainerEngineHealth().then(setEngineHealth);
                                 })
                                 .catch((err) => setError(err instanceof Error ? err.message : String(err)));
                             }}
@@ -1735,10 +1756,10 @@ export function GlobalSettingsModal({
                         )}
                       </div>
                       <div style={{ color: 'var(--text-muted)' }}>
-                        WSL2: {dockerHealth.wslInstalled ? `Installed (v${dockerHealth.wslVersion ?? '2'})` : 'Not installed (only needed for Windows Tier 2 containers)'} · .wslconfig: {dockerHealth.wslConfigExists ? 'Present' : 'Not yet written'}
+                        WSL2: {engineHealth.wslInstalled ? `Installed (v${engineHealth.wslVersion ?? '2'})` : 'Not installed (only needed for Windows Tier 2 containers)'} · .wslconfig: {engineHealth.wslConfigExists ? 'Present' : 'Not yet written'}
                       </div>
                       <pre data-testid="wslconfig-snippet" className="font-mono-tech text-[10px] overflow-x-auto p-2 border" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}>
-                        {dockerHealth.wslConfigSnippet}
+                        {engineHealth.wslConfigSnippet}
                       </pre>
                     </div>
                   )}
@@ -1756,12 +1777,13 @@ export function GlobalSettingsModal({
                     </pre>
                   )}
                 </section>
+              );
 
-                {/* Tier 3: Remote Linux microVM Runner (Enterprise) */}
+              const tier3Section = (
                 <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: sandboxSnapshot?.activeTier3ProviderId ? 'var(--status-success-muted)' : 'var(--border-subtle)' }}>
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      TIER 3 · REMOTE LINUX MICROVM RUNNER (ENTERPRISE · OPTIONAL)
+                      TIER 3 · REMOTE LINUX MICROVM RUNNER (ENTERPRISE{isEnterprise ? '' : ' · OPTIONAL'})
                     </div>
                     <div className="flex items-center gap-1.5">
                       <span
@@ -1874,6 +1896,140 @@ export function GlobalSettingsModal({
                     </div>
                   )}
                 </section>
+              );
+
+              return (
+              <div className="space-y-4">
+                {/* Header & Refresh */}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      SANDBOX PROVIDERS &amp; DEPLOYMENT SETUP
+                    </div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                      Choose your default Personal or Enterprise setup. New agents inherit this profile unless overridden during creation.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
+                        void api.getContainerEngineHealth().then(setEngineHealth).catch(() => {});
+                        void api.listDesktops().then(setDesktopsList).catch(() => {});
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      RECHECK
+                    </button>
+                    {!isEnterprise && (
+                      <button
+                        type="button"
+                        data-testid="build-desktop-image-btn"
+                        disabled={!anyTier2Online || Boolean(imageBuild?.running)}
+                        title={!anyTier2Online ? 'No Tier 2 OCI container engine is online' : 'Build or update the local desktop base image'}
+                        onClick={() => {
+                          void api
+                            .buildDesktopImage()
+                            .then((st) => setImageBuild(st))
+                            .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+                        }}
+                        className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                        style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                      >
+                        {imageBuild?.running ? 'BUILDING...' : 'BUILD / UPDATE DESKTOP IMAGE'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Deployment Setup Profile Switcher (Personal vs Enterprise) */}
+                <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-default)' }}>
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-mono-tech text-[10.5px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+                      DEFAULT DEPLOYMENT SETUP PROFILE
+                    </span>
+                    {hostLockedEnterprise && (
+                      <span className="px-2 py-0.5 border font-mono-tech text-[9px] font-semibold" style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}>
+                        LOCKED BY ENTERPRISE POLICY
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" role="radiogroup" aria-label="Global deployment setup profile">
+                    <button
+                      type="button"
+                      data-testid="global-profile-personal"
+                      role="radio"
+                      aria-checked={!isEnterprise}
+                      disabled={hostLockedEnterprise}
+                      onClick={() => selectDeploymentProfile('personal')}
+                      className="p-3 border control-radius text-left space-y-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      style={{
+                        backgroundColor: !isEnterprise ? 'var(--accent-bg)' : 'var(--bg-input)',
+                        borderColor: !isEnterprise ? 'var(--border-focus)' : 'var(--border-subtle)',
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 font-mono-tech text-[11px] font-semibold" style={{ color: !isEnterprise ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
+                        <User className="w-3.5 h-3.5 shrink-0" />
+                        PERSONAL SETUP
+                      </div>
+                      <div className="text-[10.5px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                        Local-first workstations: Tier 1 Built-in Sandbox + optional Tier 2 Podman / containerd isolated desktops. Full approval mode choices.
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="global-profile-enterprise"
+                      role="radio"
+                      aria-checked={isEnterprise}
+                      onClick={() => selectDeploymentProfile('enterprise')}
+                      className="p-3 border control-radius text-left space-y-1 cursor-pointer"
+                      style={{
+                        backgroundColor: isEnterprise ? 'var(--accent-bg)' : 'var(--bg-input)',
+                        borderColor: isEnterprise ? 'var(--border-focus)' : 'var(--border-subtle)',
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 font-mono-tech text-[11px] font-semibold" style={{ color: isEnterprise ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
+                        <Building2 className="w-3.5 h-3.5 shrink-0" />
+                        ENTERPRISE SETUP
+                      </div>
+                      <div className="text-[10.5px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                        Corporate hardening: Tier 3 Remote microVMs + zero-VM Tier 1 baseline. Skips local Tier 2 containers, disables Unrestricted approval mode, and defaults to Loopback Only networking.
+                      </div>
+                    </button>
+                  </div>
+                </section>
+
+                {/* Active profile-ordered tier panels */}
+                {isEnterprise ? (
+                  <>
+                    {tier3Section}
+                    {tier1Section}
+                    <details className="border control-radius p-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                      <summary className="font-mono-tech text-[10px] font-semibold cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+                        LOCAL OCI CONTAINERS (TIER 2 — NOT USED BY ENTERPRISE AGENTS)
+                      </summary>
+                      <div className="pt-2.5">{tier2Section}</div>
+                    </details>
+                  </>
+                ) : (
+                  <>
+                    {tier1Section}
+                    {tier2Section}
+                    <details
+                      open={Boolean(policy.remoteRunnerUrl.trim())}
+                      className="border control-radius p-2.5"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <summary className="font-mono-tech text-[10px] font-semibold cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+                        ENTERPRISE REMOTE MICROVM RUNNER (TIER 3 — OPTIONAL)
+                      </summary>
+                      <div className="pt-2.5">{tier3Section}</div>
+                    </details>
+                  </>
+                )}
 
                 {/* Sandbox Policy Controls */}
                 <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
@@ -1900,7 +2056,6 @@ export function GlobalSettingsModal({
                         <option value="auto_podman_first">Auto (Podman First)</option>
                         <option value="podman">Podman Only</option>
                         <option value="containerd">containerd / nerdctl</option>
-                        <option value="docker">Docker Engine (Optional)</option>
                       </select>
                     </label>
                     <label className="space-y-1">
@@ -1925,7 +2080,9 @@ export function GlobalSettingsModal({
                         checked={policy.fallbackToTier1}
                         onChange={(e) => updatePolicy({ fallbackToTier1: e.target.checked })}
                       />
-                      <span style={{ color: 'var(--text-secondary)' }}>Fall back to Tier 1 if Tier 2 offline</span>
+                      <span style={{ color: 'var(--text-secondary)' }}>
+                        {isEnterprise ? 'Fall back to Tier 1 if Tier 3 offline' : 'Fall back to Tier 1 if Tier 2 offline'}
+                      </span>
                     </label>
                   </div>
                 </section>

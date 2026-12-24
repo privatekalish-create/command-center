@@ -33,9 +33,15 @@ export interface ClassifyToolSafetyInput {
 }
 
 export function resolveEffectiveApprovalMode(
-  agent: Pick<AgentRecord, 'approvalMode'>,
+  agent: Pick<AgentRecord, 'approvalMode' | 'deploymentProfile'>,
   security?: Pick<SecuritySettings, 'defaultApprovalMode'> | null,
 ): EffectiveApprovalMode {
+  if (agent.deploymentProfile === 'enterprise') {
+    if (agent.approvalMode === 'manual') return 'manual';
+    if (agent.approvalMode === 'smart_auto') return 'smart_auto';
+    if (agent.approvalMode === 'unrestricted') return 'manual';
+    return security?.defaultApprovalMode === 'smart_auto' ? 'smart_auto' : 'manual';
+  }
   if (agent.approvalMode === 'manual') return 'manual';
   if (agent.approvalMode === 'smart_auto') return 'smart_auto';
   if (agent.approvalMode === 'unrestricted') return 'unrestricted';
@@ -519,7 +525,6 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
       rawToolName === 'dashboard_upsert_widget' ||
       rawToolName === 'desktop_open_file' ||
       rawToolName === 'desktop_start_engine' ||
-      rawToolName === 'desktop_start_docker' ||
       rawToolName === 'ui_update_appearance')
   ) {
     return {

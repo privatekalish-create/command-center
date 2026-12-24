@@ -4,6 +4,17 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.4] - 2026-12-24 — Zero-Docker Architecture, Personal vs. Enterprise Setup Profiles & Legacy Cleanup
+### Added
+- **Personal vs. Enterprise Setup Profiles (`deploymentProfile`):** Added a 2-card setup profile selector globally in **Global Settings > Environments** (with active banner & `Unrestricted` lock in **Vault & Security**) and per agent in **Create / Edit Agent** (`AgentModal.tsx`) plus `agent_create` / `agent_list_creation_options`.
+- **Profile-Aware Routing & Safety Enforcement:** Personal `isolated_desktop` agents route to local Tier 2 (**Podman** / `containerd`); Enterprise agents skip local Tier 2 containers (routing to Tier 3 Remote microVMs or zero-VM Tier 1 fallback), default to `manual` approval mode, reject `unrestricted` with HTTP `400`, and clamp inherited `unrestricted` fail-closed to `manual`. Host `sandbox-policy.json` Enterprise locks return HTTP `403` when attempting `personal` overrides.
+- **Idempotent Upgrade Migrations:** Added `migration_remove_docker_v1` (strips `desktop_start_docker`, normalizes legacy `preferredOciEngine: "docker"` / `blockedProviders: ["oci-docker"]`) plus Zod coercion in `packages/shared/src/types.ts`, and `migration_remove_legacy_40k_agents_v1` (removes legacy `Strategos Prime`, `Magos-Dev`, and `Archivist-Vex` prebuilt agents and orphaned rooms from existing databases).
+
+### Changed
+- **Complete Docker Removal:** Deleted `apps/daemon/src/env/dockerClient.ts`, relocated `docker/desktop-image/` → `containers/desktop-image/` (`Dockerfile` → `Containerfile`), updated `electron-builder.json`, `ociTransport.ts`, and `containerdEngineClient.ts` to build with `-f Containerfile`, renamed `DockerHealthStatus` → `ContainerEngineHealthStatus`, `getDockerHealth()` → `getEngineHealth()`, and `runtimeKind` `'docker'` → `'container'`.
+- **Legacy Engine/API Removal:** Removed `oci-docker`, `docker_offline`, `dockerVersion`, `dockerDesktopInstalled`, `startDockerDesktop`, `ensureDockerStarted`, `desktop_start_docker`, and `POST /api/environments/setup/start-docker` across shared types, daemon, UI, scripts, and docs (`README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `docs/REMOTE-SANDBOX-PROTOCOL.md`).
+- **Neutral Test Identifiers:** Renamed residual legacy variable names (`magos` / `archivist`) across `verifyAcpBridge`, `verifyDashboards`, and `verifyPhase1`–`verifyPhase4` to `engineer` / `researcher`.
+
 ## [0.15.3] - 2026-12-24 — Zero-Setup Feedback Relay, Mid-Session OCI Engine Pinning & Desktop File Associations
 ### Added
 - **Zero-Setup Cloudflare Workers Feedback Relay (`relay/feedback-worker/`):** Deployed live serverless relay (`wrangler.jsonc`, Workers Logs/Traces/Issues observability, streaming `32 KB` body cap, `15/hr` per-IP rate limiting, server-side secret scrubbing) so testers auto-submit bugs and feature requests to GitHub Issues with zero login, token, or setup required.

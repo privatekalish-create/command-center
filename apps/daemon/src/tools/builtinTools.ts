@@ -732,29 +732,6 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
     },
   },
   {
-    name: 'desktop_start_docker',
-    description:
-      "Alias for desktop_start_engine: start the configured local OCI container engine (Podman / OCI / Docker Engine) so this agent's isolated Linux desktop VM can wake. Only available to agents granted an isolated desktop VM.",
-    riskTier: 'WORKSPACE_WRITE',
-    tainted: false,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        waitForReady: {
-          type: 'boolean',
-          description: 'Wait until the configured container engine responds to ping before returning (default true)',
-        },
-        timeoutMs: {
-          type: 'number',
-          minimum: 5000,
-          maximum: 120000,
-          description: 'Max milliseconds to wait for Docker readiness (default 60000)',
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
     name: 'desktop_screenshot',
     description: "Capture a screenshot of this agent's isolated Linux desktop container and save it inside files/attachments/.",
     riskTier: 'READ_ONLY',
@@ -885,6 +862,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         modelOverride: { type: ['string', 'null'], description: 'Optional model ID override' },
         reasoningEffort: { type: ['string', 'null'], enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', null], description: 'Optional reasoning/thinking effort level supported by the selected model' },
         privacyStrict: { type: 'boolean', description: 'Block failover to cloud providers if local server goes offline' },
+        deploymentProfile: { type: 'string', enum: ['personal', 'enterprise'], description: 'Setup profile: personal (local Tier 1/2) or enterprise (hardened Tier 1/3, disables unrestricted mode)' },
         createIsolatedBrowser: { type: 'boolean', description: 'Create a dedicated persistent Chromium profile (default true)' },
         browserProfileId: { type: ['string', 'null'], description: 'Optional existing shared browser profile ID' },
         autoApproveBenignBrowserClicks: { type: 'boolean', description: 'Allow verified benign browsing clicks without prompting (default false)' },
@@ -1149,8 +1127,7 @@ export async function executeBuiltInTool(
         }
         if (
           desktopState.status === 'error' ||
-          desktopState.status === 'engine_offline' ||
-          desktopState.status === 'docker_offline'
+          desktopState.status === 'engine_offline'
         ) {
           payload.error = desktopState.lastError ?? `Desktop container status is ${desktopState.status}.`;
         }
@@ -1785,8 +1762,7 @@ export async function executeBuiltInTool(
       };
     }
 
-    case 'desktop_start_engine':
-    case 'desktop_start_docker': {
+    case 'desktop_start_engine': {
       if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
       if (
         normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !==
@@ -1964,6 +1940,10 @@ export async function executeBuiltInTool(
           sharedBrowserProfiles,
           environmentModes: ['native', 'isolated_desktop'],
           sharedFolderMountModes: ['none', 'read-only', 'read-write'],
+          deploymentProfiles: ['personal', 'enterprise'],
+          defaultDeploymentProfile:
+            ctx.sandboxRegistry?.getEffectivePolicy().deploymentProfile ??
+            ctx.store.getGlobalSettings().desktopEnvironments.sandboxPolicy.deploymentProfile,
         }),
         tainted: false,
         mutatedBrain: false,
@@ -2028,6 +2008,7 @@ export async function executeBuiltInTool(
           browserManager: ctx.browserManager,
           environmentRuntime: ctx.environmentRuntime,
           desktopRuntime: ctx.desktopRuntime,
+          sandboxRegistry: ctx.sandboxRegistry,
           eventBus: ctx.eventBus,
         },
         { createdByAgentId: ctx.agent.id },
@@ -2048,6 +2029,7 @@ export async function executeBuiltInTool(
             modelOverride: result.agent.modelOverride,
             reasoningEffort: result.agent.reasoningEffort,
             privacyStrict: result.agent.privacyStrict,
+            deploymentProfile: result.agent.deploymentProfile,
             environment: result.agent.environment,
             dmChannelId: result.agent.dmChannelId,
           },

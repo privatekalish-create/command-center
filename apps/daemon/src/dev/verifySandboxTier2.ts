@@ -182,9 +182,9 @@ async function main(): Promise<void> {
   const prevPolicyEnv = process.env.CC_SANDBOX_POLICY_PATH;
 
   try {
-    // ── Check 1: Podman-first priority when both Podman and Docker are online
+    // ── Check 1: Podman-first priority when both Podman and containerd are online
     const podman1 = await createMockEngine({ engineKind: 'oci-podman', displayName: 'Podman', version: '5.3.0', online: true });
-    const docker1 = await createMockEngine({ engineKind: 'oci-docker', displayName: 'Docker Engine', version: '27.0.0', online: true });
+    const ctd1 = await createMockEngine({ engineKind: 'oci-containerd', displayName: 'containerd (nerdctl)', version: '2.0.0', online: true });
     const daemon1 = await createDaemonApp({
       dataDir: mkTmp('cc-t2-c1-'),
       port: 0,
@@ -192,11 +192,12 @@ async function main(): Promise<void> {
       autoConnectMcp: false,
       startScheduler: false,
       healthCheckIntervalMs: 0,
-      ociTransports: { 'oci-podman': podman1.transport, 'oci-docker': docker1.transport },
+      ociTransports: { 'oci-podman': podman1.transport, 'oci-containerd': ctd1.transport },
     });
     try {
       const snap = (await (await fetch(`${daemon1.url}/api/sandboxes/providers`)).json()) as SandboxRegistrySnapshot;
-      assert.equal(snap.activeTier2ProviderId, 'oci-podman', 'Podman must be selected over Docker under auto_podman_first');
+      assert.ok(!snap.providers.some((p) => (p.capabilities.providerId as string) === 'oci-docker'), 'oci-docker must be completely removed');
+      assert.equal(snap.activeTier2ProviderId, 'oci-podman', 'Podman must be selected over containerd under auto_podman_first');
 
       const health = (await (await fetch(`${daemon1.url}/api/desktops/health`)).json()) as {
         available: boolean;
@@ -223,20 +224,20 @@ async function main(): Promise<void> {
       const wakeRes = await fetch(`${daemon1.url}/api/desktops/${agent.id}/wake`, { method: 'POST' });
       assert.equal(wakeRes.status, 200, `wake failed: ${await wakeRes.clone().text()}`);
       assert.equal(podman1.createCalls.length, 1, 'Container must be created on Podman');
-      assert.equal(docker1.createCalls.length, 0, 'Docker must NOT be touched when Podman is active');
-      pass('1. Podman-first priority', `selected=oci-podman, podmanCreates=1, dockerCreates=0`);
+      assert.equal(ctd1.createCalls.length, 0, 'containerd must NOT be touched when Podman is active');
+      pass('1. Podman-first priority (oci-docker removed)', `selected=oci-podman, podmanCreates=1, ctdCreates=0`);
     } finally {
       await daemon1.close();
       await podman1.close();
-      await docker1.close();
+      await ctd1.close();
     }
 
-    // ── Check 2: Enterprise policy blocks Docker even when online ──────────
+    // ── Check 2: Enterprise policy blocks containerd even when online ───────
     const podman2 = await createMockEngine({ engineKind: 'oci-podman', displayName: 'Podman', version: '5.3.0', online: false, installed: false });
-    const docker2 = await createMockEngine({ engineKind: 'oci-docker', displayName: 'Docker Engine', version: '27.0.0', online: true });
+    const ctd2 = await createMockEngine({ engineKind: 'oci-containerd', displayName: 'containerd (nerdctl)', version: '2.0.0', online: true });
     const dir2 = mkTmp('cc-t2-c2-');
     const policyFile2 = path.join(dir2, 'policy.json');
-    fs.writeFileSync(policyFile2, JSON.stringify({ blockedProviders: ['oci-docker'] }), 'utf-8');
+    fs.writeFileSync(policyFile2, JSON.stringify({ blockedProviders: ['oci-containerd'] }), 'utf-8');
     process.env.CC_SANDBOX_POLICY_PATH = policyFile2;
 
     const daemon2 = await createDaemonApp({
@@ -246,20 +247,20 @@ async function main(): Promise<void> {
       autoConnectMcp: false,
       startScheduler: false,
       healthCheckIntervalMs: 0,
-      ociTransports: { 'oci-podman': podman2.transport, 'oci-docker': docker2.transport },
+      ociTransports: { 'oci-podman': podman2.transport, 'oci-containerd': ctd2.transport },
     });
     try {
       const snap = (await (await fetch(`${daemon2.url}/api/sandboxes/providers`)).json()) as SandboxRegistrySnapshot;
-      const dockerInfo = snap.providers.find((p) => p.capabilities.providerId === 'oci-docker');
-      assert.equal(dockerInfo?.health.status, 'blocked_by_policy');
-      assert.equal(snap.activeTier2ProviderId, null, 'Docker must not be active when blocked by policy');
+      const ctdInfo = snap.providers.find((p) => p.capabilities.providerId === 'oci-containerd');
+      assert.equal(ctdInfo?.health.status, 'blocked_by_policy');
+      assert.equal(snap.activeTier2ProviderId, null, 'containerd must not be active when blocked by policy');
 
       const startBlocked = await fetch(`${daemon2.url}/api/environments/engine/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ providerId: 'oci-docker' }),
+        body: JSON.stringify({ providerId: 'oci-containerd' }),
       });
-      assert.equal(startBlocked.status, 403, 'Starting blocked oci-docker must return 403');
+      assert.equal(startBlocked.status, 403, 'Starting blocked oci-containerd must return 403');
 
       const isoAgent = ((await (
         await fetch(`${daemon2.url}/api/agents`, {
@@ -269,25 +270,24 @@ async function main(): Promise<void> {
         })
       ).json()) as { agent: AgentRecord }).agent;
       const wakeRes = await fetch(`${daemon2.url}/api/desktops/${isoAgent.id}/wake`, { method: 'POST' });
-      assert.equal(wakeRes.status, 503, 'Wake must fail cleanly when only Docker is online and blocked');
-      assert.equal(docker2.createCalls.length, 0);
+      assert.equal(wakeRes.status, 503, 'Wake must fail cleanly when only containerd is online and blocked');
+      assert.equal(ctd2.createCalls.length, 0);
 
       // Tier 1 native agent continues unaffected
       const nativeAgent = daemon2.store.listAgents().find((a) => a.environment?.mode !== 'isolated_desktop')!;
       const resolvedNative = await daemon2.sandboxRegistry.resolveForAgent(nativeAgent);
       assert.equal(resolvedNative.tier, 'tier1_builtin');
-      pass('2. Policy blocks Docker even when online', 'oci-docker blocked_by_policy, start->403, wake->503, tier1 OK');
+      pass('2. Policy blocks containerd even when online', 'oci-containerd blocked_by_policy, start->403, wake->503, tier1 OK');
     } finally {
       delete process.env.CC_SANDBOX_POLICY_PATH;
       await daemon2.close();
       await podman2.close();
-      await docker2.close();
+      await ctd2.close();
     }
 
-    // ── Check 3: Dynamic fallback to containerd & live policy switch to Docker
+    // ── Check 3: Dynamic fallback to containerd & live policy switch podman <-> containerd
     const podman3 = await createMockEngine({ engineKind: 'oci-podman', displayName: 'Podman', version: '5.3.0', online: false, installed: false });
     const ctd3 = await createMockEngine({ engineKind: 'oci-containerd', displayName: 'containerd (nerdctl)', version: '2.0.0', online: true });
-    const docker3 = await createMockEngine({ engineKind: 'oci-docker', displayName: 'Docker Engine', version: '27.0.0', online: true });
     const daemon3 = await createDaemonApp({
       dataDir: mkTmp('cc-t2-c3-'),
       port: 0,
@@ -298,29 +298,37 @@ async function main(): Promise<void> {
       ociTransports: {
         'oci-podman': podman3.transport,
         'oci-containerd': ctd3.transport,
-        'oci-docker': docker3.transport,
       },
     });
     try {
       const snapAuto = (await (await fetch(`${daemon3.url}/api/sandboxes/providers`)).json()) as SandboxRegistrySnapshot;
-      assert.equal(snapAuto.activeTier2ProviderId, 'oci-containerd', 'Should pick containerd over Docker when Podman offline');
+      assert.equal(snapAuto.activeTier2ProviderId, 'oci-containerd', 'Should pick containerd when Podman offline');
 
-      const snapDocker = (await (
+      podman3.online = true;
+      const snapPodman = (await (
         await fetch(`${daemon3.url}/api/sandboxes/policy`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ preferredOciEngine: 'docker' }),
+          body: JSON.stringify({ preferredOciEngine: 'podman' }),
         })
       ).json()) as SandboxRegistrySnapshot;
-      assert.equal(snapDocker.activeTier2ProviderId, 'oci-docker', 'Live policy switch must select oci-docker without restart');
-      const healthDocker = (await (await fetch(`${daemon3.url}/api/desktops/health`)).json()) as { engineKind?: string };
-      assert.equal(healthDocker.engineKind, 'oci-docker');
-      pass('3. Dynamic fallback & live policy switch', 'auto->oci-containerd, policy=docker->oci-docker');
+      assert.equal(snapPodman.activeTier2ProviderId, 'oci-podman', 'Live policy switch must select oci-podman without restart');
+
+      const snapCtd = (await (
+        await fetch(`${daemon3.url}/api/sandboxes/policy`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ preferredOciEngine: 'containerd' }),
+        })
+      ).json()) as SandboxRegistrySnapshot;
+      assert.equal(snapCtd.activeTier2ProviderId, 'oci-containerd', 'Live policy switch must select oci-containerd without restart');
+      const healthCtd = (await (await fetch(`${daemon3.url}/api/desktops/health`)).json()) as { engineKind?: string };
+      assert.equal(healthCtd.engineKind, 'oci-containerd');
+      pass('3. Dynamic fallback & live policy switch', 'auto->oci-containerd, podman<->containerd live switch OK');
     } finally {
       await daemon3.close();
       await podman3.close();
       await ctd3.close();
-      await docker3.close();
     }
 
     // ── Check 4: Tier2OciProvider hardening, networkMode:none & Podman localhost/ image prefix

@@ -115,8 +115,8 @@ async function main(): Promise<void> {
   try {
     const agentsRes = await jsonFetch<{ agents: AgentRecord[] }>(`${daemon.url}/api/agents`);
     const coordinator = agentsRes.data.agents.find((a) => a.slug === 'coordinator')!;
-    const magos = agentsRes.data.agents.find((a) => a.slug === 'engineer')!;
-    assert.ok(coordinator.dmChannelId && magos.dmChannelId);
+    const engineer = agentsRes.data.agents.find((a) => a.slug === 'engineer')!;
+    assert.ok(coordinator.dmChannelId && engineer.dmChannelId);
 
     // Enable autoApproveWorkspaceWrites for Check 1 safe writes; Check 3 still proves tainted writes FORCE approval!
     await jsonFetch(`${daemon.url}/api/agents/${coordinator.id}`, {

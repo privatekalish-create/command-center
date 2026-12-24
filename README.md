@@ -35,11 +35,12 @@ Switch approval strictness per agent directly from the composer footer (with glo
 - **Unrestricted:** Auto-runs mutations without prompts while keeping hard payment / `vault_fill_card` approvals enforced in code.
 - **Kill Switch:** Per-agent **Stop** and global **Stop All** buttons immediately abort active LLM streams, CLI subprocesses, browser actions, and terminal commands.
 
-### Pluggable 3-Tier Sandbox Providers (No Docker Desktop Required)
-- **Tier 1 — Built-in Sandbox (Default, Zero-Install):** Works out of the box with zero Docker, WSL2, or VM required. Combines WebAssembly/WASI execution (**Wasmtime** Apache 2.0 when installed, or built-in Node `worker_threads` + `node:wasi` Preview1 worker) with native OS isolation (`bubblewrap` on Linux, Seatbelt on macOS, secret-scrubbed scoped subprocess + process-tree Kill Switch on Windows).
-- **Tier 2 — Local OCI Runner (Podman-First, Optional):** Replaces Docker Desktop for `isolated_desktop` Linux desktop VMs using rootless **Podman** (Apache 2.0) by default, with optional `containerd` (`nerdctl`) or existing Docker Engine detection.
+### Pluggable 3-Tier Sandbox Providers & Personal / Enterprise Setup Profiles
+- **Personal vs. Enterprise Setup Profiles:** Choose **Personal** (local-first Tier 1 + optional Tier 2 Podman / `containerd` isolated desktops; full approval mode choices) or **Enterprise** (hardened zero-VM Tier 1 baseline or Tier 3 Remote microVMs; skips local Tier 2 containers and disables `Unrestricted` approval mode) globally in **Global Settings > Environments** and per agent during creation/editing.
+- **Tier 1 — Built-in Sandbox (Default, Zero-Install):** Works out of the box with zero external container engine, WSL2, or VM required. Combines WebAssembly/WASI execution (**Wasmtime** Apache 2.0 when installed, or built-in Node `worker_threads` + `node:wasi` Preview1 worker) with native OS isolation (`bubblewrap` on Linux, Seatbelt on macOS, secret-scrubbed scoped subprocess + process-tree Kill Switch on Windows).
+- **Tier 2 — Local OCI Runner (Podman-First, Optional):** Runs `isolated_desktop` Linux desktop VMs using rootless **Podman** (Apache 2.0) by default, with optional `containerd` (`nerdctl`) detection.
 - **Tier 3 — Remote Linux microVM Runner (Enterprise, Optional):** Connects over authenticated HTTPS/NDJSON (Bearer via host-only Vault handle or mTLS) to a company-hosted **Firecracker** microVM (Apache 2.0) or remote Podman runner, enforcing read-only enterprise policy files (`sandbox-policy.json`). See [docs/REMOTE-SANDBOX-PROTOCOL.md](./docs/REMOTE-SANDBOX-PROTOCOL.md) and [NOTICE](./NOTICE).
-- **VM-Only Engine Wake:** Agents granted an `isolated_desktop` environment get `desktop_start_engine` (with `desktop_start_docker` alias), strictly hidden and blocked for Tier 1 agents.
+- **VM-Only Engine Wake:** Agents granted an `isolated_desktop` environment get `desktop_start_engine`, strictly hidden and blocked for Tier 1 agents.
 
 ### Encrypted Local Vault
 - AES-256-GCM encrypted store (`data/vault.enc`) protected by Windows DPAPI (`CurrentUser`), POSIX `0o600` key file, or an optional `CC_VAULT_PASSPHRASE` environment variable.
@@ -50,7 +51,7 @@ Switch approval strictness per agent directly from the composer footer (with glo
 - **MCP Hub:** Attach external Model Context Protocol servers per agent with tool allowlists and explicit account scoping.
 - **Cron Routines & Local Webhooks:** Scheduled runs with **Test Run / Dry Run**, run history logs, and quiet `"nothing to report"` exits.
 - **Composer `+` Menu:** Multi-image/file uploads (also drag-and-drop & `Ctrl+V` paste) plus **Teach a Task** workflow recording that drafts reusable skills or routines from live browser/desktop demonstrations.
-- **Global Settings (`Ctrl+,`):** Appearance (themes, custom colors, uploaded/animated wallpapers, dim/blur sliders, Verbose Mode), Context & Memory (global/per-agent auto-compact, memory caps), Providers & Local, Skills & Learning, Vault & Security, Alerts & Backups (desktop toasts, Web Push / `ntfy` / Discord / Telegram, online SQLite backups), Environments (Docker/WSL2 health & image builder), and Advanced.
+- **Global Settings (`Ctrl+,`):** Appearance (themes, custom colors, uploaded/animated wallpapers, dim/blur sliders, Verbose Mode), Context & Memory (global/per-agent auto-compact, memory caps), Providers & Local, Skills & Learning, Vault & Security, Alerts & Backups (desktop toasts, Web Push / `ntfy` / Discord / Telegram, online SQLite backups), Environments (Personal/Enterprise setup profile, Podman/WSL2 health, desktop image builder, Tier 3 remote microVM), and Advanced.
 - **Local Auto-Updater:** Packaged Windows `.exe` builds (portable + NSIS installer) check a SHA-256-verified local build feed on startup.
 
 ---
@@ -60,7 +61,7 @@ Switch approval strictness per agent directly from the composer footer (with glo
 - **Node.js `>= 22.5.0`** (uses built-in `node:sqlite`)
 - **npm** (workspaces enabled)
 - **Optional — Official Provider CLIs:** Install and sign in to whichever subscriptions you use (`agy`, `claude`, `codex`, `grok`), or provide official API keys inside **Settings > Providers & Local**.
-- **Optional — Docker Desktop / WSL2:** Required only if you enable `isolated_desktop` VM environments for agents.
+- **Optional — Podman (Apache 2.0) / WSL2 (Windows):** Required only if you enable local Tier 2 `isolated_desktop` VM environments for Personal agents (built-in 1-Click Podman installer available inside **Global Settings > Environments**).
 
 ---
 
@@ -122,8 +123,8 @@ All backend subsystems ship with standalone verification scripts runnable via `n
 | `verify:composer` | Composer `+` menu attachments, multimodal payloads, and Teach a Task flow |
 | `verify:providers` | 5-provider adapter normalization, CLI detection, auth/rate-limit handling, abort |
 | `verify:environment` | Local environment runtime, browser CDP bridge, terminal streaming, files |
-| `verify:desktop-env` | Isolated desktop lifecycle, hardening, Take Over input, `desktop_start_engine` / alias |
-| `verify:sandbox-tier1` | Tier 1 Built-in Sandbox (zero-Docker startup, env scrubbing, WASI sandbox, Kill Switch, policy) |
+| `verify:desktop-env` | Isolated desktop lifecycle, hardening, Take Over input, `desktop_start_engine` |
+| `verify:sandbox-tier1` | Tier 1 Built-in Sandbox (zero-install startup, env scrubbing, WASI sandbox, Kill Switch, policy) |
 | `verify:sandbox-tier2` | Tier 2 Podman-first OCI runner, policy blocking, dynamic switching, `localhost/` image tags |
 | `verify:sandbox-tier3` | Tier 3 Remote Firecracker runner, NDJSON streaming, file sync, zero-leak Vault, enterprise locks |
 | `verify:feedback-oci` | Tier 2 OCI engine fallback/naming fixes, Feedback Hub agent tools, redaction, and REST CRUD |

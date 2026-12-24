@@ -1217,6 +1217,7 @@ export function App() {
         editingAgent={editingAgent}
         providers={providers}
         browserProfiles={browserProfiles}
+        defaultDeploymentProfile={globalSettings.desktopEnvironments.sandboxPolicy.deploymentProfile ?? 'personal'}
         onClose={() => setAgentModalOpen(false)}
         onSaved={async (agent) => {
           await refreshAgents();

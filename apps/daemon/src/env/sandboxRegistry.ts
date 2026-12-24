@@ -5,6 +5,7 @@ import {
   networkPolicyExceedsCeiling,
   normalizeAgentEnvironmentConfig,
   type AgentRecord,
+  type DeploymentProfile,
   type RemoteRunnerKind,
   type SandboxCapabilities,
   type SandboxHealth,
@@ -203,12 +204,10 @@ export class SandboxRegistry {
 
     const podmanProv = this.tier2Selector.providers['oci-podman'];
     const containerdProv = this.tier2Selector.providers['oci-containerd'];
-    const dockerProv = this.tier2Selector.providers['oci-docker'];
 
-    const [podmanHealth, containerdHealth, dockerHealth] = await Promise.all([
+    const [podmanHealth, containerdHealth] = await Promise.all([
       blocked.has('oci-podman') ? Promise.resolve(this.blockedHealth(podmanProv.capabilities, checkedAt)) : podmanProv.checkHealth(),
       blocked.has('oci-containerd') ? Promise.resolve(this.blockedHealth(containerdProv.capabilities, checkedAt)) : containerdProv.checkHealth(),
-      blocked.has('oci-docker') ? Promise.resolve(this.blockedHealth(dockerProv.capabilities, checkedAt)) : dockerProv.checkHealth(),
     ]);
 
     const fcProv = this.tier3Providers['remote-firecracker'];
@@ -241,7 +240,6 @@ export class SandboxRegistry {
       { capabilities: this.tier1Provider.capabilities, health: t1Health },
       { capabilities: podmanProv.capabilities, health: podmanHealth },
       { capabilities: containerdProv.capabilities, health: containerdHealth },
-      { capabilities: dockerProv.capabilities, health: dockerHealth },
       { capabilities: fcProv.capabilities, health: fcHealth },
       { capabilities: rpProv.capabilities, health: rpHealth },
     ];
@@ -300,21 +298,52 @@ export class SandboxRegistry {
       };
     }
 
-    if (envCfg.mode === 'isolated_desktop') {
-      if (snap.activeTier3ProviderId) {
+    const profile: DeploymentProfile = agent.deploymentProfile ?? policy.deploymentProfile ?? 'personal';
+
+    if (profile === 'enterprise') {
+      if (envCfg.mode === 'isolated_desktop') {
+        if (snap.activeTier3ProviderId) {
+          return {
+            tier: 'tier3_remote_microvm',
+            providerId: snap.activeTier3ProviderId,
+            fallbackUsed: false,
+            reason: `Enterprise agent routed to Tier 3 Remote microVM (${snap.activeTier3ProviderId}).`,
+          };
+        }
+        if (policy.fallbackToTier1) {
+          return {
+            tier: 'tier1_builtin',
+            providerId: 'builtin-native-wasm',
+            fallbackUsed: true,
+            reason:
+              'Enterprise agent: Tier 3 Remote microVM is offline; falling back to Tier 1 Built-in Sandbox (local Tier 2 containers are skipped for Enterprise agents).',
+          };
+        }
         return {
           tier: 'tier3_remote_microvm',
-          providerId: snap.activeTier3ProviderId,
+          providerId: policy.remoteRunnerKind ?? 'remote-firecracker',
           fallbackUsed: false,
-          reason: `Using Tier 3 Remote microVM runner (${snap.activeTier3ProviderId}).`,
+          reason:
+            'Enterprise agent requires Tier 3 Remote microVM, which is offline, and Tier 1 fallback is disabled.',
         };
       }
+
+      return {
+        tier: 'tier1_builtin',
+        providerId: 'builtin-native-wasm',
+        fallbackUsed: false,
+        reason: 'Enterprise zero-VM Tier 1 Built-in Sandbox baseline (Native OS + WebAssembly).',
+      };
+    }
+
+    // Personal setup profile: local-first Tier 1 + Tier 2 Podman/containerd
+    if (envCfg.mode === 'isolated_desktop') {
       if (snap.activeTier2ProviderId) {
         return {
           tier: 'tier2_local_oci',
           providerId: snap.activeTier2ProviderId,
           fallbackUsed: false,
-          reason: `Using Tier 2 OCI engine (${snap.activeTier2ProviderId}).`,
+          reason: `Personal agent routed to Tier 2 OCI engine (${snap.activeTier2ProviderId}).`,
         };
       }
       if (policy.fallbackToTier1) {
@@ -322,7 +351,7 @@ export class SandboxRegistry {
           tier: 'tier1_builtin',
           providerId: 'builtin-native-wasm',
           fallbackUsed: true,
-          reason: 'No Tier 2/3 engine online; falling back to Tier 1 Built-in Sandbox.',
+          reason: 'No Tier 2 OCI engine online; falling back to Tier 1 Built-in Sandbox.',
         };
       }
       return {

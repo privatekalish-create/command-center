@@ -17,8 +17,8 @@
       "to": "web-dist"
     },
     {
-      "from": "../../docker/desktop-image",
-      "to": "docker/desktop-image"
+      "from": "../../containers/desktop-image",
+      "to": "containers/desktop-image"
     },
     {
       "from": "scripts/setupPrerequisites.ps1",

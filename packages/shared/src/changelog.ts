@@ -9,9 +9,26 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.3';
+export const APP_VERSION = '0.15.4';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.4',
+    date: '2026-12-24',
+    title: 'Zero-Docker Architecture, Personal vs. Enterprise Setup Profiles & Legacy Cleanup',
+    changes: {
+      added: [
+        '**Personal vs. Enterprise Setup Profiles (`deploymentProfile`):** Added a 2-card setup profile selector globally in **Global Settings > Environments** (with matching status banner and lock in **Vault & Security**) and per agent in **Create / Edit Agent** (`AgentModal.tsx`) plus `agent_create` / `agent_list_creation_options`.',
+        '**Profile-Aware Routing & Safety Enforcement:** Personal `isolated_desktop` agents route to local Tier 2 (**Podman** / `containerd`); Enterprise agents skip local Tier 2 containers (routing to Tier 3 Remote microVMs or zero-VM Tier 1 fallback), default to `manual` approval mode, reject `unrestricted` with HTTP `400`, and clamp inherited `unrestricted` fail-closed to `manual`. Host `sandbox-policy.json` Enterprise locks return HTTP `403` when attempting `personal` overrides.',
+        '**Idempotent Upgrade Migrations:** Added `migration_remove_docker_v1` (removes `desktop_start_docker`, normalizes legacy `preferredOciEngine: "docker"` / `blockedProviders: ["oci-docker"]`) plus Zod coercion in `packages/shared/src/types.ts`, and `migration_remove_legacy_40k_agents_v1` (automatically removes legacy `Strategos Prime`, `Magos-Dev`, and `Archivist-Vex` prebuilt agents and orphaned rooms from existing databases).',
+      ],
+      changed: [
+        '**Complete Docker Removal:** Deleted `apps/daemon/src/env/dockerClient.ts`, relocated `docker/desktop-image/` → `containers/desktop-image/` (`Dockerfile` → `Containerfile`), updated `electron-builder.json`, `ociTransport.ts`, and `containerdEngineClient.ts` to build with `-f Containerfile`, renamed `DockerHealthStatus` → `ContainerEngineHealthStatus`, `getDockerHealth()` → `getEngineHealth()`, and `runtimeKind` `"docker"` → `"container"`.',
+        'Removed `oci-docker`, `docker_offline`, `dockerVersion`, `dockerDesktopInstalled`, `startDockerDesktop`, `ensureDockerStarted`, `desktop_start_docker`, and `POST /api/environments/setup/start-docker` across shared types, daemon, UI, scripts, and docs.',
+        'Renamed residual legacy variable identifiers across verification suites (`verifyAcpBridge`, `verifyDashboards`, `verifyPhase1`–`verifyPhase4`) to neutral names (`engineer` / `researcher`).',
+      ],
+    },
+  },
   {
     version: '0.15.3',
     date: '2026-12-24',

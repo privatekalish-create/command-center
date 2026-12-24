@@ -6,8 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   AgentRecord,
+  ContainerEngineHealthStatus,
   DesktopContainerState,
-  DockerHealthStatus,
   FeedbackReportRecord,
   SseEvent,
 } from '@command-center/shared';
@@ -175,7 +175,7 @@ async function main(): Promise<void> {
   };
 
   try {
-    // ── Check 1: Podman not installed + Docker installed & stopped
+    // ── Check 1: Podman not installed + containerd installed & stopped
     const podman1 = makeMockTransport({
       engineKind: 'oci-podman',
       displayName: 'Podman',
@@ -185,13 +185,13 @@ async function main(): Promise<void> {
       version: '5.3.0',
       canStart: true,
     });
-    const docker1 = makeMockTransport({
-      engineKind: 'oci-docker',
-      displayName: 'Docker Engine',
-      endpoint: '//./pipe/docker_engine',
+    const ctd1 = makeMockTransport({
+      engineKind: 'oci-containerd',
+      displayName: 'containerd (nerdctl)',
+      endpoint: '//./pipe/containerd-containerd',
       installed: true,
       online: false,
-      version: '29.10.2',
+      version: '2.0.1',
       canStart: true,
     });
     const daemon1 = await createDaemonApp({
@@ -201,22 +201,22 @@ async function main(): Promise<void> {
       autoConnectMcp: false,
       startScheduler: false,
       healthCheckIntervalMs: 0,
-      ociTransports: { 'oci-podman': podman1, 'oci-docker': docker1 },
+      ociTransports: { 'oci-podman': podman1, 'oci-containerd': ctd1 },
     });
     try {
-      const health = (await (await fetch(`${daemon1.url}/api/desktops/health`)).json()) as DockerHealthStatus;
+      const health = (await (await fetch(`${daemon1.url}/api/desktops/health`)).json()) as ContainerEngineHealthStatus;
       assert.equal(health.available, false);
-      assert.equal(health.engineKind, 'oci-docker');
-      assert.equal(health.engineName, 'Docker Engine');
+      assert.equal(health.engineKind, 'oci-containerd');
+      assert.equal(health.engineName, 'containerd (nerdctl)');
       assert.equal(health.engineInstalled, true);
-      assert.ok(health.error?.includes('Docker Engine'));
+      assert.ok(health.error?.includes('containerd (nerdctl)'));
       assert.ok(!health.error?.includes('Podman appears to be stopped'));
 
       const agRes = await fetch(`${daemon1.url}/api/agents`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: 'Iso Docker Fallback',
+          name: 'Iso Containerd Fallback',
           division: 'Ops',
           role: 'Tester',
           approvalMode: 'smart_auto',
@@ -232,7 +232,7 @@ async function main(): Promise<void> {
         desktop: DesktopContainerState;
       };
       assert.equal(wakeState.desktop.status, 'engine_offline');
-      assert.ok(wakeState.desktop.lastError?.includes('Docker Engine'));
+      assert.ok(wakeState.desktop.lastError?.includes('containerd (nerdctl)'));
       assert.ok(wakeState.desktop.lastError?.includes('installed but stopped'));
 
       const startOutcome = await daemon1.toolRegistry.executeToolCall({
@@ -245,28 +245,21 @@ async function main(): Promise<void> {
         turnTainted: false,
         signal: new AbortController().signal,
       });
-      const startJson = JSON.parse(startOutcome.output) as {
-        ok: boolean;
-        engineKind: string;
-        engineName: string;
-        engineInstalled: boolean;
-        engineVersion: string | null;
-        dockerVersion?: string | null;
-      };
+      const startJson = JSON.parse(startOutcome.output) as Record<string, unknown>;
       assert.equal(startJson.ok, true, `Expected desktop_start_engine ok=true, got: ${startOutcome.output}`);
-      assert.equal(startJson.engineKind, 'oci-docker');
-      assert.equal(startJson.engineName, 'Docker Engine');
+      assert.equal(startJson.engineKind, 'oci-containerd');
+      assert.equal(startJson.engineName, 'containerd (nerdctl)');
       assert.equal(startJson.engineInstalled, true);
-      assert.equal(startJson.engineVersion, '29.10.2');
-      assert.equal(startJson.dockerVersion, '29.10.2');
-      assert.equal(docker1.startCalls, 1);
+      assert.equal(startJson.engineVersion, '2.0.1');
+      assert.equal('dockerVersion' in startJson, false);
+      assert.equal(ctd1.startCalls, 1);
       assert.equal(podman1.startCalls, 0);
-      pass('1. Docker installed fallback when Podman absent', 'names Docker Engine, status=engine_offline, starts oci-docker cleanly');
+      pass('1. containerd installed fallback when Podman absent', 'names containerd, status=engine_offline, starts oci-containerd cleanly');
     } finally {
       await daemon1.close();
     }
 
-    // ── Check 2: Neither Podman nor Docker installed
+    // ── Check 2: Neither Podman nor containerd installed
     const podman2 = makeMockTransport({
       engineKind: 'oci-podman',
       displayName: 'Podman',
@@ -276,13 +269,13 @@ async function main(): Promise<void> {
       version: '5.3.0',
       canStart: true,
     });
-    const docker2 = makeMockTransport({
-      engineKind: 'oci-docker',
-      displayName: 'Docker Engine',
-      endpoint: '//./pipe/docker_engine',
+    const ctd2 = makeMockTransport({
+      engineKind: 'oci-containerd',
+      displayName: 'containerd (nerdctl)',
+      endpoint: '//./pipe/containerd-containerd',
       installed: false,
       online: false,
-      version: '29.10.2',
+      version: '2.0.1',
       canStart: true,
     });
     const daemon2 = await createDaemonApp({
@@ -292,7 +285,7 @@ async function main(): Promise<void> {
       autoConnectMcp: false,
       startScheduler: false,
       healthCheckIntervalMs: 0,
-      ociTransports: { 'oci-podman': podman2, 'oci-docker': docker2 },
+      ociTransports: { 'oci-podman': podman2, 'oci-containerd': ctd2 },
     });
     try {
       const agRes = await fetch(`${daemon2.url}/api/agents`, {
@@ -359,12 +352,12 @@ async function main(): Promise<void> {
       assert.equal(tabsJson.engineKind, 'oci-podman');
       assert.equal(tabsJson.engineName, 'Podman');
       assert.ok(tabsJson.error?.includes('No local container engine is installed'));
-      pass('2. Neither Podman nor Docker installed', 'accurate not-installed message & browser_list_tabs engineStatus=engine_offline');
+      pass('2. Neither Podman nor containerd installed', 'accurate not-installed message & browser_list_tabs engineStatus=engine_offline');
     } finally {
       await daemon2.close();
     }
 
-    // ── Check 3: preferredOciEngine='podman' ignores installed Docker & omits dockerVersion on Podman
+    // ── Check 3: preferredOciEngine='podman' ignores installed containerd
     const podman3 = makeMockTransport({
       engineKind: 'oci-podman',
       displayName: 'Podman',
@@ -374,13 +367,13 @@ async function main(): Promise<void> {
       version: '5.3.0',
       canStart: true,
     });
-    const docker3 = makeMockTransport({
-      engineKind: 'oci-docker',
-      displayName: 'Docker Engine',
-      endpoint: '//./pipe/docker_engine',
+    const ctd3 = makeMockTransport({
+      engineKind: 'oci-containerd',
+      displayName: 'containerd (nerdctl)',
+      endpoint: '//./pipe/containerd-containerd',
       installed: true,
       online: false,
-      version: '29.10.2',
+      version: '2.0.1',
       canStart: true,
     });
     const daemon3 = await createDaemonApp({
@@ -390,7 +383,7 @@ async function main(): Promise<void> {
       autoConnectMcp: false,
       startScheduler: false,
       healthCheckIntervalMs: 0,
-      ociTransports: { 'oci-podman': podman3, 'oci-docker': docker3 },
+      ociTransports: { 'oci-podman': podman3, 'oci-containerd': ctd3 },
     });
     try {
       await fetch(`${daemon3.url}/api/sandboxes/policy`, {
@@ -424,14 +417,14 @@ async function main(): Promise<void> {
       assert.equal(startJson.ok, false);
       assert.equal(startJson.engineKind, 'oci-podman');
       assert.equal(startJson.engineInstalled, false);
-      assert.equal('dockerVersion' in startJson, false, 'Podman responses must omit legacy dockerVersion field');
-      assert.equal(docker3.startCalls, 0, 'Must never touch Docker when preferredOciEngine is podman');
-      pass('3. preferredOciEngine=podman respects missing Podman', 'never falls through to Docker; omits dockerVersion');
+      assert.equal('dockerVersion' in startJson, false);
+      assert.equal(ctd3.startCalls, 0, 'Must never touch containerd when preferredOciEngine is podman');
+      pass('3. preferredOciEngine=podman respects missing Podman', 'never falls through to containerd');
     } finally {
       await daemon3.close();
     }
 
-    // ── Check 4 (fb-26086b65-049): Mid-session Podman arrival must NOT break or orphan running Docker desktop
+    // ── Check 4 (fb-26086b65-049): Mid-session Podman arrival must NOT break or orphan running containerd desktop
     const podman4 = makeMockTransport({
       engineKind: 'oci-podman',
       displayName: 'Podman',
@@ -442,15 +435,15 @@ async function main(): Promise<void> {
       canStart: true,
       hasImage: false, // Image NOT built in Podman!
     });
-    const docker4 = makeMockTransport({
-      engineKind: 'oci-docker',
-      displayName: 'Docker Engine',
-      endpoint: '//./pipe/docker_engine',
+    const ctd4 = makeMockTransport({
+      engineKind: 'oci-containerd',
+      displayName: 'containerd (nerdctl)',
+      endpoint: '//./pipe/containerd-containerd',
       installed: true,
       online: true,
-      version: '29.10.2',
+      version: '2.0.1',
       canStart: true,
-      hasImage: true, // Image IS built in Docker!
+      hasImage: true, // Image IS built in containerd!
     });
     const daemon4Pin = await createDaemonApp({
       dataDir: mkTmp('cc-fbo-4pin-'),
@@ -459,7 +452,7 @@ async function main(): Promise<void> {
       autoConnectMcp: false,
       startScheduler: false,
       healthCheckIntervalMs: 0,
-      ociTransports: { 'oci-podman': podman4, 'oci-docker': docker4 },
+      ociTransports: { 'oci-podman': podman4, 'oci-containerd': ctd4 },
     });
     try {
       const agRes = await fetch(`${daemon4Pin.url}/api/agents`, {
@@ -480,9 +473,9 @@ async function main(): Promise<void> {
       // Bring Podman online MID-SESSION (without command-center-desktop:latest built in Podman!)
       podman4.setOnline(true);
 
-      // Subsequent wake check, screenshot, exec, and sleep MUST remain pinned to Docker!
+      // Subsequent wake check, screenshot, exec, and sleep MUST remain pinned to containerd!
       const wake2 = await fetch(`${daemon4Pin.url}/api/desktops/${agent.id}/wake`, { method: 'POST' });
-      assert.equal(wake2.status, 200, `Running Docker desktop broke when Podman came online: ${await wake2.clone().text()}`);
+      assert.equal(wake2.status, 200, `Running containerd desktop broke when Podman came online: ${await wake2.clone().text()}`);
 
       const shotOutcome = await daemon4Pin.toolRegistry.executeToolCall({
         agent,
@@ -494,8 +487,8 @@ async function main(): Promise<void> {
         turnTainted: false,
         signal: new AbortController().signal,
       });
-      assert.ok(JSON.parse(shotOutcome.output).ok === true, 'desktop_screenshot must stay pinned to Docker');
-      assert.equal(docker4.screenshotCalls, 1);
+      assert.ok(JSON.parse(shotOutcome.output).ok === true, 'desktop_screenshot must stay pinned to containerd');
+      assert.equal(ctd4.screenshotCalls, 1);
       assert.equal(podman4.screenshotCalls, 0);
 
       const execOutcome = await daemon4Pin.toolRegistry.executeToolCall({
@@ -509,7 +502,7 @@ async function main(): Promise<void> {
         signal: new AbortController().signal,
       });
       assert.ok(execOutcome.output.includes('OK'));
-      assert.equal(podman4.execCmds.length, 0, 'Podman must never receive execs for a Docker-owned container');
+      assert.equal(podman4.execCmds.length, 0, 'Podman must never receive execs for a containerd-owned container');
 
       // ── Check 5 (fb-7d862b5a-e53): .txt opens in mousepad & .docx opens in libreoffice --norestore
       const docsDir = path.join(daemon4Pin.desktopRuntime.getHomeHostDir(agent.id), 'Documents');
@@ -517,32 +510,34 @@ async function main(): Promise<void> {
       fs.writeFileSync(path.join(docsDir, 'qa-test.txt'), 'hello world\n', 'utf-8');
       fs.writeFileSync(path.join(docsDir, 'report.docx'), 'mock docx', 'utf-8');
 
-      docker4.execCmds.length = 0;
+      ctd4.execCmds.length = 0;
       const openTxt = await daemon4Pin.desktopRuntime.desktopOpenFile(agent, 'Documents/qa-test.txt');
       assert.equal(openTxt.ok, true);
-      assert.ok(docker4.execCmds.some((c) => c.includes('mousepad "$1"')), '.txt MUST prefer mousepad over LibreOffice');
+      assert.ok(ctd4.execCmds.some((c) => c.includes('mousepad "$1"')), '.txt MUST prefer mousepad over LibreOffice');
 
-      docker4.execCmds.length = 0;
+      ctd4.execCmds.length = 0;
       const openDocx = await daemon4Pin.desktopRuntime.desktopOpenFile(agent, 'Documents/report.docx');
       assert.equal(openDocx.ok, true);
       assert.ok(
-        docker4.execCmds.some((c) => c.includes('libreoffice --norestore --nologo "$1"')),
+        ctd4.execCmds.some((c) => c.includes('libreoffice --norestore --nologo "$1"')),
         '.docx MUST pass --norestore --nologo to LibreOffice',
       );
 
-      // Verify desktop-image mimeapps.list & entrypoint cleanup exist
-      const mimeFile = path.resolve(process.cwd(), 'docker', 'desktop-image', 'mimeapps.list');
-      assert.ok(fs.existsSync(mimeFile), 'docker/desktop-image/mimeapps.list must exist');
+      // Verify containers/desktop-image Containerfile, mimeapps.list & entrypoint cleanup exist
+      const cfFile = path.resolve(process.cwd(), 'containers', 'desktop-image', 'Containerfile');
+      assert.ok(fs.existsSync(cfFile), 'containers/desktop-image/Containerfile must exist');
+      const mimeFile = path.resolve(process.cwd(), 'containers', 'desktop-image', 'mimeapps.list');
+      assert.ok(fs.existsSync(mimeFile), 'containers/desktop-image/mimeapps.list must exist');
       assert.ok(fs.readFileSync(mimeFile, 'utf-8').includes('text/plain=mousepad.desktop;'));
-      const entryFile = path.resolve(process.cwd(), 'docker', 'desktop-image', 'entrypoint.sh');
+      const entryFile = path.resolve(process.cwd(), 'containers', 'desktop-image', 'entrypoint.sh');
       assert.ok(fs.readFileSync(entryFile, 'utf-8').includes('RecoveryList'));
-      pass('5. desktop_open_file mousepad + LibreOffice --norestore (fb-7d862b5a-e53)', '.txt->mousepad, .docx->libreoffice --norestore, mimeapps.list & entrypoint cleanup verified');
+      pass('5. desktop_open_file mousepad + LibreOffice --norestore (fb-7d862b5a-e53)', '.txt->mousepad, .docx->libreoffice --norestore, Containerfile/mimeapps.list/entrypoint verified');
 
-      // Sleep MUST stop the Docker container (never orphaning it on Docker!)
+      // Sleep MUST stop the containerd container (never orphaning it!)
       await daemon4Pin.desktopRuntime.sleepDesktop(agent.id, 'verify_pin');
-      assert.equal(docker4.stopCalls.length, 1, 'sleepDesktop must stop the Docker container');
+      assert.equal(ctd4.stopCalls.length, 1, 'sleepDesktop must stop the containerd container');
       assert.equal(podman4.stopCalls.length, 0);
-      pass('4. Mid-session engine switch pinning (fb-26086b65-049)', 'Docker desktop stayed alive & stopped cleanly when Podman came online');
+      pass('4. Mid-session engine switch pinning (fb-26086b65-049)', 'containerd desktop stayed alive & stopped cleanly when Podman came online');
     } finally {
       await daemon4Pin.close();
     }

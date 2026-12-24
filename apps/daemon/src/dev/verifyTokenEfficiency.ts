@@ -61,7 +61,7 @@ async function main(): Promise<void> {
     const dmNativeNames = new Set(dmNativeTools.map((t) => t.name));
     assert.ok(!dmNativeNames.has('desktop_exec'), 'Native agent must not receive desktop_exec schema');
     assert.ok(!dmNativeNames.has('desktop_screenshot'), 'Native agent must not receive desktop_screenshot schema');
-    assert.ok(!dmNativeNames.has('desktop_start_docker'), 'Native agent must not receive desktop_start_docker schema');
+    assert.ok(!dmNativeNames.has('desktop_start_engine'), 'Native agent must not receive desktop_start_engine schema');
     assert.ok(!dmNativeNames.has('delegate_task'), 'DM turn must not receive delegate_task schema');
     assert.ok(!dmNativeNames.has('report_quiet_exit'), 'Chat turn must not receive report_quiet_exit schema');
     assert.ok(!dmNativeNames.has('vault_fill_login'), 'Agent with zero Vault handles must not receive vault_fill_login schema');
@@ -74,7 +74,7 @@ async function main(): Promise<void> {
     const fullIsoNames = new Set(fullIsoTools.map((t) => t.name));
     assert.ok(fullIsoNames.has('desktop_exec'));
     assert.ok(fullIsoNames.has('desktop_screenshot'));
-    assert.ok(fullIsoNames.has('desktop_start_docker'));
+    assert.ok(fullIsoNames.has('desktop_start_engine'));
     assert.ok(fullIsoNames.has('delegate_task'));
     assert.ok(fullIsoNames.has('report_quiet_exit'));
 

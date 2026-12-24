@@ -27,7 +27,7 @@ interface Tier1SandboxRecord {
  * Combines WebAssembly/WASI execution (Wasmtime CLI if present, or built-in Node WASI worker)
  * with Native OS isolation (bubblewrap on Linux, Seatbelt on macOS, scoped scrubbed subprocess on Windows).
  *
- * Requires NO Docker Desktop, NO WSL2, NO VM, and NO commercial license.
+ * Requires NO external container engine, NO WSL2, NO VM, and NO commercial license.
  */
 export class Tier1BuiltinProvider implements SandboxProvider {
   public readonly capabilities: SandboxCapabilities = {
@@ -61,7 +61,7 @@ export class Tier1BuiltinProvider implements SandboxProvider {
       status: 'ready',
       version: wasm.version,
       endpoint: 'in-process',
-      detail: `Ready — zero Docker, WSL2, or VM required. OS: ${osIso.label}. WASM: ${wasm.label}.`,
+      detail: `Ready — zero external container engine, WSL2, or VM required. OS: ${osIso.label}. WASM: ${wasm.label}.`,
       canAutoStart: false,
       checkedAt: new Date().toISOString(),
       isolationDetails: [

@@ -178,7 +178,7 @@ run_chromium_loop() {
           "$HOME/.config/chromium-profile/SingletonCookie"
     reset_chromium_crash_state
     echo "[cc-desktop] Starting Chromium (CDP internal=${INTERNAL_CDP_PORT}, attempt=$((attempts + 1))/${max_attempts})..."
-    # --no-sandbox is required under Docker CapDrop=ALL + no-new-privileges:true;
+    # --no-sandbox is required under OCI CapDrop=ALL + no-new-privileges:true;
     # the hardened container itself is the outer security sandbox.
     # --test-type suppresses the unsupported-flag infobar without adding --disable-setuid-sandbox.
     chromium \
@@ -227,7 +227,7 @@ run_chromium_loop() {
 run_chromium_loop &
 CHROME_SUP_PID=$!
 
-# Expose CDP strictly on container eth0 (Docker host binds 127.0.0.1:<ephemeral>:9222 only!)
+# Expose CDP strictly on container eth0 (host OCI runtime binds 127.0.0.1:<ephemeral>:9222 only!)
 socat "TCP-LISTEN:${CDP_PORT},bind=0.0.0.0,fork,reuseaddr" "TCP:127.0.0.1:${INTERNAL_CDP_PORT}" &
 SOCAT_PID=$!
 

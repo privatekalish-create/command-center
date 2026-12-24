@@ -1,7 +1,7 @@
 ﻿# Command Center — Optional Windows 11 Container Engine Setup (Podman + WSL2 + Machine Init/Start)
 # Optional helper for Tier 2 Local OCI / Isolated Linux Desktop environments.
 # Command Center works out of the box using Tier 1 (Built-in Sandbox) with ZERO container engine installed.
-# No Docker Desktop license or commercial seat is required.
+# No commercial container runtime license or seat is required.
 
 $ErrorActionPreference = 'Continue'
 Write-Host "=== Command Center Optional Tier 2 Setup (Podman — Apache 2.0) ===" -ForegroundColor Cyan

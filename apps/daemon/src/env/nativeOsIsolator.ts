@@ -6,7 +6,7 @@ import { killProcessTree } from '../providers/processUtils.js';
 const SENSITIVE_EXACT_KEYS = new Set<string>([
   'CC_VAULT_PASSPHRASE',
   'CC_AUTH_TOKEN',
-  'CC_DOCKER_SOCKET',
+  'CC_PODMAN_SOCKET',
   'GEMINI_API_KEY',
   'ANTHROPIC_API_KEY',
   'OPENAI_API_KEY',

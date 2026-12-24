@@ -386,6 +386,39 @@ export function normalizeAgentEnvironmentConfig(raw: unknown): AgentEnvironmentC
   };
 }
 
+export const DeploymentProfileSchema = z.enum(['personal', 'enterprise']);
+export type DeploymentProfile = z.infer<typeof DeploymentProfileSchema>;
+
+export interface DeploymentProfileDefaults {
+  defaultApprovalMode: AgentApprovalMode;
+  allowUnrestricted: boolean;
+  autoApproveBenignBrowserClicks: boolean;
+  defaultMountSharedFolder: SharedFolderMountMode;
+  defaultNetworkPolicy: NetworkPolicyMode;
+  preferredIsolatedTier: SandboxTier;
+}
+
+export function getDeploymentProfileDefaults(profile: DeploymentProfile): DeploymentProfileDefaults {
+  if (profile === 'enterprise') {
+    return {
+      defaultApprovalMode: 'manual',
+      allowUnrestricted: false,
+      autoApproveBenignBrowserClicks: false,
+      defaultMountSharedFolder: 'none',
+      defaultNetworkPolicy: 'loopback-only',
+      preferredIsolatedTier: 'tier3_remote_microvm',
+    };
+  }
+  return {
+    defaultApprovalMode: 'inherit_global',
+    allowUnrestricted: true,
+    autoApproveBenignBrowserClicks: false,
+    defaultMountSharedFolder: 'none',
+    defaultNetworkPolicy: 'loopback-only',
+    preferredIsolatedTier: 'tier2_local_oci',
+  };
+}
+
 export const SandboxTierSchema = z.enum([
   'tier1_builtin',
   'tier2_local_oci',
@@ -397,7 +430,6 @@ export const SandboxProviderIdSchema = z.enum([
   'builtin-native-wasm',
   'oci-podman',
   'oci-containerd',
-  'oci-docker',
   'remote-firecracker',
   'remote-podman',
 ]);
@@ -412,12 +444,10 @@ export const NetworkPolicySchema = z.object({
 });
 export type NetworkPolicy = z.infer<typeof NetworkPolicySchema>;
 
-export const PreferredOciEngineSchema = z.enum([
-  'auto_podman_first',
-  'podman',
-  'containerd',
-  'docker',
-]);
+export const PreferredOciEngineSchema = z.preprocess(
+  (v) => (v === 'docker' ? 'auto_podman_first' : v),
+  z.enum(['auto_podman_first', 'podman', 'containerd']),
+);
 export type PreferredOciEngine = z.infer<typeof PreferredOciEngineSchema>;
 
 export const RemoteRunnerKindSchema = z.enum(['remote-firecracker', 'remote-podman']);
@@ -478,9 +508,13 @@ export function isRemoteEndpointAllowed(url: string, allowedPrefixes: string[]):
 }
 
 export const SandboxPolicySettingsSchema = z.object({
+  deploymentProfile: DeploymentProfileSchema.default('personal'),
   preferredOciEngine: PreferredOciEngineSchema.default('auto_podman_first'),
   fallbackToTier1: z.boolean().default(true),
-  blockedProviders: z.array(SandboxProviderIdSchema).default([]),
+  blockedProviders: z.preprocess(
+    (arr) => (Array.isArray(arr) ? arr.filter((x) => x !== 'oci-docker') : arr),
+    z.array(SandboxProviderIdSchema).default([]),
+  ),
   forceTier: SandboxTierSchema.nullable().default(null),
   defaultNetworkPolicy: NetworkPolicyModeSchema.default('loopback-only'),
   maxNetworkPolicy: NetworkPolicyModeSchema.default('full'),
@@ -549,7 +583,6 @@ export interface SandboxRegistrySnapshot {
 
 export type DesktopContainerStatus =
   | 'engine_offline'
-  | 'docker_offline'
   | 'asleep'
   | 'waking'
   | 'running'
@@ -582,14 +615,13 @@ export interface DesktopContainerState {
   updatedAt: string;
 }
 
-export interface DockerHealthStatus {
+export interface ContainerEngineHealthStatus {
   available: boolean;
   engineKind?: SandboxProviderId | null;
   engineName?: string | null;
   engineInstalled?: boolean;
   engineVersion?: string | null;
   endpoint: string;
-  dockerVersion: string | null;
   apiVersion: string | null;
   imagePresent: boolean;
   imageName: string;
@@ -602,7 +634,6 @@ export interface DockerHealthStatus {
   wslVersion: string | null;
   wslDistros: string[];
   wslConfigSnippet: string;
-  dockerDesktopInstalled?: boolean;
   wslConfigExists?: boolean;
   error: string | null;
   checkedAt: string;
@@ -634,6 +665,7 @@ export interface AgentRecord {
   privacyStrict: boolean;
   status: AgentStatus;
   approvalMode?: AgentApprovalMode;
+  deploymentProfile: DeploymentProfile;
   toolPolicy: Record<string, unknown>;
   environment?: AgentEnvironmentConfig;
   dmChannelId: string | null;
@@ -653,7 +685,8 @@ export const CreateAgentInputSchema = z.object({
   reasoningEffort: ReasoningEffortSchema.nullable().default(null),
   browserProfileId: z.string().nullable().optional(),
   privacyStrict: z.boolean().default(false),
-  approvalMode: AgentApprovalModeSchema.default('inherit_global').optional(),
+  approvalMode: AgentApprovalModeSchema.optional(),
+  deploymentProfile: DeploymentProfileSchema.optional(),
   createIsolatedBrowser: z.boolean().default(true),
   autoApproveBenignBrowserClicks: z.boolean().default(false),
   environment: AgentEnvironmentConfigSchema.optional(),
@@ -684,6 +717,7 @@ export const UpdateAgentInputSchema = z.object({
   browserProfileId: z.string().nullable().optional(),
   privacyStrict: z.boolean().optional(),
   approvalMode: AgentApprovalModeSchema.optional(),
+  deploymentProfile: DeploymentProfileSchema.optional(),
   status: AgentStatusSchema.optional(),
   toolPolicy: z.record(z.unknown()).optional(),
   environment: AgentEnvironmentConfigSchema.partial().optional(),
@@ -1365,7 +1399,7 @@ export interface TerminalSessionState {
   controlMode: 'agent' | 'human_takeover';
   runningCommand: string | null;
   runningPid: number | null;
-  runtimeKind: 'local' | 'docker';
+  runtimeKind: 'local' | 'container';
   updatedAt: string;
 }
 

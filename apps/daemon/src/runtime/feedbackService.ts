@@ -87,7 +87,7 @@ export async function collectSanitizedDiagnostics(params: {
 
   if (params.desktopRuntime) {
     try {
-      const health = await params.desktopRuntime.getDockerHealth();
+      const health = await params.desktopRuntime.getEngineHealth();
       diag.engineKind = health.engineKind ?? null;
       diag.engineName = health.engineName ?? null;
       diag.engineAvailable = health.available;

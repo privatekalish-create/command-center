@@ -112,7 +112,7 @@ export function resolveDefaultPodmanEndpoint(forceRefresh = false): string {
 
 /**
  * Primary Tier 2 Local OCI Engine client powered by rootless Podman (Apache-2.0).
- * Requires NO Docker Desktop installation or commercial seat license.
+ * Requires NO commercial container runtime installation or seat license.
  */
 export class PodmanEngineClient extends OciHttpEngineClient {
   constructor(endpoint?: string) {

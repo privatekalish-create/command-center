@@ -92,9 +92,9 @@ async function main(): Promise<void> {
     await jsonFetch(`${daemon.url}/api/providers/local-openai-default/health`, { method: 'POST' });
 
     const { data: agentsData } = await jsonFetch<{ agents: AgentRecord[] }>(`${daemon.url}/api/agents`);
-    const magos = agentsData.agents.find((a) => a.slug === 'engineer')!;
-    const archivist = agentsData.agents.find((a) => a.slug === 'researcher')!;
-    assert.ok(magos.dmChannelId && archivist.dmChannelId);
+    const engineer = agentsData.agents.find((a) => a.slug === 'engineer')!;
+    const researcher = agentsData.agents.find((a) => a.slug === 'researcher')!;
+    assert.ok(engineer.dmChannelId && researcher.dmChannelId);
 
     // 1. Real stdio MCP server connect, discovery & risk classification
     const mockMcpScript = path.resolve(__dirname, 'mockMcpServer.ts');
@@ -129,19 +129,19 @@ async function main(): Promise<void> {
 
     // 2. Per-agent allowlist & account-scope hard denial
     // Researcher has NO MCP binding -> calling transfer must be hard-denied in code
-    const denyNoBind = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${archivist.dmChannelId}/messages`, {
+    const denyNoBind = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${researcher.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:disallowed:mcp__mock-work-mcp__ledger_transfer_funds' }),
     });
     const denyNoBindJob = await waitForJobDone(daemon.url, denyNoBind.data.job.id);
     assert.equal(denyNoBindJob.status, 'completed');
-    const archMsgs = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${archivist.dmChannelId}/messages`);
+    const archMsgs = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${researcher.dmChannelId}/messages`);
     const lastArchMsg = [...archMsgs.data.messages].reverse().find((m) => m.senderType === 'agent')!;
     assert.match(lastArchMsg.contentMd, /POLICY_DENIED|TOOL_DENIED/);
     assert.equal(readMcpLog(mcpLogPath).length, 0, 'Disallowed MCP tool must NEVER execute');
 
     // Bind Engineer with MISMATCHED accountScope first -> must hard-deny
-    await jsonFetch(`${daemon.url}/api/agents/${magos.id}/mcp-bindings/mock-work-mcp`, {
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}/mcp-bindings/mock-work-mcp`, {
       method: 'PUT',
       body: JSON.stringify({
         accountScope: 'personal-account',
@@ -149,7 +149,7 @@ async function main(): Promise<void> {
         requireApprovalOverrides: {},
       }),
     });
-    const mismatchTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const mismatchTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:disallowed:mcp__mock-work-mcp__get_inbox_summary' }),
     });
@@ -158,7 +158,7 @@ async function main(): Promise<void> {
     pass('2. Allowlist & account-scope hard denial', 'blocked unbound + wrong-scope MCP calls in code');
 
     // Now give Engineer matching work-account binding for all 3 mock MCP tools
-    await jsonFetch(`${daemon.url}/api/agents/${magos.id}/mcp-bindings/mock-work-mcp`, {
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}/mcp-bindings/mock-work-mcp`, {
       method: 'PUT',
       body: JSON.stringify({
         accountScope: 'work-account',
@@ -168,20 +168,20 @@ async function main(): Promise<void> {
     });
 
     // 3. Read-only MCP tool auto-executes & wraps output in <untrusted_tool_output>
-    const readTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const readTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:mcp_read' }),
     });
     const readJob = await waitForJobDone(daemon.url, readTurn.data.job.id);
     assert.equal(readJob.status, 'completed');
-    const msgsAfterRead = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`);
+    const msgsAfterRead = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`);
     const lastReadMsg = [...msgsAfterRead.data.messages].reverse().find((m) => m.senderType === 'agent')!;
     assert.ok(lastReadMsg.contentMd.includes('<untrusted_tool_output'), 'Expected untrusted wrapper tag');
     assert.ok(lastReadMsg.contentMd.includes('&lt;untrusted_tool_output'), 'Expected escaped closing tag attempt');
     pass('3. Read-only MCP auto-exec & untrusted fencing', 'injection closing tag neutralized');
 
     // 4. Turn taint forces operator approval even when autoApproveWorkspaceWrites=true
-    await jsonFetch(`${daemon.url}/api/agents/${magos.id}`, {
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}`, {
       method: 'PATCH',
       body: JSON.stringify({
         toolPolicy: {
@@ -198,7 +198,7 @@ async function main(): Promise<void> {
         },
       }),
     });
-    const taintedTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const taintedTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:tainted_write' }),
     });
@@ -211,14 +211,14 @@ async function main(): Promise<void> {
     });
     const taintJob = await waitForJobDone(daemon.url, taintedTurn.data.job.id);
     assert.equal(taintJob.status, 'completed');
-    assert.ok(fs.existsSync(path.join(magos.workspacePath, 'files', 'notes', 'after-taint.txt')));
+    assert.ok(fs.existsSync(path.join(engineer.workspacePath, 'files', 'notes', 'after-taint.txt')));
     pass('4. Taint-enforced operator approval', 'forced approval despite autoApproveWorkspaceWrites=true');
 
     // 5. Destructive workspace_delete_file suspends until Approve, then deletes file
-    const delTarget = path.join(magos.workspacePath, 'files', 'notes', 'to-delete.txt');
+    const delTarget = path.join(engineer.workspacePath, 'files', 'notes', 'to-delete.txt');
     fs.mkdirSync(path.dirname(delTarget), { recursive: true });
     fs.writeFileSync(delTarget, 'DELETE ME', 'utf-8');
-    const delTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const delTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:workspace_delete_file' }),
     });
@@ -234,7 +234,7 @@ async function main(): Promise<void> {
     pass('5. Destructive tool operator approval Approve', 'file stayed intact until explicit approval');
 
     // 6. External comms_send_email suspends until Edit & Approve, delivers edited payload
-    const emailTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const emailTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:mcp_email' }),
     });
@@ -259,7 +259,7 @@ async function main(): Promise<void> {
     pass('6. External MCP Edit & Approve', 'delivered operator-edited payload, never original');
 
     // 7. Financial ledger_transfer_funds suspends until Deny, never executes MCP tool
-    const xferTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const xferTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:mcp_transfer' }),
     });
@@ -271,31 +271,31 @@ async function main(): Promise<void> {
     });
     await waitForJobDone(daemon.url, xferTurn.data.job.id);
     assert.ok(!readMcpLog(mcpLogPath).some((e) => e.tool === 'ledger_transfer_funds'), 'Denied financial tool must NEVER execute');
-    const msgsAfterDeny = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`);
+    const msgsAfterDeny = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`);
     const lastDenyMsg = [...msgsAfterDeny.data.messages].reverse().find((m) => m.senderType === 'agent')!;
     assert.match(lastDenyMsg.contentMd, /APPROVAL_DENIED/);
     pass('7. Financial MCP operator approval Deny', 'blocked transfer, tool never invoked');
 
     // 8. Path traversal on workspace_write_file rejected by sandbox
-    const travTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const travTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:traversal_write' }),
     });
     await waitForJobDone(daemon.url, travTurn.data.job.id);
     assert.ok(!fs.existsSync(path.join(tempDir, 'evil.txt')));
-    const msgsAfterTrav = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`);
+    const msgsAfterTrav = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`);
     const lastTravMsg = [...msgsAfterTrav.data.messages].reverse().find((m) => m.senderType === 'agent')!;
     assert.match(lastTravMsg.contentMd, /traversal|TOOL_ERROR/i);
     pass('8. Tool path traversal sandbox', 'rejected ../../evil.txt write');
 
     // 9. Built-in memory_save persists directly & is returned by FTS5 search
-    const memTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const memTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:memory_save' }),
     });
     await waitForJobDone(daemon.url, memTurn.data.job.id);
     const ftsRes = await jsonFetch<{ items: MemoryItem[] }>(
-      `${daemon.url}/api/agents/${magos.id}/memory/search?q=durable`,
+      `${daemon.url}/api/agents/${engineer.id}/memory/search?q=durable`,
     );
     assert.ok(ftsRes.data.items.some((i) => i.content.includes('Phase 2 durable memory saved via tool')));
     const { data: auditData } = await jsonFetch<{ logs: AuditLogRecord[] }>(`${daemon.url}/api/audit?limit=100`);

@@ -52,7 +52,6 @@ export const DEFAULT_BUILTIN_TOOLS = [
   'ui_get_appearance',
   'ui_update_appearance',
   'desktop_start_engine',
-  'desktop_start_docker',
   'desktop_screenshot',
   'desktop_open_file',
   'desktop_exec',
@@ -188,7 +187,7 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
       };
     }
     if (
-      (input.rawToolName === 'desktop_start_engine' || input.rawToolName === 'desktop_start_docker') &&
+      input.rawToolName === 'desktop_start_engine' &&
       normalizeAgentEnvironmentConfig(input.agent.environment ?? input.agent.toolPolicy?.environment).mode !==
         'isolated_desktop'
     ) {

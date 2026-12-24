@@ -90,13 +90,13 @@ async function main(): Promise<void> {
     assert.equal(hp.data.telemetry.healthStatus, 'healthy');
 
     const agentsRes = await jsonFetch<{ agents: AgentRecord[] }>(`${daemon.url}/api/agents`);
-    const magos = agentsRes.data.agents.find((a) => a.slug === 'engineer')!;
-    assert.ok(magos.dmChannelId);
+    const engineer = agentsRes.data.agents.find((a) => a.slug === 'engineer')!;
+    assert.ok(engineer.dmChannelId);
 
     // Enable autoApproveWorkspaceWrites so untainted dashboard writes succeed automatically
-    await jsonFetch(`${daemon.url}/api/agents/${magos.id}`, {
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}`, {
       method: 'PATCH',
-      body: JSON.stringify({ toolPolicy: { ...magos.toolPolicy, autoApproveWorkspaceWrites: true } }),
+      body: JSON.stringify({ toolPolicy: { ...engineer.toolPolicy, autoApproveWorkspaceWrites: true } }),
     });
 
     // Track SSE events
@@ -122,7 +122,7 @@ async function main(): Promise<void> {
     await new Promise((r) => setTimeout(r, 150));
 
     // 2. Agent creates new dashboard via dashboard_create + emits dashboard_updated
-    const sendCreate = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const sendCreate = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:dashboard_create' }),
     });
@@ -138,7 +138,7 @@ async function main(): Promise<void> {
     pass('2. Agent dashboard_create & live SSE', 'release-telemetry created with 2 widgets');
 
     // 3. Agent updates existing widget in-place by title + binds a Shared-Table bar_chart
-    const sendUpsert = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const sendUpsert = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:dashboard_upsert' }),
     });
@@ -164,7 +164,7 @@ async function main(): Promise<void> {
     });
     assert.equal(tblRes.status, 201);
 
-    const sendBind = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const sendBind = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:dashboard_bind_table' }),
     });
@@ -190,8 +190,8 @@ async function main(): Promise<void> {
 
     // 5. Tainted turn forces operator approval before dashboard_upsert_widget executes
     const taintedJob = daemon.orchestrator.startAutomatedTurn({
-      channelId: magos.dmChannelId,
-      agentId: magos.id,
+      channelId: engineer.dmChannelId,
+      agentId: engineer.id,
       promptMd: 'TEST_TOOL:dashboard_upsert',
       triggerType: 'webhook',
       quietExitEnabled: false,
@@ -209,7 +209,7 @@ async function main(): Promise<void> {
 
     // 6. Agent dashboard_delete_widget & persistence across restart
     const targetWidgetId = detail3.data.dashboard.widgets.find((w) => w.title === 'Checks Passed')!.id;
-    const sendDel = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const sendDel = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: `TEST_TOOL:dashboard_delete_widget:${targetWidgetId}` }),
     });
@@ -217,7 +217,7 @@ async function main(): Promise<void> {
     assert.equal(jobDel.status, 'completed');
 
     // 7. AcpToolBridge exposes all 4 dashboard_* tools via tools/list
-    const reg = daemon.acpToolBridge.createSession({ agentId: magos.id, supportsHttpMcp: true });
+    const reg = daemon.acpToolBridge.createSession({ agentId: engineer.id, supportsHttpMcp: true });
     assert.ok(reg);
     const listRes = await fetch(String(reg.mcpServerConfig.url), {
       method: 'POST',

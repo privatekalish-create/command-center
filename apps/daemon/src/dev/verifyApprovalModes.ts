@@ -377,7 +377,7 @@ async function run(): Promise<void> {
     console.log('[PASS] Check 6: Strictness toggle, SQLite audit_logs & Activity feed decision/risk records');
 
     // ------------------------------------------------------------------
-    // CHECK 7: Complete BUILTIN_RISK_MAP + friendly Docker-offline error
+    // CHECK 7: Complete BUILTIN_RISK_MAP
     // ------------------------------------------------------------------
     const { classifyToolRisk } = await import('../safety/riskClassifier.js');
     assert.equal(classifyToolRisk('browser_open'), 'READ_ONLY');
@@ -483,7 +483,49 @@ async function run(): Promise<void> {
     assert.equal(cardOut.decision, 'denied');
     console.log('[PASS] Check 8: Unrestricted mode auto-runs deletes/tainted/config/shell, isolates Beta, keeps vault_fill_card gated');
 
-    console.log('ALL VERIFY APPROVAL MODES CHECKS PASSED (8/8)');
+    // ------------------------------------------------------------------
+    // CHECK 9: Enterprise deployment profile rejects/clamps Unrestricted
+    // ------------------------------------------------------------------
+    const entCreate = await fetch(`${baseUrl}/api/agents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Enterprise Guard Agent',
+        division: 'Compliance',
+        role: 'Reviewer',
+        deploymentProfile: 'enterprise',
+      }),
+    });
+    assert.equal(entCreate.status, 201);
+    const { agent: entAgent } = (await entCreate.json()) as { agent: AgentRecord };
+    assert.equal(entAgent.deploymentProfile, 'enterprise');
+    assert.equal(entAgent.approvalMode, 'manual');
+
+    const badUnres = await fetch(`${baseUrl}/api/agents/${entAgent.id}/approval-mode`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approvalMode: 'unrestricted' }),
+    });
+    assert.equal(badUnres.status, 400, 'Enterprise agent must reject unrestricted mode with 400');
+
+    // Even if global default is unrestricted, Enterprise agent clamps fail-closed to manual
+    assert.equal(
+      resolveEffectiveApprovalMode(
+        { approvalMode: 'inherit_global', deploymentProfile: 'enterprise' },
+        { defaultApprovalMode: 'unrestricted' },
+      ),
+      'manual',
+    );
+    assert.equal(
+      resolveEffectiveApprovalMode(
+        { approvalMode: 'unrestricted', deploymentProfile: 'enterprise' },
+        { defaultApprovalMode: 'smart_auto' },
+      ),
+      'manual',
+    );
+    console.log('[PASS] Check 9: Enterprise profile defaults manual, rejects unrestricted (400), and clamps fail-closed');
+
+    console.log('ALL VERIFY APPROVAL MODES CHECKS PASSED (9/9)');
   } finally {
     await daemon.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

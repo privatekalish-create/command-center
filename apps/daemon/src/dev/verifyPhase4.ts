@@ -111,10 +111,10 @@ async function main(): Promise<void> {
 
     const { data: agentsData } = await jsonFetch<{ agents: AgentRecord[] }>(`${daemon.url}/api/agents`);
     const coordinator = agentsData.agents.find((a) => a.slug === 'coordinator')!;
-    const magos = agentsData.agents.find((a) => a.slug === 'engineer')!;
-    const archivist = agentsData.agents.find((a) => a.slug === 'researcher')!;
+    const engineer = agentsData.agents.find((a) => a.slug === 'engineer')!;
+    const researcher = agentsData.agents.find((a) => a.slug === 'researcher')!;
 
-    for (const a of [coordinator, magos, archivist]) {
+    for (const a of [coordinator, engineer, researcher]) {
       await jsonFetch(`${daemon.url}/api/agents/${a.id}`, {
         method: 'PATCH',
         body: JSON.stringify({
@@ -158,7 +158,7 @@ async function main(): Promise<void> {
     assert.equal(hOkJob.status, 'completed');
     const opsMsgs = (await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${opsBridge.id}/messages`)).data.messages;
     assert.ok(opsMsgs.some((m) => m.metadata?.handoff && m.senderType === 'system'), 'Expected HandoffPacket marker message');
-    assert.ok(opsMsgs.some((m) => m.senderAgentId === magos.id && m.senderType === 'agent'), 'Expected Engineer specialist reply');
+    assert.ok(opsMsgs.some((m) => m.senderAgentId === engineer.id && m.senderType === 'agent'), 'Expected Engineer specialist reply');
     pass('1. Multi-agent #ops-bridge handoff', 'Coordinator -> Engineer structured HandoffPacket verified');
 
     // 2. Anti-loop cycle detection (Coordinator -> Engineer -> Coordinator blocked!)
@@ -179,7 +179,7 @@ async function main(): Promise<void> {
       body: JSON.stringify({
         name: 'tight-room',
         coordinatorAgentId: coordinator.id,
-        memberAgentIds: [coordinator.id, magos.id, archivist.id],
+        memberAgentIds: [coordinator.id, engineer.id, researcher.id],
         maxHandoffHops: 1,
       }),
     });
@@ -201,7 +201,7 @@ async function main(): Promise<void> {
       body: JSON.stringify({ content: 'TEST_TOOL:handoff_tainted' }),
     });
     const childSeal = await waitForPendingApproval(daemon.url);
-    assert.equal(childSeal.agentId, magos.id, 'Child specialist must inherit parent taint and trigger operator approval');
+    assert.equal(childSeal.agentId, engineer.id, 'Child specialist must inherit parent taint and trigger operator approval');
     assert.equal(childSeal.toolName, 'workspace_write_file');
     assert.match(childSeal.scopeSummary, /tainted/i);
     await jsonFetch(`${daemon.url}/api/approvals/${childSeal.id}/resolve`, {
@@ -215,15 +215,15 @@ async function main(): Promise<void> {
     const { data: startRec } = await jsonFetch<{ recording: TeachRecordingRecord }>(`${daemon.url}/api/teach/start`, {
       method: 'POST',
       body: JSON.stringify({
-        agentId: magos.id,
+        agentId: engineer.id,
         name: 'Demo Portal Login',
         startUrl: teachForm.url,
         headless: true,
       }),
     });
     const secretDemoPass = 'TeachSecret-ShouldNeverAppear-777!';
-    const magosProfile = daemon.browserManager.ensureProfileForAgent(magos.id);
-    const { page } = await daemon.browserManager.getOrLaunchSession(magosProfile.id, true);
+    const engineerProfile = daemon.browserManager.ensureProfileForAgent(engineer.id);
+    const { page } = await daemon.browserManager.getOrLaunchSession(engineerProfile.id, true);
     await page.fill('#email', 'ops@local.test');
     await page.dispatchEvent('#email', 'change');
     await page.fill('#passwd', secretDemoPass);
@@ -250,7 +250,7 @@ async function main(): Promise<void> {
         }),
       },
     );
-    const skillPath = path.join(magos.workspacePath, 'skills', savedSkill.skillFilename);
+    const skillPath = path.join(engineer.workspacePath, 'skills', savedSkill.skillFilename);
     assert.ok(fs.existsSync(skillPath), 'Expected saved SKILL.md on disk');
     assert.ok(!fs.readFileSync(skillPath, 'utf-8').includes(secretDemoPass));
     pass('5. Teach a Task Playwright recorder', `${stopped.recording.steps.length} steps, password redacted to vault://, saved SKILL.md`);
@@ -269,7 +269,7 @@ async function main(): Promise<void> {
         ],
       }),
     });
-    const tblTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const tblTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'TEST_TOOL:table_ops' }),
     });

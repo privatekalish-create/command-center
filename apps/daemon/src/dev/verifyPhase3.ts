@@ -208,9 +208,9 @@ async function main(): Promise<void> {
     await jsonFetch(`${daemon.url}/api/providers/local-openai-default/health`, { method: 'POST' });
 
     const { data: agentsData } = await jsonFetch<{ agents: AgentRecord[] }>(`${daemon.url}/api/agents`);
-    const magos = agentsData.agents.find((a) => a.slug === 'engineer')!;
-    const archivist = agentsData.agents.find((a) => a.slug === 'researcher')!;
-    assert.ok(magos.dmChannelId && archivist.dmChannelId);
+    const engineer = agentsData.agents.find((a) => a.slug === 'engineer')!;
+    const researcher = agentsData.agents.find((a) => a.slug === 'researcher')!;
+    assert.ok(engineer.dmChannelId && researcher.dmChannelId);
 
     // 2. Encrypted Local Vault AES-256-GCM + zero plaintext in vault.enc/SQLite + allowlist
     const vCreate = await jsonFetch<{ handle: VaultHandleRecord }>(`${daemon.url}/api/vault/handles`, {
@@ -223,7 +223,7 @@ async function main(): Promise<void> {
         username: 'commander@local',
         password: superSecretPass,
         totpSecret: totpSeed,
-        allowedAgentIds: [magos.id],
+        allowedAgentIds: [engineer.id],
       }),
     });
     assert.equal(vCreate.status, 201);
@@ -240,8 +240,8 @@ async function main(): Promise<void> {
     assert.ok(!dbBuf.includes(totpSeed), 'SQLite DB must NOT contain plaintext TOTP seed');
 
     // Enforce agent allowlist & domain scope mismatch
-    assert.throws(() => daemon.vaultService.resolveForRuntime('work-portal', archivist.id, '127.0.0.1'), /VAULT DENIED/);
-    assert.throws(() => daemon.vaultService.resolveForRuntime('work-portal', magos.id, 'evil.example.com'), /DOMAIN MISMATCH/);
+    assert.throws(() => daemon.vaultService.resolveForRuntime('work-portal', researcher.id, '127.0.0.1'), /VAULT DENIED/);
+    assert.throws(() => daemon.vaultService.resolveForRuntime('work-portal', engineer.id, 'evil.example.com'), /DOMAIN MISMATCH/);
     pass('2. Vault AES-256-GCM, zero-plaintext DB & scoping', 'enforced agent allowlist + domain mismatch');
 
     // 3. RFC 6238 TOTP generation
@@ -254,7 +254,7 @@ async function main(): Promise<void> {
       method: 'POST',
       body: JSON.stringify({
         name: 'Quiet Status Poll',
-        agentId: magos.id,
+        agentId: engineer.id,
         cronExpr: '0 * * * *',
         timezone: 'UTC',
         promptMd: 'QUIET_CHECK',
@@ -262,13 +262,13 @@ async function main(): Promise<void> {
         enabled: true,
       }),
     });
-    const beforeMsgs = (await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`)).data.messages.length;
+    const beforeMsgs = (await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`)).data.messages.length;
     const beforeNotifs = receivedNotifications.length;
     const { data: qRun } = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/routines/${qRtn.routine.id}/run`, { method: 'POST' });
     const qJob = await waitForJobDone(daemon.url, qRun.job.id);
     assert.equal(qJob.status, 'quiet_exit');
     await new Promise((r) => setTimeout(r, 150));
-    const afterQuietMsgs = (await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`)).data.messages.length;
+    const afterQuietMsgs = (await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`)).data.messages.length;
     assert.equal(afterQuietMsgs, beforeMsgs, 'quiet_exit must NOT post chat spam');
     assert.equal(receivedNotifications.length, beforeNotifs, 'quiet_exit must NOT fire notifications');
 
@@ -276,7 +276,7 @@ async function main(): Promise<void> {
       method: 'POST',
       body: JSON.stringify({
         name: 'Actionable Alert Poll',
-        agentId: magos.id,
+        agentId: engineer.id,
         cronExpr: '30 * * * *',
         timezone: 'UTC',
         promptMd: 'ACTION_ALERT_CHECK — summarize urgent items',
@@ -292,7 +292,7 @@ async function main(): Promise<void> {
     pass('4. Cron quiet_exit & alert notifications', 'silent exit suppressed spam; alert notified');
 
     // 5. Local webhook secret auth (401 invalid, 202 valid) + untrusted taint forcing operator approval on write
-    await jsonFetch(`${daemon.url}/api/agents/${magos.id}`, {
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}`, {
       method: 'PATCH',
       body: JSON.stringify({
         toolPolicy: {
@@ -320,7 +320,7 @@ async function main(): Promise<void> {
       method: 'POST',
       body: JSON.stringify({
         name: 'Test Hook',
-        agentId: magos.id,
+        agentId: engineer.id,
         promptTemplate: 'WEBHOOK_WRITE_CHECK\n{{payload}}',
         quietExitEnabled: true,
         enabled: true,
@@ -350,7 +350,7 @@ async function main(): Promise<void> {
     pass('5. Webhook auth & automatic taint', 'rejected 401, accepted 202, forced operator approval');
 
     // 6. Real Playwright browser login using browser_vault_fill (zero secret leak!) + profile isolation
-    const loginTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const loginTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: `TEST_TOOL:browser_login:${portal.url}` }),
     });
@@ -364,17 +364,17 @@ async function main(): Promise<void> {
     const loginJob = await waitForJobDone(daemon.url, loginTurn.data.job.id, 30_000);
     assert.equal(loginJob.status, 'completed', `Login job failed: ${loginJob.errorText}`);
 
-    const magosMsgs = (await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`)).data.messages;
-    const lastEngineer = [...magosMsgs].reverse().find((m) => m.senderType === 'agent')!;
+    const engineerMsgs = (await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`)).data.messages;
+    const lastEngineer = [...engineerMsgs].reverse().find((m) => m.senderType === 'agent')!;
     assert.ok(lastEngineer.contentMd.includes('PORTAL_LOGIN_SUCCESS'), `Expected authenticated portal page after Vault fill + TOTP, got: ${lastEngineer.contentMd}`);
-    assert.ok(!JSON.stringify(magosMsgs).includes(superSecretPass), 'Chat history must NEVER contain plaintext password');
-    assert.ok(!JSON.stringify(magosMsgs).includes(totpSeed), 'Chat history must NEVER contain TOTP seed');
+    assert.ok(!JSON.stringify(engineerMsgs).includes(superSecretPass), 'Chat history must NEVER contain plaintext password');
+    assert.ok(!JSON.stringify(engineerMsgs).includes(totpSeed), 'Chat history must NEVER contain TOTP seed');
 
     // Verify Researcher has completely isolated cookies
     const { data: profilesData } = await jsonFetch<{ profiles: BrowserProfileRecord[] }>(`${daemon.url}/api/browser/profiles`);
-    const magosProfile = profilesData.profiles.find((p) => p.agentId === magos.id)!;
-    const archProfile = profilesData.profiles.find((p) => p.agentId === archivist.id)!;
-    assert.notEqual(magosProfile.userDataDir, archProfile.userDataDir);
+    const engineerProfile = profilesData.profiles.find((p) => p.agentId === engineer.id)!;
+    const archProfile = profilesData.profiles.find((p) => p.agentId === researcher.id)!;
+    assert.notEqual(engineerProfile.userDataDir, archProfile.userDataDir);
 
     const archNav = await jsonFetch<{ result: { snippet: string } }>(
       `${daemon.url}/api/browser/profiles/${archProfile.id}/navigate`,
@@ -384,31 +384,31 @@ async function main(): Promise<void> {
     pass('6. Playwright Vault login & profile isolation', 'logged in with password+TOTP, zero leak, isolated cookies');
 
     // 7. Persistent cookie survives context stop & relaunch
-    await jsonFetch(`${daemon.url}/api/browser/profiles/${magosProfile.id}/stop`, { method: 'POST' });
-    const magosRenav = await jsonFetch<{ result: { snippet: string } }>(
-      `${daemon.url}/api/browser/profiles/${magosProfile.id}/navigate`,
+    await jsonFetch(`${daemon.url}/api/browser/profiles/${engineerProfile.id}/stop`, { method: 'POST' });
+    const engineerRenav = await jsonFetch<{ result: { snippet: string } }>(
+      `${daemon.url}/api/browser/profiles/${engineerProfile.id}/navigate`,
       { method: 'POST', body: JSON.stringify({ url: portal.url }) },
     );
     assert.ok(
-      magosRenav.data.result.snippet.includes('SESSION_PERSISTED_OK'),
-      `Expected persistent cookie after relaunch, got: ${magosRenav.data.result.snippet}`,
+      engineerRenav.data.result.snippet.includes('SESSION_PERSISTED_OK'),
+      `Expected persistent cookie after relaunch, got: ${engineerRenav.data.result.snippet}`,
     );
     pass('7. Persistent browser session across restart', 'cookie survived stop + relaunch');
 
     // 8. Live JPEG screenshot + human takeover request notification
-    const shotRes = await fetch(`${daemon.url}/api/browser/profiles/${magosProfile.id}/screenshot`);
+    const shotRes = await fetch(`${daemon.url}/api/browser/profiles/${engineerProfile.id}/screenshot`);
     assert.equal(shotRes.status, 200);
     assert.equal(shotRes.headers.get('content-type'), 'image/jpeg');
     const shotBytes = new Uint8Array(await shotRes.arrayBuffer());
     assert.ok(shotBytes.length > 500 && shotBytes[0] === 0xff && shotBytes[1] === 0xd8, 'Expected valid JPEG bytes');
 
-    const takeTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const takeTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: `TEST_TOOL:browser_takeover:${portal.url}` }),
     });
     await waitForJobDone(daemon.url, takeTurn.data.job.id, 25_000);
     const updatedProfile = (await jsonFetch<{ profiles: BrowserProfileRecord[] }>(`${daemon.url}/api/browser/profiles`)).data.profiles.find(
-      (p) => p.id === magosProfile.id,
+      (p) => p.id === engineerProfile.id,
     )!;
     assert.equal(updatedProfile.takeoverRequested, true);
     pass('8. Live JPEG screenshot & takeover flag', `${shotBytes.length}B JPEG, takeoverRequested=true`);

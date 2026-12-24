@@ -452,6 +452,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         browserManager,
         environmentRuntime,
         desktopRuntime,
+        sandboxRegistry,
         eventBus,
       });
       return reply.code(201).send(result);
@@ -531,17 +532,53 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const patch = UpdateAgentInputSchema.parse(req.body);
     const existing = store.getAgent(id);
     if (!existing) return reply.code(404).send({ error: 'Agent not found' });
+
+    const nextProfile = patch.deploymentProfile ?? existing.deploymentProfile ?? 'personal';
+    if (patch.deploymentProfile === 'personal' && sandboxRegistry) {
+      const ep = sandboxRegistry.getEnterprisePolicyMeta();
+      const eff = sandboxRegistry.getEffectivePolicy();
+      const lockedEnterprise = Boolean(
+        ep.locked &&
+          ((ep.lockedFields.includes('deploymentProfile') && eff.deploymentProfile === 'enterprise') ||
+            (ep.lockedFields.includes('forceTier') && eff.forceTier === 'tier3_remote_microvm')),
+      );
+      if (lockedEnterprise) {
+        return reply.code(403).send({
+          error: 'Enterprise host policy locks agents to the Enterprise setup profile.',
+        });
+      }
+    }
+    if (nextProfile === 'enterprise' && patch.approvalMode === 'unrestricted') {
+      return reply.code(400).send({
+        error: 'Unrestricted approval mode is disabled for Enterprise agents.',
+      });
+    }
+    let nextApprovalMode = patch.approvalMode;
+    if (
+      patch.deploymentProfile === 'enterprise' &&
+      patch.approvalMode === undefined &&
+      existing.approvalMode === 'unrestricted'
+    ) {
+      nextApprovalMode = 'manual';
+    }
+
     let nextToolPolicy = patch.toolPolicy;
-    if (patch.environment) {
+    if (patch.environment || patch.deploymentProfile !== undefined) {
       const basePolicy = { ...(patch.toolPolicy ?? existing.toolPolicy ?? {}) };
-      basePolicy.environment = {
-        ...(existing.environment ?? { mode: 'native', mountSharedFolder: 'none', idleTimeoutMinutes: null, memoryLimitMb: null, cpuCores: null }),
-        ...patch.environment,
-      };
+      if (patch.deploymentProfile !== undefined) {
+        basePolicy.deploymentProfile = patch.deploymentProfile;
+      }
+      if (patch.environment) {
+        basePolicy.environment = {
+          ...(existing.environment ?? { mode: 'native', mountSharedFolder: 'none', idleTimeoutMinutes: null, memoryLimitMb: null, cpuCores: null }),
+          ...patch.environment,
+        };
+      }
       nextToolPolicy = basePolicy;
     }
     const updated = store.updateAgent(id, {
       ...patch,
+      ...(nextApprovalMode !== undefined ? { approvalMode: nextApprovalMode } : {}),
       ...(nextToolPolicy ? { toolPolicy: nextToolPolicy } : {}),
     });
     if (!updated) return reply.code(404).send({ error: 'Agent not found' });
@@ -566,6 +603,11 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const input = SetAgentApprovalModeInputSchema.parse(req.body);
     const existing = store.getAgent(agentId);
     if (!existing) return reply.code(404).send({ error: 'Agent not found' });
+    if (existing.deploymentProfile === 'enterprise' && input.approvalMode === 'unrestricted') {
+      return reply.code(400).send({
+        error: 'Unrestricted approval mode is disabled for Enterprise agents.',
+      });
+    }
     const updated = store.updateAgent(agentId, { approvalMode: input.approvalMode });
     if (!updated) return reply.code(404).send({ error: 'Agent not found' });
     const effectiveApprovalMode = resolveEffectiveApprovalMode(updated, store.getGlobalSettings().security);
@@ -2168,7 +2210,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   app.post('/api/environments/engine/start', async (req, reply) => {
     if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
-      providerId?: 'oci-podman' | 'oci-containerd' | 'oci-docker';
+      providerId?: 'oci-podman' | 'oci-containerd';
     };
     const requested = body.providerId;
     if (requested) {
@@ -2188,7 +2230,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   // ── On-Demand Isolated Desktop Container APIs ─────────────────────────────
   app.get('/api/desktops/health', async () => {
     if (!desktopRuntime) return { available: false, error: 'Desktop runtime not initialized' };
-    return desktopRuntime.getDockerHealth();
+    return desktopRuntime.getEngineHealth();
   });
 
   app.get('/api/desktops', async () => ({
@@ -2209,11 +2251,6 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!desktopRuntime) return reply.code(503).send({ error: 'Desktop runtime unavailable' });
     const body = (req.body ?? {}) as { overwrite?: boolean };
     return desktopRuntime.writeRecommendedWslConfig(Boolean(body.overwrite));
-  });
-
-  app.post('/api/environments/setup/start-docker', async (_req, reply) => {
-    if (!desktopRuntime) return reply.code(503).send({ error: 'Desktop runtime unavailable' });
-    return desktopRuntime.startDockerDesktop();
   });
 
   app.post('/api/environments/setup/prerequisites', async (_req, reply) => {

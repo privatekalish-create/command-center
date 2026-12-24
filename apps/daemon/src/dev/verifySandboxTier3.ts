@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { SandboxHealth, SandboxRegistrySnapshot } from '@command-center/shared';
+import { SandboxPolicySettingsSchema, type AgentRecord, type SandboxHealth, type SandboxRegistrySnapshot } from '@command-center/shared';
 import { createDaemonApp } from '../index.js';
 import { startMockRemoteSandboxServer } from './mockRemoteSandboxServer.js';
 
@@ -310,7 +310,125 @@ async function main(): Promise<void> {
       await entDaemon.close();
     }
 
-    console.log('\n[verify:sandbox-tier3] ALL 6/6 CHECKS PASSED.');
+    // ── Check 7: Personal vs. Enterprise Setup Profiles & Legacy Docker Coercion
+    const coerced = SandboxPolicySettingsSchema.parse({
+      preferredOciEngine: 'docker',
+      blockedProviders: ['oci-docker'],
+    });
+    assert.equal(coerced.preferredOciEngine, 'auto_podman_first');
+    assert.deepEqual(coerced.blockedProviders, []);
+
+    const dir7 = mkTmp('cc-t3-profiles-');
+    delete process.env.CC_SANDBOX_POLICY_PATH;
+    const profDaemon = await createDaemonApp({
+      dataDir: dir7,
+      port: 0,
+      serveWeb: false,
+      autoConnectMcp: false,
+      startScheduler: false,
+      healthCheckIntervalMs: 0,
+      ociTransports: {
+        'oci-podman': {
+          engineKind: 'oci-podman',
+          displayName: 'Podman',
+          endpoint: 'mock://podman-online',
+          async ping() { return true; },
+          isInstalled() { return true; },
+          async getVersion() { return { version: '5.3.0', apiVersion: '1.45' }; },
+          async inspectImage() { return null; },
+          async buildImage() { return { exitCode: 0 }; },
+          async listContainers() { return []; },
+          async inspectContainer() { return null; },
+          async createContainer() { return { id: 'mock' }; },
+          async startContainer() {},
+          async stopContainer() {},
+          async removeContainer() {},
+          async execCommand() { return { exitCode: 0, stdout: '', stderr: '', killed: false }; },
+          async killExec() {},
+          async checkWslStatus() { return { installed: null, version: null, distros: [] }; },
+          getVncProxyTarget() { return null; },
+        },
+      },
+    });
+    try {
+      // Set global default profile to enterprise
+      const setEnt = await fetch(`${profDaemon.url}/api/sandboxes/policy`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deploymentProfile: 'enterprise' }),
+      });
+      assert.equal(setEnt.status, 200);
+
+      // New agent without explicit profile inherits enterprise + manual
+      const entAg = ((await (
+        await fetch(`${profDaemon.url}/api/agents`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Inherited Ent', division: 'Corp', role: 'Analyst', environment: { mode: 'isolated_desktop' } }),
+        })
+      ).json()) as { agent: AgentRecord }).agent;
+      assert.equal(entAg.deploymentProfile, 'enterprise');
+      assert.equal(entAg.approvalMode, 'manual');
+
+      // Enterprise isolated_desktop agent skips local Tier 2 Podman (falls back to Tier 1 when Tier 3 offline)
+      const entOffResolved = await profDaemon.sandboxRegistry.resolveForAgent(entAg);
+      assert.equal(entOffResolved.tier, 'tier1_builtin', 'Enterprise agent must skip local Tier 2 Podman when Tier 3 offline');
+      assert.equal(entOffResolved.fallbackUsed, true);
+
+      // Explicit Personal agent uses local Tier 2 Podman even when Tier 3 is offline
+      const perAg = ((await (
+        await fetch(`${profDaemon.url}/api/agents`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Personal Iso', division: 'Home', role: 'Helper', deploymentProfile: 'personal', environment: { mode: 'isolated_desktop' } }),
+        })
+      ).json()) as { agent: AgentRecord }).agent;
+      assert.equal(perAg.deploymentProfile, 'personal');
+      const perResolved = await profDaemon.sandboxRegistry.resolveForAgent(perAg);
+      assert.equal(perResolved.tier, 'tier2_local_oci');
+      assert.equal(perResolved.providerId, 'oci-podman');
+
+      // Connect Tier 3: Enterprise agent -> Tier 3, Personal agent -> still Tier 2
+      profDaemon.vaultService.createEntry({
+        handle: 'corp-fc-token',
+        label: 'Corporate Token',
+        kind: 'api_key',
+        domainScope: null,
+        secretValue: mockRunner.token,
+        allowedAgentIds: [],
+      });
+      await fetch(`${profDaemon.url}/api/sandboxes/policy`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          remoteRunnerKind: 'remote-firecracker',
+          remoteRunnerUrl: mockRunner.url,
+          remoteRunnerAuthMode: 'bearer',
+          remoteRunnerVaultHandle: 'corp-fc-token',
+        }),
+      });
+      const entOnResolved = await profDaemon.sandboxRegistry.resolveForAgent(entAg);
+      assert.equal(entOnResolved.tier, 'tier3_remote_microvm');
+      assert.equal(entOnResolved.providerId, 'remote-firecracker');
+      const perOnResolved = await profDaemon.sandboxRegistry.resolveForAgent(perAg);
+      assert.equal(perOnResolved.tier, 'tier2_local_oci');
+
+      // Host enterprise policy lock rejects creating a Personal agent with 403
+      const lockFile = path.join(dir7, 'ent-profile-lock.json');
+      fs.writeFileSync(lockFile, JSON.stringify({ deploymentProfile: 'enterprise' }), 'utf-8');
+      process.env.CC_SANDBOX_POLICY_PATH = lockFile;
+      const denyPersonal = await fetch(`${profDaemon.url}/api/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Blocked Personal', division: 'Home', role: 'Helper', deploymentProfile: 'personal' }),
+      });
+      assert.equal(denyPersonal.status, 403, 'Host-locked Enterprise policy must reject personal agent creation with 403');
+      pass('7. Personal vs Enterprise setup profiles & legacy Docker coercion', 'routing, defaults, lock->403, coercion OK');
+    } finally {
+      await profDaemon.close();
+    }
+
+    console.log('\n[verify:sandbox-tier3] ALL 7/7 CHECKS PASSED.');
   } finally {
     await mockRunner.close();
     if (prevPolicyEnv === undefined) delete process.env.CC_SANDBOX_POLICY_PATH;

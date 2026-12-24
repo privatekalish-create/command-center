@@ -1,5 +1,6 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import { killProcessTree } from '../providers/processUtils.js';
 import type {
@@ -110,7 +111,11 @@ export class ContainerdEngineClient implements OciEngineTransport {
     signal?: AbortSignal;
   }): Promise<{ exitCode: number; error?: string }> {
     return new Promise((resolve) => {
-      const child = spawn('nerdctl', ['build', '-t', params.imageName, params.contextDir], {
+      const containerfile = path.join(params.contextDir, 'Containerfile');
+      const args = fs.existsSync(containerfile)
+        ? ['build', '-f', containerfile, '-t', params.imageName, params.contextDir]
+        : ['build', '-t', params.imageName, params.contextDir];
+      const child = spawn('nerdctl', args, {
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,

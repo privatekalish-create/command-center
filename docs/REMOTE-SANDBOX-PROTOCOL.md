@@ -109,7 +109,7 @@ Administrators can deploy a read-only policy file at:
 ```json
 {
   "forceTier": "tier3_remote_microvm",
-  "blockedProviders": ["oci-docker"],
+  "blockedProviders": ["oci-podman", "oci-containerd"],
   "fallbackToTier1": false,
   "maxNetworkPolicy": "allowlist",
   "defaultNetworkPolicy": "none",

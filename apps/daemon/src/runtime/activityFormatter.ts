@@ -30,7 +30,6 @@ const TOOL_LABELS: Record<string, string> = {
   vault_fill_contact: 'Fill contact info',
   vault_request_item: 'Request vault item',
   desktop_start_engine: 'Start container engine',
-  desktop_start_docker: 'Start container engine',
   desktop_exec: 'Run desktop command',
   desktop_screenshot: 'Capture desktop',
   desktop_open_file: 'Open desktop file',

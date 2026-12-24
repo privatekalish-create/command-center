@@ -34,7 +34,7 @@ flowchart TD
     DB["SQLite WAL (data/command-center.db)"]
     WS["Agent Workspaces & Shared Folder"]
     VaultFile["Encrypted Vault (data/vault.enc)"]
-    Docker["Docker Engine (command-center-desktop:latest)"]
+    Podman["Podman / OCI Engine (command-center-desktop:latest)"]
   end
 
   Electron --> Browser
@@ -58,7 +58,7 @@ flowchart TD
 
   EnvRT --> LocalRT
   EnvRT --> DeskRT
-  DeskRT <-->|Docker API / exec / VNC / CDP| Docker
+  DeskRT <-->|OCI API / exec / VNC / CDP| Podman
   BrowserMgr <-->|Playwright / CDP| LocalRT
   BrowserMgr <-->|Host-bridged CDP| DeskRT
 
@@ -91,7 +91,7 @@ command-center/
 │   │       ├── config/         # config loader (CC_DATA_DIR, CC_HOST, CC_PORT, CC_AUTH_TOKEN)
 │   │       ├── db/             # database.ts (node:sqlite WAL store + migrations), seed.ts
 │   │       ├── dev/            # Verification suites & mock OpenAI server
-│   │       ├── env/            # composite, local, and containerDesktop runtimes + dockerClient
+│   │       ├── env/            # composite, local, and containerDesktop runtimes + podman/containerd OCI transports
 │   │       ├── mcp/            # mcpHub, acpToolBridge
 │   │       ├── providers/      # modelRouter, authFlowManager, slotSemaphore, 9 adapters
 │   │       ├── routes/         # api.ts (REST + SSE), wsRoutes.ts (WS streams)
@@ -107,8 +107,8 @@ command-center/
 │   └── desktop/                # Electron wrapper & local SHA-256 auto-updater
 │       ├── scripts/            # bundle.mjs, installer.nsh, updateInstalled.mjs, verifyUpdater.ts
 │       └── src/                # main.ts, preload.ts, updater.ts, updaterCore.ts
-├── docker/
-│   └── desktop-image/          # Dockerfile, entrypoint.sh, openbox-autostart, tint2rc
+├── containers/
+│   └── desktop-image/          # Containerfile, entrypoint.sh, mimeapps.list, openbox-autostart, tint2rc
 └── scripts/                    # driveSyncHelper.mjs, syncVersion.mjs, verify-activity-box-ui.mjs
 ```
 
@@ -146,7 +146,7 @@ Each turn builds a deterministic prompt ordering:
 5. Recent conversation turns, optional compaction handoff block, and active user message/attachments.
 
 ### Token Efficiency Pipeline
-- **Context-Gated Tool Schemas (`toolRegistry.ts` / `orchestrator.ts` / `acpToolBridge.ts`):** Only tools relevant to the active agent and channel are advertised (for example, container desktop tools and `desktop_start_docker` are omitted for `native` agents; `delegate_task` is omitted in 1-on-1 DMs).
+- **Context-Gated Tool Schemas (`toolRegistry.ts` / `orchestrator.ts` / `acpToolBridge.ts`):** Only tools relevant to the active agent and channel are advertised (for example, container desktop tools and `desktop_start_engine` are omitted for `native` agents; `delegate_task` is omitted in 1-on-1 DMs).
 - **Compact Browser Accessibility Snapshots (`formatCompactBrowserSnapshot`):** Strips verbose metadata from Playwright/ARIA snapshots before returning them to the model.
 - **Head + Tail Output Truncation (`truncateToolOutputForLlm`):** Bounds large responses from `workspace_read_file`, `terminal_exec`, and `desktop_exec` while preserving both the start and end of output.
 - **Superseded Snapshot Pruning:** Drops stale earlier `browser_snapshot` tool results inside multi-step browser loops so the model only reasons over current page state.
@@ -172,7 +172,7 @@ Every event passes through `SecretRedactor` before streaming to `AgentActivityBo
    - Combines `wasmRunner.ts` (**Wasmtime** CLI or built-in Node `worker_threads` + `node:wasi` Preview1 worker) with `nativeOsIsolator.ts` (`bubblewrap`, Seatbelt, or secret-scrubbed scoped Windows subprocess with process-tree Kill Switch).
    - Wired directly into `LocalEnvironmentRuntime` (`native` mode).
 2. **Tier 2 — Local OCI Runner (`tier2OciProvider.ts`, Podman-first, optional):**
-   - `Tier2OciSelector` probes `PodmanEngineClient` first, then optional `ContainerdEngineClient` (`nerdctl`) and optional `RealDockerEngineClient`, all implementing `OciEngineTransport` (`ociTransport.ts`).
+   - `Tier2OciSelector` probes `PodmanEngineClient` first, then optional `ContainerdEngineClient` (`nerdctl`), all implementing `OciEngineTransport` (`ociTransport.ts`).
    - Drives `ContainerDesktopRuntime` dynamically via `createDynamicTransport()` with zero restart on policy switches.
 3. **Tier 3 — Remote Linux microVM Runner (`tier3RemoteProvider.ts`, enterprise, optional):**
    - Authenticated HTTPS/NDJSON client (Bearer via host-only Vault handle or mTLS) targeting **Firecracker** microVMs or remote Podman runners, enforcing `allowedRemoteEndpoints`, `maxNetworkPolicy` clamping, host-only Vault boundary, and scoped workspace file sync. See [docs/REMOTE-SANDBOX-PROTOCOL.md](./docs/REMOTE-SANDBOX-PROTOCOL.md).
@@ -185,7 +185,7 @@ Every event passes through `SecretRedactor` before streaming to `AgentActivityBo
    - Connects to `BrowserManager` for per-agent persistent Playwright/Chromium profiles streamed via CDP `Page.startScreencast`.
 
 2. **`ContainerDesktopRuntime` (`isolated_desktop`, opt-in per agent):**
-   - Manages on-demand Docker containers built from `docker/desktop-image/Dockerfile` (`command-center-desktop:latest`), connected over Windows named pipe (`//./pipe/docker_engine`) or Linux Docker socket via `dockerClient.ts`.
+   - Manages on-demand OCI containers built from `containers/desktop-image/Containerfile` (`command-center-desktop:latest`), connected over Windows named pipe (`//./pipe/podman-machine-default`) or Unix OCI socket via `podmanEngineClient.ts` / `ociTransport.ts`.
    - Mounts only the agent's persistent `data/agents/<agentId>/desktop-home/` to `/home/agent` (plus optional `Shared` mount, `none` by default).
    - **`waitForDesktopReady()`:** Polls X11 display `:1`, Openbox `_NET_SUPPORTING_WM_CHECK`, and Chromium CDP `/json/version` before marking the desktop ready so cold-boot screenshots never return black frames.
    - **Take Over Input Pipeline:** Uses sequential per-agent `inputQueues` (coalescing `mouseMoved`), DOM-to-X11 keysym mapping (`normalizeXdoKey`), `xdotool mousemove --sync` + `--clearmodifiers`, 80ms debounced frame pushes, WebSocket streaming, and a REST fallback (`POST /api/desktops/:agentId/input`).

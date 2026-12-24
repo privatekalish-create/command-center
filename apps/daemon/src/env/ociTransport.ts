@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export type OciEngineKind = 'oci-podman' | 'oci-containerd' | 'oci-docker';
+export type OciEngineKind = 'oci-podman' | 'oci-containerd';
 
 export const WSL_CONFIG_SNIPPET = `[wsl2]
 memory=8GB
@@ -123,7 +123,6 @@ export interface OciEngineTransport {
         endpoint?: string;
         error?: string;
       };
-  startDocker?(): Promise<{ started: boolean; error?: string }> | { started: boolean; error?: string };
   getVersion(): Promise<{ version: string; apiVersion: string } | null>;
   inspectImage(imageName: string): Promise<OciImageInfo | null>;
   buildImage(params: {
@@ -152,15 +151,17 @@ export function resolveDesktopImageDir(): string {
   const candidates = [
     process.env.CC_DESKTOP_IMAGE_DIR,
     typeof process.resourcesPath === 'string'
-      ? path.join(process.resourcesPath, 'docker', 'desktop-image')
+      ? path.join(process.resourcesPath, 'containers', 'desktop-image')
       : undefined,
-    path.resolve(process.cwd(), 'docker', 'desktop-image'),
-    path.resolve(process.cwd(), '..', '..', 'docker', 'desktop-image'),
+    path.resolve(process.cwd(), 'containers', 'desktop-image'),
+    path.resolve(process.cwd(), '..', '..', 'containers', 'desktop-image'),
   ].filter((p): p is string => Boolean(p));
   for (const dir of candidates) {
-    if (fs.existsSync(path.join(dir, 'Dockerfile'))) return dir;
+    if (fs.existsSync(path.join(dir, 'Containerfile'))) {
+      return dir;
+    }
   }
-  return path.resolve(process.cwd(), 'docker', 'desktop-image');
+  return path.resolve(process.cwd(), 'containers', 'desktop-image');
 }
 
 export function demuxOciStream(
@@ -194,8 +195,7 @@ export interface OciHttpEngineClientOptions {
 }
 
 /**
- * Shared OCI/Docker-compatible HTTP API transport used by Podman (primary Tier 2 engine)
- * and optional existing Docker Engine installations.
+ * Shared OCI-compatible HTTP API transport used by Podman (primary Tier 2 engine).
  */
 export class OciHttpEngineClient implements OciEngineTransport {
   public readonly engineKind: OciEngineKind;
@@ -323,7 +323,10 @@ export class OciHttpEngineClient implements OciEngineTransport {
     signal?: AbortSignal;
   }): Promise<{ exitCode: number; error?: string }> {
     return new Promise((resolve) => {
-      const args = ['build', '-t', params.imageName, params.contextDir];
+      const containerfile = path.join(params.contextDir, 'Containerfile');
+      const args = fs.existsSync(containerfile)
+        ? ['build', '-f', containerfile, '-t', params.imageName, params.contextDir]
+        : ['build', '-t', params.imageName, params.contextDir];
       const child = spawn(this.cliBinary, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       let aborted = false;
       const onAbort = () => {

@@ -8,23 +8,23 @@ import path from 'node:path';
 import { chromium, type BrowserContext } from 'playwright-core';
 import type {
   AgentRecord,
+  ContainerEngineHealthStatus,
   DesktopContainerState,
-  DockerHealthStatus,
   GlobalSettings,
 } from '@command-center/shared';
 import { createDaemonApp } from '../index.js';
 import { detectBrowserExecutable } from '../browser/browserManager.js';
 import { evaluateToolCall } from '../safety/policyEngine.js';
 import type {
-  CreateDesktopContainerOptions,
-  DockerContainerInspect,
-  DockerContainerSummary,
-  DockerEngineTransport,
-  DockerExecOptions,
-  DockerExecResult,
-  DockerImageInfo,
+  CreateOciContainerOptions,
+  OciContainerInspect,
+  OciContainerSummary,
+  OciEngineTransport,
+  OciExecOptions,
+  OciExecResult,
+  OciImageInfo,
   WslStatusInfo,
-} from '../env/dockerClient.js';
+} from '../env/ociTransport.js';
 
 const TINY_PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -132,7 +132,7 @@ function createMockVncWsServer(): Promise<{ port: number; receivedFrames: Buffer
 
 interface MockContainerRecord {
   id: string;
-  opts: CreateDesktopContainerOptions;
+  opts: CreateOciContainerOptions;
   running: boolean;
   cdpPort: number | null;
   vncPort: number | null;
@@ -144,20 +144,26 @@ interface MockContainerRecord {
   lastCreatedAt: string;
 }
 
-class MockDockerTransport implements DockerEngineTransport {
-  public readonly endpoint = 'mock://docker-engine';
+class MockOciTransport implements OciEngineTransport {
+  public readonly engineKind = 'oci-podman' as const;
+  public readonly displayName = 'Podman';
+  public readonly endpoint = 'mock://podman-engine';
   public online = true;
   public imagePresent = true;
   public containers = new Map<string, MockContainerRecord>();
   public execAbortedCount = 0;
-  public startDockerCalls = 0;
+  public startEngineCalls = 0;
 
   async ping(): Promise<boolean> {
     return this.online;
   }
 
-  async startDocker(): Promise<{ started: boolean; error?: string }> {
-    this.startDockerCalls += 1;
+  isInstalled(): boolean {
+    return true;
+  }
+
+  async startEngine(): Promise<{ started: boolean; error?: string }> {
+    this.startEngineCalls += 1;
     setTimeout(() => {
       this.online = true;
     }, 60).unref?.();
@@ -165,10 +171,10 @@ class MockDockerTransport implements DockerEngineTransport {
   }
 
   async getVersion() {
-    return this.online ? { version: '27.5.1-mock', apiVersion: '1.47' } : null;
+    return this.online ? { version: '5.3.0-mock', apiVersion: '1.47' } : null;
   }
 
-  async inspectImage(imageName: string): Promise<DockerImageInfo | null> {
+  async inspectImage(imageName: string): Promise<OciImageInfo | null> {
     if (!this.online || !this.imagePresent) return null;
     return { id: 'sha256:mockimg', repoTags: [imageName], created: new Date().toISOString(), size: 900_000_000 };
   }
@@ -183,7 +189,7 @@ class MockDockerTransport implements DockerEngineTransport {
     return { exitCode: 0 };
   }
 
-  async listContainers(): Promise<DockerContainerSummary[]> {
+  async listContainers(): Promise<OciContainerSummary[]> {
     return Array.from(this.containers.values()).map((c) => ({
       id: c.id,
       names: [`/${c.opts.name}`],
@@ -198,7 +204,7 @@ class MockDockerTransport implements DockerEngineTransport {
     return this.containers.get(idOrName) ?? Array.from(this.containers.values()).find((c) => c.opts.name === idOrName);
   }
 
-  async inspectContainer(idOrName: string): Promise<DockerContainerInspect | null> {
+  async inspectContainer(idOrName: string): Promise<OciContainerInspect | null> {
     const c = this.find(idOrName);
     if (!c) return null;
     return {
@@ -235,7 +241,7 @@ class MockDockerTransport implements DockerEngineTransport {
     };
   }
 
-  async createContainer(opts: CreateDesktopContainerOptions): Promise<{ id: string }> {
+  async createContainer(opts: CreateOciContainerOptions): Promise<{ id: string }> {
     const id = `mock-${crypto.randomUUID().slice(0, 12)}`;
     this.containers.set(id, {
       id,
@@ -295,14 +301,14 @@ class MockDockerTransport implements DockerEngineTransport {
     if (c) this.containers.delete(c.id);
   }
 
-  async execCommand(containerId: string, opts: DockerExecOptions): Promise<DockerExecResult> {
+  async execCommand(containerId: string, opts: OciExecOptions): Promise<OciExecResult> {
     const c = this.find(containerId);
     if (!c || !c.running) throw new Error('Container not running');
     c.execLog.push(opts.cmd);
 
     const cmdJoined = opts.cmd.join(' ');
     if (cmdJoined.includes('SLEEP_LONG')) {
-      return new Promise<DockerExecResult>((resolve) => {
+      return new Promise<OciExecResult>((resolve) => {
         const onAbort = () => {
           this.execAbortedCount += 1;
           resolve({ exitCode: null, stdout: '', stderr: 'killed', killed: true });
@@ -328,7 +334,7 @@ class MockDockerTransport implements DockerEngineTransport {
     return { installed: true, version: '2', distros: ['Ubuntu-Mock'] };
   }
 
-  getVncProxyTarget(container: DockerContainerInspect): string | null {
+  getVncProxyTarget(container: OciContainerInspect): string | null {
     const p = container.ports['6901/tcp']?.[0]?.hostPort;
     return p ? `ws://127.0.0.1:${p}/websockify` : null;
   }
@@ -387,7 +393,7 @@ function openWs(url: string): Promise<WebSocket> {
 }
 
 async function main(): Promise<void> {
-  // ── Check 1: Real host Docker offline fallback ─────────────────────────────
+  // ── Check 1: Real host container engine offline fallback ───────────────────
   const offlineDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-iso-offline-'));
   const offlineDaemon = await createDaemonApp({
     dataDir: offlineDir,
@@ -400,18 +406,17 @@ async function main(): Promise<void> {
     ociTransports: {},
   });
   try {
-    const h = await jsonFetch<DockerHealthStatus>(`${offlineDaemon.url}/api/desktops/health`);
+    const h = await jsonFetch<ContainerEngineHealthStatus>(`${offlineDaemon.url}/api/desktops/health`);
     assert.equal(h.status, 200);
     assert.ok(typeof h.data.wslConfigSnippet === 'string' && h.data.wslConfigSnippet.includes('autoMemoryReclaim=gradual'));
     assert.equal(typeof h.data.wslConfigExists, 'boolean');
-    assert.equal(typeof h.data.dockerDesktopInstalled, 'boolean');
     if (!h.data.available) {
       const buildRes = await jsonFetch<{ running: boolean; exitCode: number | null; error: string | null }>(
         `${offlineDaemon.url}/api/desktops/image/build`,
         { method: 'POST' },
       );
       assert.equal(buildRes.status, 200);
-      assert.equal(buildRes.data.running, false, 'Build must NOT stay stuck running when Docker is offline');
+      assert.equal(buildRes.data.running, false, 'Build must NOT stay stuck running when container engine is offline');
       assert.equal(buildRes.data.exitCode, 1);
       assert.ok(buildRes.data.error?.toLowerCase().includes('offline'));
       const ag = await jsonFetch<{ agent: AgentRecord }>(`${offlineDaemon.url}/api/agents`, {
@@ -431,15 +436,15 @@ async function main(): Promise<void> {
       assert.equal(nativeAg.status, 201);
       assert.equal(nativeAg.data.agent.environment?.mode, 'native');
     }
-    pass('1. Real Docker offline fallback & .wslconfig snippet', h.data.available ? 'Docker online' : 'docker_offline graceful + native unaffected');
+    pass('1. Real container engine offline fallback & .wslconfig snippet', h.data.available ? 'Engine online' : 'engine_offline graceful + native unaffected');
   } finally {
     await offlineDaemon.close();
     fs.rmSync(offlineDir, { recursive: true, force: true });
   }
 
-  // ── Checks 2–10 with MockDockerTransport (real Playwright CDP + real WS VNC + real FS mounts)
+  // ── Checks 2–10 with MockOciTransport (real Playwright CDP + real WS VNC + real FS mounts)
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-iso-mock-'));
-  const mockDocker = new MockDockerTransport();
+  const mockOci = new MockOciTransport();
   const fixture = await startFixtureWebServer();
   const bearerToken = 'test-bearer-secret-token';
   const daemon = await createDaemonApp({
@@ -451,7 +456,7 @@ async function main(): Promise<void> {
     serveWeb: false,
     autoConnectMcp: false,
     startScheduler: false,
-    dockerTransport: mockDocker,
+    ociTransports: { 'oci-podman': mockOci },
   });
 
   try {
@@ -536,7 +541,7 @@ async function main(): Promise<void> {
       username: 'alice',
       password: 'SUPER_SECRET_PASSWORD_999',
     });
-    const alphaInsp = await mockDocker.inspectContainer(alphaWake.data.desktop.containerId!);
+    const alphaInsp = await mockOci.inspectContainer(alphaWake.data.desktop.containerId!);
     assert.ok(alphaInsp);
     assert.ok(!alphaInsp.env.join(' ').includes('SUPER_SECRET_PASSWORD_999'), 'Vault secret must NEVER enter container env');
     assert.ok(!alphaInsp.mounts.some((m) => m.source.toLowerCase().includes('vault')), 'Vault dir must NEVER mount in container');
@@ -670,7 +675,7 @@ async function main(): Promise<void> {
 
     // VNC proxy drops RFB PointerEvent (0x05) in Watch mode, forwards in Take Over mode
     const vncWs = await openWs(`${daemon.url.replace(/^http/, 'ws')}/ws/desktop/${alpha.id}/vnc?token=${bearerToken}`);
-    const mockRec = Array.from(mockDocker.containers.values()).find((c) => c.opts.labels['cc.agentId'] === alpha.id)!;
+    const mockRec = Array.from(mockOci.containers.values()).find((c) => c.opts.labels['cc.agentId'] === alpha.id)!;
     vncWs.send(Buffer.from([0x05, 0x01, 0x00, 0x10]));
     await new Promise((r) => setTimeout(r, 60));
     assert.equal(mockRec.vncServer!.receivedFrames.length, 0, 'RFB PointerEvent must be dropped in Watch mode');
@@ -765,7 +770,7 @@ async function main(): Promise<void> {
     await daemon.desktopRuntime.desktopType(alpha, 'hello desktop');
     await daemon.desktopRuntime.desktopHotkey(alpha, 'Ctrl+s');
 
-    // Kill Switch terminates long docker exec
+    // Kill Switch terminates long container exec
     const longPromise = daemon.desktopRuntime.runCommand(alpha, 'SLEEP_LONG', { initiatedBy: 'agent' });
     await new Promise((r) => setTimeout(r, 80));
     const killed = daemon.desktopRuntime.killRunningCommand(alpha.id);
@@ -812,12 +817,12 @@ async function main(): Promise<void> {
     assert.ok(recStopped.steps.length >= 2, `Expected >=2 recorded desktop steps, got ${recStopped.steps.length}`);
     pass('10. Teach a Task desktop step capture', `captured ${recStopped.steps.length} steps`);
 
-    // ── Check 11: VM-only desktop_start_docker tool (isolation, offline->online boot & approval modes)
+    // ── Check 11: VM-only desktop_start_engine tool (desktop_start_docker removed)
     const nativeRes = await jsonFetch<{ agent: AgentRecord }>(`${daemon.url}/api/agents`, {
       method: 'POST',
       headers: authHdr,
       body: JSON.stringify({
-        name: 'Native No Docker',
+        name: 'Native No Engine',
         division: 'Ops',
         role: 'Native',
         approvalMode: 'smart_auto',
@@ -826,18 +831,19 @@ async function main(): Promise<void> {
     assert.equal(nativeRes.status, 201);
     const nativeAgent = nativeRes.data.agent;
     const nativeToolNames = daemon.toolRegistry.listAllowedToolsForAgent(nativeAgent).map((t) => t.name);
-    assert.ok(!nativeToolNames.includes('desktop_start_docker'), 'Native agent must NOT see desktop_start_docker');
+    assert.ok(!nativeToolNames.includes('desktop_start_engine'), 'Native agent must NOT see desktop_start_engine');
+    assert.ok(!nativeToolNames.includes('desktop_start_docker'), 'desktop_start_docker must be removed');
     const nativeDenied = await daemon.toolRegistry.executeToolCall({
       agent: nativeAgent,
-      jobId: 'job-docker-native-deny',
+      jobId: 'job-engine-native-deny',
       channelId: nativeAgent.dmChannelId ?? 'ch-none',
-      callId: 'call-native-docker',
-      qualifiedName: 'desktop_start_docker',
+      callId: 'call-native-engine',
+      qualifiedName: 'desktop_start_engine',
       args: {},
       turnTainted: false,
       signal: new AbortController().signal,
     });
-    assert.equal(nativeDenied.decision, 'denied', 'Native agent must be denied desktop_start_docker at runtime');
+    assert.equal(nativeDenied.decision, 'denied', 'Native agent must be denied desktop_start_engine at runtime');
 
     // Switch alpha (isolated_desktop) to smart_auto and verify visibility + offline->online boot
     await jsonFetch(`${daemon.url}/api/agents/${alpha.id}/approval-mode`, {
@@ -847,16 +853,17 @@ async function main(): Promise<void> {
     });
     const alphaSmart = daemon.store.getAgent(alpha.id)!;
     const alphaToolNames = daemon.toolRegistry.listAllowedToolsForAgent(alphaSmart).map((t) => t.name);
-    assert.ok(alphaToolNames.includes('desktop_start_docker'), 'Isolated desktop agent must see desktop_start_docker');
+    assert.ok(alphaToolNames.includes('desktop_start_engine'), 'Isolated desktop agent must see desktop_start_engine');
+    assert.ok(!alphaToolNames.includes('desktop_start_docker'), 'desktop_start_docker must be removed');
 
-    mockDocker.online = false;
-    mockDocker.startDockerCalls = 0;
+    mockOci.online = false;
+    mockOci.startEngineCalls = 0;
     const bootOutcome = await daemon.toolRegistry.executeToolCall({
       agent: alphaSmart,
-      jobId: 'job-docker-start-ok',
+      jobId: 'job-engine-start-ok',
       channelId: alphaSmart.dmChannelId ?? 'ch-none',
-      callId: 'call-docker-start-1',
-      qualifiedName: 'desktop_start_docker',
+      callId: 'call-engine-start-1',
+      qualifiedName: 'desktop_start_engine',
       args: { waitForReady: true, timeoutMs: 5000 },
       turnTainted: false,
       signal: new AbortController().signal,
@@ -872,15 +879,15 @@ async function main(): Promise<void> {
     assert.equal(bootJson.alreadyRunning, false);
     assert.equal(bootJson.started, true);
     assert.equal(bootJson.ready, true);
-    assert.equal(mockDocker.startDockerCalls, 1);
+    assert.equal(mockOci.startEngineCalls, 1);
 
     // Calling again while already online returns alreadyRunning: true
     const alreadyOutcome = await daemon.toolRegistry.executeToolCall({
       agent: alphaSmart,
-      jobId: 'job-docker-start-already',
+      jobId: 'job-engine-start-already',
       channelId: alphaSmart.dmChannelId ?? 'ch-none',
-      callId: 'call-docker-start-2',
-      qualifiedName: 'desktop_start_docker',
+      callId: 'call-engine-start-2',
+      qualifiedName: 'desktop_start_engine',
       args: {},
       turnTainted: false,
       signal: new AbortController().signal,
@@ -897,8 +904,8 @@ async function main(): Promise<void> {
     // Tainted turn in smart_auto must require approval
     const taintedDecision = evaluateToolCall({
       agent: alphaSmart,
-      qualifiedToolName: 'desktop_start_docker',
-      rawToolName: 'desktop_start_docker',
+      qualifiedToolName: 'desktop_start_engine',
+      rawToolName: 'desktop_start_engine',
       source: 'builtin',
       riskTier: 'WORKSPACE_WRITE',
       args: {},
@@ -911,8 +918,8 @@ async function main(): Promise<void> {
     const manualAlpha = { ...alphaSmart, approvalMode: 'manual' as const };
     const manualDecision = evaluateToolCall({
       agent: manualAlpha,
-      qualifiedToolName: 'desktop_start_docker',
-      rawToolName: 'desktop_start_docker',
+      qualifiedToolName: 'desktop_start_engine',
+      rawToolName: 'desktop_start_engine',
       source: 'builtin',
       riskTier: 'WORKSPACE_WRITE',
       args: {},
@@ -920,8 +927,8 @@ async function main(): Promise<void> {
     });
     assert.equal(manualDecision.action, 'require_approval');
     assert.equal(manualDecision.riskCategory, 'MANUAL_APPROVAL');
-    mockDocker.online = true;
-    pass('11. VM-only desktop_start_docker tool', 'native hidden/denied; isolated boot, alreadyRunning, tainted & manual gates verified');
+    mockOci.online = true;
+    pass('11. VM-only desktop_start_engine tool', 'native hidden/denied; desktop_start_docker removed; isolated boot, alreadyRunning, tainted & manual gates verified');
 
     console.log('\nALL 11/11 ISOLATED DESKTOP VERIFICATION CHECKS PASSED');
   } finally {

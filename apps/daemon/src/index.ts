@@ -15,7 +15,6 @@ import { seedInitialData } from './db/seed.js';
 import { CompositeEnvironmentRuntime } from './env/compositeEnvironmentRuntime.js';
 import { ContainerDesktopRuntime } from './env/containerDesktopRuntime.js';
 import { ContainerdEngineClient } from './env/containerdEngineClient.js';
-import { RealDockerEngineClient, type DockerEngineTransport } from './env/dockerClient.js';
 import type { EnvironmentRuntime } from './env/environmentRuntime.js';
 import { LocalEnvironmentRuntime } from './env/localEnvironmentRuntime.js';
 import { createOfflineOciTransport, type OciEngineKind, type OciEngineTransport } from './env/ociTransport.js';
@@ -74,7 +73,6 @@ export interface CreateDaemonOptions {
   logger?: boolean;
   autoConnectMcp?: boolean;
   startScheduler?: boolean;
-  dockerTransport?: DockerEngineTransport;
   ociTransports?: Partial<Record<OciEngineKind, OciEngineTransport>>;
 }
 
@@ -103,20 +101,11 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
         'oci-containerd':
           options.ociTransports['oci-containerd'] ??
           createOfflineOciTransport('oci-containerd', 'containerd (nerdctl)'),
-        'oci-docker':
-          options.ociTransports['oci-docker'] ?? createOfflineOciTransport('oci-docker', 'Docker Engine'),
       }
-    : options?.dockerTransport
-      ? {
-          'oci-podman': createOfflineOciTransport('oci-podman', 'Podman'),
-          'oci-containerd': createOfflineOciTransport('oci-containerd', 'containerd (nerdctl)'),
-          'oci-docker': options.dockerTransport,
-        }
-      : {
-          'oci-podman': new PodmanEngineClient(),
-          'oci-containerd': new ContainerdEngineClient(),
-          'oci-docker': new RealDockerEngineClient(),
-        };
+    : {
+        'oci-podman': new PodmanEngineClient(),
+        'oci-containerd': new ContainerdEngineClient(),
+      };
   const tier2Selector = new Tier2OciSelector(tier2Transports, () =>
     sandboxRegistryRef
       ? sandboxRegistryRef.getEffectivePolicy()

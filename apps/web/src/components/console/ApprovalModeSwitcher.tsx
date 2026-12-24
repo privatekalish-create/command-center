@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AgentApprovalMode, EffectiveApprovalMode } from '@command-center/shared';
+import type { AgentApprovalMode, DeploymentProfile, EffectiveApprovalMode } from '@command-center/shared';
 import { Check, ChevronUp, RotateCcw, Shield, ShieldAlert, ShieldCheck } from 'lucide-react';
 
 interface ApprovalModeSwitcherProps {
@@ -7,6 +7,7 @@ interface ApprovalModeSwitcherProps {
   agentName: string;
   mode: AgentApprovalMode;
   globalDefault: EffectiveApprovalMode;
+  deploymentProfile?: DeploymentProfile;
   onChange: (agentId: string, nextMode: AgentApprovalMode) => Promise<void>;
 }
 
@@ -26,6 +27,7 @@ export function ApprovalModeSwitcher({
   agentName,
   mode,
   globalDefault,
+  deploymentProfile = 'personal',
   onChange,
 }: ApprovalModeSwitcherProps) {
   const [open, setOpen] = useState(false);
@@ -34,7 +36,10 @@ export function ApprovalModeSwitcher({
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
-  const effectiveMode: EffectiveApprovalMode = mode === 'inherit_global' ? globalDefault : mode;
+  const isEnterprise = deploymentProfile === 'enterprise';
+  const rawEffective: EffectiveApprovalMode = mode === 'inherit_global' ? globalDefault : mode;
+  const effectiveMode: EffectiveApprovalMode =
+    isEnterprise && rawEffective === 'unrestricted' ? 'manual' : rawEffective;
   const isSmartAuto = effectiveMode === 'smart_auto';
   const isUnrestricted = effectiveMode === 'unrestricted';
   const isInherited = mode === 'inherit_global';
@@ -213,9 +218,11 @@ export function ApprovalModeSwitcher({
             role="menuitemradio"
             aria-checked={effectiveMode === 'unrestricted'}
             data-testid="approval-mode-opt-unrestricted"
-            disabled={saving}
-            onClick={() => void handleSelect('unrestricted')}
-            className="w-full text-left px-2.5 py-2 border control-radius flex items-start gap-2.5 cursor-pointer hover:brightness-115 disabled:opacity-50"
+            disabled={saving || isEnterprise}
+            onClick={() => {
+              if (!isEnterprise) void handleSelect('unrestricted');
+            }}
+            className="w-full text-left px-2.5 py-2 border control-radius flex items-start gap-2.5 cursor-pointer hover:brightness-115 disabled:opacity-45 disabled:cursor-not-allowed"
             style={{
               backgroundColor: mode === 'unrestricted' ? 'var(--status-danger-bg)' : 'transparent',
               borderColor: mode === 'unrestricted' ? 'var(--status-danger)' : 'transparent',
@@ -230,7 +237,9 @@ export function ApprovalModeSwitcher({
                 {mode === 'unrestricted' && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-danger-text)' }} />}
               </div>
               <div className="text-[10.5px] leading-snug" style={{ color: 'var(--text-muted)' }}>
-                Auto-run all allowed tools (files, deletes, shell, browser, external, config) without asking. Payment cards stay gated; Kill Switch &amp; audit log stay active.
+                {isEnterprise
+                  ? 'Disabled in Enterprise setup.'
+                  : 'Auto-run all allowed tools (files, deletes, shell, browser, external, config) without asking. Payment cards stay gated; Kill Switch & audit log stay active.'}
               </div>
             </div>
           </button>

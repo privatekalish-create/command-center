@@ -181,7 +181,7 @@ export function LiveDesktopPanel({
     setBusy(true);
     setError(null);
     try {
-      await api.getDockerHealth();
+      await api.getContainerEngineHealth();
       const next = await api.getDesktopState(agent.id);
       onDesktopStateUpdated(next);
     } catch (err) {
@@ -290,7 +290,6 @@ export function LiveDesktopPanel({
 
   const statusMeta: Record<string, { label: string; color: string; bg: string }> = {
     engine_offline: { label: 'Container Engine Offline', color: 'var(--status-danger)', bg: 'var(--status-danger-bg)' },
-    docker_offline: { label: 'Container Engine Offline', color: 'var(--status-danger)', bg: 'var(--status-danger-bg)' },
     asleep: { label: 'Asleep', color: 'var(--text-muted)', bg: 'var(--bg-elevated)' },
     waking: { label: 'Waking...', color: 'var(--accent-primary)', bg: 'var(--accent-bg)' },
     stopping: { label: 'Stopping...', color: 'var(--accent-primary)', bg: 'var(--accent-bg)' },
@@ -341,7 +340,7 @@ export function LiveDesktopPanel({
         </div>
 
         <div className="flex items-center gap-1 flex-wrap">
-          {status === 'engine_offline' || status === 'docker_offline' ? (
+          {status === 'engine_offline' ? (
             <button
               type="button"
               disabled={busy}
@@ -579,7 +578,7 @@ export function LiveDesktopPanel({
               });
             }}
           />
-        ) : status === 'engine_offline' || status === 'docker_offline' ? (
+        ) : status === 'engine_offline' ? (
           <div className="p-4 max-w-sm text-center space-y-2.5">
             <Monitor className="w-8 h-8 mx-auto opacity-50" style={{ color: 'var(--status-danger)' }} />
             <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>

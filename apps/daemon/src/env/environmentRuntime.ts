@@ -34,10 +34,10 @@ export interface EnvironmentFileContent {
 /**
  * Future-ready isolation contract for per-agent execution environments.
  * Default implementation: `LocalEnvironmentRuntime` (native Windows 11 / Linux sandboxing).
- * A `DockerEnvironmentRuntime` can plug into this exact interface later without rewriting tools or UI.
+ * A `ContainerDesktopRuntime` plugs into this exact interface without rewriting tools or UI.
  */
 export interface EnvironmentRuntime {
-  readonly kind: 'local' | 'docker' | 'sandbox';
+  readonly kind: 'local' | 'container' | 'sandbox';
   readonly sharedDir: string;
 
   // Terminal streaming, human takeover & Kill Switch

@@ -84,22 +84,22 @@ async function main(): Promise<void> {
     });
     assert.equal(localHealth.data.telemetry.healthStatus, 'healthy');
 
-    const magos = agentsRes.data.agents.find((a) => a.slug === 'engineer')!;
-    const archivist = agentsRes.data.agents.find((a) => a.slug === 'researcher')!;
-    assert.ok(magos.dmChannelId && archivist.dmChannelId);
+    const engineer = agentsRes.data.agents.find((a) => a.slug === 'engineer')!;
+    const researcher = agentsRes.data.agents.find((a) => a.slug === 'researcher')!;
+    assert.ok(engineer.dmChannelId && researcher.dmChannelId);
 
     // 2. Soul & Memory hot-reload + FTS5 search
     const soulMarker = 'SOUL-MARKER-ALPHA-99';
     const memMarker = 'PROJECT-ORION';
-    await jsonFetch(`${daemon.url}/api/agents/${magos.id}/soul`, {
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}/soul`, {
       method: 'PUT',
       body: JSON.stringify({ content: `# Soul\nSignature phrase: ${soulMarker}` }),
     });
-    await jsonFetch(`${daemon.url}/api/agents/${magos.id}/memory`, {
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}/memory`, {
       method: 'PUT',
       body: JSON.stringify({ content: `# Memory\nPrimary dock: Workspace Hub 7` }),
     });
-    await jsonFetch(`${daemon.url}/api/agents/${magos.id}/memory/items`, {
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}/memory/items`, {
       method: 'POST',
       body: JSON.stringify({
         tier: 'core',
@@ -110,11 +110,11 @@ async function main(): Promise<void> {
     });
 
     const ftsRes = await jsonFetch<{ items: Array<{ content: string }> }>(
-      `${daemon.url}/api/agents/${magos.id}/memory/search?q=${memMarker}`,
+      `${daemon.url}/api/agents/${engineer.id}/memory/search?q=${memMarker}`,
     );
     assert.ok(ftsRes.data.items.some((i) => i.content.includes(memMarker)), 'FTS5 search must return new memory item');
 
-    const turnRes = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const turnRes = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'Confirm Soul and Memory telemetry.' }),
     });
@@ -122,7 +122,7 @@ async function main(): Promise<void> {
     const doneJob = await waitForJobDone(daemon.url, turnRes.data.job.id);
     assert.equal(doneJob.status, 'completed', `Expected completed, got ${doneJob.status}: ${doneJob.errorText}`);
 
-    const msgRes = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`);
+    const msgRes = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`);
     const lastAgentMsg = [...msgRes.data.messages].reverse().find((m) => m.senderType === 'agent');
     assert.ok(lastAgentMsg?.contentMd.includes(soulMarker), 'Streamed reply must reflect updated SOUL.md');
     assert.ok(lastAgentMsg?.contentMd.includes(memMarker), 'Streamed reply must reflect new FTS5 memory item');
@@ -138,11 +138,11 @@ async function main(): Promise<void> {
     let maxObservedActive = 0;
     let maxObservedQueued = 0;
 
-    const sendA = jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const sendA = jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'Slot test Alpha' }),
     });
-    const sendB = jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${archivist.dmChannelId}/messages`, {
+    const sendB = jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${researcher.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'Slot test Beta' }),
     });
@@ -171,7 +171,7 @@ async function main(): Promise<void> {
 
     // 4. Privacy-strict routing & fallback audit when local server stops
     await mock.close();
-    const archTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${archivist.dmChannelId}/messages`, {
+    const archTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${researcher.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'Should fail locally without cloud leak' }),
     });
@@ -180,16 +180,16 @@ async function main(): Promise<void> {
     assert.match(archJob.errorText ?? '', /offline|PRIVACY LOCK/i);
 
     // Ensure Engineer (non-privacy-strict) attempts fallback and records provider_fallback audit
-    await jsonFetch(`${daemon.url}/api/agents/${magos.id}`, {
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}`, {
       method: 'PATCH',
       body: JSON.stringify({ fallbackProviderId: 'google-acp-default', privacyStrict: false }),
     });
     // Also check Researcher with an explicit non-local fallback refuses with PRIVACY LOCK
-    await jsonFetch(`${daemon.url}/api/agents/${archivist.id}`, {
+    await jsonFetch(`${daemon.url}/api/agents/${researcher.id}`, {
       method: 'PATCH',
       body: JSON.stringify({ fallbackProviderId: 'google-acp-default', privacyStrict: true }),
     });
-    const archStrictTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${archivist.dmChannelId}/messages`, {
+    const archStrictTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${researcher.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'Refuse cloud fallback test' }),
     });
@@ -197,11 +197,11 @@ async function main(): Promise<void> {
     assert.equal(archStrictJob.status, 'failed');
     assert.match(archStrictJob.errorText ?? '', /PRIVACY LOCK/i);
 
-    const magosTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`, {
+    const engineerTurn = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: 'Trigger fallback audit test' }),
     });
-    await waitForJobDone(daemon.url, magosTurn.data.job.id, 15_000);
+    await waitForJobDone(daemon.url, engineerTurn.data.job.id, 15_000);
     const auditRes = await jsonFetch<{ logs: AuditLogRecord[] }>(`${daemon.url}/api/audit?limit=50`);
     assert.ok(auditRes.data.logs.some((l) => l.actionType === 'privacy_lock_blocked'), 'Expected privacy_lock_blocked audit entry');
     assert.ok(auditRes.data.logs.some((l) => l.actionType === 'provider_fallback'), 'Expected provider_fallback audit entry');
@@ -217,12 +217,12 @@ async function main(): Promise<void> {
       serveWeb: false,
     });
     const brainAfter = await jsonFetch<{ soulMd: string; memoryMd: string; memoryItems: Array<{ content: string }> }>(
-      `${daemon.url}/api/agents/${magos.id}/brain`,
+      `${daemon.url}/api/agents/${engineer.id}/brain`,
     );
     assert.ok(brainAfter.data.soulMd.includes(soulMarker));
     assert.ok(brainAfter.data.memoryMd.includes('Workspace Hub 7'));
     assert.ok(brainAfter.data.memoryItems.some((i) => i.content.includes(memMarker)));
-    const msgsAfter = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${magos.dmChannelId}/messages`);
+    const msgsAfter = await jsonFetch<{ messages: MessageRecord[] }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`);
     assert.ok(msgsAfter.data.messages.length >= 2);
     pass('5. SQLite & workspace persistence across restart', `${msgsAfter.data.messages.length} messages preserved`);
 
@@ -233,7 +233,7 @@ async function main(): Promise<void> {
         {
           hostname: parsedUrl.hostname,
           port: parsedUrl.port,
-          path: `/api/agents/${magos.id}/files/../../config.json`,
+          path: `/api/agents/${engineer.id}/files/../../config.json`,
         },
         (res) => {
           res.resume();
@@ -244,7 +244,7 @@ async function main(): Promise<void> {
     });
     assert.ok(rawTraversalStatus === 400 || rawTraversalStatus === 403, `Expected 400/403 for raw traversal, got ${rawTraversalStatus}`);
     const encodedTraversal = await jsonFetch<{ error: string }>(
-      `${daemon.url}/api/agents/${magos.id}/files/..%2F..%2Fconfig.json`,
+      `${daemon.url}/api/agents/${engineer.id}/files/..%2F..%2Fconfig.json`,
     );
     assert.ok(
       encodedTraversal.status === 400 || encodedTraversal.status === 403,

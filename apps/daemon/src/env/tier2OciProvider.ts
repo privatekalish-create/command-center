@@ -49,18 +49,6 @@ const CAPABILITIES_MAP: Record<OciEngineKind, SandboxCapabilities> = {
     supportsNetworkAllowlist: true,
     supportsLiveExecStream: true,
   },
-  'oci-docker': {
-    tier: 'tier2_local_oci',
-    providerId: 'oci-docker',
-    displayName: 'Docker Engine (Optional Existing Install)',
-    license: 'Commercial seat may apply for Docker Desktop in large orgs',
-    supportsDesktopVm: true,
-    supportsOciImages: true,
-    supportsWasmModules: false,
-    requiresLocalVm: process.platform !== 'linux',
-    supportsNetworkAllowlist: true,
-    supportsLiveExecStream: true,
-  },
 };
 
 export class Tier2OciProvider implements SandboxProvider {
@@ -91,9 +79,7 @@ export class Tier2OciProvider implements SandboxProvider {
           detail:
             this.engineKind === 'oci-podman'
               ? 'Podman is online and ready for Tier 2 rootless containers and isolated desktops.'
-              : this.engineKind === 'oci-containerd'
-                ? 'containerd / nerdctl is online for Tier 2 container workloads.'
-                : 'Existing Docker Engine detected and online (optional compatibility backend).',
+              : 'containerd / nerdctl is online for Tier 2 container workloads.',
           canAutoStart: false,
           checkedAt,
         };
@@ -113,10 +99,8 @@ export class Tier2OciProvider implements SandboxProvider {
               ? process.platform === 'win32'
                 ? "Podman CLI installed. Click Start Engine or run 'podman machine start'."
                 : 'Podman installed. Start the Podman socket service to enable Tier 2 containers.'
-              : this.engineKind === 'oci-containerd'
-                ? 'nerdctl installed; start the containerd daemon to enable Tier 2 containers.'
-                : 'Existing Docker Engine is installed but stopped. Click Start Engine or call desktop_start_engine to start it (or install Podman for license-free Tier 2 containers).',
-          canAutoStart: Boolean(this.transport.startEngine ?? this.transport.startDocker),
+              : 'nerdctl installed; start the containerd daemon to enable Tier 2 containers.',
+          canAutoStart: Boolean(this.transport.startEngine),
           checkedAt,
         };
       }
@@ -131,9 +115,7 @@ export class Tier2OciProvider implements SandboxProvider {
         detail:
           this.engineKind === 'oci-podman'
             ? 'Optional — install Podman (Apache 2.0, rootless) for Tier 2 containers or isolated Linux desktops.'
-            : this.engineKind === 'oci-containerd'
-              ? 'Optional containerd / nerdctl runtime not detected.'
-              : 'Not installed (not required — Command Center runs natively on Tier 1 or Podman).',
+            : 'Optional containerd / nerdctl runtime not detected.',
         canAutoStart: false,
         checkedAt,
       };
@@ -156,7 +138,7 @@ export class Tier2OciProvider implements SandboxProvider {
     if (await this.transport.ping()) {
       return { ready: true, detail: `${this.capabilities.displayName} is already online.` };
     }
-    const starter = this.transport.startEngine ?? this.transport.startDocker;
+    const starter = this.transport.startEngine;
     if (!starter) {
       return { ready: false, detail: `${this.capabilities.displayName} cannot be started automatically.` };
     }
@@ -323,7 +305,7 @@ export class Tier2OciProvider implements SandboxProvider {
 
 /**
  * Policy-aware selector over Tier 2 OCI engines (Podman-first by default,
- * with optional containerd/nerdctl and existing Docker Engine compatibility).
+ * with optional containerd/nerdctl compatibility).
  */
 export class Tier2OciSelector {
   public readonly providers: Record<OciEngineKind, Tier2OciProvider>;
@@ -338,7 +320,6 @@ export class Tier2OciSelector {
     this.providers = {
       'oci-podman': new Tier2OciProvider('oci-podman', transports['oci-podman']),
       'oci-containerd': new Tier2OciProvider('oci-containerd', transports['oci-containerd']),
-      'oci-docker': new Tier2OciProvider('oci-docker', transports['oci-docker']),
     };
   }
 
@@ -357,9 +338,7 @@ export class Tier2OciSelector {
         ? ['oci-podman']
         : p.preferredOciEngine === 'containerd'
           ? ['oci-containerd']
-          : p.preferredOciEngine === 'docker'
-            ? ['oci-docker']
-            : ['oci-podman', 'oci-containerd', 'oci-docker'];
+          : ['oci-podman', 'oci-containerd'];
     const blocked = new Set<SandboxProviderId>(p.blockedProviders);
     return base.filter((id) => !blocked.has(id));
   }
@@ -414,7 +393,7 @@ export class Tier2OciSelector {
     // Pass 2: compatibility for mock transports in tests that omit isInstalled().
     for (const kind of candidates) {
       const t = this.providers[kind].transport;
-      if (t.isInstalled === undefined && (t.startEngine || t.startDocker)) {
+      if (t.isInstalled === undefined && t.startEngine) {
         this.cachedPreferredInstalledKind = { kind, at: now };
         return this.providers[kind];
       }
@@ -460,14 +439,14 @@ export class Tier2OciSelector {
           endpoint: t.endpoint,
           installed: true,
           online: false,
-          canAutoStart: Boolean(t.startEngine || t.startDocker),
+          canAutoStart: Boolean(t.startEngine),
         };
       }
     }
 
     for (const kind of candidates) {
       const t = this.providers[kind].transport;
-      if (t.isInstalled === undefined && (t.startEngine || t.startDocker)) {
+      if (t.isInstalled === undefined && t.startEngine) {
         this.cachedPreferredInstalledKind = { kind, at: now };
         return {
           engineKind: kind,
@@ -522,7 +501,7 @@ export class Tier2OciSelector {
         error: `${target.transport.displayName ?? target.engineKind} is not installed on this machine. Install Podman (Apache 2.0, recommended) or switch the preferred container engine in Global Settings > Environments.`,
       };
     }
-    const starter = target.transport.startEngine ?? target.transport.startDocker;
+    const starter = target.transport.startEngine;
     if (!starter) {
       return {
         started: false,
@@ -628,18 +607,6 @@ export class Tier2OciSelector {
         return selector.resolveTargetEngine(true);
       },
       async startEngine() {
-        const res = await selector.startEngine();
-        return {
-          started: res.started,
-          providerId: res.providerId,
-          displayName: res.providerId
-            ? (selector.providers[res.providerId].transport.displayName ?? res.providerId)
-            : undefined,
-          endpoint: res.providerId ? selector.providers[res.providerId].transport.endpoint : undefined,
-          error: res.error,
-        };
-      },
-      async startDocker() {
         const res = await selector.startEngine();
         return {
           started: res.started,

@@ -3,14 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createDaemonApp } from '../index.js';
-import type { DockerEngineTransport } from '../env/dockerClient.js';
+import type { OciEngineTransport } from '../env/ociTransport.js';
 import type { LocalEnvironmentRuntime } from '../env/localEnvironmentRuntime.js';
 
 function pass(label: string, detail?: string): void {
   console.log(`[PASS] ${label}${detail ? ` — ${detail}` : ''}`);
 }
 
-function makeOfflineMockTransport(): DockerEngineTransport {
+function makeOfflineMockTransport(): OciEngineTransport {
   return {
     endpoint: 'mock://offline-oci',
     async ping() {
@@ -238,7 +238,7 @@ async function run(): Promise<void> {
     autoConnectMcp: false,
     startScheduler: false,
     healthCheckIntervalMs: 0,
-    dockerTransport: makeOfflineMockTransport(),
+    ociTransports: { 'oci-podman': makeOfflineMockTransport() },
   });
 
   try {
@@ -310,10 +310,10 @@ async function run(): Promise<void> {
     assert.equal(killedResult.killed, true, 'Long-running Tier 1 command must be terminated by stop-all');
     pass('4. Global stop-all Kill Switch terminates Tier 1 exec', `stopped=${stopAllJson.stopped}, duration=${killedResult.durationMs}ms`);
 
-    // ── Check 5: Enterprise policy lockdown (403 on locked fields, docker blocked)
+    // ── Check 5: Enterprise policy lockdown (403 on locked fields, oci-containerd blocked)
     fs.writeFileSync(
       policyFile,
-      JSON.stringify({ blockedProviders: ['oci-docker'], forceTier: 'tier1_builtin' }, null, 2),
+      JSON.stringify({ blockedProviders: ['oci-containerd'], forceTier: 'tier1_builtin' }, null, 2),
       'utf-8',
     );
     process.env.CC_SANDBOX_POLICY_PATH = policyFile;
@@ -326,8 +326,9 @@ async function run(): Promise<void> {
     assert.equal(lockedSnap.enterprisePolicyLocked, true);
     assert.ok(lockedSnap.lockedFields.includes('blockedProviders'));
     assert.ok(lockedSnap.lockedFields.includes('forceTier'));
-    const dockerEntry = lockedSnap.providers.find((p) => p.capabilities.providerId === 'oci-docker');
-    assert.equal(dockerEntry?.health.status, 'blocked_by_policy', 'oci-docker must report blocked_by_policy');
+    assert.ok(!lockedSnap.providers.some((p) => p.capabilities.providerId === 'oci-docker'), 'oci-docker must NOT exist');
+    const ctdEntry = lockedSnap.providers.find((p) => p.capabilities.providerId === 'oci-containerd');
+    assert.equal(ctdEntry?.health.status, 'blocked_by_policy', 'oci-containerd must report blocked_by_policy');
 
     const denyRes = await fetch(`${base}/api/sandboxes/policy`, {
       method: 'PATCH',
@@ -342,9 +343,9 @@ async function run(): Promise<void> {
       body: JSON.stringify({ defaultNetworkPolicy: 'none' }),
     });
     assert.equal(allowRes.status, 200, 'Modifying non-locked field must still succeed');
-    pass('5. Enterprise policy lockdown', 'docker blocked_by_policy; locked PATCH -> 403; unlocked PATCH -> 200');
+    pass('5. Enterprise policy lockdown', 'oci-containerd blocked_by_policy; locked PATCH -> 403; unlocked PATCH -> 200');
 
-    // ── Check 6: Docker-agnostic UI & setup script copy audit ───────────────
+    // ── Check 6: Docker-free UI & setup script copy audit ───────────────────
     const repoRoot = path.resolve(process.cwd());
     const filesToAudit = [
       'apps/web/src/components/modals/GlobalSettingsModal.tsx',
@@ -352,7 +353,16 @@ async function run(): Promise<void> {
       'apps/web/src/components/env/LiveDesktopPanel.tsx',
       'apps/desktop/scripts/setupPrerequisites.ps1',
     ];
-    const forbidden = ['1-CLICK INSTALL WSL2 & DOCKER', 'START DOCKER DESKTOP', 'Docker.DockerDesktop'];
+    const forbidden = [
+      '1-CLICK INSTALL WSL2 & DOCKER',
+      'START DOCKER DESKTOP',
+      'Docker.DockerDesktop',
+      'Docker Desktop',
+      'oci-docker',
+      'desktop_start_docker',
+      'docker_offline',
+      'setup/start-docker',
+    ];
     for (const rel of filesToAudit) {
       const content = fs.readFileSync(path.join(repoRoot, rel), 'utf-8');
       for (const phrase of forbidden) {

@@ -6,10 +6,10 @@ import path from 'node:path';
 import {
   normalizeAgentEnvironmentConfig,
   type AgentRecord,
+  type ContainerEngineHealthStatus,
   type DesktopContainerState,
   type DesktopContainerStatus,
   type DesktopImageBuildStatus,
-  type DockerHealthStatus,
   type EnvActivityItem,
   type EnvironmentFileEntry,
   type RecordedStep,
@@ -20,13 +20,13 @@ import type { EventBus } from '../runtime/eventBus.js';
 import { SandboxViolationError } from '../runtime/workspaceManager.js';
 import type { SecretRedactor } from '../vault/secretRedactor.js';
 import {
-  RealDockerEngineClient,
   WSL_CONFIG_SNIPPET,
   resolveDesktopImageDir,
-  type DockerEngineTransport,
-  type DockerExecResult,
-} from './dockerClient.js';
-import type { OciEngineKind } from './ociTransport.js';
+  type OciEngineKind,
+  type OciEngineTransport,
+  type OciExecResult,
+} from './ociTransport.js';
+import { PodmanEngineClient } from './podmanEngineClient.js';
 import type {
   EnvironmentFileContent,
   EnvironmentRuntime,
@@ -273,10 +273,10 @@ interface ContainerTerminalInternal {
 export type DesktopStepListener = (agentId: string, step: Omit<RecordedStep, 'index' | 'timestamp'>) => void;
 
 export class ContainerDesktopRuntime implements EnvironmentRuntime {
-  public readonly kind = 'docker' as const;
+  public readonly kind = 'container' as const;
   public readonly sharedDir: string;
   public readonly agentsDir: string;
-  public readonly transport: DockerEngineTransport;
+  public readonly transport: OciEngineTransport;
 
   private metas = new Map<string, DesktopMeta>();
   private wakePromises = new Map<string, Promise<DesktopContainerState>>();
@@ -290,7 +290,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
   private stepListeners = new Set<DesktopStepListener>();
   private beforeSleepHook: ((agentId: string) => Promise<void>) | null = null;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
-  private lastDockerOnline = false;
+  private lastEngineOnline = false;
   private buildAbort: AbortController | null = null;
   private buildStatus: DesktopImageBuildStatus = {
     running: false,
@@ -307,13 +307,13 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     private readonly store: CommandCenterStore,
     private readonly eventBus: EventBus,
     private readonly redactor?: SecretRedactor,
-    transport?: DockerEngineTransport,
+    transport?: OciEngineTransport,
   ) {
     this.sharedDir = path.join(dataDir, 'shared');
     this.agentsDir = path.join(dataDir, 'agents');
     fs.mkdirSync(this.sharedDir, { recursive: true });
     fs.mkdirSync(this.agentsDir, { recursive: true });
-    this.transport = transport ?? new RealDockerEngineClient();
+    this.transport = transport ?? new PodmanEngineClient();
     this.startIdleLoop();
   }
 
@@ -377,7 +377,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     if (!m) {
       m = {
         agentId: agent.id,
-        status: this.lastDockerOnline ? 'asleep' : 'engine_offline',
+        status: this.lastEngineOnline ? 'asleep' : 'engine_offline',
         containerId: null,
         containerName: this.getContainerName(agent.id),
         engineKind: null,
@@ -446,14 +446,14 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     return state;
   }
 
-  private getPinnedTransport(m: DesktopMeta | undefined | null): DockerEngineTransport {
+  private getPinnedTransport(m: DesktopMeta | undefined | null): OciEngineTransport {
     if (m?.engineKind && this.transport.getTransportForKind) {
       return this.transport.getTransportForKind(m.engineKind) ?? this.transport;
     }
     return this.transport;
   }
 
-  private getPinnedTransportForAgent(agentId: string): DockerEngineTransport {
+  private getPinnedTransportForAgent(agentId: string): OciEngineTransport {
     return this.getPinnedTransport(this.metas.get(agentId));
   }
 
@@ -490,7 +490,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       };
     }
 
-    const engineKind = target?.engineKind ?? this.transport.engineKind ?? 'oci-docker';
+    const engineKind = target?.engineKind ?? this.transport.engineKind ?? 'oci-podman';
     const engineName = target?.displayName ?? this.transport.displayName ?? 'Container Engine';
     const endpoint = target?.endpoint ?? this.transport.endpoint;
     const installed = target
@@ -500,7 +500,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         : false;
     const canAutoStart = target
       ? target.canAutoStart
-      : Boolean(this.transport.startEngine ?? this.transport.startDocker);
+      : Boolean(this.transport.startEngine);
 
     let message: string;
     if (installed && canAutoStart) {
@@ -514,16 +514,12 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     return { engineKind, engineName, endpoint, installed, canAutoStart, message };
   }
 
-  async getDockerHealth(): Promise<DockerHealthStatus> {
+  async getEngineHealth(): Promise<ContainerEngineHealthStatus> {
     const settings = this.store.getGlobalSettings().desktopEnvironments;
     const online = await this.transport.ping();
-    this.lastDockerOnline = online;
+    this.lastEngineOnline = online;
 
     const wsl = await this.transport.checkWslStatus();
-    const dockerDesktopInstalled =
-      process.platform === 'win32'
-        ? fs.existsSync('C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe')
-        : false;
     const wslConfigExists = fs.existsSync(path.join(os.homedir(), '.wslconfig'));
     const runningDesktops = Array.from(this.metas.values()).filter((m) => m.status === 'running').length;
 
@@ -542,12 +538,11 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       }
       return {
         available: false,
-        engineKind: offline.engineKind as DockerHealthStatus['engineKind'],
+        engineKind: offline.engineKind as ContainerEngineHealthStatus['engineKind'],
         engineName: offline.engineName,
         engineInstalled: offline.installed,
         engineVersion: null,
         endpoint: offline.endpoint,
-        dockerVersion: null,
         apiVersion: null,
         imagePresent: false,
         imageName: settings.imageName,
@@ -560,7 +555,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         wslVersion: wsl.version,
         wslDistros: wsl.distros,
         wslConfigSnippet: WSL_CONFIG_SNIPPET,
-        dockerDesktopInstalled,
         wslConfigExists,
         error: offline.message,
         checkedAt: new Date().toISOString(),
@@ -572,7 +566,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       const cfg = normalizeAgentEnvironmentConfig(ag.environment ?? ag.toolPolicy?.environment);
       if (cfg.mode !== 'isolated_desktop') continue;
       const m = this.ensureMeta(ag);
-      if (m.status === 'engine_offline' || m.status === 'docker_offline') {
+      if (m.status === 'engine_offline') {
         m.status = 'asleep';
         this.emitState(ag);
       }
@@ -583,12 +577,11 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
     return {
       available: true,
-      engineKind: this.transport.engineKind ?? 'oci-docker',
+      engineKind: this.transport.engineKind ?? 'oci-podman',
       engineName: this.transport.displayName ?? 'Container Engine',
       engineInstalled: true,
       engineVersion: ver?.version ?? null,
       endpoint: this.transport.endpoint,
-      dockerVersion: ver?.version ?? null,
       apiVersion: ver?.apiVersion ?? null,
       imagePresent: Boolean(img),
       imageName: settings.imageName,
@@ -601,7 +594,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       wslVersion: wsl.version,
       wslDistros: wsl.distros,
       wslConfigSnippet: WSL_CONFIG_SNIPPET,
-      dockerDesktopInstalled,
       wslConfigExists,
       error: null,
       checkedAt: new Date().toISOString(),
@@ -614,7 +606,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     if (this.autoBuildAttempted || this.buildStatus.running) return false;
     const settings = this.store.getGlobalSettings().desktopEnvironments;
     if (settings.autoBuildImageOnStartup === false) return false;
-    const health = await this.getDockerHealth();
+    const health = await this.getEngineHealth();
     if (!health.available || health.imagePresent) return false;
     this.autoBuildAttempted = true;
     await this.startImageBuild();
@@ -628,41 +620,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     }
     fs.writeFileSync(configPath, `${WSL_CONFIG_SNIPPET.trim()}\n`, 'utf-8');
     return { path: configPath, wrote: true };
-  }
-
-  startDockerDesktop(): { started: boolean; error?: string } {
-    if (process.platform === 'win32') {
-      const exe = 'C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe';
-      if (!fs.existsSync(exe)) {
-        return { started: false, error: 'Docker Desktop is not installed on this Windows machine.' };
-      }
-      const child = spawn(exe, [], { detached: true, stdio: 'ignore', windowsHide: false });
-      child.unref();
-      return { started: true };
-    }
-    if (process.platform === 'darwin') {
-      const child = spawn('open', ['-a', 'Docker'], { detached: true, stdio: 'ignore' });
-      child.unref();
-      return { started: true };
-    }
-    if (process.platform === 'linux') {
-      const child = spawn('sh', ['-c', 'systemctl --user start docker-desktop || systemctl start docker'], {
-        detached: true,
-        stdio: 'ignore',
-      });
-      child.unref();
-      return { started: true };
-    }
-    return { started: false, error: `Docker auto-launch is not supported on platform "${process.platform}".` };
-  }
-
-  async ensureDockerStarted(opts?: {
-    agentId?: string;
-    waitForReady?: boolean;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-  }) {
-    return this.ensureEngineStarted(opts);
   }
 
   async ensureEngineStarted(opts?: {
@@ -679,7 +636,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     engineName: string;
     engineInstalled: boolean;
     engineVersion: string | null;
-    dockerVersion?: string | null;
     imagePresent: boolean;
     elapsedMs: number;
     message: string;
@@ -691,7 +647,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       ? await this.transport.resolveTargetEngine()
       : null;
 
-    let engineKind: string = target?.engineKind ?? this.transport.engineKind ?? 'oci-docker';
+    let engineKind: string = target?.engineKind ?? this.transport.engineKind ?? 'oci-podman';
     let engineName: string = target?.displayName ?? this.transport.displayName ?? 'Container Engine';
     let engineInstalled = target
       ? target.installed
@@ -700,9 +656,9 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         : false;
 
     if (await this.transport.ping()) {
-      const health = await this.getDockerHealth();
+      const health = await this.getEngineHealth();
       const resolvedKind = health.engineKind ?? engineKind;
-      const ver = health.engineVersion ?? health.dockerVersion ?? null;
+      const ver = health.engineVersion ?? null;
       return {
         ok: true,
         alreadyRunning: true,
@@ -712,7 +668,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         engineName: health.engineName ?? engineName,
         engineInstalled: true,
         engineVersion: ver,
-        ...(resolvedKind === 'oci-docker' ? { dockerVersion: ver } : {}),
         imagePresent: health.imagePresent,
         elapsedMs: Date.now() - startTs,
         message: `${health.engineName ?? engineName} is already running.`,
@@ -729,7 +684,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         engineName,
         engineInstalled: false,
         engineVersion: null,
-        ...(engineKind === 'oci-docker' ? { dockerVersion: null } : {}),
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
         message:
@@ -747,7 +701,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         engineName,
         engineInstalled: false,
         engineVersion: null,
-        ...(engineKind === 'oci-docker' ? { dockerVersion: null } : {}),
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
         message: `${engineName} is not installed on this machine. Install Podman (Apache 2.0, recommended) in Global Settings > Environments, or switch this agent to Native (Tier 1) mode.`,
@@ -756,11 +709,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
     const launch = this.transport.startEngine
       ? await this.transport.startEngine()
-      : this.transport.startDocker
-        ? await this.transport.startDocker()
-        : engineKind === 'oci-docker'
-          ? this.startDockerDesktop()
-          : { started: false, error: `${engineName} cannot be started automatically.` };
+      : { started: false, error: `${engineName} cannot be started automatically.` };
 
     if ('providerId' in launch && typeof launch.providerId === 'string' && launch.providerId) {
       engineKind = launch.providerId;
@@ -778,7 +727,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         engineName,
         engineInstalled,
         engineVersion: null,
-        ...(engineKind === 'oci-docker' ? { dockerVersion: null } : {}),
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
         message: launch.error ?? `Unable to launch ${engineName}.`,
@@ -805,7 +753,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         engineName,
         engineInstalled: true,
         engineVersion: null,
-        ...(engineKind === 'oci-docker' ? { dockerVersion: null } : {}),
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
         message: `Launched ${engineName} (not waiting for readiness).`,
@@ -818,9 +765,9 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         throw new Error(`Aborted while waiting for ${engineName} to start.`);
       }
       if (await this.transport.ping()) {
-        const health = await this.getDockerHealth();
+        const health = await this.getEngineHealth();
         const resolvedKind = health.engineKind ?? engineKind;
-        const ver = health.engineVersion ?? health.dockerVersion ?? null;
+        const ver = health.engineVersion ?? null;
         return {
           ok: true,
           alreadyRunning: false,
@@ -830,7 +777,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
           engineName: health.engineName ?? engineName,
           engineInstalled: true,
           engineVersion: ver,
-          ...(resolvedKind === 'oci-docker' ? { dockerVersion: ver } : {}),
           imagePresent: health.imagePresent,
           elapsedMs: Date.now() - startTs,
           message: `${health.engineName ?? engineName} started and is ready.`,
@@ -857,7 +803,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       engineName,
       engineInstalled: true,
       engineVersion: null,
-      ...(engineKind === 'oci-docker' ? { dockerVersion: null } : {}),
       imagePresent: false,
       elapsedMs: Date.now() - startTs,
       message: `Launched ${engineName}, but it did not respond within ${Math.round(timeoutMs / 1000)}s.`,
@@ -1046,7 +991,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
   }
 
   private async waitForCdpReady(containerId: string, cdpPort: number, timeoutMs = 15_000): Promise<void> {
-    // Only probe real HTTP CDP port when using the real HttpDockerEngineTransport (mock transports expose Playwright CDP directly).
+    // Only probe real HTTP CDP port when using the real OciHttpEngineClient (mock transports expose Playwright CDP directly).
     if (!this.transport.getContainerLogs) return;
     const url = `http://127.0.0.1:${cdpPort}/json/version`;
     const deadline = Date.now() + timeoutMs;
@@ -1221,7 +1166,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     }
 
     const online = await this.transport.ping();
-    this.lastDockerOnline = online;
+    this.lastEngineOnline = online;
     if (!online) {
       const offline = await this.describeOfflineEngine();
       m.status = 'engine_offline';
@@ -1365,7 +1310,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     if (!m) return agent ? this.getDesktopState(agent) : null;
 
     this.stopFrameLoop(m);
-    if (m.status === 'asleep' || m.status === 'engine_offline' || m.status === 'docker_offline') {
+    if (m.status === 'asleep' || m.status === 'engine_offline') {
       return agent ? this.toState(agent, m) : null;
     }
 
@@ -1393,7 +1338,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       // ignore if already stopped
     }
 
-    m.status = this.lastDockerOnline ? 'asleep' : 'engine_offline';
+    m.status = this.lastEngineOnline ? 'asleep' : 'engine_offline';
     m.vncPort = null;
     m.cdpPort = null;
     m.controlMode = 'agent';
@@ -1739,7 +1684,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     return next;
   }
 
-  private checkXdoResult(res: DockerExecResult): { forwarded: boolean; reason?: string } {
+  private checkXdoResult(res: OciExecResult): { forwarded: boolean; reason?: string } {
     if (res.exitCode !== 0 && res.exitCode !== null) {
       const detail = (res.stderr || res.stdout || '').trim();
       return {
@@ -2080,7 +2025,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
   }
 
   // -------------------------------------------------------------------------
-  // EnvironmentRuntime — Terminal via docker exec
+  // EnvironmentRuntime — Terminal via container exec
   // -------------------------------------------------------------------------
 
   private ensureTerminalSession(agent: AgentRecord): ContainerTerminalInternal {
@@ -2109,12 +2054,12 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     return {
       agentId: sess.agentId,
       cwd: sess.cwd,
-      shell: 'docker exec /bin/bash',
+      shell: 'container exec /bin/bash',
       active: sess.listeners.size > 0 || sess.runningCommand !== null,
       controlMode: sess.controlMode,
       runningCommand: sess.runningCommand,
       runningPid: null,
-      runtimeKind: 'docker',
+      runtimeKind: 'container',
       updatedAt: sess.updatedAt,
     };
   }
@@ -2268,7 +2213,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       agentId: agent.id,
       category: 'terminal',
       title: res.killed ? `Killed: ${trimmed.slice(0, 60)}` : `Ran: ${trimmed.slice(0, 60)}`,
-      detail: `docker exec exit=${res.exitCode ?? 'killed'} (${durationMs}ms)`,
+      detail: `container exec exit=${res.exitCode ?? 'killed'} (${durationMs}ms)`,
       status: res.killed ? 'warning' : res.exitCode === 0 ? 'ok' : 'error',
     });
 

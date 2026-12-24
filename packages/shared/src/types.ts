@@ -586,6 +586,8 @@ export interface DockerHealthStatus {
   available: boolean;
   engineKind?: SandboxProviderId | null;
   engineName?: string | null;
+  engineInstalled?: boolean;
+  engineVersion?: string | null;
   endpoint: string;
   dockerVersion: string | null;
   apiVersion: string | null;
@@ -1862,6 +1864,9 @@ export type SseEvent =
         action: 'fresh' | 'compact' | 'activate' | 'delete';
       };
     }
+  | { type: 'feedback_created'; data: FeedbackReportRecord }
+  | { type: 'feedback_updated'; data: FeedbackReportRecord }
+  | { type: 'feedback_deleted'; data: { id: string } }
   | { type: 'error'; data: { channelId?: string; jobId?: string; agentId?: string; providerId?: string; code: string; message: string } };
 
 // ============================================================================
@@ -2001,12 +2006,18 @@ export const NotificationsBackupSettingsSchema = z.object({
 });
 export type NotificationsBackupSettings = z.infer<typeof NotificationsBackupSettingsSchema>;
 
+export const FeedbackSubmitModeSchema = z.enum(['auto', 'manual']);
+export type FeedbackSubmitMode = z.infer<typeof FeedbackSubmitModeSchema>;
+
 export const AdvancedSettingsSchema = z.object({
   screencastMaxFps: z.number().int().min(1).max(30).default(15),
   screencastQuality: z.number().int().min(20).max(95).default(72),
   maxImageUploadMb: z.number().int().min(1).max(50).default(10),
   maxFileUploadMb: z.number().int().min(1).max(100).default(20),
   logVerbosity: LogVerbositySchema.default('info'),
+  feedbackGithubRepo: z.string().trim().max(200).default(''),
+  feedbackGithubSubmitMode: FeedbackSubmitModeSchema.default('auto'),
+  feedbackGithubVaultHandle: z.string().trim().max(120).default(''),
 });
 export type AdvancedSettings = z.infer<typeof AdvancedSettingsSchema>;
 
@@ -2101,6 +2112,84 @@ export const UploadBackgroundInputSchema = z.object({
   dataBase64: z.string().min(1),
 });
 export type UploadBackgroundInput = z.infer<typeof UploadBackgroundInputSchema>;
+
+// ─── Feedback Hub (Bug Reports & Feature Requests) ──────────────────────────
+
+export const FeedbackKindSchema = z.enum(['bug', 'feature']);
+export type FeedbackKind = z.infer<typeof FeedbackKindSchema>;
+
+export const FeedbackSeveritySchema = z.enum(['low', 'medium', 'high', 'critical']);
+export type FeedbackSeverity = z.infer<typeof FeedbackSeveritySchema>;
+
+export const FeedbackStatusSchema = z.enum(['open', 'triaged', 'resolved', 'dismissed']);
+export type FeedbackStatus = z.infer<typeof FeedbackStatusSchema>;
+
+export interface FeedbackDiagnostics {
+  appVersion: string;
+  platform: string;
+  arch: string;
+  agentEnvMode?: string | null;
+  providerId?: string | null;
+  modelId?: string | null;
+  activeTier1ProviderId?: string | null;
+  activeTier2ProviderId?: string | null;
+  activeTier3ProviderId?: string | null;
+  engineKind?: string | null;
+  engineName?: string | null;
+  engineAvailable?: boolean | null;
+  engineInstalled?: boolean | null;
+  capturedAt: string;
+}
+
+export interface FeedbackReportRecord {
+  id: string;
+  kind: FeedbackKind;
+  title: string;
+  summary: string;
+  stepsToReproduce: string | null;
+  expectedBehavior: string | null;
+  actualBehavior: string | null;
+  proposedSolution: string | null;
+  severity: FeedbackSeverity;
+  component: string | null;
+  status: FeedbackStatus;
+  agentId: string | null;
+  agentName: string | null;
+  channelId: string | null;
+  source: 'agent' | 'user';
+  diagnostics: FeedbackDiagnostics | null;
+  githubIssueUrl: string | null;
+  githubIssueNumber: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateFeedbackReportInputSchema = z.object({
+  kind: FeedbackKindSchema,
+  title: z.string().trim().min(3).max(200),
+  summary: z.string().trim().min(3).max(4000),
+  stepsToReproduce: z.string().trim().max(4000).optional().nullable(),
+  expectedBehavior: z.string().trim().max(2000).optional().nullable(),
+  actualBehavior: z.string().trim().max(2000).optional().nullable(),
+  proposedSolution: z.string().trim().max(4000).optional().nullable(),
+  severity: FeedbackSeveritySchema.default('medium'),
+  component: z.string().trim().max(120).optional().nullable(),
+  agentId: z.string().trim().max(120).optional().nullable(),
+  channelId: z.string().trim().max(120).optional().nullable(),
+  includeDiagnostics: z.boolean().default(true),
+});
+export type CreateFeedbackReportInput = z.infer<typeof CreateFeedbackReportInputSchema>;
+
+export const UpdateFeedbackReportInputSchema = z.object({
+  status: FeedbackStatusSchema.optional(),
+  severity: FeedbackSeveritySchema.optional(),
+  title: z.string().trim().min(3).max(200).optional(),
+  summary: z.string().trim().min(3).max(4000).optional(),
+  component: z.string().trim().max(120).nullable().optional(),
+  githubIssueUrl: z.string().trim().max(500).nullable().optional(),
+  githubIssueNumber: z.number().int().positive().nullable().optional(),
+});
+export type UpdateFeedbackReportInput = z.infer<typeof UpdateFeedbackReportInputSchema>;
 
 export interface DiskUsageBreakdown {
   sqliteBytes: number;

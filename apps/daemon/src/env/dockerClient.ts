@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import {
   OciHttpEngineClient,
@@ -51,5 +52,37 @@ export class RealDockerEngineClient extends OciHttpEngineClient {
       return fs.existsSync('C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe') || fs.existsSync(this.endpoint);
     }
     return fs.existsSync(this.endpoint);
+  }
+
+  async startEngine(): Promise<{ started: boolean; error?: string }> {
+    if (process.platform === 'win32') {
+      const exe = 'C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe';
+      if (!fs.existsSync(exe)) {
+        return {
+          started: false,
+          error: 'Docker Desktop is not installed on this Windows machine. Install Podman (recommended, Apache 2.0) or Docker Desktop.',
+        };
+      }
+      const child = spawn(exe, [], { detached: true, stdio: 'ignore', windowsHide: false });
+      child.unref();
+      return { started: true };
+    }
+    if (process.platform === 'darwin') {
+      if (!fs.existsSync('/Applications/Docker.app')) {
+        return { started: false, error: 'Docker Desktop is not installed on this macOS machine.' };
+      }
+      const child = spawn('open', ['-a', 'Docker'], { detached: true, stdio: 'ignore' });
+      child.unref();
+      return { started: true };
+    }
+    if (process.platform === 'linux') {
+      const child = spawn('sh', ['-c', 'systemctl --user start docker-desktop || systemctl start docker'], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      return { started: true };
+    }
+    return { started: false, error: 'Docker Engine auto-launch is not supported on this platform.' };
   }
 }

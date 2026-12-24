@@ -4,6 +4,17 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.2] - 2026-12-24 — 1-Click Podman Installer, Tier 2 OCI Engine Fixes & Feedback Hub
+### Added
+- **Feedback Hub (Bug Reports & Feature Requests From Chat):** Added `feedback_reports` SQLite table, `feedbackService.ts` (secret redaction, sanitized non-secret diagnostics, Markdown formatting, automatic/manual GitHub Issue export via Encrypted Vault PAT handle, `gh` CLI, or `GITHUB_TOKEN`), `feedback_submit_report` / `feedback_list_reports` agent tools, global **GitHub Bug Report Submission Mode** (`auto` by default vs. `manual` with Approval Card), 6 `/api/feedback` routes, `FeedbackModal.tsx`, `REPORTS` top-bar badge, and `verify:feedback-oci` (**4/4** passed).
+- **Opt-In 1-Click Podman Installer:** Added `INSTALL PODMAN (1-CLICK)` (plus `COPY PODMAN INSTALL`) inside **Global Settings > Environments** (Tier 2 header and Podman card) and an inline installer shortcut inside **Agent Modal** when choosing `Isolated Desktop` with no engine installed.
+- **Hands-Free Podman Machine Setup (`setupPrerequisites.ps1`):** Added `Resolve-PodmanExe` and automatic `podman machine init` + `podman machine start` immediately after installing `RedHat.Podman` via `winget` (when WSL2 does not require a reboot first).
+
+### Fixed
+- **Tier 2 OCI Engine Split-Brain Bug:** Fixed `desktop_start_engine` reporting `Podman` while returning `"Docker Engine (Optional Existing Install) cannot be started automatically."` via `cachedPreferredInstalledKind` + `resolveTargetEngine()` in `tier2OciProvider.ts`.
+- **Docker Auto-Start & Windows Podman Detection:** Added `RealDockerEngineClient.startEngine()` (`dockerClient.ts`) and `resolvePodmanBinary()` (`podmanEngineClient.ts`, checking `PATH` plus standard Windows install locations).
+- **Accurate Offline Diagnostics & Naming Consistency:** Distinguished **not installed** vs. **installed but stopped** vs. **blocked by policy** in `containerDesktopRuntime.ts`, standardized runtime status to `engine_offline`, added `engineInstalled` / `engineVersion` metadata, and updated `browser_list_tabs` with `engineStatus`, `engineKind`, and `engineName`.
+
 ## [0.15.1] - 2026-12-24 — Per-Agent Fresh Chat, Manual Compaction, Context Usage Meter & Session History
 ### Added
 - **Per-Agent Session Threads (`agent_sessions` + `messages.session_id`):** Added SQLite-backed session tracking strictly scoped per `agentId` with idempotent legacy DM backfill, search, reopen, and scoped delete (never touching workspace files, `AGENTS.md`, `SOUL.md`, `MEMORY.md`, skills, memories, Vault, or other agents).

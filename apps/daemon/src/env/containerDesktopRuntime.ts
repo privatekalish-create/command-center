@@ -375,7 +375,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     if (!m) {
       m = {
         agentId: agent.id,
-        status: this.lastDockerOnline ? 'asleep' : 'docker_offline',
+        status: this.lastDockerOnline ? 'asleep' : 'engine_offline',
         containerId: null,
         containerName: this.getContainerName(agent.id),
         vncPort: null,
@@ -452,6 +452,54 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
   // Health & Image Build
   // -------------------------------------------------------------------------
 
+  private async describeOfflineEngine(): Promise<{
+    engineKind: string;
+    engineName: string;
+    endpoint: string;
+    installed: boolean;
+    canAutoStart: boolean;
+    message: string;
+  }> {
+    const target = this.transport.resolveTargetEngine
+      ? await this.transport.resolveTargetEngine()
+      : null;
+
+    if (this.transport.resolveTargetEngine && !target) {
+      return {
+        engineKind: this.transport.engineKind ?? 'oci-podman',
+        engineName: 'Container Engine',
+        endpoint: this.transport.endpoint,
+        installed: false,
+        canAutoStart: false,
+        message:
+          'All local container engines are disabled or blocked by sandbox policy. Switch this agent to Native (Tier 1) mode or update sandbox policy in Global Settings > Environments.',
+      };
+    }
+
+    const engineKind = target?.engineKind ?? this.transport.engineKind ?? 'oci-docker';
+    const engineName = target?.displayName ?? this.transport.displayName ?? 'Container Engine';
+    const endpoint = target?.endpoint ?? this.transport.endpoint;
+    const installed = target
+      ? target.installed
+      : this.transport.isInstalled
+        ? await this.transport.isInstalled()
+        : false;
+    const canAutoStart = target
+      ? target.canAutoStart
+      : Boolean(this.transport.startEngine ?? this.transport.startDocker);
+
+    let message: string;
+    if (installed && canAutoStart) {
+      message = `Container engine (${engineName}) is installed but stopped (${endpoint}) — call desktop_start_engine to start it, or click Start Engine in Global Settings > Environments.`;
+    } else if (installed) {
+      message = `Container engine (${engineName}) is installed but stopped (${endpoint}). Start it manually or switch container engines in Global Settings > Environments.`;
+    } else {
+      message = `No local container engine is installed (${engineName} was not found on this host). Install Podman (Apache 2.0, recommended) in Global Settings > Environments, or switch this agent to Native (Tier 1) mode.`;
+    }
+
+    return { engineKind, engineName, endpoint, installed, canAutoStart, message };
+  }
+
   async getDockerHealth(): Promise<DockerHealthStatus> {
     const settings = this.store.getGlobalSettings().desktopEnvironments;
     const online = await this.transport.ping();
@@ -466,12 +514,13 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     const runningDesktops = Array.from(this.metas.values()).filter((m) => m.status === 'running').length;
 
     if (!online) {
+      const offline = await this.describeOfflineEngine();
       for (const ag of this.store.listAgents()) {
         const cfg = normalizeAgentEnvironmentConfig(ag.environment ?? ag.toolPolicy?.environment);
         if (cfg.mode !== 'isolated_desktop') continue;
         const m = this.ensureMeta(ag);
         if (m.status === 'asleep' || m.status === 'running' || m.status === 'waking') {
-          m.status = 'docker_offline';
+          m.status = 'engine_offline';
           m.vncPort = null;
           m.cdpPort = null;
           this.emitState(ag);
@@ -479,9 +528,11 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       }
       return {
         available: false,
-        engineKind: this.transport.engineKind ?? 'oci-docker',
-        engineName: this.transport.displayName ?? 'Container Engine',
-        endpoint: this.transport.endpoint,
+        engineKind: offline.engineKind as DockerHealthStatus['engineKind'],
+        engineName: offline.engineName,
+        engineInstalled: offline.installed,
+        engineVersion: null,
+        endpoint: offline.endpoint,
         dockerVersion: null,
         apiVersion: null,
         imagePresent: false,
@@ -497,17 +548,17 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         wslConfigSnippet: WSL_CONFIG_SNIPPET,
         dockerDesktopInstalled,
         wslConfigExists,
-        error: `Container engine (${this.transport.displayName ?? 'OCI'}) is unreachable at ${this.transport.endpoint}.`,
+        error: offline.message,
         checkedAt: new Date().toISOString(),
       };
     }
 
-    // Reconcile offline metas back to asleep when Docker comes back online
+    // Reconcile offline metas back to asleep when container engine comes back online
     for (const ag of this.store.listAgents()) {
       const cfg = normalizeAgentEnvironmentConfig(ag.environment ?? ag.toolPolicy?.environment);
       if (cfg.mode !== 'isolated_desktop') continue;
       const m = this.ensureMeta(ag);
-      if (m.status === 'docker_offline') {
+      if (m.status === 'engine_offline' || m.status === 'docker_offline') {
         m.status = 'asleep';
         this.emitState(ag);
       }
@@ -520,6 +571,8 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       available: true,
       engineKind: this.transport.engineKind ?? 'oci-docker',
       engineName: this.transport.displayName ?? 'Container Engine',
+      engineInstalled: true,
+      engineVersion: ver?.version ?? null,
       endpoint: this.transport.endpoint,
       dockerVersion: ver?.version ?? null,
       apiVersion: ver?.apiVersion ?? null,
@@ -534,7 +587,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       wslVersion: wsl.version,
       wslDistros: wsl.distros,
       wslConfigSnippet: WSL_CONFIG_SNIPPET,
-      dockerDesktopInstalled: true,
+      dockerDesktopInstalled,
       wslConfigExists,
       error: null,
       checkedAt: new Date().toISOString(),
@@ -610,6 +663,8 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     ready: boolean;
     engineKind: string;
     engineName: string;
+    engineInstalled: boolean;
+    engineVersion: string | null;
     dockerVersion: string | null;
     imagePresent: boolean;
     elapsedMs: number;
@@ -618,11 +673,21 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     const startTs = Date.now();
     const waitForReady = opts?.waitForReady !== false;
     const timeoutMs = Math.min(120_000, Math.max(5_000, opts?.timeoutMs ?? 60_000));
-    const engineKind = this.transport.engineKind ?? 'oci-docker';
-    const engineName = this.transport.displayName ?? 'Container Engine';
+    const target = this.transport.resolveTargetEngine
+      ? await this.transport.resolveTargetEngine()
+      : null;
+
+    let engineKind: string = target?.engineKind ?? this.transport.engineKind ?? 'oci-docker';
+    let engineName: string = target?.displayName ?? this.transport.displayName ?? 'Container Engine';
+    let engineInstalled = target
+      ? target.installed
+      : this.transport.isInstalled
+        ? await this.transport.isInstalled()
+        : false;
 
     if (await this.transport.ping()) {
       const health = await this.getDockerHealth();
+      const ver = health.engineVersion ?? health.dockerVersion ?? null;
       return {
         ok: true,
         alreadyRunning: true,
@@ -630,10 +695,47 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         ready: true,
         engineKind: health.engineKind ?? engineKind,
         engineName: health.engineName ?? engineName,
-        dockerVersion: health.dockerVersion,
+        engineInstalled: true,
+        engineVersion: ver,
+        dockerVersion: ver,
         imagePresent: health.imagePresent,
         elapsedMs: Date.now() - startTs,
         message: `${health.engineName ?? engineName} is already running.`,
+      };
+    }
+
+    if (this.transport.resolveTargetEngine && !target) {
+      return {
+        ok: false,
+        alreadyRunning: false,
+        started: false,
+        ready: false,
+        engineKind,
+        engineName,
+        engineInstalled: false,
+        engineVersion: null,
+        dockerVersion: null,
+        imagePresent: false,
+        elapsedMs: Date.now() - startTs,
+        message:
+          'All local container engines are disabled or blocked by sandbox policy. Switch this agent to Native (Tier 1) mode or update sandbox policy in Global Settings > Environments.',
+      };
+    }
+
+    if (!engineInstalled && this.transport.resolveTargetEngine) {
+      return {
+        ok: false,
+        alreadyRunning: false,
+        started: false,
+        ready: false,
+        engineKind,
+        engineName,
+        engineInstalled: false,
+        engineVersion: null,
+        dockerVersion: null,
+        imagePresent: false,
+        elapsedMs: Date.now() - startTs,
+        message: `${engineName} is not installed on this machine. Install Podman (Apache 2.0, recommended) in Global Settings > Environments, or switch this agent to Native (Tier 1) mode.`,
       };
     }
 
@@ -644,6 +746,13 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         : engineKind === 'oci-docker'
           ? this.startDockerDesktop()
           : { started: false, error: `${engineName} cannot be started automatically.` };
+
+    if ('providerId' in launch && typeof launch.providerId === 'string' && launch.providerId) {
+      engineKind = launch.providerId;
+    }
+    if ('displayName' in launch && typeof launch.displayName === 'string' && launch.displayName) {
+      engineName = launch.displayName;
+    }
     if (!launch.started) {
       return {
         ok: false,
@@ -652,6 +761,8 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         ready: false,
         engineKind,
         engineName,
+        engineInstalled,
+        engineVersion: null,
         dockerVersion: null,
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
@@ -677,6 +788,8 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         ready: false,
         engineKind,
         engineName,
+        engineInstalled: true,
+        engineVersion: null,
         dockerVersion: null,
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
@@ -691,6 +804,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       }
       if (await this.transport.ping()) {
         const health = await this.getDockerHealth();
+        const ver = health.engineVersion ?? health.dockerVersion ?? null;
         return {
           ok: true,
           alreadyRunning: false,
@@ -698,7 +812,9 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
           ready: true,
           engineKind: health.engineKind ?? engineKind,
           engineName: health.engineName ?? engineName,
-          dockerVersion: health.dockerVersion,
+          engineInstalled: true,
+          engineVersion: ver,
+          dockerVersion: ver,
           imagePresent: health.imagePresent,
           elapsedMs: Date.now() - startTs,
           message: `${health.engineName ?? engineName} started and is ready.`,
@@ -723,6 +839,8 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       ready: false,
       engineKind,
       engineName,
+      engineInstalled: true,
+      engineVersion: null,
       dockerVersion: null,
       imagePresent: false,
       elapsedMs: Date.now() - startTs,
@@ -1087,13 +1205,9 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     const online = await this.transport.ping();
     this.lastDockerOnline = online;
     if (!online) {
-      m.status = 'docker_offline';
-      const engineName = this.transport.displayName ?? 'Container Engine';
-      const isInstalled = this.transport.isInstalled ? await this.transport.isInstalled() : false;
-      const hint = isInstalled
-        ? `${engineName} appears to be stopped — call desktop_start_engine to start it, or click Start Engine in Global Settings > Environments.`
-        : 'No local OCI container engine is online yet — install Podman (Apache 2.0, recommended) in Global Settings > Environments, or switch this agent to Tier 1 Built-in Sandbox.';
-      m.lastError = `Container engine (${engineName}) is offline (${this.transport.endpoint}). ${hint}`;
+      const offline = await this.describeOfflineEngine();
+      m.status = 'engine_offline';
+      m.lastError = offline.message;
       this.emitState(agent);
       throw new Error(m.lastError);
     }
@@ -1211,7 +1325,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     if (!m) return agent ? this.getDesktopState(agent) : null;
 
     this.stopFrameLoop(m);
-    if (m.status === 'asleep' || m.status === 'docker_offline') {
+    if (m.status === 'asleep' || m.status === 'engine_offline' || m.status === 'docker_offline') {
       return agent ? this.toState(agent, m) : null;
     }
 
@@ -1239,7 +1353,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       // ignore if already stopped
     }
 
-    m.status = this.lastDockerOnline ? 'asleep' : 'docker_offline';
+    m.status = this.lastDockerOnline ? 'asleep' : 'engine_offline';
     m.vncPort = null;
     m.cdpPort = null;
     m.controlMode = 'agent';

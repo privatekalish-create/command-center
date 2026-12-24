@@ -422,7 +422,7 @@ async function main(): Promise<void> {
       const wake = await jsonFetch<{ error: string }>(`${offlineDaemon.url}/api/desktops/${ag.data.agent.id}/wake`, { method: 'POST' });
       assert.equal(wake.status, 503);
       const st = await jsonFetch<{ desktop: DesktopContainerState }>(`${offlineDaemon.url}/api/desktops/${ag.data.agent.id}`);
-      assert.equal(st.data.desktop.status, 'docker_offline');
+      assert.equal(st.data.desktop.status, 'engine_offline');
       // Native agent still works fine
       const nativeAg = await jsonFetch<{ agent: AgentRecord }>(`${offlineDaemon.url}/api/agents`, {
         method: 'POST',

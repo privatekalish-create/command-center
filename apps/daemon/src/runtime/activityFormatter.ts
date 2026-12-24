@@ -38,6 +38,8 @@ const TOOL_LABELS: Record<string, string> = {
   desktop_type: 'Type on desktop',
   desktop_hotkey: 'Press hotkey',
   desktop_request_takeover: 'Request desktop takeover',
+  feedback_submit_report: 'File bug / feature report',
+  feedback_list_reports: 'List feedback reports',
   memory_search: 'Search memory',
   memory_save: 'Save memory',
   memory_update: 'Update memory',

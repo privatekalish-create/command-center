@@ -6,6 +6,7 @@ import {
   type AgentRecord,
   type AgentStatus,
   type BrowserProfileRecord,
+  type DockerHealthStatus,
   type EnvironmentMode,
   type ModelCatalogEntry,
   type ProviderRecord,
@@ -56,6 +57,9 @@ export function AgentModal({ open, editingAgent, providers, browserProfiles = []
   const [envIdleMinutes, setEnvIdleMinutes] = useState<string>('');
   const [envMemoryMb, setEnvMemoryMb] = useState<string>('');
   const [envCpuCores, setEnvCpuCores] = useState<string>('');
+  const [envEngineHealth, setEnvEngineHealth] = useState<DockerHealthStatus | null>(null);
+  const [installingPodman, setInstallingPodman] = useState(false);
+  const [podmanNotice, setPodmanNotice] = useState<string | null>(null);
   const [browserProfileId, setBrowserProfileId] = useState<string>('');
   const [soulMd, setSoulMd] = useState('');
   const [saving, setSaving] = useState(false);
@@ -142,6 +146,16 @@ export function AgentModal({ open, editingAgent, providers, browserProfiles = []
     if (!open || editingAgent || primaryProviderId || providers.length === 0) return;
     setPrimaryProviderId(providers[0].id);
   }, [open, editingAgent, primaryProviderId, providers]);
+
+  // Check Tier 2 container engine readiness when Isolated Desktop is selected
+  useEffect(() => {
+    if (!open || envMode !== 'isolated_desktop') return;
+    setPodmanNotice(null);
+    void api
+      .getDockerHealth()
+      .then(setEnvEngineHealth)
+      .catch(() => setEnvEngineHealth(null));
+  }, [open, envMode]);
 
   if (!open) return null;
 
@@ -827,6 +841,51 @@ export function AgentModal({ open, editingAgent, providers, browserProfiles = []
                 <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
                   Runs a private Debian/Openbox Linux desktop container with its own <code>/home/agent</code> folder and Chromium profile. Vault secrets stay strictly on the host and are never mounted into the container.
                 </div>
+                {envEngineHealth && !envEngineHealth.available && envEngineHealth.engineInstalled === false && (
+                  <div
+                    className="p-2 border control-radius flex flex-wrap items-center justify-between gap-2 text-[10.5px]"
+                    style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--accent-primary)' }}
+                  >
+                    <span style={{ color: 'var(--text-secondary)' }}>
+                      No local container engine is installed yet. Isolated Desktop requires Podman (Apache 2.0, free) or another Tier 2 OCI engine.
+                    </span>
+                    {envEngineHealth.platform === 'win32' && (
+                      <button
+                        type="button"
+                        data-testid="agent-modal-install-podman-btn"
+                        disabled={installingPodman}
+                        onClick={() => {
+                          setInstallingPodman(true);
+                          setPodmanNotice(null);
+                          void api
+                            .launchPrerequisitesSetup()
+                            .then((r) => {
+                              setPodmanNotice(
+                                r.launched
+                                  ? 'Launched elevated Podman + WSL2 setup. Complete the PowerShell window, then recheck in Global Settings > Environments.'
+                                  : r.error ?? 'Failed to launch Podman installer.',
+                              );
+                            })
+                            .catch((err) => setPodmanNotice(err instanceof Error ? err.message : String(err)))
+                            .finally(() => setInstallingPodman(false));
+                        }}
+                        className="px-2 py-1 border font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-60"
+                        style={{
+                          backgroundColor: 'var(--accent-bg)',
+                          borderColor: 'var(--accent-primary)',
+                          color: 'var(--accent-primary)',
+                        }}
+                      >
+                        {installingPodman ? 'LAUNCHING UAC...' : 'INSTALL PODMAN (1-CLICK)'}
+                      </button>
+                    )}
+                    {podmanNotice && (
+                      <div className="w-full font-mono-tech text-[9.5px]" style={{ color: 'var(--accent-primary)' }}>
+                        {podmanNotice}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <label className="space-y-0.5 col-span-2 sm:col-span-1">
                     <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>SHARED FOLDER</span>

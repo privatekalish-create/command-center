@@ -1,5 +1,5 @@
 import type { ProviderTelemetry, ThemeMode } from '@command-center/shared';
-import { Activity, BarChart3, Cpu, Download, Eye, FolderOpen, KeyRound, LayoutDashboard, OctagonX, PanelLeft, PanelRight, Plug, Server, ShieldAlert, Clock, Table2 } from 'lucide-react';
+import { Activity, BarChart3, Bug, Cpu, Download, Eye, FolderOpen, KeyRound, LayoutDashboard, OctagonX, PanelLeft, PanelRight, Plug, Server, ShieldAlert, Clock, Table2 } from 'lucide-react';
 import { AppLogoIcon } from '../icons/BrandIcons.js';
 import type { DesktopUpdateState } from '../../types/desktop.js';
 
@@ -21,6 +21,8 @@ interface TopStatusBarProps {
   onOpenTables: () => void;
   onOpenDashboards: () => void;
   onOpenTelemetry: () => void;
+  onOpenFeedback: () => void;
+  openFeedbackCount?: number;
   onToggleRoster: () => void;
   onToggleIntel: () => void;
   onStopAll?: () => void;
@@ -55,6 +57,8 @@ export function TopStatusBar({
   onOpenTables,
   onOpenDashboards,
   onOpenTelemetry,
+  onOpenFeedback,
+  openFeedbackCount = 0,
   onToggleRoster,
   onToggleIntel,
   onStopAll,
@@ -271,6 +275,29 @@ export function TopStatusBar({
         >
           <BarChart3 className="w-3.5 h-3.5" />
           <span className="hidden 2xl:inline">STATS</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenFeedback}
+          className="flex items-center gap-1 px-2 py-1.5 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-110"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: openFeedbackCount > 0 ? 'var(--accent-primary)' : 'var(--border-subtle)',
+            color: 'var(--accent-primary)',
+          }}
+          title="Feedback Hub — Bug Reports & Feature Requests"
+        >
+          <Bug className="w-3.5 h-3.5" />
+          <span className="hidden 2xl:inline">REPORTS</span>
+          {openFeedbackCount > 0 && (
+            <span
+              className="px-1 rounded text-[9px] font-bold"
+              style={{ backgroundColor: 'var(--accent-bg)', color: 'var(--accent-primary)' }}
+            >
+              {openFeedbackCount}
+            </span>
+          )}
         </button>
 
         {updateState?.status === 'available' && (

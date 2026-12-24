@@ -17,6 +17,7 @@ import type {
   CreateBrowserProfileInput,
   CreateChannelInput,
   CreateDashboardInput,
+  CreateFeedbackReportInput,
   CreateMcpServerInput,
   CreateMemoryItemInput,
   CreateProviderInput,
@@ -34,6 +35,9 @@ import type {
   DockerHealthStatus,
   EnvActivityItem,
   EnvironmentFileEntry,
+  FeedbackKind,
+  FeedbackReportRecord,
+  FeedbackStatus,
   GlobalSettings,
   GlobalSettingsPatch,
   GlobalSettingsSection,
@@ -72,6 +76,7 @@ import type {
   TerminalSessionState,
   UpdateAgentInput,
   UpdateDashboardInput,
+  UpdateFeedbackReportInput,
   UpdateMcpServerInput,
   UpdateMemoryItemInput,
   UpdateProviderInput,
@@ -678,6 +683,48 @@ export const api = {
       `/api/agents/${encodeURIComponent(agentId)}/sessions/${encodeURIComponent(sessionId)}/activate`,
       { method: 'POST' },
     ),
+  // ── Feedback Hub (Bug Reports & Feature Requests) ────────────────────────
+  listFeedbackReports: (params?: {
+    kind?: FeedbackKind;
+    status?: FeedbackStatus;
+    agentId?: string;
+    q?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.kind) qs.set('kind', params.kind);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.agentId) qs.set('agentId', params.agentId);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch<{ reports: FeedbackReportRecord[]; openCount: number }>(`/api/feedback${suffix}`);
+  },
+  createFeedbackReport: (input: CreateFeedbackReportInput) =>
+    apiFetch<{ report: FeedbackReportRecord; markdown: string }>('/api/feedback', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  getFeedbackReport: (id: string) =>
+    apiFetch<{ report: FeedbackReportRecord; markdown: string }>(`/api/feedback/${encodeURIComponent(id)}`),
+  updateFeedbackReport: (id: string, input: UpdateFeedbackReportInput) =>
+    apiFetch<{ report: FeedbackReportRecord }>(`/api/feedback/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }),
+  deleteFeedbackReport: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/feedback/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  submitFeedbackToGitHub: (id: string, repo?: string) =>
+    apiFetch<{ report: FeedbackReportRecord; issueUrl: string; issueNumber: number | null }>(
+      `/api/feedback/${encodeURIComponent(id)}/github`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ repo }),
+      },
+    ),
+
   deleteAgentSession: (agentId: string, sessionId: string) =>
     apiFetch<{
       ok: boolean;
@@ -828,6 +875,9 @@ export function subscribeSse(onEvent: (event: SseEvent) => void, onStatus?: (con
     'desktop_image_build',
     'desktop_takeover_requested',
     'settings_updated',
+    'feedback_created',
+    'feedback_updated',
+    'feedback_deleted',
     'error',
   ];
 

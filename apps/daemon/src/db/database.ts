@@ -43,6 +43,11 @@ import {
   MessageAttachmentRecord,
   type ActivityStepKind,
   type ActivityStepStatus,
+  type FeedbackDiagnostics,
+  type FeedbackKind,
+  type FeedbackReportRecord,
+  type FeedbackSeverity,
+  type FeedbackStatus,
   type MessageActivityStep,
   MessageRecord,
   MessageSenderType,
@@ -755,6 +760,31 @@ export class CommandCenterStore {
         size_bytes INTEGER NOT NULL,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS feedback_reports (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        steps_to_reproduce TEXT,
+        expected_behavior TEXT,
+        actual_behavior TEXT,
+        proposed_solution TEXT,
+        severity TEXT NOT NULL DEFAULT 'medium',
+        component TEXT,
+        status TEXT NOT NULL DEFAULT 'open',
+        agent_id TEXT,
+        agent_name TEXT,
+        channel_id TEXT,
+        source TEXT NOT NULL DEFAULT 'agent',
+        diagnostics_json TEXT,
+        github_issue_url TEXT,
+        github_issue_number INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_feedback_reports_created ON feedback_reports(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_feedback_reports_kind_status ON feedback_reports(kind, status);
     `);
 
     // Idempotent column upgrades for pre-Phase-2 SQLite databases
@@ -1239,6 +1269,38 @@ export class CommandCenterStore {
       this.db
         .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
         .run('migration_desktop_start_engine_v1', now);
+    }
+
+    // One-time backfill adding feedback_submit_report & feedback_list_reports to existing agents
+    const feedbackMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_feedback_tools_v1') as unknown as { value: string } | undefined;
+    if (!feedbackMig) {
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of ['feedback_submit_report', 'feedback_list_reports']) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_feedback_tools_v1', now);
     }
   }
 
@@ -2800,6 +2862,179 @@ export class CommandCenterStore {
 
   deleteBackgroundAsset(id: string): boolean {
     const info = this.db.prepare('DELETE FROM background_assets WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Feedback Hub (Bug Reports & Feature Requests)
+  // -------------------------------------------------------------------------
+
+  private mapFeedbackReport(row: Record<string, unknown>): FeedbackReportRecord {
+    return {
+      id: String(row.id),
+      kind: (row.kind === 'feature' ? 'feature' : 'bug') as FeedbackKind,
+      title: String(row.title),
+      summary: String(row.summary),
+      stepsToReproduce: row.steps_to_reproduce ? String(row.steps_to_reproduce) : null,
+      expectedBehavior: row.expected_behavior ? String(row.expected_behavior) : null,
+      actualBehavior: row.actual_behavior ? String(row.actual_behavior) : null,
+      proposedSolution: row.proposed_solution ? String(row.proposed_solution) : null,
+      severity: String(row.severity || 'medium') as FeedbackSeverity,
+      component: row.component ? String(row.component) : null,
+      status: String(row.status || 'open') as FeedbackStatus,
+      agentId: row.agent_id ? String(row.agent_id) : null,
+      agentName: row.agent_name ? String(row.agent_name) : null,
+      channelId: row.channel_id ? String(row.channel_id) : null,
+      source: row.source === 'user' ? 'user' : 'agent',
+      diagnostics: row.diagnostics_json
+        ? safeJsonParse<FeedbackDiagnostics | null>(String(row.diagnostics_json), null)
+        : null,
+      githubIssueUrl: row.github_issue_url ? String(row.github_issue_url) : null,
+      githubIssueNumber:
+        typeof row.github_issue_number === 'number' ? row.github_issue_number : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  createFeedbackReport(input: {
+    id?: string;
+    kind: FeedbackKind;
+    title: string;
+    summary: string;
+    stepsToReproduce?: string | null;
+    expectedBehavior?: string | null;
+    actualBehavior?: string | null;
+    proposedSolution?: string | null;
+    severity?: FeedbackSeverity;
+    component?: string | null;
+    status?: FeedbackStatus;
+    agentId?: string | null;
+    agentName?: string | null;
+    channelId?: string | null;
+    source: 'agent' | 'user';
+    diagnostics?: FeedbackDiagnostics | null;
+  }): FeedbackReportRecord {
+    const id = input.id ?? genId('fb');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO feedback_reports (
+          id, kind, title, summary, steps_to_reproduce, expected_behavior, actual_behavior,
+          proposed_solution, severity, component, status, agent_id, agent_name, channel_id,
+          source, diagnostics_json, github_issue_url, github_issue_number, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+      )
+      .run(
+        id,
+        input.kind,
+        input.title,
+        input.summary,
+        input.stepsToReproduce ?? null,
+        input.expectedBehavior ?? null,
+        input.actualBehavior ?? null,
+        input.proposedSolution ?? null,
+        input.severity ?? 'medium',
+        input.component ?? null,
+        input.status ?? 'open',
+        input.agentId ?? null,
+        input.agentName ?? null,
+        input.channelId ?? null,
+        input.source,
+        input.diagnostics ? JSON.stringify(input.diagnostics) : null,
+        now,
+        now,
+      );
+    return this.getFeedbackReport(id)!;
+  }
+
+  getFeedbackReport(id: string): FeedbackReportRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM feedback_reports WHERE id = ?')
+      .get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapFeedbackReport(row) : null;
+  }
+
+  listFeedbackReports(opts?: {
+    kind?: FeedbackKind;
+    status?: FeedbackStatus;
+    agentId?: string;
+    query?: string;
+    limit?: number;
+  }): FeedbackReportRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts?.kind) {
+      clauses.push('kind = ?');
+      params.push(opts.kind);
+    }
+    if (opts?.status) {
+      clauses.push('status = ?');
+      params.push(opts.status);
+    }
+    if (opts?.agentId) {
+      clauses.push('agent_id = ?');
+      params.push(opts.agentId);
+    }
+    if (opts?.query && opts.query.trim()) {
+      const like = `%${opts.query.trim()}%`;
+      clauses.push('(title LIKE ? OR summary LIKE ? OR COALESCE(component, \'\') LIKE ?)');
+      params.push(like, like, like);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.min(200, Math.max(1, opts?.limit ?? 100));
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM feedback_reports ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapFeedbackReport(r));
+  }
+
+  countOpenFeedbackReports(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM feedback_reports WHERE status = 'open'")
+      .get() as unknown as { cnt: number };
+    return Number(row?.cnt ?? 0);
+  }
+
+  updateFeedbackReport(
+    id: string,
+    patch: {
+      status?: FeedbackStatus;
+      severity?: FeedbackSeverity;
+      title?: string;
+      summary?: string;
+      component?: string | null;
+      githubIssueUrl?: string | null;
+      githubIssueNumber?: number | null;
+    },
+  ): FeedbackReportRecord | null {
+    const existing = this.getFeedbackReport(id);
+    if (!existing) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE feedback_reports
+         SET status = ?, severity = ?, title = ?, summary = ?, component = ?,
+             github_issue_url = ?, github_issue_number = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? existing.status,
+        patch.severity ?? existing.severity,
+        patch.title ?? existing.title,
+        patch.summary ?? existing.summary,
+        patch.component !== undefined ? patch.component : existing.component,
+        patch.githubIssueUrl !== undefined ? patch.githubIssueUrl : existing.githubIssueUrl,
+        patch.githubIssueNumber !== undefined ? patch.githubIssueNumber : existing.githubIssueNumber,
+        now,
+        id,
+      );
+    return this.getFeedbackReport(id);
+  }
+
+  deleteFeedbackReport(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM feedback_reports WHERE id = ?').run(id);
     return info.changes > 0;
   }
 

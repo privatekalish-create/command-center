@@ -131,6 +131,7 @@ export function GlobalSettingsModal({
   const [desktopsList, setDesktopsList] = useState<DesktopContainerState[]>([]);
   const [imageBuild, setImageBuild] = useState<DesktopImageBuildStatus | null>(null);
   const [stoppingDesktops, setStoppingDesktops] = useState(false);
+  const [installingPodman, setInstallingPodman] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [contrastWarning, setContrastWarning] = useState<string | null>(null);
@@ -1512,8 +1513,26 @@ export function GlobalSettingsModal({
               };
               const podmanInstallCmd =
                 dockerHealth?.platform === 'win32'
-                  ? 'winget install -e --id RedHat.Podman'
+                  ? 'winget install -e --id RedHat.Podman; podman machine init; podman machine start'
                   : 'sudo apt install -y podman';
+              const podmanEntry = t2List.find((p) => p.capabilities.providerId === 'oci-podman');
+              const podmanNotInstalled = podmanEntry?.health.status === 'not_installed';
+              const triggerPodmanInstall = () => {
+                setInstallingPodman(true);
+                setError(null);
+                setNotice(null);
+                void api
+                  .launchPrerequisitesSetup()
+                  .then((r) => {
+                    if (r.launched) {
+                      setNotice('Launched elevated Podman + WSL2 setup. Complete the PowerShell window, then click Recheck.');
+                    } else {
+                      setError(r.error ?? 'Failed to launch Podman installer. Use Copy Podman Install in an Admin PowerShell.');
+                    }
+                  })
+                  .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                  .finally(() => setInstallingPodman(false));
+              };
 
               return (
               <div className="space-y-4">
@@ -1605,20 +1624,34 @@ export function GlobalSettingsModal({
                       </div>
                     </div>
                     {!anyTier2Online && (
-                      <button
-                        type="button"
-                        data-testid="copy-podman-cmd-btn"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(podmanInstallCmd).then(
-                            () => setNotice(`Copied Podman install command: ${podmanInstallCmd}`),
-                            () => setNotice(`Run to install Podman (Apache 2.0): ${podmanInstallCmd}`),
-                          );
-                        }}
-                        className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
-                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
-                      >
-                        COPY PODMAN INSTALL
-                      </button>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {dockerHealth?.platform === 'win32' && podmanNotInstalled && (
+                          <button
+                            type="button"
+                            data-testid="install-podman-btn"
+                            disabled={installingPodman}
+                            onClick={triggerPodmanInstall}
+                            className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-60"
+                            style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}
+                          >
+                            {installingPodman ? 'LAUNCHING UAC...' : 'INSTALL PODMAN (1-CLICK)'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          data-testid="copy-podman-cmd-btn"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(podmanInstallCmd).then(
+                              () => setNotice(`Copied Podman install command: ${podmanInstallCmd}`),
+                              () => setNotice(`Run to install Podman (Apache 2.0): ${podmanInstallCmd}`),
+                            );
+                          }}
+                          className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                        >
+                          COPY PODMAN INSTALL
+                        </button>
+                      </div>
                     )}
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1637,6 +1670,17 @@ export function GlobalSettingsModal({
                           <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                             {p.health.detail ?? p.capabilities.license}
                           </div>
+                          {p.capabilities.providerId === 'oci-podman' && p.health.status === 'not_installed' && dockerHealth?.platform === 'win32' && (
+                            <button
+                              type="button"
+                              disabled={installingPodman}
+                              onClick={triggerPodmanInstall}
+                              className="px-2 py-0.5 border font-mono-tech text-[9px] font-semibold cursor-pointer disabled:opacity-60"
+                              style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}
+                            >
+                              {installingPodman ? 'LAUNCHING UAC...' : 'INSTALL PODMAN (1-CLICK)'}
+                            </button>
+                          )}
                           {p.health.status === 'stopped' && p.health.canAutoStart && (
                             <button
                               type="button"
@@ -2105,6 +2149,62 @@ export function GlobalSettingsModal({
                       <option value="debug">Debug</option>
                     </select>
                   </label>
+                </section>
+
+                <section
+                  className="p-3 border control-radius space-y-3"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="font-mono-tech text-[10.5px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                    FEEDBACK &amp; GITHUB BUG REPORTING
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="space-y-1 sm:col-span-2">
+                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        GITHUB BUG REPORT SUBMISSION MODE
+                      </span>
+                      <select
+                        data-testid="feedback-github-submit-mode"
+                        value={draft.advanced.feedbackGithubSubmitMode ?? 'auto'}
+                        onChange={(e) =>
+                          updateSection('advanced', {
+                            feedbackGithubSubmitMode: e.target.value as 'auto' | 'manual',
+                          })
+                        }
+                        className="w-full px-2 py-1.5 border outline-none text-xs"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                      >
+                        <option value="auto">Auto — Send directly to GitHub without confirmation (Default)</option>
+                        <option value="manual">Manual — Pause with an Approval Card before sending</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        FEEDBACK GITHUB REPOSITORY (OWNER/REPO)
+                      </span>
+                      <input
+                        type="text"
+                        value={draft.advanced.feedbackGithubRepo ?? ''}
+                        onChange={(e) => updateSection('advanced', { feedbackGithubRepo: e.target.value })}
+                        placeholder="owner/repo"
+                        className="w-full px-2 py-1.5 border outline-none font-mono-tech text-[11px]"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        GITHUB TOKEN VAULT HANDLE (OPTIONAL)
+                      </span>
+                      <input
+                        type="text"
+                        value={draft.advanced.feedbackGithubVaultHandle ?? ''}
+                        onChange={(e) => updateSection('advanced', { feedbackGithubVaultHandle: e.target.value })}
+                        placeholder="github-pat (optional if gh CLI is not logged in)"
+                        className="w-full px-2 py-1.5 border outline-none font-mono-tech text-[11px]"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                      />
+                    </label>
+                  </div>
                 </section>
 
                 {diskUsage && (

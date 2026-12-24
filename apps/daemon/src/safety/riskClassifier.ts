@@ -62,6 +62,8 @@ const BUILTIN_RISK_MAP: Record<string, RiskTier> = {
   desktop_request_takeover: 'READ_ONLY',
   agent_list_creation_options: 'READ_ONLY',
   agent_create: 'SETTINGS_CHANGE',
+  feedback_list_reports: 'READ_ONLY',
+  feedback_submit_report: 'WORKSPACE_WRITE',
 };
 
 const FINANCIAL_RE = /\b(pay|payment|charge|transfer|wire|refund|checkout|purchase|buy|invoice_pay|funds|bank|card|billing|stripe|wallet|crypto|withdraw)\b/i;

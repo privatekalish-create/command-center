@@ -18,6 +18,7 @@ import {
   type DesktopContainerState,
   type DesktopImageBuildStatus,
   type EnvActivityItem,
+  type FeedbackReportRecord,
   type GlobalSettings,
   type JobRecord,
   type MessageActivityStep,
@@ -44,6 +45,7 @@ import { AutomationModal } from './components/modals/AutomationModal.js';
 import { ChangelogModal } from './components/modals/ChangelogModal.js';
 import { ChannelModal } from './components/modals/ChannelModal.js';
 import { DashboardModal } from './components/modals/DashboardModal.js';
+import { FeedbackModal } from './components/modals/FeedbackModal.js';
 import { GlobalSettingsModal, type SettingsTabId } from './components/modals/GlobalSettingsModal.js';
 import { McpHubModal } from './components/modals/McpHubModal.js';
 import { ProvidersModal } from './components/modals/ProvidersModal.js';
@@ -111,6 +113,8 @@ export function App() {
   const [changelogVersion, setChangelogVersion] = useState<string>(APP_VERSION);
   const [changelogEntries, setChangelogEntries] = useState<ChangelogEntry[]>(CHANGELOG);
   const [changelogModalOpen, setChangelogModalOpen] = useState(false);
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
+  const [feedbackReports, setFeedbackReports] = useState<FeedbackReportRecord[]>([]);
 
   // Responsive default: keep right drawer collapsed on narrow tablet/mobile widths (<1280px)
   const [intelOpen, setIntelOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true));
@@ -246,8 +250,17 @@ export function App() {
     setScheduledRoutines(list.filter((r) => r.enabled).length);
   }, []);
 
+  const refreshFeedback = useCallback(async () => {
+    try {
+      const res = await api.listFeedbackReports({ limit: 100 });
+      setFeedbackReports(res.reports);
+    } catch {
+      // ignore if daemon temporarily unreachable
+    }
+  }, []);
+
   const refreshOps = useCallback(async () => {
-    const [j, a, ap, bp, rt, ch, db, tr, dk] = await Promise.all([
+    const [j, a, ap, bp, rt, ch, db, tr, dk, fb] = await Promise.all([
       api.listJobs(),
       api.listAudit(),
       api.listApprovals('pending'),
@@ -257,6 +270,7 @@ export function App() {
       api.listDashboards(),
       api.listTeachRecordings(),
       api.listDesktops().catch(() => []),
+      api.listFeedbackReports({ limit: 100 }).catch(() => ({ reports: [], openCount: 0 })),
     ]);
     setJobs(j);
     setAuditLogs(a);
@@ -267,6 +281,7 @@ export function App() {
     setDashboards(db);
     setTeachRecordings(tr.filter((r) => r.status === 'recording'));
     setDesktopStatesByAgent(Object.fromEntries(dk.map((d) => [d.agentId, d])));
+    setFeedbackReports(fb.reports);
   }, []);
 
   useEffect(() => {
@@ -781,6 +796,18 @@ export function App() {
           void refreshMessages(ev.data.channelId);
           break;
 
+        case 'feedback_created':
+          setFeedbackReports((prev) => [ev.data, ...prev.filter((r) => r.id !== ev.data.id)]);
+          break;
+
+        case 'feedback_updated':
+          setFeedbackReports((prev) => prev.map((r) => (r.id === ev.data.id ? ev.data : r)));
+          break;
+
+        case 'feedback_deleted':
+          setFeedbackReports((prev) => prev.filter((r) => r.id !== ev.data.id));
+          break;
+
         case 'error':
           setStreaming((prev) => (prev && prev.jobId === ev.data.jobId ? null : prev));
           if (
@@ -888,6 +915,8 @@ export function App() {
           }
         }}
         onOpenTelemetry={() => setTelemetryModalOpen(true)}
+        onOpenFeedback={() => setFeedbackModalOpen(true)}
+        openFeedbackCount={feedbackReports.filter((r) => r.status === 'open').length}
         onOpenApprovals={() => {
           setIntelTab('ops');
           setIntelOpen(true);
@@ -1328,6 +1357,21 @@ export function App() {
             selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
           ]);
         }}
+      />
+
+      <FeedbackModal
+        open={feedbackModalOpen}
+        reports={feedbackReports}
+        defaultGithubRepo={globalSettings.advanced.feedbackGithubRepo ?? ''}
+        githubSubmitMode={globalSettings.advanced.feedbackGithubSubmitMode ?? 'auto'}
+        onClose={() => setFeedbackModalOpen(false)}
+        onRefresh={refreshFeedback}
+        onReportUpdated={(rep) =>
+          setFeedbackReports((prev) => prev.map((r) => (r.id === rep.id ? rep : r)))
+        }
+        onReportDeleted={(id) =>
+          setFeedbackReports((prev) => prev.filter((r) => r.id !== id))
+        }
       />
 
       <ChangelogModal

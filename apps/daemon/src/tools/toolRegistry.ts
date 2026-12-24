@@ -11,6 +11,7 @@ import type { BrowserManager } from '../browser/browserManager.js';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
+import type { SandboxRegistry } from '../env/sandboxRegistry.js';
 import type { McpHub } from '../mcp/mcpHub.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
 import type { ToolDescriptor } from '../providers/types.js';
@@ -60,6 +61,7 @@ export class ToolRegistry {
     private readonly dataDir?: string,
     private readonly desktopRuntime?: ContainerDesktopRuntime,
     private readonly router?: ModelRouter,
+    private readonly sandboxRegistry?: SandboxRegistry,
   ) {}
 
   private scrub(text: string): string {
@@ -290,7 +292,7 @@ export class ToolRegistry {
       phase: 'requested',
     });
 
-    const globalSecurity = this.store.getGlobalSettings().security;
+    const globalSettings = this.store.getGlobalSettings();
     const policyDecision = evaluateToolCall({
       agent,
       qualifiedToolName: qualifiedName,
@@ -303,7 +305,8 @@ export class ToolRegistry {
       args,
       turnTainted,
       browserTargetBenign,
-      security: globalSecurity,
+      security: globalSettings.security,
+      feedbackSubmitMode: globalSettings.advanced.feedbackGithubSubmitMode,
       sharedRoot: this.dataDir ? path.join(this.dataDir, 'shared') : null,
     });
 
@@ -593,6 +596,9 @@ export class ToolRegistry {
           onDelegateTask,
           dataDir: this.dataDir,
           desktopRuntime: this.desktopRuntime,
+          sandboxRegistry: this.sandboxRegistry,
+          vaultService: this.vaultService,
+          redactor: this.redactor,
           router: this.router,
         });
         rawOutput = res.output;

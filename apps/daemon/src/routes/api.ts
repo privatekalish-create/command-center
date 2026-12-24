@@ -14,6 +14,7 @@ import {
   CreateBrowserProfileInputSchema,
   CreateChannelInputSchema,
   CreateDashboardInputSchema,
+  CreateFeedbackReportInputSchema,
   CreateMcpServerInputSchema,
   CreateMemoryItemInputSchema,
   CreateProviderInputSchema,
@@ -21,6 +22,8 @@ import {
   CreateSharedTableInputSchema,
   CreateVaultEntryInputSchema,
   CreateWebhookInputSchema,
+  FeedbackKindSchema,
+  FeedbackStatusSchema,
   FreshChatInputSchema,
   GlobalSettingsPatchSchema,
   GlobalSettingsSchema,
@@ -35,6 +38,7 @@ import {
   StartTeachInputSchema,
   UpdateAgentInputSchema,
   UpdateDashboardInputSchema,
+  UpdateFeedbackReportInputSchema,
   UpdateMcpServerInputSchema,
   UpdateMemoryItemInputSchema,
   UpdateProviderInputSchema,
@@ -70,6 +74,12 @@ import { getFamilyMeta, getProviderFamily, providerVaultHandle } from '../provid
 import { probeCliRuntime } from '../providers/processUtils.js';
 import { AgentProvisionError, provisionAgent } from '../runtime/agentProvisioner.js';
 import type { EventBus } from '../runtime/eventBus.js';
+import {
+  collectSanitizedDiagnostics,
+  formatFeedbackMarkdown,
+  sanitizeFeedbackField,
+  submitFeedbackToGitHub,
+} from '../runtime/feedbackService.js';
 import type { AgentOrchestrator } from '../runtime/orchestrator.js';
 import {
   buildStructuredCompactionSummary,
@@ -2307,5 +2317,145 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     });
     eventBus.emitEvent({ type: 'settings_updated', data: updated });
     return { ok: true, backupPath: dbBackupPath, settingsPath: settingsBackupPath, sizeBytes, createdAt };
+  });
+
+  // ── Feedback Hub (Bug Reports & Feature Requests) ────────────────────────
+  app.get('/api/feedback', async (req) => {
+    const q = (req.query ?? {}) as {
+      kind?: string;
+      status?: string;
+      agentId?: string;
+      q?: string;
+      limit?: string;
+    };
+    const kindParsed = q.kind ? FeedbackKindSchema.safeParse(q.kind) : null;
+    const statusParsed = q.status ? FeedbackStatusSchema.safeParse(q.status) : null;
+    const limitNum = q.limit ? Number(q.limit) : undefined;
+    const reports = store.listFeedbackReports({
+      kind: kindParsed?.success ? kindParsed.data : undefined,
+      status: statusParsed?.success ? statusParsed.data : undefined,
+      agentId: q.agentId?.trim() || undefined,
+      query: q.q?.trim() || undefined,
+      limit: Number.isFinite(limitNum) ? limitNum : 100,
+    });
+    return { reports, openCount: store.countOpenFeedbackReports() };
+  });
+
+  app.post('/api/feedback', async (req, reply) => {
+    const parsed = CreateFeedbackReportInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Invalid feedback report payload', details: parsed.error.flatten() });
+    }
+    const data = parsed.data;
+    const agent = data.agentId ? store.getAgent(data.agentId) : null;
+    const title = sanitizeFeedbackField(data.title);
+    const summary = sanitizeFeedbackField(data.summary);
+    if (!title || !summary) {
+      return reply.code(400).send({ error: 'Title and summary are required.' });
+    }
+    const diagnostics = data.includeDiagnostics
+      ? await collectSanitizedDiagnostics({ agent, sandboxRegistry, desktopRuntime })
+      : null;
+
+    const report = store.createFeedbackReport({
+      kind: data.kind,
+      title: title.slice(0, 200),
+      summary: summary.slice(0, 4000),
+      stepsToReproduce: sanitizeFeedbackField(data.stepsToReproduce),
+      expectedBehavior: sanitizeFeedbackField(data.expectedBehavior),
+      actualBehavior: sanitizeFeedbackField(data.actualBehavior),
+      proposedSolution: sanitizeFeedbackField(data.proposedSolution),
+      severity: data.severity,
+      component: sanitizeFeedbackField(data.component),
+      agentId: agent?.id ?? data.agentId ?? null,
+      agentName: agent?.name ?? null,
+      channelId: data.channelId ?? null,
+      source: agent ? 'agent' : 'user',
+      diagnostics,
+    });
+    eventBus.emitEvent({ type: 'feedback_created', data: report });
+
+    let finalReport = report;
+    let githubSubmitted = false;
+    let githubError: string | undefined;
+    const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as { skipGithubAuto?: boolean };
+    const adv = store.getGlobalSettings().advanced;
+    if (
+      adv.feedbackGithubSubmitMode === 'auto' &&
+      adv.feedbackGithubRepo?.trim() &&
+      !rawBody.skipGithubAuto
+    ) {
+      try {
+        const ghRes = await submitFeedbackToGitHub({
+          report,
+          store,
+          vaultService,
+        });
+        finalReport = ghRes.report;
+        githubSubmitted = true;
+        eventBus.emitEvent({ type: 'feedback_updated', data: finalReport });
+      } catch (err) {
+        githubError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    return reply.code(201).send({
+      report: finalReport,
+      markdown: formatFeedbackMarkdown(finalReport),
+      githubSubmitted,
+      ...(githubError ? { githubError } : {}),
+    });
+  });
+
+  app.get('/api/feedback/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const report = store.getFeedbackReport(id);
+    if (!report) return reply.code(404).send({ error: 'Feedback report not found' });
+    return { report, markdown: formatFeedbackMarkdown(report) };
+  });
+
+  app.patch('/api/feedback/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parsed = UpdateFeedbackReportInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Invalid feedback update payload', details: parsed.error.flatten() });
+    }
+    const patch = parsed.data;
+    const updated = store.updateFeedbackReport(id, {
+      ...patch,
+      title: patch.title !== undefined ? (sanitizeFeedbackField(patch.title) ?? patch.title) : undefined,
+      summary: patch.summary !== undefined ? (sanitizeFeedbackField(patch.summary) ?? patch.summary) : undefined,
+      component: patch.component !== undefined ? sanitizeFeedbackField(patch.component) : undefined,
+    });
+    if (!updated) return reply.code(404).send({ error: 'Feedback report not found' });
+    eventBus.emitEvent({ type: 'feedback_updated', data: updated });
+    return { report: updated };
+  });
+
+  app.delete('/api/feedback/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const ok = store.deleteFeedbackReport(id);
+    if (!ok) return reply.code(404).send({ error: 'Feedback report not found' });
+    eventBus.emitEvent({ type: 'feedback_deleted', data: { id } });
+    return { ok: true };
+  });
+
+  app.post('/api/feedback/:id/github', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const report = store.getFeedbackReport(id);
+    if (!report) return reply.code(404).send({ error: 'Feedback report not found' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { repo?: string };
+    try {
+      const res = await submitFeedbackToGitHub({
+        report,
+        repo: body.repo,
+        store,
+        vaultService,
+      });
+      eventBus.emitEvent({ type: 'feedback_updated', data: res.report });
+      return res;
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 }

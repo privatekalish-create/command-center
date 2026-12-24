@@ -115,8 +115,8 @@ export class Tier2OciProvider implements SandboxProvider {
                 : 'Podman installed. Start the Podman socket service to enable Tier 2 containers.'
               : this.engineKind === 'oci-containerd'
                 ? 'nerdctl installed; start the containerd daemon to enable Tier 2 containers.'
-                : 'Existing Docker Engine is stopped (optional — Podman or Tier 1 require no Docker license).',
-          canAutoStart: this.engineKind === 'oci-podman',
+                : 'Existing Docker Engine is installed but stopped. Click Start Engine or call desktop_start_engine to start it (or install Podman for license-free Tier 2 containers).',
+          canAutoStart: Boolean(this.transport.startEngine ?? this.transport.startDocker),
           checkedAt,
         };
       }
@@ -328,6 +328,7 @@ export class Tier2OciProvider implements SandboxProvider {
 export class Tier2OciSelector {
   public readonly providers: Record<OciEngineKind, Tier2OciProvider>;
   private cachedActive: { kind: OciEngineKind | null; at: number } | null = null;
+  private cachedPreferredInstalledKind: { kind: OciEngineKind | null; at: number } | null = null;
   private lastKnownKind: OciEngineKind = 'oci-podman';
 
   constructor(
@@ -343,6 +344,7 @@ export class Tier2OciSelector {
 
   invalidateCache(): void {
     this.cachedActive = null;
+    this.cachedPreferredInstalledKind = null;
   }
 
   getCandidateOrder(policy?: SandboxPolicySettings): OciEngineKind[] {
@@ -400,16 +402,95 @@ export class Tier2OciSelector {
     }
     const candidates = this.getCandidateOrder(policy);
     if (candidates.length === 0) return null;
+    const now = Date.now();
+    // Pass 1: prefer the highest-priority candidate explicitly installed on the host.
     for (const kind of candidates) {
       const t = this.providers[kind].transport;
-      const installed = t.isInstalled ? await t.isInstalled() : false;
-      if (installed) return this.providers[kind];
+      if (t.isInstalled && (await t.isInstalled())) {
+        this.cachedPreferredInstalledKind = { kind, at: now };
+        return this.providers[kind];
+      }
     }
+    // Pass 2: compatibility for mock transports in tests that omit isInstalled().
     for (const kind of candidates) {
       const t = this.providers[kind].transport;
-      if (t.startEngine || t.startDocker) return this.providers[kind];
+      if (t.isInstalled === undefined && (t.startEngine || t.startDocker)) {
+        this.cachedPreferredInstalledKind = { kind, at: now };
+        return this.providers[kind];
+      }
     }
+    // Pass 3: none installed.
+    this.cachedPreferredInstalledKind = { kind: null, at: now };
     return this.providers[candidates[0]];
+  }
+
+  async resolveTargetEngine(forceRefresh = false): Promise<{
+    engineKind: OciEngineKind;
+    displayName: string;
+    endpoint: string;
+    installed: boolean;
+    online: boolean;
+    canAutoStart: boolean;
+  } | null> {
+    const activeKind = await this.resolveActiveKind(forceRefresh);
+    if (activeKind) {
+      const t = this.providers[activeKind].transport;
+      this.cachedPreferredInstalledKind = { kind: activeKind, at: Date.now() };
+      return {
+        engineKind: activeKind,
+        displayName: t.displayName ?? activeKind,
+        endpoint: t.endpoint,
+        installed: true,
+        online: true,
+        canAutoStart: false,
+      };
+    }
+
+    const candidates = this.getCandidateOrder();
+    if (candidates.length === 0) return null;
+    const now = Date.now();
+
+    for (const kind of candidates) {
+      const t = this.providers[kind].transport;
+      if (t.isInstalled && (await t.isInstalled())) {
+        this.cachedPreferredInstalledKind = { kind, at: now };
+        return {
+          engineKind: kind,
+          displayName: t.displayName ?? kind,
+          endpoint: t.endpoint,
+          installed: true,
+          online: false,
+          canAutoStart: Boolean(t.startEngine || t.startDocker),
+        };
+      }
+    }
+
+    for (const kind of candidates) {
+      const t = this.providers[kind].transport;
+      if (t.isInstalled === undefined && (t.startEngine || t.startDocker)) {
+        this.cachedPreferredInstalledKind = { kind, at: now };
+        return {
+          engineKind: kind,
+          displayName: t.displayName ?? kind,
+          endpoint: t.endpoint,
+          installed: true,
+          online: false,
+          canAutoStart: true,
+        };
+      }
+    }
+
+    this.cachedPreferredInstalledKind = { kind: null, at: now };
+    const first = candidates[0];
+    const t = this.providers[first].transport;
+    return {
+      engineKind: first,
+      displayName: t.displayName ?? first,
+      endpoint: t.endpoint,
+      installed: false,
+      online: false,
+      canAutoStart: false,
+    };
   }
 
   async startEngine(requestedId?: OciEngineKind): Promise<{
@@ -430,7 +511,16 @@ export class Tier2OciSelector {
     if (await target.transport.ping()) {
       this.invalidateCache();
       this.lastKnownKind = target.engineKind;
+      this.cachedPreferredInstalledKind = { kind: target.engineKind, at: Date.now() };
       return { started: true, providerId: target.engineKind };
+    }
+    if (target.transport.isInstalled && !(await target.transport.isInstalled())) {
+      this.cachedPreferredInstalledKind = { kind: null, at: Date.now() };
+      return {
+        started: false,
+        providerId: target.engineKind,
+        error: `${target.transport.displayName ?? target.engineKind} is not installed on this machine. Install Podman (Apache 2.0, recommended) or switch the preferred container engine in Global Settings > Environments.`,
+      };
     }
     const starter = target.transport.startEngine ?? target.transport.startDocker;
     if (!starter) {
@@ -440,9 +530,13 @@ export class Tier2OciSelector {
         error: `${target.capabilities.displayName} cannot be started automatically.`,
       };
     }
+    this.cachedPreferredInstalledKind = { kind: target.engineKind, at: Date.now() };
     const res = await starter.call(target.transport);
     this.invalidateCache();
-    if (res.started) this.lastKnownKind = target.engineKind;
+    if (res.started) {
+      this.lastKnownKind = target.engineKind;
+      this.cachedPreferredInstalledKind = { kind: target.engineKind, at: Date.now() };
+    }
     return {
       started: res.started,
       providerId: target.engineKind,
@@ -472,6 +566,10 @@ export class Tier2OciSelector {
       return selector.lastKnownKind;
     };
 
+    const getEffectiveKind = (): OciEngineKind => {
+      return selector.cachedActive?.kind ?? selector.cachedPreferredInstalledKind?.kind ?? getFallbackKind();
+    };
+
     const pickForRead = async (): Promise<Tier2OciProvider> => {
       const active = await selector.resolveActiveProvider();
       if (active) return active;
@@ -493,14 +591,14 @@ export class Tier2OciSelector {
 
     return {
       get engineKind(): OciEngineKind {
-        return selector.cachedActive?.kind ?? getFallbackKind();
+        return getEffectiveKind();
       },
       get displayName(): string {
-        const k = selector.cachedActive?.kind ?? getFallbackKind();
+        const k = getEffectiveKind();
         return selector.providers[k].transport.displayName ?? k;
       },
       get endpoint(): string {
-        const k = selector.cachedActive?.kind ?? getFallbackKind();
+        const k = getEffectiveKind();
         return selector.providers[k].transport.endpoint;
       },
       async ping() {
@@ -508,17 +606,35 @@ export class Tier2OciSelector {
         return kind !== null;
       },
       async isInstalled() {
-        const pref = await selector.resolvePreferredProviderForStart();
-        if (!pref?.transport.isInstalled) return false;
-        return pref.transport.isInstalled();
+        const target = await selector.resolveTargetEngine(true);
+        return Boolean(target?.installed);
+      },
+      async resolveTargetEngine() {
+        return selector.resolveTargetEngine(true);
       },
       async startEngine() {
         const res = await selector.startEngine();
-        return { started: res.started, error: res.error };
+        return {
+          started: res.started,
+          providerId: res.providerId,
+          displayName: res.providerId
+            ? (selector.providers[res.providerId].transport.displayName ?? res.providerId)
+            : undefined,
+          endpoint: res.providerId ? selector.providers[res.providerId].transport.endpoint : undefined,
+          error: res.error,
+        };
       },
       async startDocker() {
         const res = await selector.startEngine();
-        return { started: res.started, error: res.error };
+        return {
+          started: res.started,
+          providerId: res.providerId,
+          displayName: res.providerId
+            ? (selector.providers[res.providerId].transport.displayName ?? res.providerId)
+            : undefined,
+          endpoint: res.providerId ? selector.providers[res.providerId].transport.endpoint : undefined,
+          error: res.error,
+        };
       },
       async getVersion() {
         const p = await pickForRead();
@@ -570,7 +686,7 @@ export class Tier2OciSelector {
         return active.transport.killExec(containerId, pidTag);
       },
       hasContainerLogs() {
-        const k = selector.cachedActive?.kind ?? getFallbackKind();
+        const k = getEffectiveKind();
         return Boolean(selector.providers[k].transport.getContainerLogs);
       },
       async getContainerLogs(containerId, tail) {
@@ -583,7 +699,7 @@ export class Tier2OciSelector {
         return p.transport.checkWslStatus();
       },
       getVncProxyTarget(container: OciContainerInspect) {
-        const k = selector.cachedActive?.kind ?? getFallbackKind();
+        const k = getEffectiveKind();
         return selector.providers[k].transport.getVncProxyTarget(container);
       },
       async captureScreenshot(containerId) {

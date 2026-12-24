@@ -64,6 +64,7 @@ const ALWAYS_SAFE_READ_ONLY_TOOLS = new Set<string>([
   'desktop_screenshot',
   'desktop_request_takeover',
   'agent_list_creation_options',
+  'feedback_list_reports',
 ]);
 
 const VAULT_PAYMENT_TOOLS = new Set<string>([
@@ -479,6 +480,34 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
       safeToAutoApprove: true,
       riskCategory: 'MANUAL_APPROVAL',
       riskReason: 'Saving non-secret memory entry for this agent.',
+      neverPermanentBypass: false,
+    };
+  }
+
+  if (source === 'builtin' && rawToolName === 'feedback_submit_report') {
+    const combined = [
+      args.title,
+      args.summary,
+      args.stepsToReproduce,
+      args.expectedBehavior,
+      args.actualBehavior,
+      args.proposedSolution,
+      args.component,
+    ]
+      .filter((v): v is string => typeof v === 'string')
+      .join('\n');
+    if (SECRET_VALUE_RE.test(combined)) {
+      return {
+        safeToAutoApprove: false,
+        riskCategory: 'PRIVILEGE_SECRETS',
+        riskReason: 'Feedback report appears to contain a secret or API key.',
+        neverPermanentBypass: true,
+      };
+    }
+    return {
+      safeToAutoApprove: true,
+      riskCategory: 'MANUAL_APPROVAL',
+      riskReason: 'Saving a local bug report or feature request to the Feedback Hub.',
       neverPermanentBypass: false,
     };
   }

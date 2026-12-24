@@ -5,28 +5,54 @@ import path from 'node:path';
 import { OciHttpEngineClient } from './ociTransport.js';
 
 let cachedPodmanInstalled: { value: boolean; at: number } | null = null;
+let cachedPodmanBinary: { value: string | null; at: number } | null = null;
 let cachedPodmanEndpoint: { value: string; at: number } | null = null;
 const CACHE_TTL_MS = 3_000;
+
+export function resolvePodmanBinary(forceRefresh = false): string | null {
+  const now = Date.now();
+  if (!forceRefresh && cachedPodmanBinary && now - cachedPodmanBinary.at < CACHE_TTL_MS) {
+    return cachedPodmanBinary.value;
+  }
+
+  const candidates: string[] = ['podman'];
+  if (process.platform === 'win32') {
+    candidates.push('C:\\Program Files\\RedHat\\Podman\\podman.exe');
+    if (process.env.LOCALAPPDATA) {
+      candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'RedHat', 'Podman', 'podman.exe'));
+    }
+  }
+
+  for (const bin of candidates) {
+    if (bin !== 'podman' && !fs.existsSync(bin)) continue;
+    try {
+      const res = spawnSync(bin, ['--version'], {
+        encoding: 'utf-8',
+        timeout: 2_500,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      if (res.status === 0) {
+        cachedPodmanBinary = { value: bin, at: now };
+        cachedPodmanInstalled = { value: true, at: now };
+        return bin;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  cachedPodmanBinary = { value: null, at: now };
+  cachedPodmanInstalled = { value: false, at: now };
+  return null;
+}
 
 export function isPodmanCliInstalled(forceRefresh = false): boolean {
   const now = Date.now();
   if (!forceRefresh && cachedPodmanInstalled && now - cachedPodmanInstalled.at < CACHE_TTL_MS) {
     return cachedPodmanInstalled.value;
   }
-  try {
-    const res = spawnSync('podman', ['--version'], {
-      encoding: 'utf-8',
-      timeout: 2_500,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const ok = res.status === 0;
-    cachedPodmanInstalled = { value: ok, at: now };
-    return ok;
-  } catch {
-    cachedPodmanInstalled = { value: false, at: now };
-    return false;
-  }
+  return resolvePodmanBinary(forceRefresh) !== null;
 }
 
 export function resolveDefaultPodmanEndpoint(forceRefresh = false): string {
@@ -39,12 +65,13 @@ export function resolveDefaultPodmanEndpoint(forceRefresh = false): string {
   }
 
   let resolved: string;
+  const bin = resolvePodmanBinary(forceRefresh);
   if (process.platform === 'win32') {
     resolved = '//./pipe/podman-machine-default';
-    if (isPodmanCliInstalled(forceRefresh)) {
+    if (bin) {
       try {
         const res = spawnSync(
-          'podman',
+          bin,
           ['machine', 'inspect', '--format', '{{.ConnectionInfo.PodmanPipe.Path}}'],
           { encoding: 'utf-8', timeout: 2_500, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
         );
@@ -56,10 +83,10 @@ export function resolveDefaultPodmanEndpoint(forceRefresh = false): string {
     }
   } else if (process.platform === 'darwin') {
     resolved = path.join(os.homedir(), '.local', 'share', 'containers', 'podman', 'machine', 'podman.sock');
-    if (isPodmanCliInstalled(forceRefresh)) {
+    if (bin) {
       try {
         const res = spawnSync(
-          'podman',
+          bin,
           ['machine', 'inspect', '--format', '{{.ConnectionInfo.PodmanSocket.Path}}'],
           { encoding: 'utf-8', timeout: 2_500, stdio: ['ignore', 'pipe', 'ignore'] },
         );
@@ -104,7 +131,8 @@ export class PodmanEngineClient extends OciHttpEngineClient {
   }
 
   async startEngine(): Promise<{ started: boolean; error?: string }> {
-    if (!isPodmanCliInstalled(true)) {
+    const bin = resolvePodmanBinary(true);
+    if (!bin) {
       return {
         started: false,
         error:
@@ -116,7 +144,7 @@ export class PodmanEngineClient extends OciHttpEngineClient {
 
     if (process.platform === 'win32' || process.platform === 'darwin') {
       try {
-        const inspect = spawnSync('podman', ['machine', 'list', '--format', '{{.Name}}'], {
+        const inspect = spawnSync(bin, ['machine', 'list', '--format', '{{.Name}}'], {
           encoding: 'utf-8',
           timeout: 4_000,
           windowsHide: true,
@@ -133,7 +161,7 @@ export class PodmanEngineClient extends OciHttpEngineClient {
             error: "No Podman machine initialized yet. Run 'podman machine init' then 'podman machine start'.",
           };
         }
-        const child = spawn('podman', ['machine', 'start'], {
+        const child = spawn(bin, ['machine', 'start'], {
           detached: true,
           stdio: 'ignore',
           windowsHide: true,
@@ -156,7 +184,7 @@ export class PodmanEngineClient extends OciHttpEngineClient {
       if (systemctl.status === 0) {
         return { started: true };
       }
-      const child = spawn('podman', ['system', 'service', '--time=0', `unix://${this.endpoint}`], {
+      const child = spawn(bin, ['system', 'service', '--time=0', `unix://${this.endpoint}`], {
         detached: true,
         stdio: 'ignore',
         shell: false,

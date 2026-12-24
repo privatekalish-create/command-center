@@ -5,12 +5,18 @@ import {
   AGENT_ICON_IDS,
   AppearanceSettingsSchema,
   DashboardWidgetInputSchema,
+  FeedbackKindSchema,
+  FeedbackSeveritySchema,
+  FeedbackStatusSchema,
   normalizeAgentEnvironmentConfig,
   type AgentRecord,
   type AppearanceSettings,
   type BackgroundAssetRecord,
   type BuiltInToolMetadata,
   type DashboardWidgetInput,
+  type FeedbackKind,
+  type FeedbackSeverity,
+  type FeedbackStatus,
   type MemoryTier,
   type ReasoningEffort,
 } from '@command-center/shared';
@@ -19,12 +25,21 @@ import type { BrowserSnapshotResult } from '../browser/snapshotEngine.js';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
+import type { SandboxRegistry } from '../env/sandboxRegistry.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
 import { getProviderFamily } from '../providers/providerCatalog.js';
 import { provisionAgent } from '../runtime/agentProvisioner.js';
 import type { EventBus } from '../runtime/eventBus.js';
+import {
+  collectSanitizedDiagnostics,
+  formatFeedbackMarkdown,
+  sanitizeFeedbackField,
+  submitFeedbackToGitHub,
+} from '../runtime/feedbackService.js';
 import type { WorkspaceManager } from '../runtime/workspaceManager.js';
 import type { ApprovalGate } from '../safety/approvalGate.js';
+import type { SecretRedactor } from '../vault/secretRedactor.js';
+import type { VaultService } from '../vault/vaultService.js';
 
 const UI_ACCENT_PRESETS: ReadonlyArray<{
   id: string;
@@ -901,6 +916,47 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'feedback_submit_report',
+    description:
+      'Submit a bug report or feature request to Command Center\'s local Feedback Hub straight from chat (sanitizing secrets and optionally attaching non-secret runtime diagnostics).',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['bug', 'feature'], description: 'Report type: bug or feature' },
+        title: { type: 'string', description: 'Concise report title (3-200 chars)' },
+        summary: { type: 'string', description: 'Clear description of the bug or feature request' },
+        stepsToReproduce: { type: 'string', description: 'Optional reproduction steps (bugs)' },
+        expectedBehavior: { type: 'string', description: 'Optional expected behavior (bugs)' },
+        actualBehavior: { type: 'string', description: 'Optional actual behavior (bugs)' },
+        proposedSolution: { type: 'string', description: 'Optional proposed approach (features)' },
+        severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'], description: 'Default: medium' },
+        component: { type: 'string', description: 'Optional affected area (e.g. desktop-vm, browser, providers, ui)' },
+        includeDiagnostics: { type: 'boolean', description: 'Attach sanitized non-secret version/platform/sandbox diagnostics (default true)' },
+      },
+      required: ['kind', 'title', 'summary'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'feedback_list_reports',
+    description:
+      'List or search existing bug reports and feature requests in Command Center\'s Feedback Hub to check for duplicates or review status.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['bug', 'feature'] },
+        status: { type: 'string', enum: ['open', 'triaged', 'resolved', 'dismissed'] },
+        query: { type: 'string', description: 'Optional text search over title, summary, or component' },
+        limit: { type: 'number', minimum: 1, maximum: 50 },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function formatCompactBrowserSnapshot(snap: BrowserSnapshotResult): {
@@ -949,6 +1005,9 @@ export interface BuiltInExecutionContext {
   onDelegateTask?: DelegateTaskHandler;
   dataDir?: string;
   desktopRuntime?: ContainerDesktopRuntime;
+  sandboxRegistry?: SandboxRegistry;
+  vaultService?: VaultService;
+  redactor?: SecretRedactor;
   router?: ModelRouter;
 }
 
@@ -1080,8 +1139,17 @@ export async function executeBuiltInTool(
       const desktopState = isIsolated && ctx.desktopRuntime ? ctx.desktopRuntime.getDesktopState(ctx.agent) : null;
       const payload: Record<string, unknown> = { profileId: profile.id, tabs };
       if (desktopState) {
+        payload.engineStatus = desktopState.status;
         payload.containerStatus = desktopState.status;
-        if (desktopState.status === 'error' || desktopState.status === 'docker_offline') {
+        if (ctx.desktopRuntime) {
+          payload.engineKind = ctx.desktopRuntime.transport.engineKind ?? null;
+          payload.engineName = ctx.desktopRuntime.transport.displayName ?? null;
+        }
+        if (
+          desktopState.status === 'error' ||
+          desktopState.status === 'engine_offline' ||
+          desktopState.status === 'docker_offline'
+        ) {
           payload.error = desktopState.lastError ?? `Desktop container status is ${desktopState.status}.`;
         }
       }
@@ -1989,6 +2057,116 @@ export async function executeBuiltInTool(
               }
             : null,
         }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'feedback_submit_report': {
+      const kindParsed = FeedbackKindSchema.safeParse(args.kind);
+      if (!kindParsed.success) throw new Error('kind must be "bug" or "feature".');
+      const severityParsed = FeedbackSeveritySchema.safeParse(args.severity ?? 'medium');
+      const severity: FeedbackSeverity = severityParsed.success ? severityParsed.data : 'medium';
+
+      const title = sanitizeFeedbackField(String(args.title ?? ''), ctx.redactor);
+      const summary = sanitizeFeedbackField(String(args.summary ?? ''), ctx.redactor);
+      if (!title || title.length < 3) throw new Error('title must be at least 3 characters.');
+      if (!summary || summary.length < 3) throw new Error('summary must be at least 3 characters.');
+
+      const includeDiagnostics = args.includeDiagnostics !== false;
+      const diagnostics = includeDiagnostics
+        ? await collectSanitizedDiagnostics({
+            agent: ctx.agent,
+            sandboxRegistry: ctx.sandboxRegistry,
+            desktopRuntime: ctx.desktopRuntime,
+          })
+        : null;
+
+      const report = ctx.store.createFeedbackReport({
+        kind: kindParsed.data,
+        title: title.slice(0, 200),
+        summary: summary.slice(0, 4000),
+        stepsToReproduce: sanitizeFeedbackField(args.stepsToReproduce as string | undefined, ctx.redactor)?.slice(0, 4000) ?? null,
+        expectedBehavior: sanitizeFeedbackField(args.expectedBehavior as string | undefined, ctx.redactor)?.slice(0, 2000) ?? null,
+        actualBehavior: sanitizeFeedbackField(args.actualBehavior as string | undefined, ctx.redactor)?.slice(0, 2000) ?? null,
+        proposedSolution: sanitizeFeedbackField(args.proposedSolution as string | undefined, ctx.redactor)?.slice(0, 4000) ?? null,
+        severity,
+        component: sanitizeFeedbackField(args.component as string | undefined, ctx.redactor)?.slice(0, 120) ?? null,
+        agentId: ctx.agent.id,
+        agentName: ctx.agent.name,
+        channelId: ctx.channelId ?? null,
+        source: 'agent',
+        diagnostics,
+      });
+
+      ctx.eventBus?.emitEvent({ type: 'feedback_created', data: report });
+
+      let finalReport = report;
+      let githubSubmitted = false;
+      let githubError: string | undefined;
+      let githubNote: string | undefined;
+      const adv = ctx.store.getGlobalSettings().advanced;
+      if (adv.feedbackGithubRepo?.trim()) {
+        try {
+          const ghRes = await submitFeedbackToGitHub({
+            report,
+            store: ctx.store,
+            vaultService: ctx.vaultService,
+          });
+          finalReport = ghRes.report;
+          githubSubmitted = true;
+          ctx.eventBus?.emitEvent({ type: 'feedback_updated', data: finalReport });
+        } catch (err) {
+          githubError = err instanceof Error ? err.message : String(err);
+        }
+      } else {
+        githubNote =
+          'Saved locally in Feedback Hub. Set Feedback GitHub Repository in Global Settings > Advanced to auto-submit to GitHub.';
+      }
+
+      ctx.eventBus?.emitEvent({
+        type: 'notification',
+        data: {
+          id: `notif-${finalReport.id}`,
+          level: finalReport.kind === 'bug' ? 'warning' : 'info',
+          title: githubSubmitted
+            ? `${finalReport.kind === 'bug' ? 'Bug Report' : 'Feature Request'} Sent (GitHub #${finalReport.githubIssueNumber ?? '?'})`
+            : `${finalReport.kind === 'bug' ? 'Bug Report' : 'Feature Request'} Logged`,
+          body: `${ctx.agent.name}: ${finalReport.title}`,
+          agentId: ctx.agent.id,
+          channelId: ctx.channelId,
+          createdAt: finalReport.createdAt,
+        },
+      });
+
+      return {
+        output: JSON.stringify({
+          ok: true,
+          report: finalReport,
+          markdown: formatFeedbackMarkdown(finalReport),
+          githubSubmitted,
+          ...(githubSubmitted
+            ? { issueUrl: finalReport.githubIssueUrl, issueNumber: finalReport.githubIssueNumber }
+            : {}),
+          ...(githubError ? { githubError } : {}),
+          ...(githubNote ? { githubNote } : {}),
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'feedback_list_reports': {
+      const kindParsed = args.kind ? FeedbackKindSchema.safeParse(args.kind) : null;
+      const statusParsed = args.status ? FeedbackStatusSchema.safeParse(args.status) : null;
+      const reports = ctx.store.listFeedbackReports({
+        kind: kindParsed?.success ? (kindParsed.data as FeedbackKind) : undefined,
+        status: statusParsed?.success ? (statusParsed.data as FeedbackStatus) : undefined,
+        query: typeof args.query === 'string' ? args.query : undefined,
+        limit: typeof args.limit === 'number' ? args.limit : 25,
+      });
+      return {
+        output: JSON.stringify({ reports, openCount: ctx.store.countOpenFeedbackReports() }),
         tainted: false,
         mutatedBrain: false,
       };

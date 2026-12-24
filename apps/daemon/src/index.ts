@@ -178,6 +178,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     config.dataDir,
     desktopRuntime,
     router,
+    sandboxRegistry,
   );
   const acpToolBridge = new AcpToolBridge(store, toolRegistry);
   const contextBuilder = new ContextBuilder(store, workspaces, vaultService);

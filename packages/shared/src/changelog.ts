@@ -9,9 +9,26 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.1';
+export const APP_VERSION = '0.15.2';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.2',
+    date: '2026-12-24',
+    title: '1-Click Podman Installer, Tier 2 OCI Engine Fixes & Feedback Hub',
+    changes: {
+      added: [
+        '**Feedback Hub (Bug Reports & Feature Requests From Chat):** Added `feedback_reports` SQLite table, `feedbackService.ts` (secret redaction, sanitized non-secret diagnostics, Markdown formatting, automatic/manual GitHub Issue export via Encrypted Vault PAT handle, `gh` CLI, or `GITHUB_TOKEN`), `feedback_submit_report` / `feedback_list_reports` agent tools, global **GitHub Bug Report Submission Mode** (`auto` by default vs. `manual` with Approval Card), 6 `/api/feedback` routes, `FeedbackModal.tsx`, `REPORTS` top-bar badge, and `verify:feedback-oci` (**4/4** passed).',
+        '**Opt-In 1-Click Podman Installer:** Restored `INSTALL PODMAN (1-CLICK)` (plus `COPY PODMAN INSTALL`) inside **Global Settings > Environments** (Tier 2 header and Podman card) and added an inline installer shortcut inside **Agent Modal** when selecting `Isolated Desktop` with no container engine installed.',
+        'Upgraded `apps/desktop/scripts/setupPrerequisites.ps1` with `Resolve-PodmanExe` and automatic `podman machine init` + `podman machine start` (when WSL2 does not need a reboot).',
+      ],
+      fixed: [
+        '**Tier 2 OCI Engine Split-Brain Fix:** Fixed `desktop_start_engine` reporting `engineName: "Podman"` while failing with `"Docker Engine (Optional Existing Install) cannot be started automatically."` via `cachedPreferredInstalledKind` + `resolveTargetEngine()` in `tier2OciProvider.ts`.',
+        'Added `RealDockerEngineClient.startEngine()` (`dockerClient.ts`) and `resolvePodmanBinary()` (`podmanEngineClient.ts`, checking `PATH` plus standard Windows install locations).',
+        'Distinguished **not installed** vs. **installed but stopped** vs. **blocked by policy** in `containerDesktopRuntime.ts`, standardized offline status to `engine_offline`, added `engineInstalled` / `engineVersion` metadata, and updated `browser_list_tabs` with `engineStatus`, `engineKind`, and `engineName`.',
+      ],
+    },
+  },
   {
     version: '0.15.1',
     date: '2026-12-24',

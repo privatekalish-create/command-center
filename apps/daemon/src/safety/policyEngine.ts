@@ -62,6 +62,8 @@ export const DEFAULT_BUILTIN_TOOLS = [
   'desktop_request_takeover',
   'agent_list_creation_options',
   'agent_create',
+  'feedback_submit_report',
+  'feedback_list_reports',
 ];
 
 export const STANDING_GRANT_FORBIDDEN_TIERS: ReadonlySet<RiskTier> = new Set<RiskTier>([
@@ -152,6 +154,7 @@ export interface EvaluateToolCallInput {
     | 'smartAutoAlwaysAskBrowserClick'
     | 'smartAutoAlwaysAskOutsideWorkspace'
   >;
+  feedbackSubmitMode?: 'auto' | 'manual';
   sharedRoot?: string | null;
 }
 
@@ -236,6 +239,46 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
       riskCategory: safety.safeToAutoApprove ? 'MANUAL_APPROVAL' : safety.riskCategory,
       riskReason: `Per-agent MCP binding requires operator approval for "${input.rawToolName}".`,
       neverPermanentBypass: safety.neverPermanentBypass,
+    };
+  }
+
+  // 2c. Global Feedback GitHub Submission Mode (auto by default vs. manual Approval Card)
+  if (input.source === 'builtin' && input.rawToolName === 'feedback_submit_report') {
+    if (safety.riskCategory === 'PRIVILEGE_SECRETS' || input.turnTainted) {
+      return {
+        action: 'require_approval',
+        reason: safety.riskReason,
+        riskCategory: safety.riskCategory,
+        riskReason: safety.riskReason,
+        neverPermanentBypass: true,
+      };
+    }
+    if ((input.feedbackSubmitMode ?? 'auto') === 'manual') {
+      if (effectiveMode === 'unrestricted') {
+        return {
+          action: 'allow',
+          autoApproved: true,
+          riskCategory: 'MANUAL_APPROVAL',
+          riskReason: 'Auto-approved (Unrestricted mode).',
+          neverPermanentBypass: false,
+          reason: 'Auto-approved (Unrestricted mode).',
+        };
+      }
+      return {
+        action: 'require_approval',
+        reason: 'Feedback submission mode is set to Manual — approve this card to save and submit the report.',
+        riskCategory: 'EXTERNAL_SEND',
+        riskReason: 'Global Feedback GitHub Mode is Manual — operator Approval Card required before sending.',
+        neverPermanentBypass: false,
+      };
+    }
+    return {
+      action: 'allow',
+      autoApproved: true,
+      riskCategory: 'MANUAL_APPROVAL',
+      riskReason: 'Auto-approved by Global Feedback Auto-Submit setting.',
+      neverPermanentBypass: false,
+      reason: 'Auto-approved by Global Feedback Auto-Submit setting.',
     };
   }
 

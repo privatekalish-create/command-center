@@ -2,7 +2,7 @@
 
 **Command Center** is a self-hosted, locally run multi-agent workspace for Windows 11 (primary) and Linux. It ships as both a local web app and a packaged Electron desktop application (`.exe`), storing all chats, agent workspaces, memory, tool audit logs, dashboards, and encrypted credentials on your own disk in SQLite with zero telemetry and no external control plane.
 
-> **Version:** `0.15.1` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
+> **Version:** `0.15.2` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
 
 ---
 
@@ -126,6 +126,7 @@ All backend subsystems ship with standalone verification scripts runnable via `n
 | `verify:sandbox-tier1` | Tier 1 Built-in Sandbox (zero-Docker startup, env scrubbing, WASI sandbox, Kill Switch, policy) |
 | `verify:sandbox-tier2` | Tier 2 Podman-first OCI runner, policy blocking, dynamic switching, `localhost/` image tags |
 | `verify:sandbox-tier3` | Tier 3 Remote Firecracker runner, NDJSON streaming, file sync, zero-leak Vault, enterprise locks |
+| `verify:feedback-oci` | Tier 2 OCI engine fallback/naming fixes, Feedback Hub agent tools, redaction, and REST CRUD |
 | `verify:settings` | Global settings persistence, live hot-reload, backgrounds, and memory cap enforcement |
 | `verify:approval-modes` | `Manual` / `Smart Auto-Approve` / `Unrestricted` and `SafetyClassifier` rules |
 | `verify:activity` | Activity streaming events, SQLite `message_steps`, redaction, and abort handling |

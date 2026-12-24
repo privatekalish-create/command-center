@@ -100,7 +100,29 @@ export interface OciEngineTransport {
   readonly endpoint: string;
   ping(): Promise<boolean>;
   isInstalled?(): boolean | Promise<boolean>;
-  startEngine?(): Promise<{ started: boolean; error?: string }> | { started: boolean; error?: string };
+  resolveTargetEngine?(): Promise<{
+    engineKind: OciEngineKind;
+    displayName: string;
+    endpoint: string;
+    installed: boolean;
+    online: boolean;
+    canAutoStart: boolean;
+  } | null>;
+  startEngine?():
+    | Promise<{
+        started: boolean;
+        providerId?: OciEngineKind | null;
+        displayName?: string;
+        endpoint?: string;
+        error?: string;
+      }>
+    | {
+        started: boolean;
+        providerId?: OciEngineKind | null;
+        displayName?: string;
+        endpoint?: string;
+        error?: string;
+      };
   startDocker?(): Promise<{ started: boolean; error?: string }> | { started: boolean; error?: string };
   getVersion(): Promise<{ version: string; apiVersion: string } | null>;
   inspectImage(imageName: string): Promise<OciImageInfo | null>;

@@ -1,6 +1,6 @@
 {
   "name": "command-center",
-  "version": "0.15.1",
+  "version": "0.15.2",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -33,6 +33,7 @@
     "verify:sandbox-tier1": "tsx apps/daemon/src/dev/verifySandboxTier1.ts",
     "verify:sandbox-tier2": "tsx apps/daemon/src/dev/verifySandboxTier2.ts",
     "verify:sandbox-tier3": "tsx apps/daemon/src/dev/verifySandboxTier3.ts",
+    "verify:feedback-oci": "tsx apps/daemon/src/dev/verifyFeedbackAndOci.ts",
     "verify:sessions": "tsx apps/daemon/src/dev/verifySessions.ts",
     "verify:settings": "tsx apps/daemon/src/dev/verifySettings.ts",
     "verify:approval-modes": "tsx apps/daemon/src/dev/verifyApprovalModes.ts",

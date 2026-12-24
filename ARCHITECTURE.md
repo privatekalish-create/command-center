@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the runtime architecture, monorepo layout, provider abstraction, token-efficiency pipeline, execution environments, and SQLite schema of **Command Center** (`v0.15.1`).
+This document describes the runtime architecture, monorepo layout, provider abstraction, token-efficiency pipeline, execution environments, and SQLite schema of **Command Center** (`v0.15.2`).
 
 ---
 
@@ -196,15 +196,15 @@ Every event passes through `SecretRedactor` before streaming to `AgentActivityBo
 
 ## SQLite Storage Schema
 
-Command Center uses Node's built-in `node:sqlite` (`DatabaseSync`) in WAL mode (`data/command-center.db`) across **26 tables**:
+Command Center uses Node's built-in `node:sqlite` (`DatabaseSync`) in WAL mode (`data/command-center.db`) across **28 tables**:
 
 | Group | Tables | Purpose |
 | --- | --- | --- |
 | **Agents & Providers** | `providers`, `agents` | Provider definitions, slot limits, health telemetry, agent profiles, model routing, approval mode, and environment config |
-| **Messaging & Activity** | `channels`, `channel_members`, `messages`, `message_attachments`, `message_steps`, `jobs` | 1-on-1 DMs and multi-agent rooms, transcripts, file/image attachment metadata, sanitized activity step traces, and async background jobs |
+| **Messaging & Activity** | `channels`, `channel_members`, `agent_sessions`, `messages`, `message_attachments`, `message_steps`, `jobs` | 1-on-1 DMs and multi-agent rooms, per-agent session history/compaction, transcripts, file/image attachment metadata, sanitized activity step traces, and async background jobs |
 | **Memory** | `memory_items`, `memory_fts` | Two-tier per-agent memory (`essential` / `searchable`) with SQLite FTS5 full-text indexing |
 | **Safety & Audit** | `approvals`, `approval_grants`, `audit_logs` | Pending/resolved Approval Cards, scoped recurring grants, and full tool-call decision audit history |
 | **Extensions & Browser** | `mcp_servers`, `agent_mcp_bindings`, `browser_profiles`, `teach_recordings` | MCP server definitions, per-agent tool allowlists/account scopes, persistent Playwright profile metadata, and Teach a Task recordings |
 | **Automation** | `routines`, `webhooks` | Cron schedules, run logs, quiet-exit metadata, and local HTTP webhook triggers |
 | **Vault** | `vault_handles` | Non-secret metadata only (labels, allowed domains, masked last-4, agent access scope); encrypted secrets live in `data/vault.enc` |
-| **Data & UI** | `shared_tables`, `shared_rows`, `dashboards`, `background_assets`, `global_settings`, `schema_meta` | Shared structured tables, agent-managed dashboards, uploaded wallpaper assets, typed global settings store, and schema migration tracking |
+| **Data & UI** | `shared_tables`, `shared_rows`, `dashboards`, `background_assets`, `feedback_reports`, `global_settings`, `schema_meta` | Shared structured tables, agent-managed dashboards, uploaded wallpaper assets, agent/user bug reports & feature requests, typed global settings store, and schema migration tracking |

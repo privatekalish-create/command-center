@@ -1,0 +1,60 @@
+{
+  "appId": "local.commandcenter.app",
+  "productName": "Command Center",
+  "electronVersion": "45.8.2",
+  "directories": {
+    "output": "../../release"
+  },
+  "files": [
+    "package.json",
+    "dist/**/*",
+    "assets/**/*",
+    "node_modules/playwright-core/**/*"
+  ],
+  "extraResources": [
+    {
+      "from": "web-dist",
+      "to": "web-dist"
+    },
+    {
+      "from": "../../docker/desktop-image",
+      "to": "docker/desktop-image"
+    },
+    {
+      "from": "scripts/setupPrerequisites.ps1",
+      "to": "scripts/setupPrerequisites.ps1"
+    }
+  ],
+  "afterPack": "scripts/afterPack.cjs",
+  "win": {
+    "icon": "assets/icon.ico",
+    "signAndEditExecutable": false,
+    "target": [
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      },
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ]
+  },
+  "portable": {
+    "artifactName": "Command Center-${version}-portable.exe"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Command Center",
+    "artifactName": "Command Center-Setup-${version}.exe",
+    "include": "scripts/installer.nsh"
+  },
+  "linux": {
+    "target": ["AppImage"],
+    "icon": "assets/icon.png",
+    "category": "Utility"
+  }
+}

@@ -1,0 +1,1990 @@
+import { z } from 'zod';
+
+// ============================================================================
+// Providers
+// ============================================================================
+
+export const ProviderKindSchema = z.enum([
+  'google_acp',
+  'gemini_api',
+  'claude_cli',
+  'anthropic_api',
+  'codex_cli',
+  'openai_api',
+  'grok_cli',
+  'xai_api',
+  'openai_compat',
+]);
+export type ProviderKind = z.infer<typeof ProviderKindSchema>;
+
+export const ProviderFamilySchema = z.enum(['google', 'claude', 'chatgpt', 'grok', 'local']);
+export type ProviderFamily = z.infer<typeof ProviderFamilySchema>;
+
+export const HealthStatusSchema = z.enum([
+  'unknown',
+  'healthy',
+  'degraded',
+  'offline',
+  'not_configured',
+  'auth_expired',
+  'rate_limited',
+]);
+export type HealthStatus = z.infer<typeof HealthStatusSchema>;
+
+export const ReasoningEffortSchema = z.enum([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
+export function formatReasoningEffortLabel(effort: ReasoningEffort): string {
+  switch (effort) {
+    case 'none':
+      return 'None (Off)';
+    case 'minimal':
+      return 'Minimal';
+    case 'low':
+      return 'Low';
+    case 'medium':
+      return 'Medium';
+    case 'high':
+      return 'High';
+    case 'xhigh':
+      return 'XHigh';
+    case 'max':
+      return 'Max';
+  }
+}
+
+export interface ModelCatalogEntry {
+  id: string;
+  label: string;
+  contextWindow: number;
+  supportsVision: boolean;
+  supportsTools: boolean;
+  supportsReasoningEffort: boolean;
+  reasoningLevels?: ReasoningEffort[];
+}
+
+export interface ProviderRuntimeProbe {
+  family: ProviderFamily;
+  cliCommand: string | null;
+  cliInstalled: boolean;
+  cliPath: string | null;
+  cliVersion: string | null;
+  installHint: string | null;
+  authMode: 'oauth' | 'api_key' | 'local';
+  hasVaultApiKey: boolean;
+  vaultKeyHandle: string | null;
+}
+
+export interface ProviderAuthSession {
+  id: string;
+  providerId: string;
+  kind: ProviderKind;
+  status: 'starting' | 'awaiting_user' | 'completed' | 'failed' | 'cancelled';
+  verificationUrl: string | null;
+  userCode: string | null;
+  instructions: string;
+  outputLog: string;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export const GoogleAcpConfigSchema = z.object({
+  command: z.string().min(1).default('agy'),
+  args: z.array(z.string()).default(['acp']),
+  model: z.string().default(''),
+  persistentSessions: z.boolean().default(true),
+  sessionIdleTtlMs: z.number().int().min(1_000).max(86_400_000).default(900_000),
+  bridgeTools: z.boolean().default(true),
+  authArgs: z.array(z.string()).optional(),
+});
+export type GoogleAcpConfig = z.infer<typeof GoogleAcpConfigSchema>;
+
+export const OpenAICompatConfigSchema = z.object({
+  baseUrl: z.string().url(),
+  model: z.string().min(1),
+  contextWindow: z.number().int().min(512).max(2_000_000).default(32768),
+  apiKey: z.string().default(''),
+  vaultKeyHandle: z.string().default(''),
+  supportsVision: z.boolean().optional(),
+});
+export type OpenAICompatConfig = z.infer<typeof OpenAICompatConfigSchema>;
+
+export const GeminiApiConfigSchema = z.object({
+  model: z.string().min(1).default('gemini-helium'),
+  apiKeyEnv: z.string().default('GEMINI_API_KEY'),
+  apiKey: z.string().default(''),
+  vaultKeyHandle: z.string().default(''),
+  baseUrl: z.string().optional(),
+});
+export type GeminiApiConfig = z.infer<typeof GeminiApiConfigSchema>;
+
+export const ClaudeCliConfigSchema = z.object({
+  command: z.string().min(1).default('claude'),
+  args: z.array(z.string()).default([]),
+  model: z.string().default('claude-sonnet-5-6'),
+  statusArgs: z.array(z.string()).optional(),
+  authArgs: z.array(z.string()).optional(),
+});
+export type ClaudeCliConfig = z.infer<typeof ClaudeCliConfigSchema>;
+
+export const AnthropicApiConfigSchema = z.object({
+  model: z.string().min(1).default('claude-sonnet-5-6'),
+  apiKeyEnv: z.string().default('ANTHROPIC_API_KEY'),
+  apiKey: z.string().default(''),
+  vaultKeyHandle: z.string().default(''),
+  baseUrl: z.string().default('https://api.anthropic.com'),
+  maxTokens: z.number().int().min(256).max(64_000).default(4096),
+});
+export type AnthropicApiConfig = z.infer<typeof AnthropicApiConfigSchema>;
+
+export const CodexCliConfigSchema = z.object({
+  command: z.string().min(1).default('codex'),
+  args: z.array(z.string()).default([]),
+  model: z.string().default('gpt-6.2-sol'),
+  statusArgs: z.array(z.string()).optional(),
+  authArgs: z.array(z.string()).optional(),
+});
+export type CodexCliConfig = z.infer<typeof CodexCliConfigSchema>;
+
+export const OpenAIApiConfigSchema = z.object({
+  model: z.string().min(1).default('gpt-6.2-sol'),
+  apiKeyEnv: z.string().default('OPENAI_API_KEY'),
+  apiKey: z.string().default(''),
+  vaultKeyHandle: z.string().default(''),
+  baseUrl: z.string().default('https://api.openai.com/v1'),
+});
+export type OpenAIApiConfig = z.infer<typeof OpenAIApiConfigSchema>;
+
+export const GrokCliConfigSchema = z.object({
+  command: z.string().min(1).default('grok'),
+  args: z.array(z.string()).default([]),
+  model: z.string().default('grok-4.7'),
+  statusArgs: z.array(z.string()).optional(),
+  authArgs: z.array(z.string()).optional(),
+});
+export type GrokCliConfig = z.infer<typeof GrokCliConfigSchema>;
+
+export const XaiApiConfigSchema = z.object({
+  model: z.string().min(1).default('grok-4.7'),
+  apiKeyEnv: z.string().default('XAI_API_KEY'),
+  apiKey: z.string().default(''),
+  vaultKeyHandle: z.string().default(''),
+  baseUrl: z.string().default('https://api.x.ai/v1'),
+});
+export type XaiApiConfig = z.infer<typeof XaiApiConfigSchema>;
+
+export const ProviderConfigSchema = z.union([
+  GoogleAcpConfigSchema,
+  OpenAICompatConfigSchema,
+  GeminiApiConfigSchema,
+  ClaudeCliConfigSchema,
+  AnthropicApiConfigSchema,
+  CodexCliConfigSchema,
+  OpenAIApiConfigSchema,
+  GrokCliConfigSchema,
+  XaiApiConfigSchema,
+]);
+export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
+
+export interface ProviderRecord {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  config: Record<string, unknown>;
+  maxSlots: number;
+  enabled: boolean;
+  healthStatus: HealthStatus;
+  healthDetail: string | null;
+  lastLatencyMs: number | null;
+  lastHealthAt: string | null;
+  availableModels: string[];
+  supportsVision?: boolean;
+  supportsTools?: boolean;
+  supportsReasoningEffort?: boolean;
+  maxContextTokens?: number;
+  modelCatalog?: ModelCatalogEntry[];
+  runtimeProbe?: ProviderRuntimeProbe;
+  rateLimitResetAt?: string | null;
+  activeSlots: number;
+  queuedRequests: number;
+  pooledSessions?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateProviderInputSchema = z.object({
+  id: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
+  name: z.string().min(1).max(120),
+  kind: ProviderKindSchema,
+  config: z.record(z.unknown()),
+  maxSlots: z.number().int().min(1).max(64).default(2),
+  enabled: z.boolean().default(true),
+});
+export type CreateProviderInput = z.infer<typeof CreateProviderInputSchema>;
+
+export const UpdateProviderInputSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  kind: ProviderKindSchema.optional(),
+  config: z.record(z.unknown()).optional(),
+  maxSlots: z.number().int().min(1).max(64).optional(),
+  enabled: z.boolean().optional(),
+});
+export type UpdateProviderInput = z.infer<typeof UpdateProviderInputSchema>;
+
+export interface ProviderTelemetry {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  enabled: boolean;
+  isLocal: boolean;
+  activeSlots: number;
+  maxSlots: number;
+  queuedRequests: number;
+  pooledSessions?: number;
+  healthStatus: HealthStatus;
+  healthDetail: string | null;
+  lastLatencyMs: number | null;
+  availableModels: string[];
+  supportsVision?: boolean;
+  supportsTools?: boolean;
+  supportsReasoningEffort?: boolean;
+  maxContextTokens?: number;
+  rateLimitResetAt?: string | null;
+}
+
+export interface ProviderFamilyCatalogItem {
+  family: ProviderFamily;
+  displayName: string;
+  subscriptionLabel: string;
+  cliKind: ProviderKind | null;
+  apiKind: ProviderKind | null;
+  cliCommand: string | null;
+  cliInstalled: boolean;
+  cliPath: string | null;
+  cliVersion: string | null;
+  installHint: string;
+  apiKeyEnv: string | null;
+  defaultApiBaseUrl: string | null;
+  defaultModels: ModelCatalogEntry[];
+  providers: ProviderRecord[];
+}
+
+// ============================================================================
+// Agents
+// ============================================================================
+
+export const AgentStatusSchema = z.enum(['idle', 'executing', 'awaiting_auth', 'offline']);
+export type AgentStatus = z.infer<typeof AgentStatusSchema>;
+
+export const EffectiveApprovalModeSchema = z.enum(['manual', 'smart_auto', 'unrestricted']);
+export type EffectiveApprovalMode = z.infer<typeof EffectiveApprovalModeSchema>;
+
+export const AgentApprovalModeSchema = z.enum(['inherit_global', 'manual', 'smart_auto', 'unrestricted']);
+export type AgentApprovalMode = z.infer<typeof AgentApprovalModeSchema>;
+
+export const SetAgentApprovalModeInputSchema = z.object({
+  approvalMode: AgentApprovalModeSchema,
+});
+export type SetAgentApprovalModeInput = z.infer<typeof SetAgentApprovalModeInputSchema>;
+
+export const RiskCategorySchema = z.enum([
+  'DESTRUCTIVE',
+  'PAYMENT_VAULT',
+  'EXTERNAL_SEND',
+  'PRIVILEGE_SECRETS',
+  'UNVERIFIED_SHELL',
+  'OUTSIDE_WORKSPACE',
+  'CONFIG_CHANGE',
+  'UNTRUSTED_CONTENT',
+  'MANUAL_APPROVAL',
+]);
+export type RiskCategory = z.infer<typeof RiskCategorySchema>;
+
+export function formatRiskCategoryLabel(category: RiskCategory): string {
+  switch (category) {
+    case 'DESTRUCTIVE':
+      return 'DESTRUCTIVE';
+    case 'PAYMENT_VAULT':
+      return 'PAYMENT / VAULT';
+    case 'EXTERNAL_SEND':
+      return 'EXTERNAL SEND';
+    case 'PRIVILEGE_SECRETS':
+      return 'PRIVILEGE / SECRETS';
+    case 'UNVERIFIED_SHELL':
+      return 'UNVERIFIED SHELL';
+    case 'OUTSIDE_WORKSPACE':
+      return 'OUTSIDE WORKSPACE';
+    case 'CONFIG_CHANGE':
+      return 'CONFIG CHANGE';
+    case 'UNTRUSTED_CONTENT':
+      return 'UNTRUSTED CONTENT';
+    case 'MANUAL_APPROVAL':
+      return 'MANUAL APPROVAL';
+  }
+}
+
+export const AGENT_ICON_IDS = [
+  'terminal-dev',
+  'code-editor',
+  'strategy-map',
+  'doc-writer',
+  'gear-engine',
+  'hover-bot',
+  'signal-tower',
+  'radar-scanner',
+  'security-shield',
+  'observer-eye',
+  'builder-hammer',
+  'lab-flask',
+  'data-matrix',
+  'beacon-tower',
+  'fast-dispatch',
+  'balance-scales',
+  'monitor-pod',
+  'neural-net',
+  'scheduler-clock',
+  'web-browser',
+] as const;
+
+export const AgentIconIdSchema = z.enum(AGENT_ICON_IDS);
+export type AgentIconId = z.infer<typeof AgentIconIdSchema>;
+export const DEFAULT_AGENT_ICON_ID: AgentIconId = 'terminal-dev';
+
+export const EnvironmentModeSchema = z.enum(['native', 'isolated_desktop']);
+export type EnvironmentMode = z.infer<typeof EnvironmentModeSchema>;
+
+export const SharedFolderMountModeSchema = z.enum(['none', 'read-only', 'read-write']);
+export type SharedFolderMountMode = z.infer<typeof SharedFolderMountModeSchema>;
+
+export const AgentEnvironmentConfigSchema = z.object({
+  mode: EnvironmentModeSchema.default('native'),
+  mountSharedFolder: SharedFolderMountModeSchema.default('none'),
+  idleTimeoutMinutes: z.number().int().min(1).max(1440).nullable().default(null),
+  memoryLimitMb: z.number().int().min(512).max(32768).nullable().default(null),
+  cpuCores: z.number().min(0.5).max(16).nullable().default(null),
+});
+export type AgentEnvironmentConfig = z.infer<typeof AgentEnvironmentConfigSchema>;
+
+export function normalizeAgentEnvironmentConfig(raw: unknown): AgentEnvironmentConfig {
+  const parsed = AgentEnvironmentConfigSchema.safeParse(raw && typeof raw === 'object' ? raw : {});
+  if (parsed.success) return parsed.data;
+  return {
+    mode: 'native',
+    mountSharedFolder: 'none',
+    idleTimeoutMinutes: null,
+    memoryLimitMb: null,
+    cpuCores: null,
+  };
+}
+
+export type DesktopContainerStatus = 'docker_offline' | 'asleep' | 'waking' | 'running' | 'stopping' | 'error';
+
+export interface DesktopContainerState {
+  agentId: string;
+  agentSlug: string;
+  agentName: string;
+  mode: EnvironmentMode;
+  status: DesktopContainerStatus;
+  containerId: string | null;
+  containerName: string;
+  imageName: string;
+  homeHostDir: string;
+  mountSharedFolder: SharedFolderMountMode;
+  vncPort: number | null;
+  cdpPort: number | null;
+  controlMode: 'agent' | 'human_takeover';
+  takeoverRequested: boolean;
+  takeoverReason: string | null;
+  watchersCount: number;
+  memoryLimitMb: number;
+  cpuCores: number;
+  idleTimeoutMinutes: number;
+  lastActiveAt: string | null;
+  startedAt: string | null;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+export interface DockerHealthStatus {
+  available: boolean;
+  endpoint: string;
+  dockerVersion: string | null;
+  apiVersion: string | null;
+  imagePresent: boolean;
+  imageName: string;
+  imageId: string | null;
+  imageCreatedAt: string | null;
+  runningDesktops: number;
+  maxConcurrentDesktops: number;
+  platform: string;
+  wslInstalled: boolean | null;
+  wslVersion: string | null;
+  wslDistros: string[];
+  wslConfigSnippet: string;
+  dockerDesktopInstalled?: boolean;
+  wslConfigExists?: boolean;
+  error: string | null;
+  checkedAt: string;
+}
+
+export interface DesktopImageBuildStatus {
+  running: boolean;
+  imageName: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  exitCode: number | null;
+  error: string | null;
+  logs: string[];
+}
+
+export interface AgentRecord {
+  id: string;
+  slug: string;
+  name: string;
+  division: string;
+  role: string;
+  icon: AgentIconId;
+  workspacePath: string;
+  primaryProviderId: string | null;
+  fallbackProviderId: string | null;
+  modelOverride: string | null;
+  reasoningEffort: ReasoningEffort | null;
+  browserProfileId?: string | null;
+  privacyStrict: boolean;
+  status: AgentStatus;
+  approvalMode?: AgentApprovalMode;
+  toolPolicy: Record<string, unknown>;
+  environment?: AgentEnvironmentConfig;
+  dmChannelId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateAgentInputSchema = z.object({
+  name: z.string().min(1).max(80),
+  slug: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
+  division: z.string().min(1).max(60).default('Command'),
+  role: z.string().min(1).max(120).default('Specialist Agent'),
+  icon: AgentIconIdSchema.default('terminal-dev'),
+  primaryProviderId: z.string().nullable().default(null),
+  fallbackProviderId: z.string().nullable().default(null),
+  modelOverride: z.string().nullable().default(null),
+  reasoningEffort: ReasoningEffortSchema.nullable().default(null),
+  browserProfileId: z.string().nullable().optional(),
+  privacyStrict: z.boolean().default(false),
+  approvalMode: AgentApprovalModeSchema.default('inherit_global').optional(),
+  createIsolatedBrowser: z.boolean().default(true),
+  autoApproveBenignBrowserClicks: z.boolean().default(false),
+  environment: AgentEnvironmentConfigSchema.optional(),
+  contextCompaction: z
+    .object({
+      mode: z.enum(['inherit', 'custom']).default('inherit'),
+      autoCompactEnabled: z.boolean().optional(),
+      compactThresholdPercent: z.number().int().min(15).max(95).optional(),
+      keepRecentTurns: z.number().int().min(1).max(40).optional(),
+      excludeFromAutoReset: z.boolean().optional(),
+    })
+    .optional(),
+  soulMd: z.string().optional(),
+  agentsMd: z.string().optional(),
+  memoryMd: z.string().optional(),
+});
+export type CreateAgentInput = z.infer<typeof CreateAgentInputSchema>;
+
+export const UpdateAgentInputSchema = z.object({
+  name: z.string().min(1).max(80).optional(),
+  division: z.string().min(1).max(60).optional(),
+  role: z.string().min(1).max(120).optional(),
+  icon: AgentIconIdSchema.optional(),
+  primaryProviderId: z.string().nullable().optional(),
+  fallbackProviderId: z.string().nullable().optional(),
+  modelOverride: z.string().nullable().optional(),
+  reasoningEffort: ReasoningEffortSchema.nullable().optional(),
+  browserProfileId: z.string().nullable().optional(),
+  privacyStrict: z.boolean().optional(),
+  approvalMode: AgentApprovalModeSchema.optional(),
+  status: AgentStatusSchema.optional(),
+  toolPolicy: z.record(z.unknown()).optional(),
+  environment: AgentEnvironmentConfigSchema.partial().optional(),
+});
+export type UpdateAgentInput = z.infer<typeof UpdateAgentInputSchema>;
+
+// ============================================================================
+// Soul, Memory, Skills & Workspace
+// ============================================================================
+
+export const MemoryTierSchema = z.enum(['core', 'archive']);
+export type MemoryTier = z.infer<typeof MemoryTierSchema>;
+
+export interface MemoryItem {
+  id: string;
+  agentId: string;
+  tier: MemoryTier;
+  category: string;
+  content: string;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateMemoryItemInputSchema = z.object({
+  tier: MemoryTierSchema.default('core'),
+  category: z.string().min(1).max(60).default('fact'),
+  content: z.string().min(1).max(4000),
+  pinned: z.boolean().default(false),
+});
+export type CreateMemoryItemInput = z.infer<typeof CreateMemoryItemInputSchema>;
+
+export const UpdateMemoryItemInputSchema = z.object({
+  tier: MemoryTierSchema.optional(),
+  category: z.string().min(1).max(60).optional(),
+  content: z.string().min(1).max(4000).optional(),
+  pinned: z.boolean().optional(),
+});
+export type UpdateMemoryItemInput = z.infer<typeof UpdateMemoryItemInputSchema>;
+
+export interface SkillFile {
+  filename: string;
+  name: string;
+  description: string;
+  content: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceFileEntry {
+  path: string;
+  name: string;
+  size: number;
+  isDirectory: boolean;
+  updatedAt: string;
+}
+
+export interface AgentBrainSnapshot {
+  agentId: string;
+  slug: string;
+  workspacePath: string;
+  soulMd: string;
+  agentsMd: string;
+  memoryMd: string;
+  memoryItems: MemoryItem[];
+  skills: SkillFile[];
+  files: WorkspaceFileEntry[];
+}
+
+export const MarkdownContentInputSchema = z.object({
+  content: z.string().max(200_000),
+});
+export type MarkdownContentInput = z.infer<typeof MarkdownContentInputSchema>;
+
+// ============================================================================
+// Channels, Messages, Jobs & Audits
+// ============================================================================
+
+export const ChannelKindSchema = z.enum(['dm', 'room']);
+export type ChannelKind = z.infer<typeof ChannelKindSchema>;
+
+export interface ChannelRecord {
+  id: string;
+  slug: string;
+  name: string;
+  kind: ChannelKind;
+  agentId: string | null;
+  coordinatorAgentId: string | null;
+  maxHandoffHops: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const MessageSenderTypeSchema = z.enum(['user', 'agent', 'system']);
+export type MessageSenderType = z.infer<typeof MessageSenderTypeSchema>;
+
+export interface MessageRecord {
+  id: string;
+  channelId: string;
+  jobId: string | null;
+  senderType: MessageSenderType;
+  senderAgentId: string | null;
+  providerId: string | null;
+  modelUsed: string | null;
+  contentMd: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type AgentActivityPhase =
+  | 'thinking'
+  | 'working'
+  | 'waiting_approval'
+  | 'writing'
+  | 'completed'
+  | 'stopped'
+  | 'error';
+
+export type ActivityStepKind = 'reasoning' | 'tool' | 'status';
+
+export type ActivityStepStatus =
+  | 'running'
+  | 'success'
+  | 'waiting_approval'
+  | 'denied'
+  | 'error'
+  | 'stopped';
+
+export interface MessageActivityStep {
+  id: string;
+  seq: number;
+  kind: ActivityStepKind;
+  status: ActivityStepStatus;
+  label: string;
+  toolName?: string | null;
+  source?: 'builtin' | 'mcp' | 'acp' | null;
+  targetSummary?: string | null;
+  summary?: string | null;
+  reasoningText?: string | null;
+  inputArgs?: Record<string, unknown> | null;
+  outputText?: string | null;
+  decision?: string | null;
+  riskCategory?: RiskCategory | null;
+  riskReason?: string | null;
+  modelUsed?: string | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  startedAt: string;
+  finishedAt?: string | null;
+  durationMs?: number | null;
+}
+
+export interface MessageActivitySummary {
+  status: 'completed' | 'stopped' | 'error';
+  durationMs: number;
+  stepCount: number;
+  modelUsed?: string | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+}
+
+export const MessageAttachmentKindSchema = z.enum(['image', 'file']);
+export type MessageAttachmentKind = z.infer<typeof MessageAttachmentKindSchema>;
+
+export interface MessageAttachmentRecord {
+  id: string;
+  agentId: string;
+  channelId: string;
+  messageId: string | null;
+  kind: MessageAttachmentKind;
+  filename: string;
+  storedName: string;
+  workspaceRelPath: string;
+  mimeType: string;
+  sizeBytes: number;
+  textPreview: string | null;
+  createdAt: string;
+}
+
+export const UploadAttachmentInputSchema = z.object({
+  agentId: z.string().min(1),
+  channelId: z.string().min(1),
+  filename: z.string().min(1).max(200),
+  mimeType: z.string().min(1).max(120),
+  dataBase64: z.string().min(1),
+});
+export type UploadAttachmentInput = z.infer<typeof UploadAttachmentInputSchema>;
+
+export const SendMessageInputSchema = z
+  .object({
+    content: z.string().max(100_000).default(''),
+    attachmentIds: z.array(z.string().min(1)).max(12).default([]),
+  })
+  .refine((v) => v.content.trim().length > 0 || v.attachmentIds.length > 0, {
+    message: 'Message must contain text or at least one attachment.',
+  });
+export type SendMessageInput = z.infer<typeof SendMessageInputSchema>;
+
+export const JobStatusSchema = z.enum([
+  'queued',
+  'running',
+  'awaiting_approval',
+  'completed',
+  'quiet_exit',
+  'failed',
+  'cancelled',
+]);
+export type JobStatus = z.infer<typeof JobStatusSchema>;
+
+export const JobTriggerTypeSchema = z.enum(['chat', 'cron', 'webhook', 'handoff']);
+export type JobTriggerType = z.infer<typeof JobTriggerTypeSchema>;
+
+export interface JobRecord {
+  id: string;
+  channelId: string;
+  agentId: string;
+  triggerType: JobTriggerType;
+  status: JobStatus;
+  providerId: string | null;
+  modelUsed: string | null;
+  stepCount: number;
+  errorText: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  jobId: string | null;
+  agentId: string | null;
+  actionType: string;
+  toolName: string | null;
+  accountScope: string | null;
+  inputSummary: string | null;
+  outputSummary: string | null;
+  decision: string;
+  riskCategory?: RiskCategory | null;
+  riskReason?: string | null;
+  durationMs: number | null;
+  createdAt: string;
+}
+
+// ============================================================================
+// Safety, Approvals & Tool Policies (Phase 2)
+// ============================================================================
+
+export const RiskTierSchema = z.enum([
+  'READ_ONLY',
+  'WORKSPACE_WRITE',
+  'DESTRUCTIVE',
+  'EXTERNAL_SIDE_EFFECT',
+  'FINANCIAL',
+  'SETTINGS_CHANGE',
+]);
+export type RiskTier = z.infer<typeof RiskTierSchema>;
+
+export const ApprovalStatusSchema = z.enum([
+  'pending',
+  'approved',
+  'edited_approved',
+  'denied',
+  'expired',
+]);
+export type ApprovalStatus = z.infer<typeof ApprovalStatusSchema>;
+
+export interface ApprovalGrantHint {
+  eligible: boolean;
+  toolName: string;
+  vaultHandle: string | null;
+  domainScope: string | null;
+  accountScope: string | null;
+  reason?: string;
+}
+
+export interface ApprovalRecord {
+  id: string;
+  jobId: string;
+  channelId: string | null;
+  agentId: string;
+  toolName: string;
+  riskTier: RiskTier;
+  accountScope: string | null;
+  scopeSummary: string;
+  payload: Record<string, unknown>;
+  editedPayload: Record<string, unknown> | null;
+  grantHint?: ApprovalGrantHint | null;
+  riskCategory?: RiskCategory | null;
+  riskReason?: string | null;
+  status: ApprovalStatus;
+  decisionNote: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export const ResolveApprovalInputSchema = z.object({
+  decision: z.enum(['approve', 'edit_approve', 'deny']),
+  editedPayload: z.record(z.unknown()).optional(),
+  note: z.string().max(1000).optional(),
+  rememberGrant: z
+    .object({
+      durationHours: z.number().positive().max(87_600).nullable().optional(),
+      label: z.string().max(160).optional(),
+    })
+    .optional(),
+});
+export type ResolveApprovalInput = z.infer<typeof ResolveApprovalInputSchema>;
+
+export interface ApprovalGrantRecord {
+  id: string;
+  agentId: string;
+  toolName: string;
+  vaultHandle: string | null;
+  domainScope: string | null;
+  accountScope: string | null;
+  label: string;
+  expiresAt: string | null;
+  useCount: number;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateApprovalGrantInputSchema = z.object({
+  agentId: z.string().min(1),
+  toolName: z.string().min(1).max(120),
+  vaultHandle: z.string().max(80).nullable().optional(),
+  domainScope: z.string().max(200).nullable().optional(),
+  accountScope: z.string().max(120).nullable().optional(),
+  label: z.string().max(160).default(''),
+  durationHours: z.number().positive().max(87_600).nullable().optional(),
+  expiresAt: z.string().nullable().optional(),
+});
+export type CreateApprovalGrantInput = z.infer<typeof CreateApprovalGrantInputSchema>;
+
+export const AgentContextCompactionPolicySchema = z.object({
+  mode: z.enum(['inherit', 'custom']).default('inherit'),
+  autoCompactEnabled: z.boolean().optional(),
+  maxContextTokens: z.number().int().min(1024).max(2_000_000).optional(),
+  compactThresholdPercent: z.number().int().min(15).max(95).optional(),
+  compactThresholdTokens: z.number().int().min(256).max(1_900_000).nullable().optional(),
+  keepRecentTurns: z.number().int().min(2).max(50).optional(),
+  excludeFromAutoReset: z.boolean().default(false),
+});
+export type AgentContextCompactionPolicy = z.infer<typeof AgentContextCompactionPolicySchema>;
+
+export const AgentToolPolicySchema = z.object({
+  allowedBuiltInTools: z.array(z.string()).default([
+    'workspace_list_files',
+    'workspace_read_file',
+    'workspace_write_file',
+    'workspace_delete_file',
+    'memory_search',
+    'memory_save',
+  ]),
+  autoApproveWorkspaceWrites: z.boolean().default(false),
+  autoApproveBenignBrowserClicks: z.boolean().default(false),
+  maxToolSteps: z.number().int().min(1).max(20).default(8),
+  contextCompaction: AgentContextCompactionPolicySchema.optional(),
+  environment: AgentEnvironmentConfigSchema.optional(),
+});
+export type AgentToolPolicy = z.infer<typeof AgentToolPolicySchema>;
+
+export interface BuiltInToolMetadata {
+  name: string;
+  description: string;
+  riskTier: RiskTier;
+  tainted: boolean;
+  inputSchema: Record<string, unknown>;
+}
+
+// ============================================================================
+// MCP Client Hub & Account Scoping (Phase 2)
+// ============================================================================
+
+export const McpTransportSchema = z.enum(['stdio', 'sse', 'streamable_http']);
+export type McpTransport = z.infer<typeof McpTransportSchema>;
+
+export const McpConnectionStatusSchema = z.enum([
+  'disconnected',
+  'connecting',
+  'connected',
+  'error',
+]);
+export type McpConnectionStatus = z.infer<typeof McpConnectionStatusSchema>;
+
+export interface McpDiscoveredTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  inferredRiskTier: RiskTier;
+}
+
+export interface McpServerRecord {
+  id: string;
+  name: string;
+  transport: McpTransport;
+  config: Record<string, unknown>;
+  accountLabel: string;
+  enabled: boolean;
+  status: McpConnectionStatus;
+  lastError: string | null;
+  discoveredTools: McpDiscoveredTool[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateMcpServerInputSchema = z.object({
+  id: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
+  name: z.string().min(1).max(120),
+  transport: McpTransportSchema,
+  config: z.record(z.unknown()),
+  accountLabel: z.string().min(1).max(80).default('default'),
+  enabled: z.boolean().default(true),
+});
+export type CreateMcpServerInput = z.infer<typeof CreateMcpServerInputSchema>;
+
+export const UpdateMcpServerInputSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  transport: McpTransportSchema.optional(),
+  config: z.record(z.unknown()).optional(),
+  accountLabel: z.string().min(1).max(80).optional(),
+  enabled: z.boolean().optional(),
+});
+export type UpdateMcpServerInput = z.infer<typeof UpdateMcpServerInputSchema>;
+
+export interface AgentMcpBindingRecord {
+  id: string;
+  agentId: string;
+  mcpServerId: string;
+  accountScope: string;
+  allowedTools: string[];
+  requireApprovalOverrides: Record<string, boolean>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const UpsertAgentMcpBindingInputSchema = z.object({
+  accountScope: z.string().min(1).max(80),
+  allowedTools: z.array(z.string()).default([]),
+  requireApprovalOverrides: z.record(z.boolean()).default({}),
+});
+export type UpsertAgentMcpBindingInput = z.infer<typeof UpsertAgentMcpBindingInputSchema>;
+
+export interface ToolActivityEvent {
+  jobId: string;
+  channelId: string;
+  agentId: string;
+  callId: string;
+  toolName: string;
+  source: 'builtin' | 'mcp' | 'acp';
+  accountScope: string | null;
+  riskTier: RiskTier;
+  phase: 'requested' | 'awaiting_approval' | 'executing' | 'completed' | 'denied' | 'error';
+  summary?: string;
+  tainted?: boolean;
+  durationMs?: number;
+}
+
+// ============================================================================
+// Phase 3: Routines, Webhooks, Encrypted Vault & Persistent Browsers
+// ============================================================================
+
+export interface RoutineRecord {
+  id: string;
+  name: string;
+  agentId: string;
+  channelId: string;
+  cronExpr: string;
+  timezone: string;
+  promptMd: string;
+  quietExitEnabled: boolean;
+  enabled: boolean;
+  lastRunAt: string | null;
+  lastStatus: string | null;
+  nextRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateRoutineInputSchema = z.object({
+  name: z.string().min(1).max(120),
+  agentId: z.string().min(1),
+  channelId: z.string().optional(),
+  cronExpr: z.string().min(5).max(80),
+  timezone: z.string().default('UTC'),
+  promptMd: z.string().min(1).max(20_000),
+  quietExitEnabled: z.boolean().default(true),
+  enabled: z.boolean().default(true),
+});
+export type CreateRoutineInput = z.infer<typeof CreateRoutineInputSchema>;
+
+export const UpdateRoutineInputSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  cronExpr: z.string().min(5).max(80).optional(),
+  timezone: z.string().optional(),
+  promptMd: z.string().min(1).max(20_000).optional(),
+  quietExitEnabled: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+});
+export type UpdateRoutineInput = z.infer<typeof UpdateRoutineInputSchema>;
+
+export interface WebhookRecord {
+  id: string;
+  name: string;
+  slug: string;
+  agentId: string;
+  channelId: string;
+  promptTemplate: string;
+  quietExitEnabled: boolean;
+  enabled: boolean;
+  lastTriggeredAt: string | null;
+  triggerCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateWebhookInputSchema = z.object({
+  name: z.string().min(1).max(120),
+  slug: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
+  agentId: z.string().min(1),
+  channelId: z.string().optional(),
+  promptTemplate: z.string().min(1).max(10_000).default('Inspect incoming webhook event and act if needed:\n{{payload}}'),
+  quietExitEnabled: z.boolean().default(true),
+  enabled: z.boolean().default(true),
+});
+export type CreateWebhookInput = z.infer<typeof CreateWebhookInputSchema>;
+
+export const UpdateWebhookInputSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  promptTemplate: z.string().min(1).max(10_000).optional(),
+  quietExitEnabled: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+});
+export type UpdateWebhookInput = z.infer<typeof UpdateWebhookInputSchema>;
+
+export const VaultKindSchema = z.enum(['login', 'api_key', 'totp', 'secret', 'card', 'contact']);
+export type VaultKind = z.infer<typeof VaultKindSchema>;
+
+export interface VaultHandleRecord {
+  id: string;
+  handle: string;
+  label: string;
+  kind: VaultKind;
+  domainScope: string | null;
+  usernameHint: string | null;
+  allowedAgentIds: string[];
+  hasPassword: boolean;
+  hasTotp: boolean;
+  hasSecretValue: boolean;
+  cardBrand?: string | null;
+  cardLast4?: string | null;
+  cardExp?: string | null;
+  contactSummary?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateVaultEntryInputSchema = z.object({
+  handle: z.string().min(2).max(64).regex(/^[a-z0-9._-]+$/),
+  label: z.string().min(1).max(120),
+  kind: VaultKindSchema.default('login'),
+  domainScope: z.string().max(200).nullable().default(null),
+  username: z.string().max(200).optional(),
+  password: z.string().max(1000).optional(),
+  totpSecret: z.string().max(200).optional(),
+  secretValue: z.string().max(4000).optional(),
+  // Optional payment card fields (encrypted in vault.enc; only brand/last4/exp metadata exposed)
+  cardholderName: z.string().max(160).optional(),
+  cardNumber: z.string().max(40).optional(),
+  cardExpMonth: z.string().max(4).optional(),
+  cardExpYear: z.string().max(6).optional(),
+  cardCvv: z.string().max(8).optional(),
+  billingZip: z.string().max(32).optional(),
+  // Optional contact / address fields
+  fullName: z.string().max(160).optional(),
+  email: z.string().max(200).optional(),
+  phone: z.string().max(60).optional(),
+  addressLine1: z.string().max(200).optional(),
+  addressLine2: z.string().max(200).optional(),
+  city: z.string().max(100).optional(),
+  state: z.string().max(80).optional(),
+  postalCode: z.string().max(32).optional(),
+  country: z.string().max(80).optional(),
+  allowedAgentIds: z.array(z.string()).default([]),
+});
+export type CreateVaultEntryInput = z.infer<typeof CreateVaultEntryInputSchema>;
+
+export const UpdateVaultEntryInputSchema = z.object({
+  label: z.string().min(1).max(120).optional(),
+  kind: VaultKindSchema.optional(),
+  domainScope: z.string().max(200).nullable().optional(),
+  username: z.string().max(200).optional(),
+  password: z.string().max(1000).optional(),
+  totpSecret: z.string().max(200).optional(),
+  secretValue: z.string().max(4000).optional(),
+  cardholderName: z.string().max(160).optional(),
+  cardNumber: z.string().max(40).optional(),
+  cardExpMonth: z.string().max(4).optional(),
+  cardExpYear: z.string().max(6).optional(),
+  cardCvv: z.string().max(8).optional(),
+  billingZip: z.string().max(32).optional(),
+  fullName: z.string().max(160).optional(),
+  email: z.string().max(200).optional(),
+  phone: z.string().max(60).optional(),
+  addressLine1: z.string().max(200).optional(),
+  addressLine2: z.string().max(200).optional(),
+  city: z.string().max(100).optional(),
+  state: z.string().max(80).optional(),
+  postalCode: z.string().max(32).optional(),
+  country: z.string().max(80).optional(),
+  allowedAgentIds: z.array(z.string()).optional(),
+});
+export type UpdateVaultEntryInput = z.infer<typeof UpdateVaultEntryInputSchema>;
+
+export const BrowserProfileModeSchema = z.enum(['stopped', 'headless', 'headed_takeover']);
+export type BrowserProfileMode = z.infer<typeof BrowserProfileModeSchema>;
+
+export const BrowserControlModeSchema = z.enum(['agent', 'human_takeover']);
+export type BrowserControlMode = z.infer<typeof BrowserControlModeSchema>;
+
+export interface BrowserTabRecord {
+  tabId: string;
+  url: string;
+  title: string;
+  active: boolean;
+  pinned: boolean;
+  temporary: boolean;
+  createdAt: string;
+}
+
+export interface BrowserAgentAction {
+  actionType: string;
+  label: string;
+  ref?: string | null;
+  box?: { x: number; y: number; width: number; height: number } | null;
+  timestamp: string;
+}
+
+export interface BrowserTakeoverCardPayload {
+  profileId: string;
+  agentId: string;
+  reason: string;
+  url: string | null;
+  status: 'waiting' | 'handed_back' | 'cancelled';
+  requestedAt: string;
+  resolvedAt?: string | null;
+}
+
+export interface BrowserProfileRecord {
+  id: string;
+  name: string;
+  slug: string;
+  agentId: string | null;
+  userDataDir: string;
+  headlessDefault: boolean;
+  mode: BrowserProfileMode;
+  currentUrl: string | null;
+  title: string | null;
+  takeoverRequested: boolean;
+  takeoverReason: string | null;
+  lastError: string | null;
+  isShared?: boolean;
+  controlMode?: BrowserControlMode;
+  activeTabId?: string | null;
+  tabs?: BrowserTabRecord[];
+  activeAction?: BrowserAgentAction | null;
+  watcherCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// Batch 2 Live Environment forward types
+export interface TerminalSessionState {
+  agentId: string;
+  cwd: string;
+  shell: string;
+  active: boolean;
+  controlMode: 'agent' | 'human_takeover';
+  runningCommand: string | null;
+  runningPid: number | null;
+  runtimeKind: 'local' | 'docker';
+  updatedAt: string;
+}
+
+export interface EnvironmentFileEntry {
+  scope: 'workspace' | 'shared';
+  path: string;
+  name: string;
+  size: number;
+  isDirectory: boolean;
+  updatedAt: string;
+  recentAction?: 'created' | 'modified' | null;
+}
+
+export interface EnvActivityItem {
+  id: string;
+  agentId: string;
+  category: 'tool' | 'browser' | 'terminal' | 'file' | 'vault';
+  title: string;
+  detail: string;
+  status: 'info' | 'ok' | 'warning' | 'error';
+  decision?: 'auto_approved' | 'user_approved' | 'user_denied' | null;
+  riskCategory?: RiskCategory | null;
+  riskReason?: string | null;
+  timestamp: string;
+}
+
+export const CreateBrowserProfileInputSchema = z.object({
+  name: z.string().min(1).max(100),
+  slug: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
+  agentId: z.string().nullable().default(null),
+  headlessDefault: z.boolean().default(true),
+});
+export type CreateBrowserProfileInput = z.infer<typeof CreateBrowserProfileInputSchema>;
+
+export const BrowserInteractInputSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('click'), x: z.number(), y: z.number() }),
+  z.object({ action: z.literal('type'), text: z.string().max(2000) }),
+  z.object({ action: z.literal('key'), key: z.string().min(1).max(40) }),
+  z.object({ action: z.literal('scroll'), deltaY: z.number() }),
+  z.object({ action: z.literal('navigate'), url: z.string().url() }),
+]);
+export type BrowserInteractInput = z.infer<typeof BrowserInteractInputSchema>;
+
+export interface NotificationRecord {
+  id: string;
+  level: 'info' | 'warning' | 'error' | 'approval';
+  title: string;
+  body: string;
+  agentId?: string | null;
+  channelId?: string | null;
+  jobId?: string | null;
+  createdAt: string;
+}
+
+// ============================================================================
+// Phase 4: Multi-Agent Channels, Handoffs, Teach-a-Task, Tables & Analytics
+// ============================================================================
+
+export const CreateChannelInputSchema = z.object({
+  name: z.string().min(1).max(80),
+  slug: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
+  coordinatorAgentId: z.string().min(1),
+  memberAgentIds: z.array(z.string().min(1)).min(1),
+  maxHandoffHops: z.number().int().min(1).max(10).default(4),
+});
+export type CreateChannelInput = z.infer<typeof CreateChannelInputSchema>;
+
+export interface ChannelWithMembers extends ChannelRecord {
+  memberAgentIds: string[];
+}
+
+export interface HandoffPacket {
+  correlationId: string;
+  fromAgentId: string;
+  fromAgentName: string;
+  toAgentId: string;
+  toAgentName: string;
+  taskGoal: string;
+  constraints?: string;
+  artifactPaths?: string[];
+  hopCount: number;
+  maxHops: number;
+  visitedAgentIds: string[];
+}
+
+export const RecordedStepSchema = z.object({
+  index: z.number().int().min(0),
+  timestamp: z.string(),
+  action: z.enum(['navigate', 'click', 'fill', 'press', 'submit']),
+  url: z.string(),
+  selector: z.string().optional(),
+  label: z.string().optional(),
+  value: z.string().optional(),
+  isSecretPlaceholder: z.boolean().optional(),
+});
+export type RecordedStep = z.infer<typeof RecordedStepSchema>;
+
+export const TeachRecordingStatusSchema = z.enum(['recording', 'drafted', 'saved']);
+export type TeachRecordingStatus = z.infer<typeof TeachRecordingStatusSchema>;
+
+export interface TeachRecordingRecord {
+  id: string;
+  agentId: string;
+  profileId: string;
+  name: string;
+  status: TeachRecordingStatus;
+  steps: RecordedStep[];
+  draftSkillMd: string;
+  savedSkillFilename: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const StartTeachInputSchema = z.object({
+  agentId: z.string().min(1),
+  channelId: z.string().optional(),
+  name: z.string().min(1).max(100).optional(),
+  startUrl: z.string().url().optional(),
+  headless: z.boolean().default(false),
+});
+export type StartTeachInput = z.infer<typeof StartTeachInputSchema>;
+
+export interface TeachDraftCardPayload {
+  recordingId: string;
+  agentId: string;
+  name: string;
+  stepsCount: number;
+  status: 'drafted' | 'saved' | 'dismissed';
+  draftSkillMd: string;
+  suggestedFilename: string;
+  savedSkillFilename?: string | null;
+  routineId?: string | null;
+}
+
+export const SaveTeachSkillInputSchema = z.object({
+  filename: z.string().min(1).max(80).regex(/^[a-zA-Z0-9._-]+$/),
+  content: z.string().min(1).max(100_000),
+  createRoutine: z
+    .object({
+      name: z.string().min(1).max(100),
+      cronExpr: z.string().min(5).max(80),
+      timezone: z.string().default('UTC'),
+    })
+    .optional(),
+});
+export type SaveTeachSkillInput = z.infer<typeof SaveTeachSkillInputSchema>;
+
+export const TableColumnDefSchema = z.object({
+  key: z.string().min(1).max(40).regex(/^[a-zA-Z0-9_]+$/),
+  label: z.string().min(1).max(60),
+  type: z.enum(['text', 'number', 'status', 'date']).default('text'),
+});
+export type TableColumnDef = z.infer<typeof TableColumnDefSchema>;
+
+export interface SharedTableRecord {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  columns: TableColumnDef[];
+  rowCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SharedRowRecord {
+  id: string;
+  tableId: string;
+  data: Record<string, unknown>;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateSharedTableInputSchema = z.object({
+  name: z.string().min(1).max(100),
+  slug: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
+  description: z.string().max(400).default(''),
+  columns: z.array(TableColumnDefSchema).min(1).max(20),
+});
+export type CreateSharedTableInput = z.infer<typeof CreateSharedTableInputSchema>;
+
+export const UpsertSharedRowInputSchema = z.object({
+  rowId: z.string().optional(),
+  data: z.record(z.unknown()),
+  createdBy: z.string().default('user'),
+});
+export type UpsertSharedRowInput = z.infer<typeof UpsertSharedRowInputSchema>;
+
+// ============================================================================
+// Agent-Maintained Dashboards (Declarative, Zero-XSS)
+// ============================================================================
+
+export const DashboardToneSchema = z.enum(['accent', 'success', 'danger', 'neutral']);
+export type DashboardTone = z.infer<typeof DashboardToneSchema>;
+
+export const DashboardSpanSchema = z.union([
+  z.literal(3),
+  z.literal(4),
+  z.literal(6),
+  z.literal(8),
+  z.literal(12),
+]);
+export type DashboardSpan = z.infer<typeof DashboardSpanSchema>;
+
+const DashboardWidgetBaseShape = {
+  id: z.string().min(1).max(80),
+  title: z.string().min(1).max(120),
+  span: DashboardSpanSchema.optional(),
+  updatedBy: z.string().max(80).optional(),
+  updatedAt: z.string().optional(),
+};
+
+const KpiWidgetSchema = z.object({
+  ...DashboardWidgetBaseShape,
+  type: z.literal('kpi'),
+  value: z.union([z.string().max(80), z.number()]),
+  unit: z.string().max(24).optional(),
+  delta: z.string().max(40).optional(),
+  trend: z.enum(['up', 'down', 'flat']).optional(),
+  tone: DashboardToneSchema.optional(),
+  subtitle: z.string().max(160).optional(),
+});
+
+const BarChartWidgetSchema = z.object({
+  ...DashboardWidgetBaseShape,
+  type: z.literal('bar_chart'),
+  unit: z.string().max(24).optional(),
+  items: z
+    .array(
+      z.object({
+        label: z.string().min(1).max(80),
+        value: z.number(),
+        tone: DashboardToneSchema.optional(),
+      }),
+    )
+    .max(40)
+    .optional(),
+  tableSlug: z.string().max(80).optional(),
+  labelKey: z.string().max(60).optional(),
+  valueKey: z.string().max(60).optional(),
+});
+
+const LineChartWidgetSchema = z.object({
+  ...DashboardWidgetBaseShape,
+  type: z.literal('line_chart'),
+  unit: z.string().max(24).optional(),
+  tone: DashboardToneSchema.optional(),
+  points: z
+    .array(
+      z.object({
+        label: z.string().min(1).max(80),
+        value: z.number(),
+      }),
+    )
+    .max(80)
+    .optional(),
+  tableSlug: z.string().max(80).optional(),
+  labelKey: z.string().max(60).optional(),
+  valueKey: z.string().max(60).optional(),
+});
+
+const TableWidgetSchema = z.object({
+  ...DashboardWidgetBaseShape,
+  type: z.literal('table'),
+  columns: z.array(z.string().max(80)).max(20).optional(),
+  rows: z.array(z.array(z.union([z.string().max(400), z.number(), z.boolean(), z.null()]))).max(200).optional(),
+  tableSlug: z.string().max(80).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+});
+
+const StatusListWidgetSchema = z.object({
+  ...DashboardWidgetBaseShape,
+  type: z.literal('status_list'),
+  items: z
+    .array(
+      z.object({
+        label: z.string().min(1).max(120),
+        status: z.enum(['ok', 'warn', 'error', 'info']),
+        detail: z.string().max(240).optional(),
+      }),
+    )
+    .max(40),
+});
+
+const MarkdownWidgetSchema = z.object({
+  ...DashboardWidgetBaseShape,
+  type: z.literal('markdown'),
+  markdown: z.string().max(8000),
+});
+
+export const DashboardWidgetSchema = z.discriminatedUnion('type', [
+  KpiWidgetSchema,
+  BarChartWidgetSchema,
+  LineChartWidgetSchema,
+  TableWidgetSchema,
+  StatusListWidgetSchema,
+  MarkdownWidgetSchema,
+]);
+export type DashboardWidget = z.infer<typeof DashboardWidgetSchema>;
+
+export const DashboardWidgetInputSchema = z.discriminatedUnion('type', [
+  KpiWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }),
+  BarChartWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }),
+  LineChartWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }),
+  TableWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }),
+  StatusListWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }),
+  MarkdownWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }),
+]);
+export type DashboardWidgetInput = z.infer<typeof DashboardWidgetInputSchema>;
+
+export interface DashboardRecord {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  ownerAgentId: string | null;
+  widgets: DashboardWidget[];
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CreateDashboardInputSchema = z.object({
+  title: z.string().min(1).max(120),
+  slug: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
+  description: z.string().max(500).default(''),
+  ownerAgentId: z.string().nullable().optional(),
+  widgets: z.array(DashboardWidgetInputSchema).max(40).default([]),
+  createdBy: z.string().max(80).default('user'),
+});
+export type CreateDashboardInput = z.infer<typeof CreateDashboardInputSchema>;
+
+export const UpdateDashboardInputSchema = z.object({
+  title: z.string().min(1).max(120).optional(),
+  description: z.string().max(500).optional(),
+  ownerAgentId: z.string().nullable().optional(),
+  widgets: z.array(DashboardWidgetSchema).max(40).optional(),
+});
+export type UpdateDashboardInput = z.infer<typeof UpdateDashboardInputSchema>;
+
+export const UpsertDashboardWidgetInputSchema = z.object({
+  widget: DashboardWidgetInputSchema,
+});
+export type UpsertDashboardWidgetInput = z.infer<typeof UpsertDashboardWidgetInputSchema>;
+
+export interface DashboardDetailResponse {
+  dashboard: DashboardRecord;
+  resolvedTables: Record<string, { table: SharedTableRecord; rows: SharedRowRecord[] }>;
+}
+
+export interface TelemetryAnalytics {
+  jobsByStatus: Array<{ status: string; count: number }>;
+  recentJobDurations: Array<{ jobId: string; agentName: string; status: string; durationMs: number }>;
+  toolBreakdown: Array<{ toolName: string; count: number }>;
+  auditCountsByDecision: Array<{ decision: string; count: number }>;
+  totalMessages: number;
+  totalMemories: number;
+  activeProviders: number;
+  totalProviders: number;
+  generatedAt: string;
+}
+
+export interface RemoteAccessSettings {
+  host: string;
+  port: number;
+  enabled: boolean;
+  hasToken: boolean;
+  tailscaleHint: string;
+}
+
+export const UpdateRemoteAccessInputSchema = z.object({
+  enabled: z.boolean(),
+  rotateToken: z.boolean().default(false),
+});
+export type UpdateRemoteAccessInput = z.infer<typeof UpdateRemoteAccessInputSchema>;
+
+// ============================================================================
+// Telemetry & SSE Events
+// ============================================================================
+
+export interface TelemetrySnapshot {
+  onlineAgents: number;
+  totalAgents: number;
+  runningJobs: number;
+  pendingApprovals: number;
+  scheduledRoutines: number;
+  providers: ProviderTelemetry[];
+  agents: Array<{ id: string; status: AgentStatus }>;
+  timestamp: string;
+}
+
+export type SseEvent =
+  | { type: 'telemetry_snapshot'; data: TelemetrySnapshot }
+  | { type: 'agent_status'; data: { agentId: string; status: AgentStatus } }
+  | { type: 'agent_created'; data: AgentRecord }
+  | { type: 'agent_updated'; data: AgentRecord }
+  | { type: 'provider_telemetry'; data: ProviderTelemetry }
+  | { type: 'message_created'; data: MessageRecord }
+  | { type: 'message_updated'; data: MessageRecord }
+  | { type: 'message_delta'; data: { channelId: string; messageId: string; jobId: string; delta: string; kind: 'text' | 'reasoning' } }
+  | { type: 'message_completed'; data: MessageRecord }
+  | {
+      type: 'status_change';
+      data: {
+        channelId: string;
+        messageId: string;
+        jobId: string;
+        agentId: string;
+        phase: AgentActivityPhase;
+        label: string;
+        toolName?: string | null;
+        modelUsed?: string | null;
+        startedAt: string;
+        stepCount: number;
+      };
+    }
+  | {
+      type: 'thinking_delta';
+      data: {
+        channelId: string;
+        messageId: string;
+        jobId: string;
+        stepId: string;
+        delta: string;
+        summary?: string;
+      };
+    }
+  | { type: 'tool_start'; data: { channelId: string; messageId: string; jobId: string; step: MessageActivityStep } }
+  | {
+      type: 'tool_output';
+      data: {
+        channelId: string;
+        messageId: string;
+        jobId: string;
+        stepId: string;
+        chunk: string;
+        stream?: 'stdout' | 'stderr' | 'output';
+      };
+    }
+  | { type: 'tool_end'; data: { channelId: string; messageId: string; jobId: string; step: MessageActivityStep } }
+  | {
+      type: 'approval_wait';
+      data: {
+        channelId: string;
+        messageId: string;
+        jobId: string;
+        stepId: string;
+        toolName: string;
+        label: string;
+        scopeSummary: string;
+        riskCategory?: RiskCategory | null;
+        riskReason?: string | null;
+      };
+    }
+  | {
+      type: 'turn_summary';
+      data: {
+        channelId: string;
+        messageId: string;
+        jobId: string;
+        summary: MessageActivitySummary;
+        steps: MessageActivityStep[];
+      };
+    }
+  | { type: 'job_updated'; data: JobRecord }
+  | { type: 'audit_logged'; data: AuditLogRecord }
+  | { type: 'approval_requested'; data: ApprovalRecord }
+  | { type: 'approval_resolved'; data: ApprovalRecord }
+  | { type: 'approval_grants_updated'; data: { agentId: string } }
+  | { type: 'tool_activity'; data: ToolActivityEvent }
+  | { type: 'mcp_status'; data: McpServerRecord }
+  | { type: 'notification'; data: NotificationRecord }
+  | { type: 'routine_updated'; data: RoutineRecord }
+  | { type: 'browser_state'; data: BrowserProfileRecord }
+  | { type: 'teach_step_recorded'; data: { recordingId: string; step: RecordedStep; stepCount: number } }
+  | { type: 'teach_recording_updated'; data: TeachRecordingRecord }
+  | { type: 'teach_recording_removed'; data: { recordingId: string; agentId: string } }
+  | { type: 'channel_created'; data: ChannelWithMembers }
+  | { type: 'dashboard_updated'; data: DashboardRecord }
+  | { type: 'dashboard_deleted'; data: { dashboardId: string } }
+  | { type: 'table_updated'; data: { tableId: string; tableSlug: string } }
+  | { type: 'env_activity'; data: EnvActivityItem }
+  | { type: 'env_file_changed'; data: { agentId: string; scope: 'workspace' | 'shared'; path: string; event: 'created' | 'modified' | 'deleted'; timestamp: string } }
+  | { type: 'terminal_state'; data: TerminalSessionState }
+  | { type: 'desktop_state'; data: DesktopContainerState }
+  | { type: 'desktop_image_build'; data: DesktopImageBuildStatus }
+  | { type: 'desktop_takeover_requested'; data: { agentId: string; agentName: string; reason: string; channelId?: string | null } }
+  | { type: 'settings_updated'; data: GlobalSettings }
+  | { type: 'error'; data: { channelId?: string; jobId?: string; agentId?: string; providerId?: string; code: string; message: string } };
+
+// ============================================================================
+// UI Theme & Unified Global Settings
+// ============================================================================
+
+export const ThemeModeSchema = z.enum(['dark', 'light', 'high-contrast']);
+export type ThemeMode = z.infer<typeof ThemeModeSchema>;
+
+export const BaseThemeSchema = z.enum(['dark', 'light', 'system', 'high-contrast']);
+export type BaseTheme = z.infer<typeof BaseThemeSchema>;
+
+export const BackgroundSourceSchema = z.enum(['none', 'preset', 'image', 'html']);
+export type BackgroundSource = z.infer<typeof BackgroundSourceSchema>;
+
+export const BackgroundFitSchema = z.enum(['cover', 'contain', 'tile']);
+export type BackgroundFit = z.infer<typeof BackgroundFitSchema>;
+
+export const AvatarMotionSchema = z.enum(['full', 'subtle', 'static']);
+export type AvatarMotion = z.infer<typeof AvatarMotionSchema>;
+
+export const ChatDensitySchema = z.enum(['compact', 'comfortable']);
+export type ChatDensity = z.infer<typeof ChatDensitySchema>;
+
+export const MemoryCapBehaviorSchema = z.enum(['prune_oldest', 'notify_stop']);
+export type MemoryCapBehavior = z.infer<typeof MemoryCapBehaviorSchema>;
+
+export const SkillLearningModeSchema = z.enum(['suggest', 'draft', 'auto']);
+export type SkillLearningMode = z.infer<typeof SkillLearningModeSchema>;
+
+export const ApprovalStrictnessSchema = z.enum(['strict', 'balanced']);
+export type ApprovalStrictness = z.infer<typeof ApprovalStrictnessSchema>;
+
+export const LogVerbositySchema = z.enum(['error', 'warn', 'info', 'debug']);
+export type LogVerbosity = z.infer<typeof LogVerbositySchema>;
+
+const HexColorSchema = z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Must be a 6-digit hex color like #60a5fa');
+
+export const AppearanceSettingsSchema = z.object({
+  baseTheme: BaseThemeSchema.default('dark'),
+  accentPreset: z.string().max(40).default('slate-blue'),
+  accentColor: HexColorSchema.default('#60a5fa'),
+  surfaceTint: HexColorSchema.default('#11141b'),
+  userBubbleColor: HexColorSchema.default('#1d3557'),
+  agentBubbleColor: HexColorSchema.default('#191e29'),
+  backgroundSource: BackgroundSourceSchema.default('none'),
+  backgroundPresetId: z.string().max(60).default('subtle-grid'),
+  backgroundImageId: z.string().max(100).nullable().default(null),
+  backgroundHtml: z.string().max(32_000).default(''),
+  dimOpacity: z.number().min(0).max(90).default(45),
+  blurPx: z.number().min(0).max(24).default(0),
+  fitMode: BackgroundFitSchema.default('cover'),
+  chatReadabilityShield: z.boolean().default(true),
+  avatarMotion: AvatarMotionSchema.default('full'),
+  chatDensity: ChatDensitySchema.default('comfortable'),
+  verboseActivityMode: z.boolean().default(false),
+});
+export type AppearanceSettings = z.infer<typeof AppearanceSettingsSchema>;
+
+export const ProviderCompactionDefaultSchema = z.object({
+  enabled: z.boolean().default(false),
+  compactThresholdPercent: z.number().int().min(15).max(95).default(65),
+  compactThresholdTokens: z.number().int().min(256).max(1_900_000).nullable().default(null),
+  keepRecentTurns: z.number().int().min(2).max(50).default(8),
+});
+export type ProviderCompactionDefault = z.infer<typeof ProviderCompactionDefaultSchema>;
+
+export const ContextMemorySettingsSchema = z.object({
+  autoCompactEnabled: z.boolean().default(true),
+  compactThresholdPercent: z.number().int().min(15).max(95).default(60),
+  compactThresholdTokens: z.number().int().min(256).max(1_900_000).nullable().default(null),
+  keepRecentTurns: z.number().int().min(2).max(50).default(8),
+  providerDefaults: z
+    .object({
+      cloud: ProviderCompactionDefaultSchema.default({
+        enabled: false,
+        compactThresholdPercent: 65,
+        compactThresholdTokens: null,
+        keepRecentTurns: 8,
+      }),
+      local: ProviderCompactionDefaultSchema.default({
+        enabled: true,
+        compactThresholdPercent: 45,
+        compactThresholdTokens: null,
+        keepRecentTurns: 6,
+      }),
+    })
+    .default({
+      cloud: { enabled: false, compactThresholdPercent: 65, compactThresholdTokens: null, keepRecentTurns: 8 },
+      local: { enabled: true, compactThresholdPercent: 45, compactThresholdTokens: null, keepRecentTurns: 6 },
+    }),
+  maxMemoriesPerAgent: z.number().int().min(20).max(2000).default(256),
+  essentialMemoryBudgetBytes: z.number().int().min(512).max(65536).default(8192),
+  memoryCapBehavior: MemoryCapBehaviorSchema.default('prune_oldest'),
+  autoExtractMemory: z.boolean().default(false),
+  memoryExtractorModel: z.string().max(120).default('agent_own'),
+});
+export type ContextMemorySettings = z.infer<typeof ContextMemorySettingsSchema>;
+
+export const ProvidersGlobalSettingsSchema = z.object({
+  localModelsPaused: z.boolean().default(false),
+  autoProbeLocalMs: z.number().int().min(5000).max(600_000).default(30_000),
+});
+export type ProvidersGlobalSettings = z.infer<typeof ProvidersGlobalSettingsSchema>;
+
+export const SkillsSettingsSchema = z.object({
+  learningMode: SkillLearningModeSchema.default('suggest'),
+  sharedSkillsEnabled: z.boolean().default(true),
+  stripSecretsOnLearn: z.boolean().default(true),
+});
+export type SkillsSettings = z.infer<typeof SkillsSettingsSchema>;
+
+export const SecuritySettingsSchema = z.object({
+  ownerAuthEnabled: z.boolean().default(false),
+  ownerPinHint: z.string().max(80).default(''),
+  sessionTimeoutMinutes: z.number().int().min(5).max(10_080).default(720),
+  vaultIdleLockMinutes: z.number().int().min(1).max(1440).default(30),
+  approvalStrictness: ApprovalStrictnessSchema.default('strict'),
+  defaultApprovalMode: EffectiveApprovalModeSchema.default('manual'),
+  smartAutoAlwaysAskShell: z.boolean().default(false),
+  smartAutoAlwaysAskBrowserClick: z.boolean().default(true),
+  smartAutoAlwaysAskOutsideWorkspace: z.boolean().default(true),
+});
+export type SecuritySettings = z.infer<typeof SecuritySettingsSchema>;
+
+export const NotificationsBackupSettingsSchema = z.object({
+  desktopToastsEnabled: z.boolean().default(true),
+  notifyOnComplete: z.boolean().default(true),
+  notifyOnApproval: z.boolean().default(true),
+  notifyOnError: z.boolean().default(true),
+  webhookProvider: z.enum(['none', 'ntfy', 'discord', 'telegram']).default('none'),
+  webhookUrl: z.string().max(500).default(''),
+  backupSchedule: z.enum(['manual', 'daily', 'weekly']).default('manual'),
+  backupRetentionCount: z.number().int().min(1).max(60).default(7),
+  lastBackupAt: z.string().nullable().default(null),
+  lastBackupPath: z.string().nullable().default(null),
+});
+export type NotificationsBackupSettings = z.infer<typeof NotificationsBackupSettingsSchema>;
+
+export const AdvancedSettingsSchema = z.object({
+  screencastMaxFps: z.number().int().min(1).max(30).default(15),
+  screencastQuality: z.number().int().min(20).max(95).default(72),
+  maxImageUploadMb: z.number().int().min(1).max(50).default(10),
+  maxFileUploadMb: z.number().int().min(1).max(100).default(20),
+  logVerbosity: LogVerbositySchema.default('info'),
+});
+export type AdvancedSettings = z.infer<typeof AdvancedSettingsSchema>;
+
+export const DesktopEnvironmentsSettingsSchema = z.object({
+  imageName: z.string().min(1).max(160).default('command-center-desktop:latest'),
+  defaultIdleTimeoutMinutes: z.number().int().min(1).max(1440).default(15),
+  defaultMemoryLimitMb: z.number().int().min(512).max(32768).default(2048),
+  defaultCpuCores: z.number().min(0.5).max(16).default(2),
+  pidsLimit: z.number().int().min(64).max(4096).default(256),
+  maxConcurrentDesktops: z.number().int().min(1).max(16).default(2),
+  stopDesktopsOnGamingMode: z.boolean().default(true),
+  autoBuildImageOnStartup: z.boolean().default(true),
+  vncQuality: z.number().int().min(0).max(9).default(6),
+  vncMaxFps: z.number().int().min(1).max(30).default(15),
+  screenWidth: z.number().int().min(800).max(1920).default(1280),
+  screenHeight: z.number().int().min(600).max(1200).default(800),
+});
+export type DesktopEnvironmentsSettings = z.infer<typeof DesktopEnvironmentsSettingsSchema>;
+
+export const GlobalSettingsSchema = z.object({
+  appearance: AppearanceSettingsSchema.default({}),
+  contextMemory: ContextMemorySettingsSchema.default({}),
+  providers: ProvidersGlobalSettingsSchema.default({}),
+  skills: SkillsSettingsSchema.default({}),
+  security: SecuritySettingsSchema.default({}),
+  notificationsBackup: NotificationsBackupSettingsSchema.default({}),
+  desktopEnvironments: DesktopEnvironmentsSettingsSchema.default({}),
+  advanced: AdvancedSettingsSchema.default({}),
+  updatedAt: z.string().optional(),
+});
+export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
+
+export const GlobalSettingsSectionSchema = z.enum([
+  'appearance',
+  'contextMemory',
+  'providers',
+  'skills',
+  'security',
+  'notificationsBackup',
+  'desktopEnvironments',
+  'advanced',
+]);
+export type GlobalSettingsSection = z.infer<typeof GlobalSettingsSectionSchema>;
+
+export const GlobalSettingsPatchSchema = z.object({
+  appearance: AppearanceSettingsSchema.partial().optional(),
+  contextMemory: z
+    .object({
+      autoCompactEnabled: z.boolean().optional(),
+      compactThresholdPercent: z.number().int().min(15).max(95).optional(),
+      compactThresholdTokens: z.number().int().min(256).max(1_900_000).nullable().optional(),
+      keepRecentTurns: z.number().int().min(2).max(50).optional(),
+      providerDefaults: z
+        .object({
+          cloud: ProviderCompactionDefaultSchema.partial().optional(),
+          local: ProviderCompactionDefaultSchema.partial().optional(),
+        })
+        .optional(),
+      maxMemoriesPerAgent: z.number().int().min(20).max(2000).optional(),
+      essentialMemoryBudgetBytes: z.number().int().min(512).max(65536).optional(),
+      memoryCapBehavior: MemoryCapBehaviorSchema.optional(),
+      autoExtractMemory: z.boolean().optional(),
+      memoryExtractorModel: z.string().max(120).optional(),
+    })
+    .optional(),
+  providers: ProvidersGlobalSettingsSchema.partial().optional(),
+  skills: SkillsSettingsSchema.partial().optional(),
+  security: SecuritySettingsSchema.partial().optional(),
+  notificationsBackup: NotificationsBackupSettingsSchema.partial().optional(),
+  desktopEnvironments: DesktopEnvironmentsSettingsSchema.partial().optional(),
+  advanced: AdvancedSettingsSchema.partial().optional(),
+});
+export type GlobalSettingsPatch = z.infer<typeof GlobalSettingsPatchSchema>;
+
+export interface BackgroundAssetRecord {
+  id: string;
+  filename: string;
+  storedName: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export const UploadBackgroundInputSchema = z.object({
+  filename: z.string().min(1).max(200),
+  mimeType: z.string().min(1).max(80),
+  dataBase64: z.string().min(1),
+});
+export type UploadBackgroundInput = z.infer<typeof UploadBackgroundInputSchema>;
+
+export interface DiskUsageBreakdown {
+  sqliteBytes: number;
+  uploadsBytes: number;
+  backgroundsBytes: number;
+  browserProfilesBytes: number;
+  desktopHomesBytes: number;
+  backupsBytes: number;
+  totalBytes: number;
+}
+
+export interface EffectiveCompactionPolicy {
+  source: 'global' | 'global_provider' | 'custom';
+  autoCompactEnabled: boolean;
+  maxContextTokens: number | null;
+  compactThresholdPercent: number;
+  compactThresholdTokens: number | null;
+  keepRecentTurns: number;
+  excludeFromAutoReset: boolean;
+}
+
+export interface AgentCompactionStatus {
+  agentId: string;
+  agentName: string;
+  mode: 'inherit' | 'custom';
+  isLocalProvider: boolean;
+  effective: EffectiveCompactionPolicy;
+}
+
+export function resolveEffectiveCompactionPolicy(
+  agent: Pick<AgentRecord, 'toolPolicy'>,
+  settings: GlobalSettings,
+  isLocalProvider: boolean,
+): EffectiveCompactionPolicy {
+  const raw = agent.toolPolicy?.contextCompaction as Partial<AgentContextCompactionPolicy> | undefined;
+  const globalCm = settings.contextMemory;
+  const provDefault = isLocalProvider ? globalCm.providerDefaults.local : globalCm.providerDefaults.cloud;
+
+  if (raw?.mode === 'custom') {
+    return {
+      source: 'custom',
+      autoCompactEnabled: raw.autoCompactEnabled ?? globalCm.autoCompactEnabled,
+      maxContextTokens: raw.maxContextTokens ?? null,
+      compactThresholdPercent: raw.compactThresholdPercent ?? globalCm.compactThresholdPercent,
+      compactThresholdTokens: raw.compactThresholdTokens !== undefined ? raw.compactThresholdTokens : globalCm.compactThresholdTokens,
+      keepRecentTurns: raw.keepRecentTurns ?? globalCm.keepRecentTurns,
+      excludeFromAutoReset: Boolean(raw.excludeFromAutoReset),
+    };
+  }
+
+  if (provDefault?.enabled) {
+    return {
+      source: 'global_provider',
+      autoCompactEnabled: globalCm.autoCompactEnabled,
+      maxContextTokens: null,
+      compactThresholdPercent: provDefault.compactThresholdPercent,
+      compactThresholdTokens: provDefault.compactThresholdTokens,
+      keepRecentTurns: provDefault.keepRecentTurns,
+      excludeFromAutoReset: Boolean(raw?.excludeFromAutoReset),
+    };
+  }
+
+  return {
+    source: 'global',
+    autoCompactEnabled: globalCm.autoCompactEnabled,
+    maxContextTokens: null,
+    compactThresholdPercent: globalCm.compactThresholdPercent,
+    compactThresholdTokens: globalCm.compactThresholdTokens,
+    keepRecentTurns: globalCm.keepRecentTurns,
+    excludeFromAutoReset: Boolean(raw?.excludeFromAutoReset),
+  };
+}

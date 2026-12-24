@@ -1,0 +1,1337 @@
+import { useEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  formatReasoningEffortLabel,
+  type AgentActivityPhase,
+  type AgentApprovalMode,
+  type AgentRecord,
+  type ApprovalRecord,
+  type BrowserTakeoverCardPayload,
+  type ChannelWithMembers,
+  type EffectiveApprovalMode,
+  type HandoffPacket,
+  type JobRecord,
+  type MessageActivityStep,
+  type MessageActivitySummary,
+  type MessageAttachmentRecord,
+  type MessageRecord,
+  type ProviderRecord,
+  type ResolveApprovalInput,
+  type TeachDraftCardPayload,
+  type TeachRecordingRecord,
+  type ToolActivityEvent,
+} from '@command-center/shared';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Download,
+  Eye,
+  FileText,
+  Hash,
+  Loader2,
+  Lock,
+  Send,
+  Server,
+  Settings2,
+  Square,
+  Upload,
+  X,
+} from 'lucide-react';
+import { api } from '../../lib/api.js';
+import { AgentAvatarIcon } from '../icons/AgentAvatarIcon.js';
+import { MemoryIcon, SoulIcon } from '../icons/BrandIcons.js';
+import { ApprovalModeSwitcher } from './ApprovalModeSwitcher.js';
+import { AgentActivityBox } from './AgentActivityBox.js';
+import { AttachmentPreviewModal } from './AttachmentPreviewModal.js';
+import { BrowserTakeoverCard } from './BrowserTakeoverCard.js';
+import { ApprovalCard } from './ApprovalCard.js';
+import { ComposerActionMenu } from './ComposerActionMenu.js';
+import { TeachDraftCard } from './TeachDraftCard.js';
+
+interface StreamingState {
+  messageId: string;
+  jobId: string;
+  phase: AgentActivityPhase;
+  phaseLabel: string;
+  startedAt: string;
+  modelUsed: string | null;
+  steps: MessageActivityStep[];
+  text: string;
+  reasoning: string;
+}
+
+interface PendingAttachmentItem {
+  localId: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'file';
+  previewUrl?: string;
+  status: 'uploading' | 'ready' | 'error';
+  error?: string;
+  uploaded?: MessageAttachmentRecord;
+}
+
+interface ProviderAlert {
+  code: 'auth_expired' | 'rate_limited';
+  providerId?: string;
+  message: string;
+}
+
+interface OperationsConsoleProps {
+  agent: AgentRecord | null;
+  agents: AgentRecord[];
+  activeRoom: ChannelWithMembers | null;
+  activeChannelId: string | null;
+  provider: ProviderRecord | null;
+  providerAlert?: ProviderAlert | null;
+  messages: MessageRecord[];
+  pendingApprovals: ApprovalRecord[];
+  toolActivities: ToolActivityEvent[];
+  streaming: StreamingState | null;
+  activeJob: JobRecord | null;
+  sending: boolean;
+  activeTeachRecording: TeachRecordingRecord | null;
+  onSendMessage: (content: string, attachmentIds?: string[]) => Promise<void>;
+  onCancelJob: (jobId: string) => void;
+  onResolveApproval: (approvalId: string, input: ResolveApprovalInput) => Promise<void>;
+  onStartTeach: () => Promise<void>;
+  onStopTeach: (recordingId: string, name?: string) => Promise<void>;
+  onCancelTeach: (recordingId: string) => Promise<void>;
+  onTeachSkillSaved: (agentId: string) => Promise<void>;
+  onDismissTeachDraft: (recordingId: string, channelId: string) => Promise<void>;
+  onEditAgent: () => void;
+  globalDefaultApprovalMode?: EffectiveApprovalMode;
+  onSetAgentApprovalMode?: (agentId: string, mode: AgentApprovalMode) => Promise<void>;
+  verboseMode?: boolean;
+  onToggleVerboseMode?: () => void;
+  onOpenProviders: () => void;
+  onReauthProvider?: (providerId?: string) => void;
+  onDismissProviderAlert?: () => void;
+  onTakeOverInBrowser?: (profileId: string) => void;
+  onHandBackBrowser?: (profileId: string) => Promise<void>;
+  onJumpToTab: (tab: 'soul' | 'memory' | 'orders' | 'browser' | 'ops') => void;
+  hasBackground?: boolean;
+  chatReadabilityShield?: boolean;
+}
+
+const IMAGE_ACCEPT = '.png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif';
+const FILE_ACCEPT =
+  '.pdf,.txt,.md,.markdown,.csv,.tsv,.json,.docx,.xlsx,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.go,.rs,.java,.c,.cpp,.cs,.html,.css,.yml,.yaml,.xml,.sql,.log,.sh,.ps1';
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_ATTACHMENTS = 12;
+
+function formatTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function inferMimeType(file: File): string {
+  if (file.type) return file.type === 'image/jpg' ? 'image/jpeg' : file.type;
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.csv')) return 'text/csv';
+  if (lower.endsWith('.json')) return 'application/json';
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown';
+  if (lower.endsWith('.txt') || lower.endsWith('.log')) return 'text/plain';
+  return 'application/octet-stream';
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result ?? '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function OperationsConsole({
+  agent,
+  agents,
+  activeRoom,
+  activeChannelId,
+  provider,
+  providerAlert,
+  messages,
+  pendingApprovals,
+  toolActivities,
+  streaming,
+  activeJob,
+  sending,
+  activeTeachRecording,
+  onSendMessage,
+  onCancelJob,
+  onResolveApproval,
+  onStartTeach,
+  onStopTeach,
+  onCancelTeach,
+  onTeachSkillSaved,
+  onDismissTeachDraft,
+  onEditAgent,
+  globalDefaultApprovalMode = 'manual',
+  onSetAgentApprovalMode,
+  verboseMode = false,
+  onToggleVerboseMode,
+  onOpenProviders,
+  onReauthProvider,
+  onDismissProviderAlert,
+  onTakeOverInBrowser,
+  onHandBackBrowser,
+  onJumpToTab,
+  hasBackground = false,
+  chatReadabilityShield = true,
+}: OperationsConsoleProps) {
+  const [draft, setDraft] = useState('');
+  const [pendingItems, setPendingItems] = useState<PendingAttachmentItem[]>([]);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [previewAttachment, setPreviewAttachment] = useState<MessageAttachmentRecord | null>(null);
+  const [teachNameDraft, setTeachNameDraft] = useState('');
+  const [teachBusy, setTeachBusy] = useState(false);
+  const dragCounterRef = useRef(0);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const endRef = useRef<HTMLDivElement>(null);
+  const pendingRef = useRef<PendingAttachmentItem[]>([]);
+
+  pendingRef.current = pendingItems;
+
+  useEffect(() => {
+    if (activeTeachRecording) {
+      setTeachNameDraft(activeTeachRecording.name);
+    }
+  }, [activeTeachRecording?.id]);
+
+  // Reset pending attachments and snap scroll to bottom when switching channels
+  useEffect(() => {
+    for (const item of pendingRef.current) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
+    setPendingItems([]);
+    setAttachError(null);
+    isNearBottomRef.current = true;
+  }, [activeChannelId]);
+
+  useEffect(() => {
+    if (!isNearBottomRef.current) return;
+    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages.length, streaming?.text, streaming?.steps.length, pendingApprovals.length]);
+
+  if (!agent) {
+    return (
+      <main className="flex-1 flex items-center justify-center p-6" style={{ backgroundColor: 'var(--bg-base)' }}>
+        <div className="text-center font-mono-tech text-xs tracking-wider" style={{ color: 'var(--text-muted)' }}>
+          SELECT AN AGENT FROM THE ROSTER TO OPEN THE OPERATIONS CONSOLE
+        </div>
+      </main>
+    );
+  }
+
+  const enqueueFiles = async (files: FileList | File[]) => {
+    const arr = Array.from(files);
+    if (arr.length === 0 || !activeChannelId) return;
+    setAttachError(null);
+
+    const remainingSlots = MAX_ATTACHMENTS - pendingRef.current.length;
+    if (remainingSlots <= 0) {
+      setAttachError(`You can attach up to ${MAX_ATTACHMENTS} items per message.`);
+      return;
+    }
+
+    const accepted = arr.slice(0, remainingSlots);
+    if (arr.length > remainingSlots) {
+      setAttachError(`Only the first ${remainingSlots} item(s) were added (max ${MAX_ATTACHMENTS} per message).`);
+    }
+
+    for (const file of accepted) {
+      const mimeType = inferMimeType(file);
+      const isImage = ALLOWED_IMAGE_MIMES.has(mimeType);
+      const maxBytes = isImage ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
+      if (file.size === 0) {
+        setAttachError(`"${file.name}" is empty and was skipped.`);
+        continue;
+      }
+      if (file.size > maxBytes) {
+        setAttachError(
+          `"${file.name}" (${formatBytes(file.size)}) exceeds the ${isImage ? '10 MB image' : '20 MB file'} limit.`,
+        );
+        continue;
+      }
+
+      const localId = `p-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
+      setPendingItems((prev) => [
+        ...prev,
+        {
+          localId,
+          filename: file.name || (isImage ? 'pasted-image.png' : 'attachment'),
+          mimeType,
+          sizeBytes: file.size,
+          kind: isImage ? 'image' : 'file',
+          previewUrl,
+          status: 'uploading',
+        },
+      ]);
+
+      void (async () => {
+        try {
+          const dataBase64 = await fileToBase64(file);
+          const uploaded = await api.uploadAttachment({
+            agentId: agent.id,
+            channelId: activeChannelId,
+            filename: file.name || (isImage ? 'pasted-image.png' : 'attachment'),
+            mimeType,
+            dataBase64,
+          });
+          setPendingItems((prev) =>
+            prev.map((item) =>
+              item.localId === localId ? { ...item, status: 'ready', uploaded } : item,
+            ),
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setPendingItems((prev) =>
+            prev.map((item) =>
+              item.localId === localId ? { ...item, status: 'error', error: msg } : item,
+            ),
+          );
+          setAttachError(msg);
+        }
+      })();
+    }
+  };
+
+  const removePendingItem = (localId: string) => {
+    const target = pendingItems.find((i) => i.localId === localId);
+    if (!target) return;
+    if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
+    setPendingItems((prev) => prev.filter((i) => i.localId !== localId));
+    if (target.uploaded) {
+      void api.deleteAttachment(target.uploaded.id).catch(() => {});
+    }
+  };
+
+  const hasUploading = pendingItems.some((i) => i.status === 'uploading');
+  const readyAttachments = pendingItems
+    .filter((i) => i.status === 'ready' && i.uploaded)
+    .map((i) => i.uploaded!);
+  const hasPendingImages = pendingItems.some((i) => i.kind === 'image' && i.status !== 'error');
+  const showNonVisionNotice = hasPendingImages && provider && provider.supportsVision === false;
+  const canSend = !sending && !hasUploading && (draft.trim().length > 0 || readyAttachments.length > 0);
+
+  const handleSubmit = async () => {
+    if (!canSend) return;
+    const text = draft.trim();
+    const attachmentIds = readyAttachments.map((a) => a.id);
+    const snapshot = [...pendingItems];
+
+    setDraft('');
+    setPendingItems([]);
+    setAttachError(null);
+    isNearBottomRef.current = true;
+    try {
+      await onSendMessage(text, attachmentIds);
+      for (const item of snapshot) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+    } catch (err) {
+      setDraft(text);
+      setPendingItems(snapshot);
+      setAttachError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) {
+          const ext = f.type === 'image/jpeg' ? 'jpg' : f.type.split('/')[1] || 'png';
+          const named = f.name && f.name !== 'image.png' ? f : new File([f], `clipboard-${Date.now()}.${ext}`, { type: f.type });
+          imageFiles.push(named);
+        }
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void enqueueFiles(imageFiles);
+    }
+  };
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragCounterRef.current += 1;
+    setDragActive(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) setDragActive(false);
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.files || e.dataTransfer.files.length === 0) return;
+    e.preventDefault();
+    dragCounterRef.current = 0;
+    setDragActive(false);
+    void enqueueFiles(e.dataTransfer.files);
+  };
+
+  const handleStartTeachClick = () => {
+    setAttachError(null);
+    setTeachBusy(true);
+    void onStartTeach()
+      .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setTeachBusy(false));
+  };
+
+  const providerOnline = provider?.healthStatus === 'healthy';
+  const modelLabel =
+    agent.modelOverride ||
+    (typeof provider?.config?.model === 'string' && provider.config.model.trim()) ||
+    '';
+  const reasoningLabel = agent.reasoningEffort
+    ? formatReasoningEffortLabel(agent.reasoningEffort)
+    : '';
+  const providerSubtitle = provider
+    ? [provider.name, modelLabel, reasoningLabel ? `Effort: ${reasoningLabel}` : ''].filter(Boolean).join(' · ')
+    : 'No provider assigned';
+  const effectiveRecoveryBanner: ProviderAlert | null =
+    providerAlert ??
+    (provider && (provider.healthStatus === 'auth_expired' || provider.healthStatus === 'rate_limited')
+      ? {
+          code: provider.healthStatus,
+          providerId: provider.id,
+          message:
+            provider.healthDetail ||
+            (provider.healthStatus === 'auth_expired'
+              ? `${provider.name} authentication has expired. Re-authenticate to continue.`
+              : `${provider.name} is temporarily rate limited.`),
+        }
+      : null);
+
+  return (
+    <main
+      className="relative flex-1 min-w-0 flex flex-col"
+      style={{ backgroundColor: hasBackground ? 'transparent' : 'var(--bg-base)' }}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Hidden Multi-Select Pickers */}
+      <input
+        ref={imageInputRef}
+        type="file"
+        multiple
+        accept={IMAGE_ACCEPT}
+        className="hidden"
+        data-testid="composer-image-input"
+        onChange={(e) => {
+          if (e.target.files) void enqueueFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept={FILE_ACCEPT}
+        className="hidden"
+        data-testid="composer-file-input"
+        onChange={(e) => {
+          if (e.target.files) void enqueueFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Drag-and-Drop Overlay */}
+      {dragActive && (
+        <div
+          className="absolute inset-3 z-40 border-2 border-dashed panel-radius flex flex-col items-center justify-center gap-2 pointer-events-none"
+          style={{
+            backgroundColor: 'rgba(11, 13, 17, 0.82)',
+            borderColor: 'var(--accent-primary)',
+            color: 'var(--accent-primary)',
+          }}
+        >
+          <Upload className="w-8 h-8" />
+          <div className="font-mono-tech text-xs font-semibold tracking-[0.14em]">
+            DROP IMAGES OR FILES TO ATTACH
+          </div>
+          <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+            Images up to 10 MB · Documents &amp; code up to 20 MB
+          </div>
+        </div>
+      )}
+
+      {/* Agent Header Bar */}
+      <div
+        className="shrink-0 px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2"
+        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+      >
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            {activeRoom ? (
+              <>
+                <Hash className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                <h1 className="text-sm md:text-base font-semibold truncate" style={{ color: 'var(--accent-primary)' }}>
+                  {activeRoom.name}
+                </h1>
+                <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                  {activeRoom.memberAgentIds.length} AGENTS · MAX {activeRoom.maxHandoffHops} HOPS
+                </span>
+              </>
+            ) : (
+              <>
+                <AgentAvatarIcon icon={agent.icon} status={agent.status} size={34} showBadge />
+                <span className="font-mono-tech text-[11px] uppercase tracking-[0.14em]" style={{ color: 'var(--text-muted)' }}>
+                  {agent.division} //
+                </span>
+                <h1 className="text-sm md:text-base font-semibold truncate" style={{ color: 'var(--accent-primary)' }}>
+                  {agent.name}
+                </h1>
+              </>
+            )}
+            {!activeRoom && agent.privacyStrict && (
+              <span
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 border font-mono-tech text-[9px] tracking-wider"
+                style={{
+                  borderColor: 'var(--status-success-muted)',
+                  backgroundColor: 'var(--status-success-bg)',
+                  color: 'var(--status-success)',
+                }}
+              >
+                <Lock className="w-2.5 h-2.5" />
+                LOCAL ONLY
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 mt-0.5 font-mono-tech text-[11px]">
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${providerOnline ? 'pip-executing' : 'pip-offline'}`}
+            />
+            <span className="truncate" style={{ color: providerOnline ? 'var(--text-secondary)' : 'var(--text-muted)' }}>
+              {activeRoom ? `Coordinator: ${agent.name} · @mention to address directly` : providerSubtitle}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => onJumpToTab('soul')}
+            className="flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
+            style={{
+              borderColor: 'var(--border-subtle)',
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--accent-primary)',
+            }}
+          >
+            <SoulIcon className="w-3.5 h-3.5" />
+            SOUL
+          </button>
+          <button
+            type="button"
+            onClick={() => onJumpToTab('memory')}
+            className="flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
+            style={{
+              borderColor: 'var(--border-subtle)',
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--status-success)',
+            }}
+          >
+            <MemoryIcon className="w-3.5 h-3.5" />
+            MEMORY
+          </button>
+          <button
+            type="button"
+            onClick={onEditAgent}
+            className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
+            style={{
+              borderColor: 'var(--border-subtle)',
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--text-secondary)',
+            }}
+            title="Edit agent routing & profile"
+          >
+            <Settings2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Offline Provider Notice */}
+      {provider && provider.healthStatus === 'offline' && (
+        <div
+          className="shrink-0 mx-4 mt-3 px-3 py-2 border control-radius flex items-center justify-between gap-3 text-xs"
+          style={{
+            backgroundColor: 'var(--accent-bg)',
+            borderColor: 'var(--border-default)',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+            <span className="truncate">
+              Primary provider <strong style={{ color: 'var(--accent-primary)' }}>{provider.name}</strong> is offline
+              {provider.healthDetail ? ` (${provider.healthDetail})` : ''}.
+              {agent.privacyStrict ? ' Privacy Lock blocks cloud fallback.' : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenProviders}
+            className="shrink-0 inline-flex items-center gap-1 px-2 py-1 border font-mono-tech text-[10px] cursor-pointer hover:brightness-125"
+            style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+          >
+            <Server className="w-3 h-3" />
+            CONFIGURE
+          </button>
+        </div>
+      )}
+
+      {/* Message Feed */}
+      <div
+        ref={scrollContainerRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+        }}
+        className={`flex-1 overflow-y-auto px-4 py-4 ${
+          hasBackground && chatReadabilityShield ? 'backdrop-blur-md' : ''
+        }`}
+        style={
+          hasBackground && chatReadabilityShield
+            ? { backgroundColor: 'var(--chat-shield-bg)' }
+            : undefined
+        }
+      >
+      <div className="cc-chat-feed flex flex-col space-y-3.5 max-w-5xl mx-auto">
+        {messages.length === 0 && !streaming && (
+          <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto py-12">
+            <div className="mb-3">
+              <AgentAvatarIcon icon={agent.icon} status={agent.status} size={52} showBadge />
+            </div>
+            <p className="font-mono-tech text-xs tracking-[0.14em] uppercase" style={{ color: 'var(--accent-primary)' }}>
+              READY — {agent.name}
+            </p>
+            <p className="mt-2 text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              Every message loads <code className="font-mono-tech text-xs">SOUL.md</code>,{' '}
+              <code className="font-mono-tech text-xs">AGENTS.md</code>, and core{' '}
+              <code className="font-mono-tech text-xs">MEMORY</code> facts directly from this agent&apos;s workspace.
+              Use <strong className="font-mono-tech text-xs">+</strong> to insert images, files, or Teach a Task.
+            </p>
+          </div>
+        )}
+
+        {messages.map((msg) => {
+          const takeoverPayload = msg.metadata?.browserTakeover as BrowserTakeoverCardPayload | undefined;
+          if (takeoverPayload) {
+            return (
+              <BrowserTakeoverCard
+                key={msg.id}
+                payload={takeoverPayload}
+                onTakeOverInBrowser={(profileId) => {
+                  if (onTakeOverInBrowser) onTakeOverInBrowser(profileId);
+                  else onJumpToTab('browser');
+                }}
+                onHandBack={async (profileId) => {
+                  if (onHandBackBrowser) await onHandBackBrowser(profileId);
+                  else await api.handBackBrowser(profileId);
+                }}
+              />
+            );
+          }
+
+          const teachDraft = msg.metadata?.teachDraft as TeachDraftCardPayload | undefined;
+          if (teachDraft) {
+            return (
+              <TeachDraftCard
+                key={msg.id}
+                draft={teachDraft}
+                channelId={msg.channelId}
+                onSaved={onTeachSkillSaved}
+                onDismissed={onDismissTeachDraft}
+              />
+            );
+          }
+
+          const isUser = msg.senderType === 'user';
+          const isSystem = msg.senderType === 'system';
+          const isError = Boolean(msg.metadata?.error);
+          const handoff = msg.metadata?.handoff as HandoffPacket | undefined;
+          const attachments = Array.isArray(msg.metadata?.attachments)
+            ? (msg.metadata.attachments as MessageAttachmentRecord[])
+            : [];
+          const imageAttachments = attachments.filter((a) => a.kind === 'image');
+          const fileAttachments = attachments.filter((a) => a.kind === 'file');
+          const senderObj = msg.senderAgentId ? agents.find((a) => a.id === msg.senderAgentId) : null;
+          const senderLabel = isUser
+            ? 'YOU'
+            : isSystem
+              ? handoff
+                ? 'TASK HANDOFF'
+                : 'SYSTEM'
+              : (senderObj?.name ?? agent.name).toUpperCase();
+
+          return (
+            <div
+              key={msg.id}
+              className={`cc-chat-bubble border control-radius px-4 py-3 ${isUser ? 'ml-auto max-w-[92%] md:max-w-[78%]' : 'max-w-full'}`}
+              style={{
+                backgroundColor: isError
+                  ? 'var(--status-danger-bg)'
+                  : handoff && isSystem
+                    ? 'var(--accent-bg)'
+                    : isUser
+                      ? 'var(--user-bubble-bg)'
+                      : 'var(--agent-bubble-bg)',
+                borderColor: isError
+                  ? 'var(--status-danger)'
+                  : handoff && isSystem
+                    ? 'var(--accent-primary)'
+                    : isUser
+                      ? 'var(--user-bubble-border)'
+                      : 'var(--agent-bubble-border)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 mb-1.5 font-mono-tech text-[10px] tracking-wider">
+                <span
+                  className="inline-flex items-center gap-1.5 flex-wrap"
+                  style={{
+                    color: isError
+                      ? 'var(--status-danger)'
+                      : handoff && isSystem
+                        ? 'var(--accent-primary)'
+                        : isUser
+                          ? 'var(--accent-primary)'
+                          : isSystem
+                            ? 'var(--text-muted)'
+                            : 'var(--status-success)',
+                  }}
+                >
+                  {!isUser && !isSystem && (
+                    <AgentAvatarIcon icon={senderObj?.icon ?? agent.icon} status="idle" size={20} />
+                  )}
+                  {senderLabel}
+                  {handoff && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 border text-[9px]" style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}>
+                      {handoff.fromAgentName} <ArrowRight className="w-2.5 h-2.5" /> {handoff.toAgentName} [{handoff.hopCount}/{handoff.maxHops}]
+                    </span>
+                  )}
+                  {msg.modelUsed && !isUser ? ` · ${msg.modelUsed}` : ''}
+                  {msg.metadata?.usedFallback ? ' [FALLBACK]' : ''}
+                </span>
+                <span style={{ color: 'var(--text-muted)' }}>{formatTime(msg.createdAt)}</span>
+              </div>
+
+              {imageAttachments.length > 0 && (
+                <div className="flex flex-wrap gap-2 mb-2">
+                  {imageAttachments.map((img) => (
+                    <button
+                      key={img.id}
+                      type="button"
+                      onClick={() => setPreviewAttachment(img)}
+                      title={`Preview ${img.filename} (${formatBytes(img.sizeBytes)})`}
+                      className="group relative border control-radius overflow-hidden cursor-pointer bg-black/30 hover:brightness-110"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <img
+                        src={`/api/attachments/${encodeURIComponent(img.id)}/content`}
+                        alt={img.filename}
+                        className="max-w-[220px] max-h-[160px] object-cover block"
+                      />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {fileAttachments.length > 0 && (
+                <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2 mb-2">
+                  {fileAttachments.map((file) => (
+                    <div
+                      key={file.id}
+                      className="flex items-center gap-2.5 px-2.5 py-2 border control-radius max-w-full"
+                      style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <FileText className="w-4 h-4 shrink-0" style={{ color: 'var(--status-success)' }} />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium truncate" style={{ color: 'var(--text-primary)' }} title={file.filename}>
+                          {file.filename}
+                        </div>
+                        <div className="font-mono-tech text-[9.5px] truncate" style={{ color: 'var(--text-muted)' }}>
+                          {file.mimeType} · {formatBytes(file.sizeBytes)}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewAttachment(file)}
+                          className="p-1 border cursor-pointer hover:brightness-125"
+                          style={{ borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}
+                          title={`Preview ${file.filename}`}
+                          aria-label={`Preview ${file.filename}`}
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
+                        <a
+                          href={`/api/attachments/${encodeURIComponent(file.id)}/content?download=1`}
+                          download={file.filename}
+                          className="p-1 border hover:brightness-125"
+                          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                          title={`Download ${file.filename}`}
+                          aria-label={`Download ${file.filename}`}
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </a>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {!isUser && !isSystem && (() => {
+                const persistedSteps = Array.isArray(msg.metadata?.activitySteps)
+                  ? (msg.metadata.activitySteps as MessageActivityStep[])
+                  : [];
+                const legacySteps: MessageActivityStep[] =
+                  persistedSteps.length === 0 && Array.isArray(msg.metadata?.toolSteps)
+                    ? (msg.metadata.toolSteps as Array<{
+                        callId: string;
+                        toolName: string;
+                        riskTier: string;
+                        decision: string;
+                        tainted?: boolean;
+                        durationMs?: number;
+                      }>).map((st, idx) => ({
+                        id: st.callId,
+                        seq: idx + 1,
+                        kind: 'tool' as const,
+                        status:
+                          st.decision === 'denied' || st.decision === 'user_denied'
+                            ? ('denied' as const)
+                            : st.decision === 'error'
+                              ? ('error' as const)
+                              : ('success' as const),
+                        label: st.toolName,
+                        toolName: st.toolName,
+                        decision: st.decision,
+                        durationMs: st.durationMs ?? null,
+                        startedAt: msg.createdAt,
+                      }))
+                    : [];
+                const boxSteps = persistedSteps.length > 0 ? persistedSteps : legacySteps;
+                const activitySummary = (msg.metadata?.activitySummary as MessageActivitySummary | undefined) ??
+                  (typeof msg.metadata?.durationMs === 'number' || boxSteps.length > 0
+                    ? {
+                        status: msg.metadata?.cancelled ? 'stopped' : 'completed',
+                        durationMs: Number(msg.metadata?.durationMs ?? 0),
+                        stepCount: boxSteps.length,
+                        modelUsed: msg.modelUsed,
+                      }
+                    : null);
+                if (!activitySummary && boxSteps.length === 0) return null;
+                return (
+                  <AgentActivityBox
+                    mode="completed"
+                    modelUsed={msg.modelUsed}
+                    steps={boxSteps}
+                    summary={activitySummary}
+                    verboseMode={verboseMode}
+                  />
+                );
+              })()}
+
+              {msg.contentMd.trim() && (
+                <div className="markdown-body">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.contentMd}</ReactMarkdown>
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {pendingApprovals.map((ap) => (
+          <ApprovalCard
+            key={ap.id}
+            approval={ap}
+            agentName={agent.name}
+            onResolve={onResolveApproval}
+          />
+        ))}
+
+        {streaming && (
+          <div
+            className="border control-radius px-4 py-3"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor:
+                streaming.phase === 'waiting_approval'
+                  ? 'var(--border-focus)'
+                  : 'var(--status-success-muted)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 mb-2 font-mono-tech text-[10px] tracking-wider">
+              <span className="flex items-center gap-2" style={{ color: 'var(--status-success)' }}>
+                <AgentAvatarIcon icon={agent.icon} status="executing" size={24} />
+                {agent.name.toUpperCase()}
+                {streaming.modelUsed ? ` · ${streaming.modelUsed}` : ''}
+              </span>
+              {activeJob && (
+                <button
+                  type="button"
+                  onClick={() => onCancelJob(activeJob.id)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 border font-mono-tech text-[10px] cursor-pointer hover:brightness-125"
+                  style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger)' }}
+                >
+                  <Square className="w-2.5 h-2.5 fill-current" />
+                  STOP
+                </button>
+              )}
+            </div>
+            <AgentActivityBox
+              mode="live"
+              phase={streaming.phase}
+              phaseLabel={streaming.phaseLabel}
+              startedAt={streaming.startedAt}
+              modelUsed={streaming.modelUsed}
+              steps={streaming.steps}
+              verboseMode={verboseMode}
+              onToggleVerboseMode={onToggleVerboseMode}
+            />
+            {streaming.text && (
+              <div className="markdown-body">
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{streaming.text}</ReactMarkdown>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div ref={endRef} />
+      </div>
+      </div>
+
+      {/* Composer Footer */}
+      <div
+        className="shrink-0 p-3 md:p-4 border-t space-y-2"
+        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+      >
+        {/* Inline Provider Auth Expired / Rate Limited Recovery Banner (preserves unsent draft) */}
+        {effectiveRecoveryBanner && (
+          <div
+            role="alert"
+            data-testid="provider-recovery-banner"
+            className="px-3 py-2 border control-radius flex flex-wrap items-center justify-between gap-2 text-xs"
+            style={{
+              backgroundColor:
+                effectiveRecoveryBanner.code === 'auth_expired' ? 'var(--status-danger-bg)' : 'var(--accent-bg)',
+              borderColor:
+                effectiveRecoveryBanner.code === 'auth_expired' ? 'var(--status-danger)' : 'var(--accent-primary)',
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <AlertTriangle
+                className="w-4 h-4 shrink-0"
+                style={{
+                  color:
+                    effectiveRecoveryBanner.code === 'auth_expired'
+                      ? 'var(--status-danger-text)'
+                      : 'var(--accent-primary)',
+                }}
+              />
+              <div className="min-w-0">
+                <div
+                  className="font-mono-tech text-[10px] font-semibold tracking-wider uppercase"
+                  style={{
+                    color:
+                      effectiveRecoveryBanner.code === 'auth_expired'
+                        ? 'var(--status-danger-text)'
+                        : 'var(--accent-primary)',
+                  }}
+                >
+                  {effectiveRecoveryBanner.code === 'auth_expired' ? 'Auth Expired' : 'Rate Limited'}
+                </div>
+                <div className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
+                  {effectiveRecoveryBanner.message} Your draft is preserved.
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  onReauthProvider
+                    ? onReauthProvider(effectiveRecoveryBanner.providerId ?? provider?.id)
+                    : onOpenProviders()
+                }
+                className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer hover:brightness-125"
+                style={{
+                  backgroundColor: 'var(--accent-bg-strong)',
+                  borderColor: 'var(--accent-primary)',
+                  color: 'var(--accent-primary)',
+                }}
+              >
+                Re-authenticate
+              </button>
+              <button
+                type="button"
+                onClick={onEditAgent}
+                className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-125"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                Switch Model
+              </button>
+              {providerAlert && onDismissProviderAlert && (
+                <button
+                  type="button"
+                  onClick={onDismissProviderAlert}
+                  aria-label="Dismiss provider alert"
+                  className="p-0.5 cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Active Teach a Task Recording Status Bar */}
+        {activeTeachRecording && (
+          <div
+            className="px-3 py-2 border control-radius flex flex-wrap items-center justify-between gap-2 text-xs"
+            style={{
+              backgroundColor: 'var(--status-danger-bg)',
+              borderColor: 'var(--status-danger)',
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span className="w-2.5 h-2.5 rounded-full pip-awaiting shrink-0" />
+              <span className="font-mono-tech text-[10.5px] font-semibold shrink-0" style={{ color: 'var(--status-danger-text)' }}>
+                RECORDING:
+              </span>
+              <input
+                value={teachNameDraft}
+                onChange={(e) => setTeachNameDraft(e.target.value)}
+                aria-label="Workflow recording name"
+                className="min-w-[120px] flex-1 max-w-[220px] px-1.5 py-0.5 border font-mono-tech text-[10.5px] outline-none"
+                style={{
+                  backgroundColor: 'var(--bg-input)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              />
+              <span
+                className="px-1.5 py-0.5 border font-mono-tech text-[10px] shrink-0"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+              >
+                {activeTeachRecording.steps.length} step{activeTeachRecording.steps.length === 1 ? '' : 's'}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={teachBusy}
+                onClick={() => {
+                  setTeachBusy(true);
+                  void onStopTeach(activeTeachRecording.id, teachNameDraft.trim() || activeTeachRecording.name)
+                    .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
+                    .finally(() => setTeachBusy(false));
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                style={{
+                  backgroundColor: 'var(--accent-bg-strong)',
+                  borderColor: 'var(--accent-primary)',
+                  color: 'var(--accent-primary)',
+                }}
+              >
+                <Square className="w-2.5 h-2.5 fill-current" />
+                STOP &amp; DRAFT SKILL/ROUTINE
+              </button>
+              <button
+                type="button"
+                disabled={teachBusy}
+                onClick={() => {
+                  setTeachBusy(true);
+                  void onCancelTeach(activeTeachRecording.id)
+                    .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
+                    .finally(() => setTeachBusy(false));
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
+                style={{
+                  borderColor: 'var(--status-danger)',
+                  color: 'var(--status-danger-text)',
+                }}
+              >
+                CANCEL
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Validation / Upload Error Notice */}
+        {attachError && (
+          <div
+            className="px-3 py-1.5 border control-radius flex items-center justify-between gap-2 text-[11px]"
+            style={{
+              backgroundColor: 'var(--status-danger-bg)',
+              borderColor: 'var(--status-danger)',
+              color: 'var(--status-danger-text)',
+            }}
+          >
+            <span>{attachError}</span>
+            <button
+              type="button"
+              onClick={() => setAttachError(null)}
+              aria-label="Dismiss attachment error"
+              className="p-0.5 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Non-Blocking Non-Vision Model Notice */}
+        {showNonVisionNotice && (
+          <div
+            className="px-3 py-1.5 border control-radius flex items-center gap-2 text-[11px]"
+            style={{
+              backgroundColor: 'var(--accent-bg)',
+              borderColor: 'var(--border-default)',
+              color: 'var(--accent-primary)',
+            }}
+          >
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              <strong>{provider?.name}</strong> is not marked vision-capable. Attached images will still be saved in this agent&apos;s workspace and passed by path.
+            </span>
+          </div>
+        )}
+
+        {/* Pending Attachments Tray */}
+        {pendingItems.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2" data-testid="pending-attachments-tray">
+            {pendingItems.map((item) =>
+              item.kind === 'image' ? (
+                <div
+                  key={item.localId}
+                  title={`${item.filename} (${formatBytes(item.sizeBytes)})`}
+                  className="relative w-14 h-14 border control-radius overflow-hidden shrink-0 bg-black/30"
+                  style={{
+                    borderColor:
+                      item.status === 'error'
+                        ? 'var(--status-danger)'
+                        : item.status === 'uploading'
+                          ? 'var(--accent-primary)'
+                          : 'var(--border-default)',
+                  }}
+                >
+                  {item.previewUrl && (
+                    <img
+                      src={item.previewUrl}
+                      alt={item.filename}
+                      className={`w-full h-full object-cover ${item.status === 'uploading' ? 'opacity-50' : ''}`}
+                    />
+                  )}
+                  {item.status === 'uploading' && (
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/40">
+                      <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent-primary)' }} />
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => removePendingItem(item.localId)}
+                    aria-label={`Remove ${item.filename}`}
+                    title={`Remove ${item.filename}`}
+                    className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/80 flex items-center justify-center cursor-pointer"
+                    style={{ color: '#fff' }}
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              ) : (
+                <div
+                  key={item.localId}
+                  className="inline-flex items-center gap-2 px-2.5 py-1.5 border control-radius max-w-[260px]"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor:
+                      item.status === 'error'
+                        ? 'var(--status-danger)'
+                        : item.status === 'uploading'
+                          ? 'var(--accent-primary)'
+                          : 'var(--border-default)',
+                  }}
+                >
+                  {item.status === 'uploading' ? (
+                    <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" style={{ color: 'var(--accent-primary)' }} />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[11px] font-medium truncate" style={{ color: 'var(--text-primary)' }} title={item.filename}>
+                      {item.filename}
+                    </div>
+                    <div className="font-mono-tech text-[9.5px]" style={{ color: item.status === 'error' ? 'var(--status-danger-text)' : 'var(--text-muted)' }}>
+                      {item.status === 'error' ? 'Upload failed' : formatBytes(item.sizeBytes)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => removePendingItem(item.localId)}
+                    aria-label={`Remove ${item.filename}`}
+                    className="p-0.5 cursor-pointer shrink-0"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ),
+            )}
+          </div>
+        )}
+
+        {/* Composer Input Bar */}
+        <div
+          className="flex items-end gap-2 border control-radius p-2"
+          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+        >
+          <ComposerActionMenu
+            disabled={teachBusy}
+            onInsertImage={() => imageInputRef.current?.click()}
+            onInsertFile={() => fileInputRef.current?.click()}
+            onTeachTask={handleStartTeachClick}
+          />
+          <textarea
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onPaste={handlePaste}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void handleSubmit();
+              }
+            }}
+            rows={2}
+            placeholder={`Message ${agent.name}... (Enter to send, Shift+Enter for newline)`}
+            className="flex-1 min-w-0 bg-transparent resize-none outline-none text-sm leading-relaxed px-1.5 py-1"
+            style={{ color: 'var(--text-primary)' }}
+          />
+          {activeJob && !draft.trim() && pendingItems.length === 0 ? (
+            <button
+              type="button"
+              onClick={() => onCancelJob(activeJob.id)}
+              className="shrink-0 flex items-center gap-1.5 px-3.5 py-2 border control-radius font-mono-tech text-xs font-semibold tracking-wider cursor-pointer hover:brightness-115"
+              style={{
+                backgroundColor: 'var(--status-danger-bg)',
+                borderColor: 'var(--status-danger)',
+                color: 'var(--status-danger)',
+              }}
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+              STOP
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleSubmit()}
+              disabled={!canSend}
+              className="shrink-0 flex items-center gap-1.5 px-4 py-2 border control-radius font-mono-tech text-xs font-semibold tracking-wider cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:brightness-115"
+              style={{
+                backgroundColor: 'var(--accent-bg-strong)',
+                borderColor: 'var(--border-focus)',
+                color: 'var(--accent-primary)',
+              }}
+            >
+              {hasUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              SEND
+            </button>
+          )}
+        </div>
+
+        {/* Subtle Composer Footer: Verbose Mode + Per-Agent Approval Mode on Right Side */}
+        {agent && (onSetAgentApprovalMode || onToggleVerboseMode) && (
+          <div
+            data-testid="composer-footer-bar"
+            className="flex items-center justify-between gap-2 pt-0.5 px-0.5"
+          >
+            <span className="font-mono-tech text-[9.5px] truncate" style={{ color: 'var(--text-muted)' }}>
+              Scoped to {agent.name}
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              {onToggleVerboseMode && (
+                <button
+                  type="button"
+                  data-testid="verbose-mode-toggle"
+                  aria-pressed={verboseMode}
+                  onClick={onToggleVerboseMode}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-115"
+                  style={{
+                    backgroundColor: verboseMode ? 'var(--accent-bg)' : 'var(--bg-elevated)',
+                    borderColor: verboseMode ? 'var(--border-focus)' : 'var(--border-subtle)',
+                    color: verboseMode ? 'var(--accent-primary)' : 'var(--text-muted)',
+                  }}
+                  title="Verbose Mode auto-expands live activity and shows raw reasoning, tool args, outputs, and verdicts"
+                >
+                  {verboseMode ? 'Verbose: On' : 'Verbose: Off'}
+                </button>
+              )}
+              {onSetAgentApprovalMode && (
+                <ApprovalModeSwitcher
+                  agentId={agent.id}
+                  agentName={agent.name}
+                  mode={agent.approvalMode ?? 'inherit_global'}
+                  globalDefault={globalDefaultApprovalMode}
+                  onChange={onSetAgentApprovalMode}
+                />
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <AttachmentPreviewModal
+        attachment={previewAttachment}
+        onClose={() => setPreviewAttachment(null)}
+      />
+    </main>
+  );
+}

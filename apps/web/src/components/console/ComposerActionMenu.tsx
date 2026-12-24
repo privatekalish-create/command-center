@@ -1,0 +1,162 @@
+import { useEffect, useRef, useState } from 'react';
+import { FileText, Image as ImageIcon, Plus, Video } from 'lucide-react';
+
+interface ComposerActionMenuProps {
+  disabled?: boolean;
+  onInsertImage: () => void;
+  onInsertFile: () => void;
+  onTeachTask: () => void;
+}
+
+export function ComposerActionMenu({
+  disabled,
+  onInsertImage,
+  onInsertFile,
+  onTeachTask,
+}: ComposerActionMenuProps) {
+  const [open, setOpen] = useState(false);
+  const [focusIdx, setFocusIdx] = useState(0);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const items = [
+    {
+      id: 'image',
+      label: 'Insert Image',
+      hint: 'PNG, JPG, WebP, GIF',
+      icon: <ImageIcon className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />,
+      onSelect: onInsertImage,
+    },
+    {
+      id: 'file',
+      label: 'Insert File',
+      hint: 'PDF, docs, CSV, code',
+      icon: <FileText className="w-4 h-4 shrink-0" style={{ color: 'var(--status-success)' }} />,
+      onSelect: onInsertFile,
+    },
+    {
+      id: 'teach',
+      label: 'Teach a Task',
+      hint: 'Record browser workflow',
+      icon: <Video className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />,
+      onSelect: onTeachTask,
+    },
+  ];
+
+  useEffect(() => {
+    if (!open) return;
+    setFocusIdx(0);
+    const t = setTimeout(() => {
+      itemRefs.current[0]?.focus();
+    }, 0);
+    const onMouseDown = (ev: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      clearTimeout(t);
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [open]);
+
+  const handleMenuKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      const next = (focusIdx + 1) % items.length;
+      setFocusIdx(next);
+      itemRefs.current[next]?.focus();
+    } else if (ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      const prev = (focusIdx - 1 + items.length) % items.length;
+      setFocusIdx(prev);
+      itemRefs.current[prev]?.focus();
+    } else if (ev.key === 'Home') {
+      ev.preventDefault();
+      setFocusIdx(0);
+      itemRefs.current[0]?.focus();
+    } else if (ev.key === 'End') {
+      ev.preventDefault();
+      const last = items.length - 1;
+      setFocusIdx(last);
+      itemRefs.current[last]?.focus();
+    }
+  };
+
+  return (
+    <div ref={containerRef} className="relative shrink-0">
+      <button
+        ref={triggerRef}
+        type="button"
+        disabled={disabled}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="Add attachment or action"
+        title="Add image, file, or Teach a Task"
+        onClick={() => setOpen((v) => !v)}
+        className="w-9 h-9 flex items-center justify-center border control-radius cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:brightness-115 transition-transform"
+        style={{
+          backgroundColor: open ? 'var(--accent-bg-strong)' : 'var(--bg-elevated)',
+          borderColor: open ? 'var(--border-focus)' : 'var(--border-subtle)',
+          color: open ? 'var(--accent-primary)' : 'var(--text-secondary)',
+        }}
+      >
+        <Plus className={`w-4 h-4 transition-transform ${open ? 'rotate-45' : ''}`} />
+      </button>
+
+      {open && (
+        <div
+          role="menu"
+          aria-label="Composer actions"
+          onKeyDown={handleMenuKeyDown}
+          className="absolute bottom-full left-0 mb-2 w-56 max-w-[calc(100vw-2rem)] border control-radius p-1.5 shadow-2xl z-40 space-y-0.5"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-default)',
+          }}
+        >
+          {items.map((item, idx) => (
+            <button
+              key={item.id}
+              ref={(el) => {
+                itemRefs.current[idx] = el;
+              }}
+              type="button"
+              role="menuitem"
+              onMouseEnter={() => setFocusIdx(idx)}
+              onClick={() => {
+                setOpen(false);
+                item.onSelect();
+              }}
+              className="w-full flex items-center gap-2.5 px-2.5 py-2 text-left control-radius cursor-pointer outline-none transition-colors"
+              style={{
+                backgroundColor: focusIdx === idx ? 'var(--accent-bg)' : 'transparent',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {item.icon}
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-medium leading-tight">{item.label}</div>
+                <div className="font-mono-tech text-[9.5px] leading-tight mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                  {item.hint}
+                </div>
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

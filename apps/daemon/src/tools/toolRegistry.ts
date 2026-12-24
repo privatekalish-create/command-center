@@ -1,0 +1,738 @@
+import path from 'node:path';
+import {
+  normalizeAgentEnvironmentConfig,
+  type AgentRecord,
+  type ApprovalGrantHint,
+  type RiskCategory,
+  type RiskTier,
+  type ToolActivityEvent,
+} from '@command-center/shared';
+import type { BrowserManager } from '../browser/browserManager.js';
+import type { CommandCenterStore } from '../db/database.js';
+import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
+import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
+import type { McpHub } from '../mcp/mcpHub.js';
+import type { ModelRouter } from '../providers/modelRouter.js';
+import type { ToolDescriptor } from '../providers/types.js';
+import type { EventBus } from '../runtime/eventBus.js';
+import type { WorkspaceManager } from '../runtime/workspaceManager.js';
+import type { ApprovalGate } from '../safety/approvalGate.js';
+import {
+  BROWSER_INTERACTION_GRANT_TOOLS,
+  buildScopeSummary,
+  evaluateToolCall,
+  isStandingGrantEligible,
+  normalizeAgentToolPolicy,
+  VAULT_LOGIN_GRANT_TOOLS,
+} from '../safety/policyEngine.js';
+import { classifyToolRisk } from '../safety/riskClassifier.js';
+import { wrapUntrustedOutput } from '../safety/untrustedData.js';
+import type { SecretRedactor } from '../vault/secretRedactor.js';
+import type { VaultService } from '../vault/vaultService.js';
+import { BUILTIN_TOOL_CATALOG, executeBuiltInTool, getBuiltInToolMeta, type DelegateTaskHandler } from './builtinTools.js';
+
+export interface ToolExecutionOutcome {
+  output: string;
+  tainted: boolean;
+  decision: 'allowed' | 'auto_approved' | 'approved' | 'edited_approved' | 'grant_approved' | 'denied' | 'error';
+  riskTier: RiskTier;
+  riskCategory?: RiskCategory | null;
+  riskReason?: string | null;
+  accountScope: string | null;
+  source: 'builtin' | 'mcp';
+  executedArgs: Record<string, unknown>;
+  mutatedBrain: boolean;
+  quietExitReason?: string;
+  durationMs: number;
+}
+
+export class ToolRegistry {
+  constructor(
+    private readonly store: CommandCenterStore,
+    private readonly workspaces: WorkspaceManager,
+    private readonly mcpHub: McpHub,
+    private readonly approvalGate: ApprovalGate,
+    private readonly eventBus: EventBus,
+    private readonly browserManager?: BrowserManager,
+    private readonly redactor?: SecretRedactor,
+    private readonly environmentRuntime?: EnvironmentRuntime,
+    private readonly vaultService?: VaultService,
+    private readonly dataDir?: string,
+    private readonly desktopRuntime?: ContainerDesktopRuntime,
+    private readonly router?: ModelRouter,
+  ) {}
+
+  private scrub(text: string): string {
+    return this.redactor ? this.redactor.redact(text) : text;
+  }
+
+  listAllowedToolsForAgent(
+    agent: AgentRecord,
+    ctx?: { channelKind?: 'dm' | 'room'; quietExitEnabled?: boolean },
+  ): ToolDescriptor[] {
+    const policy = normalizeAgentToolPolicy(agent.toolPolicy);
+    const isIsolatedDesktop =
+      normalizeAgentEnvironmentConfig(agent.environment ?? agent.toolPolicy?.environment).mode ===
+      'isolated_desktop';
+    const hasVaultHandles = this.vaultService
+      ? this.vaultService.listHandlesForAgent(agent.id).length > 0
+      : true;
+    const descriptors: ToolDescriptor[] = [];
+
+    const DESKTOP_TOOLS = new Set([
+      'desktop_start_docker',
+      'desktop_screenshot',
+      'desktop_open_file',
+      'desktop_exec',
+      'desktop_click',
+      'desktop_type',
+      'desktop_hotkey',
+      'desktop_request_takeover',
+    ]);
+    const VAULT_FILL_TOOLS = new Set([
+      'browser_vault_fill',
+      'vault_fill_login',
+      'vault_fill_totp',
+      'vault_fill_card',
+      'vault_fill_contact',
+    ]);
+
+    for (const meta of BUILTIN_TOOL_CATALOG) {
+      if (!policy.allowedBuiltInTools.includes(meta.name)) continue;
+      if (DESKTOP_TOOLS.has(meta.name) && !isIsolatedDesktop) continue;
+      if (meta.name === 'delegate_task' && ctx?.channelKind === 'dm') continue;
+      if (meta.name === 'report_quiet_exit' && ctx?.quietExitEnabled === false) continue;
+      if (VAULT_FILL_TOOLS.has(meta.name) && !hasVaultHandles) continue;
+      descriptors.push({
+        name: meta.name,
+        description: meta.description,
+        inputSchema: meta.inputSchema,
+      });
+    }
+
+    for (const mcpTool of this.mcpHub.getQualifiedToolsForAgent(agent.id)) {
+      descriptors.push({
+        name: mcpTool.qualifiedName,
+        description: mcpTool.description,
+        inputSchema: mcpTool.inputSchema,
+      });
+    }
+
+    return descriptors;
+  }
+
+  private emitActivity(ev: ToolActivityEvent): void {
+    this.eventBus.emitEvent({ type: 'tool_activity', data: ev });
+  }
+
+  async executeToolCall(params: {
+    agent: AgentRecord;
+    jobId: string;
+    channelId: string;
+    callId: string;
+    qualifiedName: string;
+    args: Record<string, unknown>;
+    turnTainted: boolean;
+    signal: AbortSignal;
+    onDelegateTask?: DelegateTaskHandler;
+    activityCallbacks?: {
+      onStart?: (info: { callId: string; toolName: string; source: 'builtin' | 'mcp'; args: Record<string, unknown> }) => void;
+      onApprovalWait?: (info: {
+        callId: string;
+        toolName: string;
+        scopeSummary: string;
+        riskCategory?: RiskCategory | null;
+        riskReason?: string | null;
+      }) => void;
+      onResume?: (info: { callId: string; toolName: string }) => void;
+      onEnd?: (outcome: ToolExecutionOutcome & { callId: string; toolName: string; rawOutputRedacted: string }) => void;
+    };
+  }): Promise<ToolExecutionOutcome> {
+    const startedAt = Date.now();
+    const { agent, jobId, channelId, callId, qualifiedName, turnTainted, signal, onDelegateTask, activityCallbacks } = params;
+    const args = params.args && typeof params.args === 'object' && !Array.isArray(params.args) ? params.args : {};
+
+    const builtIn = getBuiltInToolMeta(qualifiedName);
+    const mcpResolved = !builtIn ? this.mcpHub.resolveQualifiedName(qualifiedName) : null;
+
+    if (!builtIn && !mcpResolved) {
+      const reason = `Unknown or disallowed tool "${qualifiedName}".`;
+      activityCallbacks?.onStart?.({ callId, toolName: qualifiedName, source: 'builtin', args });
+      this.emitActivity({
+        jobId,
+        channelId,
+        agentId: agent.id,
+        callId,
+        toolName: qualifiedName,
+        source: 'builtin',
+        accountScope: null,
+        riskTier: 'EXTERNAL_SIDE_EFFECT',
+        phase: 'denied',
+        summary: reason,
+        durationMs: Date.now() - startedAt,
+      });
+      const audit = this.store.logAudit({
+        jobId,
+        agentId: agent.id,
+        actionType: 'tool_call_denied',
+        toolName: qualifiedName,
+        inputSummary: this.scrub(JSON.stringify(args).slice(0, 400)),
+        outputSummary: reason,
+        decision: 'denied',
+        durationMs: Date.now() - startedAt,
+      });
+      this.eventBus.emitEvent({ type: 'audit_logged', data: audit });
+      const deniedOutcome: ToolExecutionOutcome = {
+        output: JSON.stringify({ error: 'TOOL_DENIED', reason }),
+        tainted: false,
+        decision: 'denied',
+        riskTier: 'EXTERNAL_SIDE_EFFECT',
+        accountScope: null,
+        source: 'builtin',
+        executedArgs: args,
+        mutatedBrain: false,
+        durationMs: Date.now() - startedAt,
+      };
+      activityCallbacks?.onEnd?.({ ...deniedOutcome, callId, toolName: qualifiedName, rawOutputRedacted: this.scrub(reason) });
+      return deniedOutcome;
+    }
+
+    const source: 'builtin' | 'mcp' = builtIn ? 'builtin' : 'mcp';
+    activityCallbacks?.onStart?.({ callId, toolName: qualifiedName, source, args });
+    const rawToolName = builtIn ? builtIn.name : mcpResolved!.rawToolName;
+    const mcpServer = !builtIn ? this.store.getMcpServer(mcpResolved!.serverId) : null;
+    const binding = mcpServer ? this.store.getAgentMcpBinding(agent.id, mcpServer.id) : null;
+    let riskTier: RiskTier = builtIn
+      ? builtIn.riskTier
+      : mcpServer?.discoveredTools.find((t) => t.name === rawToolName)?.inferredRiskTier ??
+        classifyToolRisk(rawToolName);
+    let browserTargetBenign = false;
+    let browserTargetIsCanvas = false;
+    let browserInspectionReason: string | null = null;
+    let currentHostname = '';
+    if (source === 'builtin' && this.browserManager) {
+      try {
+        const profile = this.browserManager.resolveProfileForAgent(agent.id);
+        currentHostname = this.browserManager.getCurrentHostname(profile.id);
+        if (rawToolName === 'browser_click') {
+          const inspection = await this.browserManager.inspectClickTarget(profile.id, {
+            ref: typeof args.ref === 'string' ? args.ref : undefined,
+            selector: typeof args.selector === 'string' ? args.selector : undefined,
+            x: typeof args.x === 'number' ? args.x : undefined,
+            y: typeof args.y === 'number' ? args.y : undefined,
+          });
+          browserTargetBenign = inspection.benignEligible;
+          browserTargetIsCanvas = inspection.isCanvasOrMedia;
+          browserInspectionReason = inspection.reason;
+          if (inspection.riskTier === 'FINANCIAL' || inspection.riskTier === 'DESTRUCTIVE') {
+            riskTier = inspection.riskTier;
+          }
+        } else if (rawToolName === 'browser_drag') {
+          const inspection = await this.browserManager.inspectDragTarget(profile.id, {
+            fromRef: typeof args.fromRef === 'string' ? args.fromRef : undefined,
+            fromSelector: typeof args.fromSelector === 'string' ? args.fromSelector : undefined,
+            fromX: typeof args.fromX === 'number' ? args.fromX : undefined,
+            fromY: typeof args.fromY === 'number' ? args.fromY : undefined,
+            toRef: typeof args.toRef === 'string' ? args.toRef : undefined,
+            toSelector: typeof args.toSelector === 'string' ? args.toSelector : undefined,
+            toX: typeof args.toX === 'number' ? args.toX : undefined,
+            toY: typeof args.toY === 'number' ? args.toY : undefined,
+          });
+          browserTargetBenign = inspection.benignEligible;
+          browserTargetIsCanvas = inspection.isCanvasOrMedia;
+          browserInspectionReason = inspection.reason;
+          if (inspection.riskTier === 'FINANCIAL' || inspection.riskTier === 'DESTRUCTIVE') {
+            riskTier = inspection.riskTier;
+          }
+        } else if (
+          (rawToolName === 'vault_fill_login' ||
+            rawToolName === 'browser_vault_fill' ||
+            rawToolName === 'vault_fill_totp') &&
+          (typeof args.submitRef === 'string' || typeof args.submitSelector === 'string')
+        ) {
+          const submitInspection = await this.browserManager.inspectClickTarget(profile.id, {
+            ref: typeof args.submitRef === 'string' ? args.submitRef : undefined,
+            selector: typeof args.submitSelector === 'string' ? args.submitSelector : undefined,
+          });
+          if (submitInspection.riskTier === 'FINANCIAL' || submitInspection.riskTier === 'DESTRUCTIVE') {
+            riskTier = submitInspection.riskTier;
+            browserInspectionReason = submitInspection.reason;
+          }
+        }
+      } catch {
+        // leave default risk tier & fail closed (browserTargetBenign = false)
+      }
+    }
+    const isVaultTool =
+      source === 'builtin' &&
+      (rawToolName === 'browser_vault_fill' ||
+        rawToolName === 'vault_fill_login' ||
+        rawToolName === 'vault_fill_totp' ||
+        rawToolName === 'vault_fill_card' ||
+        rawToolName === 'vault_fill_contact');
+    const accountScope: string | null =
+      source === 'mcp'
+        ? mcpServer?.accountLabel ?? null
+        : isVaultTool && typeof args.handle === 'string' && args.handle.trim()
+          ? `vault://${args.handle.replace(/^vault:\/\//i, '').trim().toLowerCase()}`
+          : null;
+
+    this.emitActivity({
+      jobId,
+      channelId,
+      agentId: agent.id,
+      callId,
+      toolName: qualifiedName,
+      source,
+      accountScope,
+      riskTier,
+      phase: 'requested',
+    });
+
+    const globalSecurity = this.store.getGlobalSettings().security;
+    const policyDecision = evaluateToolCall({
+      agent,
+      qualifiedToolName: qualifiedName,
+      rawToolName,
+      source,
+      riskTier,
+      mcpServerId: mcpServer?.id,
+      serverAccountLabel: mcpServer?.accountLabel,
+      binding,
+      args,
+      turnTainted,
+      browserTargetBenign,
+      security: globalSecurity,
+      sharedRoot: this.dataDir ? path.join(this.dataDir, 'shared') : null,
+    });
+
+    if (policyDecision.action === 'deny') {
+      const durationMs = Date.now() - startedAt;
+      this.emitActivity({
+        jobId,
+        channelId,
+        agentId: agent.id,
+        callId,
+        toolName: qualifiedName,
+        source,
+        accountScope,
+        riskTier,
+        phase: 'denied',
+        summary: policyDecision.reason,
+        durationMs,
+      });
+      const audit = this.store.logAudit({
+        jobId,
+        agentId: agent.id,
+        actionType: 'tool_call_denied',
+        toolName: qualifiedName,
+        accountScope,
+        inputSummary: this.scrub(JSON.stringify(args).slice(0, 400)),
+        outputSummary: policyDecision.reason,
+        decision: 'denied',
+        durationMs,
+      });
+      this.eventBus.emitEvent({ type: 'audit_logged', data: audit });
+      const deniedOutcome: ToolExecutionOutcome = {
+        output: JSON.stringify({ error: 'POLICY_DENIED', reason: policyDecision.reason }),
+        tainted: false,
+        decision: 'denied',
+        riskTier,
+        accountScope,
+        source,
+        executedArgs: args,
+        mutatedBrain: false,
+        durationMs,
+      };
+      activityCallbacks?.onEnd?.({
+        ...deniedOutcome,
+        callId,
+        toolName: qualifiedName,
+        rawOutputRedacted: this.scrub(policyDecision.reason),
+      });
+      return deniedOutcome;
+    }
+
+    let executedArgs = args;
+    let finalDecision: ToolExecutionOutcome['decision'] =
+      policyDecision.action === 'allow' && policyDecision.autoApproved ? 'auto_approved' : 'allowed';
+    let appliedRiskCategory: RiskCategory | null =
+      policyDecision.action === 'require_approval'
+        ? policyDecision.riskCategory
+        : policyDecision.riskCategory ?? null;
+    let appliedRiskReason: string | null =
+      policyDecision.action === 'require_approval'
+        ? policyDecision.riskReason
+        : policyDecision.riskReason ?? null;
+
+    if (policyDecision.action === 'require_approval') {
+      const vaultHandle =
+        source === 'builtin' &&
+        VAULT_LOGIN_GRANT_TOOLS.has(rawToolName) &&
+        typeof args.handle === 'string' &&
+        args.handle.trim()
+          ? args.handle.replace(/^vault:\/\//i, '').trim().toLowerCase()
+          : null;
+      const isVaultLoginTool = source === 'builtin' && VAULT_LOGIN_GRANT_TOOLS.has(rawToolName);
+      const isBrowserTool = source === 'builtin' && BROWSER_INTERACTION_GRANT_TOOLS.has(rawToolName);
+      const eligibleByPolicy =
+        isStandingGrantEligible(rawToolName, riskTier) &&
+        !browserTargetIsCanvas &&
+        !policyDecision.neverPermanentBypass;
+
+      // Check scoped, revocable standing approval grants (strictly enforced in backend code)
+      let matchedGrant = null;
+      if (eligibleByPolicy) {
+        matchedGrant = this.store.findMatchingApprovalGrant({
+          agentId: agent.id,
+          toolName: qualifiedName,
+          vaultHandle,
+          hostname: currentHostname,
+          accountScope,
+          requireVaultHandle: isVaultLoginTool,
+          requireDomainScope: isVaultLoginTool || isBrowserTool,
+        });
+      }
+
+      if (matchedGrant) {
+        this.store.recordApprovalGrantUse(matchedGrant.id);
+        finalDecision = 'grant_approved';
+      } else {
+        let approvalPayload: Record<string, unknown> = args;
+        let scopeSummary = buildScopeSummary({
+          source,
+          rawToolName,
+          riskTier,
+          accountScope,
+          args,
+          reason: browserInspectionReason ? `${policyDecision.reason} (${browserInspectionReason})` : policyDecision.reason,
+        });
+
+        if (source === 'builtin' && rawToolName === 'vault_fill_card') {
+          const handle = typeof args.handle === 'string' ? args.handle : '';
+          const meta = handle ? this.vaultService?.getSafeMetadata(handle) : null;
+          let domain = '';
+          try {
+            const prof = this.browserManager?.resolveProfileForAgent(agent.id);
+            if (prof?.currentUrl) domain = new URL(prof.currentUrl).hostname;
+          } catch {
+            domain = '';
+          }
+          approvalPayload = {
+            ...args,
+            merchant: typeof args.merchant === 'string' && args.merchant ? args.merchant : domain || 'Unknown merchant',
+            domain: domain || meta?.domainScope || 'unknown',
+            item: typeof args.item === 'string' ? args.item : 'Checkout payment autofill',
+            total: typeof args.total === 'string' ? args.total : 'See checkout page',
+            cardBrand: meta?.cardBrand ?? 'Card',
+            cardLast4: meta?.cardLast4 ?? '****',
+            cardExp: meta?.cardExp ?? null,
+          };
+          scopeSummary = `PAYMENT APPROVAL: ${approvalPayload.cardBrand} •••• ${approvalPayload.cardLast4} on ${approvalPayload.merchant} (${approvalPayload.total})`;
+        }
+
+        const effectiveDomain =
+          currentHostname ||
+          (vaultHandle ? this.vaultService?.getSafeMetadata(vaultHandle)?.domainScope ?? null : null);
+        const canRemember =
+          eligibleByPolicy &&
+          ((!isVaultLoginTool && !isBrowserTool) ||
+            Boolean(effectiveDomain && (!isVaultLoginTool || vaultHandle)));
+        const grantHint: ApprovalGrantHint | null = canRemember
+          ? {
+              eligible: true,
+              toolName: qualifiedName,
+              vaultHandle,
+              domainScope: effectiveDomain,
+              accountScope,
+              reason: browserInspectionReason ?? undefined,
+            }
+          : {
+              eligible: false,
+              toolName: qualifiedName,
+              vaultHandle,
+              domainScope: effectiveDomain,
+              accountScope,
+              reason: browserTargetIsCanvas
+                ? 'Uninspectable canvas/media target cannot use standing approvals.'
+                : policyDecision.neverPermanentBypass
+                  ? `Unsafe category (${policyDecision.riskCategory}) requires approval every time — no permanent bypass.`
+                  : !isStandingGrantEligible(rawToolName, riskTier)
+                    ? `Hard safety floor: ${riskTier} operations can never use standing approvals.`
+                    : 'Domain scope is required to create a standing approval.',
+            };
+
+        this.emitActivity({
+          jobId,
+          channelId,
+          agentId: agent.id,
+          callId,
+          toolName: qualifiedName,
+          source,
+          accountScope,
+          riskTier,
+          phase: 'awaiting_approval',
+          summary: scopeSummary,
+        });
+        activityCallbacks?.onApprovalWait?.({
+          callId,
+          toolName: qualifiedName,
+          scopeSummary,
+          riskCategory: policyDecision.riskCategory,
+          riskReason: policyDecision.riskReason,
+        });
+
+        const gate = await this.approvalGate.requestApproval({
+          jobId,
+          channelId,
+          agentId: agent.id,
+          toolName: qualifiedName,
+          riskTier,
+          accountScope,
+          scopeSummary,
+          payload: approvalPayload,
+          grantHint,
+          riskCategory: policyDecision.riskCategory,
+          riskReason: policyDecision.riskReason,
+          signal,
+        });
+
+        if (!gate.approved) {
+          const durationMs = Date.now() - startedAt;
+          const reason = gate.note
+            ? `Operator denied via operator approval: ${gate.note}`
+            : 'Operator denied via operator approval.';
+          this.emitActivity({
+            jobId,
+            channelId,
+            agentId: agent.id,
+            callId,
+            toolName: qualifiedName,
+            source,
+            accountScope,
+            riskTier,
+            phase: 'denied',
+            summary: reason,
+            durationMs,
+          });
+          this.environmentRuntime?.recordActivity({
+            agentId: agent.id,
+            category: rawToolName.startsWith('browser_')
+              ? 'browser'
+              : rawToolName.startsWith('vault_')
+                ? 'vault'
+                : rawToolName === 'terminal_exec'
+                  ? 'terminal'
+                  : 'tool',
+            title: `${qualifiedName} (user_denied)`,
+            detail: policyDecision.riskReason || reason,
+            status: 'warning',
+            decision: 'user_denied',
+            riskCategory: policyDecision.riskCategory,
+            riskReason: policyDecision.riskReason,
+          });
+          const deniedOutcome: ToolExecutionOutcome = {
+            output: JSON.stringify({ error: 'APPROVAL_DENIED', reason }),
+            tainted: false,
+            decision: 'denied',
+            riskTier,
+            riskCategory: policyDecision.riskCategory,
+            riskReason: policyDecision.riskReason,
+            accountScope,
+            source,
+            executedArgs: args,
+            mutatedBrain: false,
+            durationMs,
+          };
+          activityCallbacks?.onEnd?.({
+            ...deniedOutcome,
+            callId,
+            toolName: qualifiedName,
+            rawOutputRedacted: this.scrub(reason),
+          });
+          return deniedOutcome;
+        }
+
+        executedArgs = gate.executedPayload;
+        finalDecision = gate.edited ? 'edited_approved' : 'approved';
+        activityCallbacks?.onResume?.({ callId, toolName: qualifiedName });
+      }
+    }
+
+    this.emitActivity({
+      jobId,
+      channelId,
+      agentId: agent.id,
+      callId,
+      toolName: qualifiedName,
+      source,
+      accountScope,
+      riskTier,
+      phase: 'executing',
+    });
+
+    try {
+      let rawOutput = '';
+      let isTainted = false;
+      let mutatedBrain = false;
+      let quietExitReason: string | undefined;
+
+      if (source === 'builtin') {
+        const res = await executeBuiltInTool(rawToolName, executedArgs, {
+          agent,
+          store: this.store,
+          workspaces: this.workspaces,
+          browserManager: this.browserManager,
+          environmentRuntime: this.environmentRuntime,
+          approvalGate: this.approvalGate,
+          eventBus: this.eventBus,
+          channelId,
+          jobId,
+          signal,
+          onDelegateTask,
+          dataDir: this.dataDir,
+          desktopRuntime: this.desktopRuntime,
+          router: this.router,
+        });
+        rawOutput = res.output;
+        isTainted = res.tainted;
+        mutatedBrain = res.mutatedBrain;
+        quietExitReason = res.quietExitReason;
+      } else {
+        rawOutput = await this.mcpHub.callMcpTool(mcpServer!.id, rawToolName, executedArgs);
+        isTainted = true;
+      }
+
+      const redactedOutput = this.scrub(rawOutput);
+      const finalOutput = isTainted
+        ? wrapUntrustedOutput({
+            toolName: qualifiedName,
+            source: source === 'mcp' ? `mcp:${mcpServer?.name ?? mcpServer?.id}` : 'external_data',
+            accountScope,
+            output: redactedOutput,
+          })
+        : redactedOutput;
+
+      const durationMs = Date.now() - startedAt;
+      this.emitActivity({
+        jobId,
+        channelId,
+        agentId: agent.id,
+        callId,
+        toolName: qualifiedName,
+        source,
+        accountScope,
+        riskTier,
+        phase: 'completed',
+        summary: isTainted ? 'Completed (untrusted output fenced)' : 'Completed',
+        tainted: isTainted,
+        durationMs,
+      });
+
+      const audit = this.store.logAudit({
+        jobId,
+        agentId: agent.id,
+        actionType: source === 'mcp' ? 'mcp_tool_call' : 'builtin_tool_call',
+        toolName: qualifiedName,
+        accountScope,
+        inputSummary: this.scrub(JSON.stringify(executedArgs).slice(0, 400)),
+        outputSummary: this.scrub(finalOutput.slice(0, 300)),
+        decision: finalDecision,
+        riskCategory: appliedRiskCategory,
+        riskReason: appliedRiskReason,
+        durationMs,
+      });
+      this.eventBus.emitEvent({ type: 'audit_logged', data: audit });
+      const envDecision: 'auto_approved' | 'user_approved' | null =
+        finalDecision === 'auto_approved'
+          ? 'auto_approved'
+          : finalDecision === 'approved' || finalDecision === 'edited_approved'
+            ? 'user_approved'
+            : null;
+      this.environmentRuntime?.recordActivity({
+        agentId: agent.id,
+        category: rawToolName.startsWith('browser_')
+          ? 'browser'
+          : rawToolName.startsWith('vault_')
+            ? 'vault'
+            : rawToolName === 'terminal_exec'
+              ? 'terminal'
+              : 'tool',
+        title: `${qualifiedName} (${finalDecision})`,
+        detail: `${durationMs}ms${appliedRiskReason ? ` · ${appliedRiskReason}` : ''}${isTainted ? ' · untrusted fenced' : ''}`,
+        status: 'ok',
+        decision: envDecision,
+        riskCategory: appliedRiskCategory,
+        riskReason: appliedRiskReason,
+      });
+
+      const okOutcome: ToolExecutionOutcome = {
+        output: finalOutput,
+        tainted: isTainted,
+        decision: finalDecision,
+        riskTier,
+        riskCategory: appliedRiskCategory,
+        riskReason: appliedRiskReason,
+        accountScope,
+        source,
+        executedArgs,
+        mutatedBrain,
+        quietExitReason,
+        durationMs,
+      };
+      activityCallbacks?.onEnd?.({
+        ...okOutcome,
+        callId,
+        toolName: qualifiedName,
+        rawOutputRedacted: redactedOutput,
+      });
+      return okOutcome;
+    } catch (err) {
+      const msg = this.scrub(err instanceof Error ? err.message : String(err));
+      const durationMs = Date.now() - startedAt;
+      this.emitActivity({
+        jobId,
+        channelId,
+        agentId: agent.id,
+        callId,
+        toolName: qualifiedName,
+        source,
+        accountScope,
+        riskTier,
+        phase: 'error',
+        summary: msg,
+        durationMs,
+      });
+      const audit = this.store.logAudit({
+        jobId,
+        agentId: agent.id,
+        actionType: source === 'mcp' ? 'mcp_tool_call' : 'builtin_tool_call',
+        toolName: qualifiedName,
+        accountScope,
+        inputSummary: this.scrub(JSON.stringify(executedArgs).slice(0, 400)),
+        outputSummary: msg.slice(0, 400),
+        decision: 'error',
+        durationMs,
+      });
+      this.eventBus.emitEvent({ type: 'audit_logged', data: audit });
+      const errOutcome: ToolExecutionOutcome = {
+        output: JSON.stringify({ error: 'TOOL_ERROR', message: msg }),
+        tainted: false,
+        decision: 'error',
+        riskTier,
+        accountScope,
+        source,
+        executedArgs,
+        mutatedBrain: false,
+        durationMs,
+      };
+      activityCallbacks?.onEnd?.({
+        ...errOutcome,
+        callId,
+        toolName: qualifiedName,
+        rawOutputRedacted: msg,
+      });
+      return errOutcome;
+    }
+  }
+}

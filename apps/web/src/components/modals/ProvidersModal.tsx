@@ -1,0 +1,1061 @@
+import { useCallback, useEffect, useState } from 'react';
+import type {
+  ProviderAuthSession,
+  ProviderFamily,
+  ProviderFamilyCatalogItem,
+  ProviderKind,
+  ProviderRecord,
+} from '@command-center/shared';
+import {
+  Activity,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  LogIn,
+  LogOut,
+  Plus,
+  RefreshCw,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { api } from '../../lib/api.js';
+
+interface ProvidersModalProps {
+  open: boolean;
+  providers: ProviderRecord[];
+  focusProviderId?: string | null;
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
+}
+
+const FAMILY_ORDER: ProviderFamily[] = ['google', 'claude', 'chatgpt', 'grok', 'local'];
+
+function statusBadgeMeta(status: string): { label: string; color: string; bg: string; border: string } {
+  switch (status) {
+    case 'healthy':
+      return {
+        label: 'Connected',
+        color: 'var(--status-success)',
+        bg: 'var(--status-success-bg)',
+        border: 'var(--status-success-muted)',
+      };
+    case 'auth_expired':
+      return {
+        label: 'Auth Expired',
+        color: 'var(--status-danger-text)',
+        bg: 'var(--status-danger-bg)',
+        border: 'var(--status-danger)',
+      };
+    case 'rate_limited':
+      return {
+        label: 'Rate Limited',
+        color: 'var(--accent-primary)',
+        bg: 'var(--accent-bg)',
+        border: 'var(--accent-primary)',
+      };
+    case 'offline':
+      return {
+        label: 'Offline',
+        color: 'var(--text-muted)',
+        bg: 'var(--bg-input)',
+        border: 'var(--border-subtle)',
+      };
+    default:
+      return {
+        label: 'Not Configured',
+        color: 'var(--text-muted)',
+        bg: 'var(--bg-input)',
+        border: 'var(--border-subtle)',
+      };
+  }
+}
+
+export function ProvidersModal({
+  open,
+  providers,
+  focusProviderId,
+  onClose,
+  onRefresh,
+}: ProvidersModalProps) {
+  const [families, setFamilies] = useState<ProviderFamilyCatalogItem[]>([]);
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [refreshingModelsId, setRefreshingModelsId] = useState<string | null>(null);
+  const [authModeByFamily, setAuthModeByFamily] = useState<Record<string, 'oauth' | 'api_key'>>({});
+  const [apiKeyDraftByFamily, setApiKeyDraftByFamily] = useState<Record<string, string>>({});
+  const [activeAuthSession, setActiveAuthSession] = useState<ProviderAuthSession | null>(null);
+  const [busyFamily, setBusyFamily] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Custom / edit local or advanced provider form
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [addingCustom, setAddingCustom] = useState(false);
+  const [name, setName] = useState('');
+  const [kind, setKind] = useState<ProviderKind>('openai_compat');
+  const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:11434/v1');
+  const [model, setModel] = useState('local-model');
+  const [contextWindow, setContextWindow] = useState(32768);
+  const [supportsVision, setSupportsVision] = useState(false);
+  const [command, setCommand] = useState('');
+  const [argsText, setArgsText] = useState('');
+  const [persistentSessions, setPersistentSessions] = useState(true);
+  const [sessionIdleMinutes, setSessionIdleMinutes] = useState(15);
+  const [bridgeTools, setBridgeTools] = useState(true);
+  const [maxSlots, setMaxSlots] = useState(2);
+  const [enabled, setEnabled] = useState(true);
+
+  const loadCatalog = useCallback(async () => {
+    setLoadingCatalog(true);
+    try {
+      const res = await api.getProviderCatalog();
+      setFamilies(
+        [...res.families].sort(
+          (a, b) => FAMILY_ORDER.indexOf(a.family) - FAMILY_ORDER.indexOf(b.family),
+        ),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingCatalog(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setNotice(null);
+    setAddingCustom(false);
+    setEditingId(null);
+    void loadCatalog();
+  }, [open, loadCatalog]);
+
+  // Poll live device-code / OAuth auth flow
+  useEffect(() => {
+    if (!activeAuthSession) return;
+    if (activeAuthSession.status !== 'starting' && activeAuthSession.status !== 'awaiting_user') return;
+    const timer = setInterval(() => {
+      void api.getProviderAuthStatus(activeAuthSession.providerId).then((sess) => {
+        if (!sess) return;
+        setActiveAuthSession(sess);
+        if (sess.status === 'completed') {
+          setNotice('Sign-in verified and connected.');
+          void onRefresh();
+          void loadCatalog();
+        }
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [activeAuthSession, onRefresh, loadCatalog]);
+
+  if (!open) return null;
+
+  const ensureProviderRecord = async (
+    family: ProviderFamilyCatalogItem,
+    mode: 'oauth' | 'api_key',
+  ): Promise<ProviderRecord> => {
+    const targetKind = mode === 'oauth' ? family.cliKind : family.apiKind;
+    if (!targetKind) throw new Error(`No ${mode} adapter available for ${family.displayName}`);
+    const existing = family.providers.find((p) => p.kind === targetKind);
+    if (existing) return existing;
+
+    const defaultModel = family.defaultModels[0]?.id ?? '';
+    const config: Record<string, unknown> =
+      mode === 'oauth'
+        ? {
+            command: family.cliCommand ?? '',
+            args: targetKind === 'google_acp' ? ['--acp'] : [],
+            model: defaultModel,
+          }
+        : {
+            model: defaultModel || 'local-model',
+            apiKeyEnv: family.apiKeyEnv ?? '',
+            baseUrl: family.defaultApiBaseUrl ?? undefined,
+          };
+
+    const label =
+      mode === 'oauth'
+        ? `${family.displayName.split(' ')[0]} (Subscription CLI)`
+        : `${family.displayName.split(' ')[0]} (Official API)`;
+
+    const created = await api.createProvider({
+      name: label,
+      kind: targetKind,
+      config,
+      maxSlots: 4,
+      enabled: true,
+    });
+    return created.provider;
+  };
+
+  const handleStartSignIn = async (family: ProviderFamilyCatalogItem) => {
+    setBusyFamily(family.family);
+    setError(null);
+    setNotice(null);
+    try {
+      const prov = await ensureProviderRecord(family, 'oauth');
+      const session = await api.startProviderAuth(prov.id);
+      setActiveAuthSession(session);
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyFamily(null);
+    }
+  };
+
+  const handleSaveApiKey = async (family: ProviderFamilyCatalogItem) => {
+    const key = (apiKeyDraftByFamily[family.family] ?? '').trim();
+    if (!key) {
+      setError(`Enter an API key for ${family.displayName} first.`);
+      return;
+    }
+    setBusyFamily(family.family);
+    setError(null);
+    setNotice(null);
+    try {
+      const prov = await ensureProviderRecord(family, 'api_key');
+      await api.saveProviderApiKey(prov.id, key);
+      setApiKeyDraftByFamily((prev) => ({ ...prev, [family.family]: '' }));
+      setNotice(`${family.displayName} API key saved securely to encrypted Vault.`);
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyFamily(null);
+    }
+  };
+
+  const handleTest = async (id: string) => {
+    setTestingId(id);
+    setError(null);
+    try {
+      await api.checkProviderHealth(id);
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleRefreshModels = async (id: string) => {
+    setRefreshingModelsId(id);
+    setError(null);
+    try {
+      const res = await api.refreshProviderModels(id);
+      setNotice(`Refreshed ${res.models.length} model(s).`);
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshingModelsId(null);
+    }
+  };
+
+  const handleDisconnect = async (id: string) => {
+    setError(null);
+    try {
+      await api.disconnectProvider(id);
+      setNotice('Provider disconnected.');
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const startEdit = (p: ProviderRecord) => {
+    setAddingCustom(false);
+    setEditingId(p.id);
+    setError(null);
+    setName(p.name);
+    setKind(p.kind);
+    setMaxSlots(p.maxSlots);
+    setEnabled(p.enabled);
+    setBaseUrl(String(p.config.baseUrl ?? 'http://127.0.0.1:8080/v1'));
+    setModel(String(p.config.model ?? ''));
+    setContextWindow(Number(p.config.contextWindow ?? 32768));
+    setSupportsVision(Boolean(p.config.supportsVision ?? p.supportsVision));
+    setCommand(String(p.config.command ?? ''));
+    setArgsText(Array.isArray(p.config.args) ? p.config.args.join(' ') : '');
+    setPersistentSessions(p.config.persistentSessions !== false);
+    setSessionIdleMinutes(Math.max(1, Math.round(Number(p.config.sessionIdleTtlMs ?? 900_000) / 60_000)));
+    setBridgeTools(p.config.bridgeTools !== false);
+  };
+
+  const handleSaveCustom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const config: Record<string, unknown> =
+      kind === 'openai_compat'
+        ? { baseUrl: baseUrl.trim(), model: model.trim() || 'local-model', contextWindow, supportsVision }
+        : kind === 'google_acp'
+          ? {
+              command: command.trim() || 'gemini',
+              args: argsText.trim().split(/\s+/).filter(Boolean),
+              model: model.trim(),
+              persistentSessions,
+              sessionIdleTtlMs: Math.max(1, sessionIdleMinutes) * 60_000,
+              bridgeTools,
+            }
+          : {
+              command: command.trim() || undefined,
+              args: argsText.trim().split(/\s+/).filter(Boolean),
+              model: model.trim(),
+            };
+
+    try {
+      if (editingId) {
+        await api.updateProvider(editingId, { name: name.trim(), kind, config, maxSlots, enabled });
+        await api.checkProviderHealth(editingId);
+      } else {
+        await api.createProvider({ name: name.trim() || 'Local Server', kind, config, maxSlots, enabled });
+      }
+      setAddingCustom(false);
+      setEditingId(null);
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const showForm = addingCustom || editingId !== null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings — Model Providers"
+        className="w-full max-w-4xl max-h-[90vh] flex flex-col border panel-radius overflow-hidden"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+      >
+        <div
+          className="shrink-0 px-4 py-3 border-b flex items-center justify-between"
+          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+        >
+          <div>
+            <h2 className="font-mono-tech text-xs font-semibold tracking-[0.16em]" style={{ color: 'var(--accent-primary)' }}>
+              SETTINGS &gt; PROVIDERS
+            </h2>
+            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              Connect official subscriptions (OAuth / device-code CLIs), Vault-encrypted API keys, or local servers.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {!showForm && (
+              <button
+                type="button"
+                onClick={() => void loadCatalog()}
+                disabled={loadingCatalog}
+                className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+              >
+                <RefreshCw className={`w-3 h-3 ${loadingCatalog ? 'animate-spin' : ''}`} />
+                RECHECK
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="Close providers modal"
+              onClick={onClose}
+              className="p-1 cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-3 text-xs">
+          {error && (
+            <div
+              className="p-2.5 border control-radius flex items-center justify-between gap-2"
+              style={{
+                backgroundColor: 'var(--status-danger-bg)',
+                borderColor: 'var(--status-danger)',
+                color: 'var(--status-danger-text)',
+              }}
+            >
+              <span>{error}</span>
+              <button type="button" onClick={() => setError(null)} className="cursor-pointer">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {notice && (
+            <div
+              className="p-2.5 border control-radius flex items-center gap-2 font-mono-tech text-[10.5px]"
+              style={{
+                backgroundColor: 'var(--status-success-bg)',
+                borderColor: 'var(--status-success-muted)',
+                color: 'var(--status-success)',
+              }}
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{notice}</span>
+            </div>
+          )}
+
+          {/* Active OAuth / Device-Code Sign-In Panel */}
+          {activeAuthSession && (
+            <div
+              className="p-3.5 border control-radius space-y-2"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--accent-primary)' }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                  SIGN-IN FLOW — {activeAuthSession.status.toUpperCase().replace('_', ' ')}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {(activeAuthSession.status === 'starting' || activeAuthSession.status === 'awaiting_user') && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void api.cancelProviderAuth(activeAuthSession.providerId).then(() => {
+                          setActiveAuthSession(null);
+                        })
+                      }
+                      className="px-2 py-0.5 border font-mono-tech text-[10px] cursor-pointer"
+                      style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger-text)' }}
+                    >
+                      CANCEL
+                    </button>
+                  )}
+                  {(activeAuthSession.status === 'completed' || activeAuthSession.status === 'failed' || activeAuthSession.status === 'cancelled') && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveAuthSession(null)}
+                      className="px-2 py-0.5 border font-mono-tech text-[10px] cursor-pointer"
+                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                    >
+                      CLOSE
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                {activeAuthSession.instructions}
+              </p>
+              <div className="flex flex-wrap items-center gap-3">
+                {activeAuthSession.verificationUrl && (
+                  <a
+                    href={activeAuthSession.verificationUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10.5px] font-semibold"
+                    style={{
+                      backgroundColor: 'var(--accent-bg-strong)',
+                      borderColor: 'var(--accent-primary)',
+                      color: 'var(--accent-primary)',
+                    }}
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    OPEN VERIFICATION LINK
+                  </a>
+                )}
+                {activeAuthSession.userCode && (
+                  <div
+                    className="inline-flex items-center gap-2 px-3 py-1.5 border control-radius font-mono-tech text-sm font-bold tracking-[0.2em]"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--status-success-muted)',
+                      color: 'var(--status-success)',
+                    }}
+                  >
+                    <span>{activeAuthSession.userCode}</span>
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(activeAuthSession.userCode!)}
+                      className="p-0.5 cursor-pointer"
+                      title="Copy code"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+              {activeAuthSession.outputLog && (
+                <pre
+                  className="max-h-28 overflow-auto p-2 border font-mono-tech text-[10px] whitespace-pre-wrap"
+                  style={{
+                    backgroundColor: 'var(--bg-input)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  {activeAuthSession.outputLog}
+                </pre>
+              )}
+            </div>
+          )}
+
+          {!showForm && (
+            <>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                {families.map((fam) => {
+                  const isFocused = Boolean(focusProviderId && fam.providers.some((p) => p.id === focusProviderId));
+                  const activeMode =
+                    authModeByFamily[fam.family] ??
+                    (fam.cliKind ? 'oauth' : 'api_key');
+                  const matchedProv =
+                    fam.family === 'local'
+                      ? fam.providers[0] ?? null
+                      : fam.providers.find((p) => (activeMode === 'oauth' ? p.kind === fam.cliKind : p.kind === fam.apiKind)) ??
+                        fam.providers[0] ??
+                        null;
+                  const bestStatus =
+                    fam.providers.some((p) => p.healthStatus === 'healthy')
+                      ? 'healthy'
+                      : matchedProv?.healthStatus ?? 'not_configured';
+                  const badge = statusBadgeMeta(bestStatus);
+
+                  return (
+                    <div
+                      key={fam.family}
+                      className="p-3.5 border control-radius flex flex-col gap-2.5"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: isFocused ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                      }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            {fam.displayName}
+                          </div>
+                          <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            {fam.subscriptionLabel}
+                          </div>
+                        </div>
+                        <span
+                          className="shrink-0 px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold"
+                          style={{
+                            color: badge.color,
+                            backgroundColor: badge.bg,
+                            borderColor: badge.border,
+                          }}
+                        >
+                          {badge.label}
+                        </span>
+                      </div>
+
+                      {/* Auth Mode Toggle (for Cloud Providers) */}
+                      {fam.cliKind && fam.apiKind && (
+                        <div className="flex items-center gap-1" role="tablist" aria-label={`${fam.displayName} auth mode`}>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeMode === 'oauth'}
+                            onClick={() => setAuthModeByFamily((prev) => ({ ...prev, [fam.family]: 'oauth' }))}
+                            className="flex-1 py-1 px-2 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                            style={{
+                              backgroundColor: activeMode === 'oauth' ? 'var(--accent-bg-strong)' : 'var(--bg-input)',
+                              borderColor: activeMode === 'oauth' ? 'var(--border-focus)' : 'var(--border-subtle)',
+                              color: activeMode === 'oauth' ? 'var(--accent-primary)' : 'var(--text-muted)',
+                            }}
+                          >
+                            SUBSCRIPTION (OAUTH)
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={activeMode === 'api_key'}
+                            onClick={() => setAuthModeByFamily((prev) => ({ ...prev, [fam.family]: 'api_key' }))}
+                            className="flex-1 py-1 px-2 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                            style={{
+                              backgroundColor: activeMode === 'api_key' ? 'var(--accent-bg-strong)' : 'var(--bg-input)',
+                              borderColor: activeMode === 'api_key' ? 'var(--border-focus)' : 'var(--border-subtle)',
+                              color: activeMode === 'api_key' ? 'var(--accent-primary)' : 'var(--text-muted)',
+                            }}
+                          >
+                            API KEY (VAULT)
+                          </button>
+                        </div>
+                      )}
+
+                      {/* OAuth / CLI Mode */}
+                      {fam.cliKind && activeMode === 'oauth' && (
+                        <div
+                          className="p-2.5 border control-radius space-y-2"
+                          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          <div className="flex items-start gap-2 font-mono-tech text-[10px]">
+                            <Terminal className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: fam.cliInstalled ? 'var(--status-success)' : 'var(--text-muted)' }} />
+                            <div className="min-w-0 flex-1">
+                              {fam.cliInstalled ? (
+                                <div style={{ color: 'var(--status-success)' }}>
+                                  CLI detected: {fam.cliVersion || fam.cliCommand}
+                                </div>
+                              ) : (
+                                <div className="space-y-1">
+                                  <div style={{ color: 'var(--text-secondary)' }}>
+                                    Official CLI <code>{fam.cliCommand}</code> not found.
+                                  </div>
+                                  <code className="block text-[9.5px] break-all" style={{ color: 'var(--accent-primary)' }}>
+                                    {fam.installHint}
+                                  </code>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {fam.family === 'google' && !fam.cliInstalled && (
+                              <button
+                                type="button"
+                                disabled={busyFamily === fam.family}
+                                onClick={() => {
+                                  setBusyFamily(fam.family);
+                                  setError(null);
+                                  setNotice(null);
+                                  void api
+                                    .installAntigravityCli()
+                                    .then(async (res) => {
+                                      if (res.installed) {
+                                        setNotice(`Installed Antigravity CLI ${res.version ?? ''} at ${res.path ?? ''}.`.trim());
+                                        await loadCatalog();
+                                        await onRefresh();
+                                      } else {
+                                        setError(res.output || 'Antigravity CLI install did not complete.');
+                                      }
+                                    })
+                                    .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                                    .finally(() => setBusyFamily(null));
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                                style={{
+                                  backgroundColor: 'var(--status-success-bg)',
+                                  borderColor: 'var(--status-success)',
+                                  color: 'var(--status-success)',
+                                }}
+                              >
+                                {busyFamily === fam.family ? 'INSTALLING...' : 'INSTALL ANTIGRAVITY CLI'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={!fam.cliInstalled || busyFamily === fam.family}
+                              onClick={() => void handleStartSignIn(fam)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                              style={{
+                                backgroundColor: 'var(--accent-bg-strong)',
+                                borderColor: 'var(--border-focus)',
+                                color: 'var(--accent-primary)',
+                              }}
+                            >
+                              <LogIn className="w-3 h-3" />
+                              SIGN IN
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void loadCatalog()}
+                              className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              RECHECK
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* API Key (Vault) Mode */}
+                      {fam.family !== 'local' && fam.apiKind && activeMode === 'api_key' && (
+                        <div
+                          className="p-2.5 border control-radius space-y-2"
+                          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          <div className="flex items-center justify-between font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                            <span className="inline-flex items-center gap-1">
+                              <KeyRound className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
+                              {fam.apiKeyEnv} (AES-256-GCM Vault)
+                            </span>
+                            {matchedProv?.runtimeProbe?.hasVaultApiKey && (
+                              <span style={{ color: 'var(--status-success)' }}>STORED IN VAULT</span>
+                            )}
+                          </div>
+                          <div className="flex gap-1.5">
+                            <input
+                              type="password"
+                              value={apiKeyDraftByFamily[fam.family] ?? ''}
+                              onChange={(e) =>
+                                setApiKeyDraftByFamily((prev) => ({ ...prev, [fam.family]: e.target.value }))
+                              }
+                              placeholder="Paste official API key..."
+                              className="flex-1 min-w-0 px-2 py-1 border outline-none font-mono-tech text-[10.5px]"
+                              style={{
+                                backgroundColor: 'var(--bg-input)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-primary)',
+                              }}
+                            />
+                            <button
+                              type="button"
+                              disabled={busyFamily === fam.family}
+                              onClick={() => void handleSaveApiKey(fam)}
+                              className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                              style={{
+                                backgroundColor: 'var(--status-success-bg)',
+                                borderColor: 'var(--status-success-muted)',
+                                color: 'var(--status-success)',
+                              }}
+                            >
+                              SAVE KEY
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Configured Provider Instances for this Family */}
+                      {fam.providers.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          {fam.providers.map((p) => {
+                            const pb = statusBadgeMeta(p.healthStatus);
+                            return (
+                              <div
+                                key={p.id}
+                                className="px-2.5 py-2 border control-radius space-y-1"
+                                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <div className="font-semibold text-[11px] truncate" style={{ color: 'var(--text-primary)' }}>
+                                      {p.name}
+                                    </div>
+                                    <div className="font-mono-tech text-[9.5px] truncate" style={{ color: 'var(--text-muted)' }}>
+                                      {p.kind} · {p.activeSlots}/{p.maxSlots} slots
+                                      {p.lastLatencyMs !== null ? ` · ${p.lastLatencyMs}ms` : ''}
+                                      {' · '}
+                                      <span style={{ color: pb.color }}>{pb.label}</span>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleTest(p.id)}
+                                      disabled={testingId === p.id}
+                                      className="px-1.5 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--status-success)' }}
+                                      title="Test Connection"
+                                    >
+                                      {testingId === p.id ? '...' : 'TEST'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleRefreshModels(p.id)}
+                                      disabled={refreshingModelsId === p.id}
+                                      className="px-1.5 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                                      title="Refresh Models"
+                                    >
+                                      MODELS
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => startEdit(p)}
+                                      className="px-1.5 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}
+                                    >
+                                      EDIT
+                                    </button>
+                                    {fam.family !== 'local' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleDisconnect(p.id)}
+                                        className="p-0.5 border cursor-pointer"
+                                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                                        title="Disconnect"
+                                      >
+                                        <LogOut className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => void api.deleteProvider(p.id).then(onRefresh).then(loadCatalog)}
+                                      className="p-0.5 border cursor-pointer"
+                                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                                      title="Remove provider"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                </div>
+                                {p.healthDetail && (
+                                  <div className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }} title={p.healthDetail}>
+                                    {p.healthDetail}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="font-mono-tech text-[10px] flex items-center gap-1.5" style={{ color: 'var(--text-muted)' }}>
+                  <Activity className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                  <span>
+                    {providers.length} configured instance{providers.length === 1 ? '' : 's'} · independent quota &amp; auth isolation
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddingCustom(true);
+                    setEditingId(null);
+                    setKind('openai_compat');
+                    setName('Custom Local Server');
+                    setBaseUrl('http://127.0.0.1:11434/v1');
+                    setModel('qwen3:8b');
+                    setContextWindow(32768);
+                    setSupportsVision(false);
+                    setMaxSlots(2);
+                    setEnabled(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10.5px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--accent-bg)',
+                    borderColor: 'var(--border-default)',
+                    color: 'var(--accent-primary)',
+                  }}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  ADD LOCAL / CUSTOM SERVER
+                </button>
+              </div>
+            </>
+          )}
+
+          {showForm && (
+            <form onSubmit={(e) => void handleSaveCustom(e)} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="space-y-1">
+                  <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    DISPLAY NAME
+                  </span>
+                  <input
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="w-full px-2.5 py-1.5 border outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                    required
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    ADAPTER KIND
+                  </span>
+                  <select
+                    value={kind}
+                    onChange={(e) => setKind(e.target.value as ProviderKind)}
+                    className="w-full px-2 py-1.5 border outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <option value="openai_compat">Local / OpenAI-Compatible</option>
+                    <option value="google_acp">Google ACP CLI</option>
+                    <option value="gemini_api">Gemini API</option>
+                    <option value="claude_cli">Claude Code CLI</option>
+                    <option value="anthropic_api">Anthropic Messages API</option>
+                    <option value="codex_cli">OpenAI Codex CLI</option>
+                    <option value="openai_api">OpenAI Responses API</option>
+                    <option value="grok_cli">Grok CLI (xAI)</option>
+                    <option value="xai_api">xAI API</option>
+                  </select>
+                </label>
+              </div>
+
+              {kind === 'openai_compat' && (
+                <div className="space-y-3">
+                  <label className="block space-y-1">
+                    <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                      BASE URL (e.g. http://127.0.0.1:8080/v1 or Ollama /v1)
+                    </span>
+                    <input
+                      value={baseUrl}
+                      onChange={(e) => setBaseUrl(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                      required
+                    />
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        MODEL ID
+                      </span>
+                      <input
+                        value={model}
+                        onChange={(e) => setModel(e.target.value)}
+                        className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                        }}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        CONTEXT WINDOW
+                      </span>
+                      <input
+                        type="number"
+                        value={contextWindow}
+                        onChange={(e) => setContextWindow(Number(e.target.value) || 32768)}
+                        className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={supportsVision}
+                      onChange={(e) => setSupportsVision(e.target.checked)}
+                    />
+                    <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                      VISION-CAPABLE MODEL (ACCEPT MULTIMODAL IMAGES)
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              {(kind === 'google_acp' || kind === 'claude_cli' || kind === 'codex_cli' || kind === 'grok_cli') && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        CLI COMMAND
+                      </span>
+                      <input
+                        value={command}
+                        onChange={(e) => setCommand(e.target.value)}
+                        className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                        }}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        DEFAULT MODEL
+                      </span>
+                      <input
+                        value={model}
+                        onChange={(e) => setModel(e.target.value)}
+                        className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <label className="block space-y-1">
+                    <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                      EXTRA ARGS
+                    </span>
+                    <input
+                      value={argsText}
+                      onChange={(e) => setArgsText(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                <label className="space-y-1">
+                  <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    CONCURRENCY / GPU SLOTS
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={64}
+                    value={maxSlots}
+                    onChange={(e) => setMaxSlots(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer pt-4">
+                  <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+                  <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-primary)' }}>
+                    ENABLED
+                  </span>
+                </label>
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddingCustom(false);
+                    setEditingId(null);
+                  }}
+                  className="px-3 py-1.5 border font-mono-tech text-[10px] cursor-pointer"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                >
+                  CANCEL
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--accent-bg-strong)',
+                    borderColor: 'var(--border-focus)',
+                    color: 'var(--accent-primary)',
+                  }}
+                >
+                  SAVE PROVIDER
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

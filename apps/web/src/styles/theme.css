@@ -1,0 +1,649 @@
+@import "tailwindcss";
+
+/*
+ * Modern Neutral Design System
+ * Themes: Dark (default), Light, High Contrast
+ */
+
+:root,
+[data-theme="dark"] {
+  --bg-base: #0b0d11;
+  --bg-surface: #11141b;
+  --bg-panel: #141821;
+  --bg-elevated: #191e29;
+  --bg-input: #0e1118;
+  --bg-code: #0b0e14;
+  --border-default: #334155;
+  --border-subtle: rgba(148, 163, 184, 0.2);
+  --border-focus: rgba(96, 165, 250, 0.55);
+  --accent-primary: #60a5fa;
+  --accent-primary-dim: #3b82f6;
+  --accent-bg: rgba(59, 130, 246, 0.12);
+  --accent-bg-strong: rgba(59, 130, 246, 0.2);
+  --status-success: #22c55e;
+  --status-success-muted: #16a34a;
+  --status-success-bg: rgba(34, 197, 94, 0.12);
+  --status-danger: #ef4444;
+  --status-danger-deep: #b91c1c;
+  --status-danger-bg: rgba(239, 68, 68, 0.14);
+  --status-danger-text: #fecaca;
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --avatar-bg: #151a24;
+  --avatar-bg-working: #0f2119;
+  --avatar-bg-alert: #261215;
+  --user-bubble-bg: rgba(59, 130, 246, 0.12);
+  --user-bubble-border: #334155;
+  --agent-bubble-bg: #191e29;
+  --agent-bubble-border: rgba(148, 163, 184, 0.2);
+  --chat-shield-bg: rgba(11, 13, 17, 0.74);
+  --ring-success: 0 0 0 1px rgba(34, 197, 94, 0.35);
+  --ring-accent: 0 0 0 1px rgba(96, 165, 250, 0.28);
+  --ring-danger: 0 0 0 1px rgba(239, 68, 68, 0.4);
+  --font-display: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+}
+
+[data-theme="light"] {
+  --bg-base: #f8fafc;
+  --bg-surface: #ffffff;
+  --bg-panel: #f1f5f9;
+  --bg-elevated: #ffffff;
+  --bg-input: #ffffff;
+  --bg-code: #f1f5f9;
+  --border-default: #cbd5e1;
+  --border-subtle: #e2e8f0;
+  --border-focus: #2563eb;
+  --accent-primary: #2563eb;
+  --accent-primary-dim: #1d4ed8;
+  --accent-bg: rgba(37, 99, 235, 0.08);
+  --accent-bg-strong: rgba(37, 99, 235, 0.16);
+  --status-success: #16a34a;
+  --status-success-muted: #15803d;
+  --status-success-bg: rgba(22, 163, 74, 0.1);
+  --status-danger: #dc2626;
+  --status-danger-deep: #991b1b;
+  --status-danger-bg: rgba(220, 38, 38, 0.09);
+  --status-danger-text: #b91c1c;
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --avatar-bg: #f1f5f9;
+  --avatar-bg-working: #dcfce7;
+  --avatar-bg-alert: #fee2e2;
+  --user-bubble-bg: rgba(37, 99, 235, 0.08);
+  --user-bubble-border: rgba(37, 99, 235, 0.28);
+  --agent-bubble-bg: #ffffff;
+  --agent-bubble-border: #e2e8f0;
+  --chat-shield-bg: rgba(248, 250, 252, 0.82);
+  --ring-success: 0 0 0 1px rgba(22, 163, 74, 0.3);
+  --ring-accent: 0 0 0 1px rgba(37, 99, 235, 0.25);
+  --ring-danger: 0 0 0 1px rgba(220, 38, 38, 0.3);
+}
+
+[data-theme="high-contrast"] {
+  --bg-base: #000000;
+  --bg-surface: #06080b;
+  --bg-panel: #0a0c10;
+  --bg-elevated: #0f131a;
+  --bg-input: #000000;
+  --bg-code: #0a0c10;
+  --border-default: #94a3b8;
+  --border-subtle: #64748b;
+  --border-focus: #93c5fd;
+  --accent-primary: #93c5fd;
+  --accent-primary-dim: #60a5fa;
+  --accent-bg: rgba(147, 197, 253, 0.16);
+  --accent-bg-strong: rgba(147, 197, 253, 0.26);
+  --status-success: #4ade80;
+  --status-success-muted: #22c55e;
+  --status-success-bg: rgba(74, 222, 128, 0.16);
+  --status-danger: #f87171;
+  --status-danger-deep: #dc2626;
+  --status-danger-bg: rgba(248, 113, 113, 0.18);
+  --status-danger-text: #fecaca;
+  --text-primary: #ffffff;
+  --text-secondary: #e2e8f0;
+  --text-muted: #cbd5e1;
+  --avatar-bg: #0f131a;
+  --avatar-bg-working: #0d2b1a;
+  --avatar-bg-alert: #311015;
+  --user-bubble-bg: #0f172a;
+  --user-bubble-border: #93c5fd;
+  --agent-bubble-bg: #0a0c10;
+  --agent-bubble-border: #64748b;
+  --chat-shield-bg: rgba(0, 0, 0, 0.9);
+  --ring-success: none;
+  --ring-accent: none;
+  --ring-danger: none;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--bg-base);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tech {
+  font-family: var(--font-mono);
+}
+
+/* Clean neutral app shell */
+.app-shell {
+  position: relative;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--bg-base);
+  z-index: 1;
+}
+
+[data-has-bg="true"] .app-shell {
+  background-color: transparent;
+}
+
+/* Built-in Subtle Background Presets */
+.cc-bg-preset-subtle-grid {
+  background-color: var(--bg-base);
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.07) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.07) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+.cc-bg-preset-radial-aurora {
+  background-color: var(--bg-base);
+  background-image:
+    radial-gradient(ellipse 60% 50% at 15% 20%, rgba(96, 165, 250, 0.16), transparent 65%),
+    radial-gradient(ellipse 55% 45% at 85% 80%, rgba(34, 197, 94, 0.12), transparent 65%);
+}
+
+.cc-bg-preset-dot-matrix {
+  background-color: var(--bg-base);
+  background-image: radial-gradient(rgba(148, 163, 184, 0.2) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.cc-bg-preset-horizon-glow {
+  background-color: var(--bg-base);
+  background-image:
+    linear-gradient(180deg, transparent 35%, rgba(59, 130, 246, 0.14) 100%),
+    radial-gradient(ellipse 80% 40% at 50% 100%, rgba(167, 139, 250, 0.16), transparent 70%);
+}
+
+.cc-bg-preset-blueprint-mesh {
+  background-color: var(--bg-base);
+  background-image:
+    linear-gradient(to right, rgba(96, 165, 250, 0.09) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(96, 165, 250, 0.09) 1px, transparent 1px),
+    linear-gradient(to right, rgba(96, 165, 250, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(96, 165, 250, 0.035) 1px, transparent 1px);
+  background-size: 96px 96px, 96px 96px, 16px 16px, 16px 16px;
+}
+
+/* Global Avatar Motion Modes */
+[data-avatar-motion="static"] .cc-avatar,
+[data-avatar-motion="static"] .cc-avatar * {
+  animation: none !important;
+}
+
+[data-avatar-motion="subtle"] .cc-avatar * {
+  animation-duration: 3.4s !important;
+}
+
+/* Chat Density Modes */
+[data-chat-density="compact"] .cc-chat-bubble {
+  padding-top: 0.45rem !important;
+  padding-bottom: 0.45rem !important;
+  padding-left: 0.7rem !important;
+  padding-right: 0.7rem !important;
+}
+
+[data-chat-density="compact"] .cc-chat-feed {
+  gap: 0.5rem;
+}
+
+[data-chat-density="compact"] .markdown-body {
+  font-size: 0.85rem;
+  line-height: 1.48;
+}
+
+/* Clean rounded card radii */
+.panel-radius {
+  border-radius: 8px;
+}
+
+.control-radius {
+  border-radius: 6px;
+}
+
+[data-theme="high-contrast"] * {
+  animation: none !important;
+  transition: none !important;
+}
+
+@keyframes pulse-pip {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.9); }
+}
+
+.pip-executing {
+  background-color: var(--status-success);
+  box-shadow: var(--ring-success);
+  animation: pulse-pip 1.3s ease-in-out infinite;
+}
+
+.pip-idle {
+  background-color: var(--accent-primary-dim);
+}
+
+.pip-awaiting {
+  background-color: var(--status-danger);
+  box-shadow: var(--ring-danger);
+  animation: pulse-pip 1s ease-in-out infinite;
+}
+
+/* Smooth 3-dot working/thinking indicator inside AgentActivityBox */
+@keyframes cc-dot-bounce {
+  0%, 80%, 100% {
+    opacity: 0.35;
+    transform: translateY(0) scale(0.85);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2.5px) scale(1);
+  }
+}
+
+.cc-activity-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 12px;
+}
+
+.cc-activity-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background-color: currentColor;
+  display: inline-block;
+  animation: cc-dot-bounce 1.2s ease-in-out infinite;
+}
+
+.cc-activity-dot:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.cc-activity-dot:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-activity-dot {
+    animation: none;
+    opacity: 0.85;
+  }
+}
+
+.pip-offline {
+  background-color: #64748b;
+}
+
+/* Markdown readability styles inside Chat Console & Dashboards */
+.markdown-body {
+  font-size: 0.92rem;
+  line-height: 1.62;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.markdown-body p {
+  margin: 0 0 0.65rem 0;
+}
+
+.markdown-body p:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3 {
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+  margin: 0.9rem 0 0.4rem 0;
+  font-weight: 600;
+}
+
+.markdown-body h1 { font-size: 1.05rem; }
+.markdown-body h2 { font-size: 0.95rem; }
+.markdown-body h3 { font-size: 0.88rem; }
+
+.markdown-body ul,
+.markdown-body ol {
+  margin: 0.35rem 0 0.7rem 1.25rem;
+  padding: 0;
+}
+
+.markdown-body ul { list-style-type: disc; }
+.markdown-body ol { list-style-type: decimal; }
+
+.markdown-body li {
+  margin-bottom: 0.25rem;
+}
+
+.markdown-body code {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  background: var(--accent-bg);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 0.1rem 0.32rem;
+  color: var(--accent-primary);
+}
+
+.markdown-body pre {
+  margin: 0.65rem 0;
+  padding: 0.75rem 0.9rem;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  overflow-x: auto;
+}
+
+.markdown-body pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.markdown-body table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.65rem 0;
+  font-size: 0.84rem;
+}
+
+.markdown-body th,
+.markdown-body td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.42rem 0.6rem;
+  text-align: left;
+}
+
+.markdown-body th {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  background: var(--bg-panel);
+}
+
+.markdown-body blockquote {
+  border-left: 2px solid var(--accent-primary);
+  padding-left: 0.75rem;
+  margin: 0.6rem 0;
+  color: var(--text-secondary);
+}
+
+/* Clean subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.6);
+}
+
+/* ==========================================================================
+   Animated Agent Avatar Icons (20 Neutral SVG Icons)
+   ========================================================================== */
+
+.cc-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-subtle);
+  background: var(--avatar-bg);
+  color: var(--accent-primary);
+  transition: border-color 160ms ease, color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.cc-avatar--idle {
+  border-color: var(--border-subtle);
+  color: var(--accent-primary);
+}
+
+.cc-avatar--executing {
+  border-color: var(--status-success);
+  color: var(--status-success);
+  background: var(--avatar-bg-working);
+  box-shadow: var(--ring-success);
+}
+
+.cc-avatar--awaiting_auth {
+  border-color: var(--status-danger);
+  color: var(--status-danger);
+  background: var(--avatar-bg-alert);
+  box-shadow: var(--ring-danger);
+  animation: cc-frame-alert 1.1s ease-in-out infinite;
+}
+
+.cc-avatar--offline {
+  border-color: rgba(100, 116, 139, 0.45);
+  color: var(--text-muted);
+  opacity: 0.72;
+}
+
+.cc-avatar svg [class*="cc-anim-"] {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+@keyframes cc-frame-alert {
+  0%, 100% { box-shadow: var(--ring-danger); border-color: var(--status-danger); }
+  50% { box-shadow: none; border-color: rgba(239, 68, 68, 0.45); }
+}
+
+@keyframes cc-type-line {
+  0%, 10% { transform: scaleX(0.12); opacity: 0.4; }
+  45%, 80% { transform: scaleX(1); opacity: 1; }
+  100% { transform: scaleX(0.12); opacity: 0.4; }
+}
+
+@keyframes cc-key-tap {
+  0%, 60%, 100% { opacity: 0.45; transform: translateY(0); }
+  25% { opacity: 1; transform: translateY(0.8px); }
+}
+
+@keyframes cc-cursor-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0.1; }
+}
+
+@keyframes cc-spin-cw {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes cc-spin-ccw {
+  from { transform: rotate(360deg); }
+  to { transform: rotate(0deg); }
+}
+
+@keyframes cc-bob {
+  0%, 100% { transform: translateY(-1.4px); }
+  50% { transform: translateY(1.4px); }
+}
+
+@keyframes cc-wave {
+  0% { opacity: 0.18; transform: scale(0.85); }
+  45% { opacity: 1; transform: scale(1.06); }
+  100% { opacity: 0.18; transform: scale(1.16); }
+}
+
+@keyframes cc-pen-write {
+  0% { transform: translate(-2.4px, 0.4px) rotate(-6deg); }
+  25% { transform: translate(-0.4px, -1px) rotate(4deg); }
+  50% { transform: translate(1.8px, 0.3px) rotate(-5deg); }
+  75% { transform: translate(0px, -0.9px) rotate(3deg); }
+  100% { transform: translate(-2.4px, 0.4px) rotate(-6deg); }
+}
+
+@keyframes cc-blip {
+  0%, 100% { opacity: 0.15; transform: scale(0.75); }
+  20%, 35% { opacity: 1; transform: scale(1.3); }
+}
+
+@keyframes cc-hammer-strike {
+  0%, 100% { transform: rotate(-28deg); }
+  45% { transform: rotate(12deg); }
+  62% { transform: rotate(-8deg); }
+}
+
+@keyframes cc-spark {
+  0%, 38%, 100% { opacity: 0; transform: scale(0.4); }
+  48% { opacity: 1; transform: scale(1.25); }
+  70% { opacity: 0.2; transform: scale(0.85); }
+}
+
+@keyframes cc-bubble-rise {
+  0% { transform: translateY(2px) scale(0.6); opacity: 0.2; }
+  50% { opacity: 1; }
+  100% { transform: translateY(-4.5px) scale(1); opacity: 0; }
+}
+
+@keyframes cc-matrix-cell {
+  0%, 100% { opacity: 0.25; }
+  40% { opacity: 1; }
+}
+
+@keyframes cc-wing-l {
+  0%, 100% { transform: rotate(-10deg); }
+  50% { transform: rotate(14deg); }
+}
+
+@keyframes cc-wing-r {
+  0%, 100% { transform: rotate(10deg); }
+  50% { transform: rotate(-14deg); }
+}
+
+@keyframes cc-tilt {
+  0%, 100% { transform: rotate(-8deg); }
+  50% { transform: rotate(8deg); }
+}
+
+@keyframes cc-pod-sweep {
+  0%, 100% { transform: rotate(-18deg); }
+  50% { transform: rotate(18deg); }
+}
+
+@keyframes cc-node-pulse {
+  0%, 100% { opacity: 0.4; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.28); }
+}
+
+@keyframes cc-eye-scan {
+  0%, 100% { transform: translateX(-2.2px); }
+  50% { transform: translateX(2.2px); }
+}
+
+@keyframes cc-pointer-click {
+  0%, 100% { transform: translate(-2px, -1.5px) scale(1); }
+  40% { transform: translate(2.5px, 1.8px) scale(1); }
+  52% { transform: translate(2.5px, 1.8px) scale(0.84); }
+  65% { transform: translate(2.5px, 1.8px) scale(1); }
+}
+
+/* Activate working animations ONLY when executing */
+.cc-avatar--executing .cc-anim-type-1 {
+  transform-origin: left center;
+  animation: cc-type-line 1.5s steps(6, end) infinite;
+}
+.cc-avatar--executing .cc-anim-type-2 {
+  transform-origin: left center;
+  animation: cc-type-line 1.5s steps(6, end) 0.35s infinite;
+}
+.cc-avatar--executing .cc-anim-type-3 {
+  transform-origin: left center;
+  animation: cc-type-line 1.5s steps(6, end) 0.7s infinite;
+}
+.cc-avatar--executing .cc-anim-key-1 { animation: cc-key-tap 0.42s ease-in-out infinite; }
+.cc-avatar--executing .cc-anim-key-2 { animation: cc-key-tap 0.42s ease-in-out 0.14s infinite; }
+.cc-avatar--executing .cc-anim-key-3 { animation: cc-key-tap 0.42s ease-in-out 0.28s infinite; }
+.cc-avatar--executing .cc-anim-cursor-blink { animation: cc-cursor-blink 0.68s step-end infinite; }
+.cc-avatar--executing .cc-anim-spin { animation: cc-spin-cw 2.8s linear infinite; }
+.cc-avatar--executing .cc-anim-spin-rev { animation: cc-spin-ccw 2.2s linear infinite; }
+.cc-avatar--executing .cc-anim-bob { animation: cc-bob 1.5s ease-in-out infinite; }
+.cc-avatar--executing .cc-anim-wave-1 { animation: cc-wave 1.3s ease-out infinite; }
+.cc-avatar--executing .cc-anim-wave-2 { animation: cc-wave 1.3s ease-out 0.45s infinite; }
+.cc-avatar--executing .cc-anim-pen { animation: cc-pen-write 1.35s ease-in-out infinite; }
+.cc-avatar--executing .cc-anim-sweep { animation: cc-spin-cw 1.9s linear infinite; }
+.cc-avatar--executing .cc-anim-blip { animation: cc-blip 1.9s ease-in-out infinite; }
+.cc-avatar--executing .cc-anim-hammer {
+  transform-origin: 21px 19px;
+  animation: cc-hammer-strike 0.9s ease-in-out infinite;
+}
+.cc-avatar--executing .cc-anim-spark { animation: cc-spark 0.9s ease-out infinite; }
+.cc-avatar--executing .cc-anim-bubble-1 { animation: cc-bubble-rise 1.4s ease-in infinite; }
+.cc-avatar--executing .cc-anim-bubble-2 { animation: cc-bubble-rise 1.4s ease-in 0.65s infinite; }
+.cc-avatar--executing .cc-anim-matrix-1 { animation: cc-matrix-cell 0.95s ease-in-out infinite; }
+.cc-avatar--executing .cc-anim-matrix-2 { animation: cc-matrix-cell 0.95s ease-in-out 0.3s infinite; }
+.cc-avatar--executing .cc-anim-matrix-3 { animation: cc-matrix-cell 0.95s ease-in-out 0.6s infinite; }
+.cc-avatar--executing .cc-anim-wing-l {
+  transform-origin: 15px 16px;
+  animation: cc-wing-l 0.72s ease-in-out infinite;
+}
+.cc-avatar--executing .cc-anim-wing-r {
+  transform-origin: 17px 16px;
+  animation: cc-wing-r 0.72s ease-in-out infinite;
+}
+.cc-avatar--executing .cc-anim-tilt { animation: cc-tilt 1.8s ease-in-out infinite; }
+.cc-avatar--executing .cc-anim-pod {
+  transform-origin: 16px 17px;
+  animation: cc-pod-sweep 2s ease-in-out infinite;
+}
+.cc-avatar--executing .cc-anim-pulse-1 { animation: cc-node-pulse 1.1s ease-in-out infinite; }
+.cc-avatar--executing .cc-anim-pulse-2 { animation: cc-node-pulse 1.1s ease-in-out 0.55s infinite; }
+.cc-avatar--executing .cc-anim-eye-scan { animation: cc-eye-scan 1.7s ease-in-out infinite; }
+.cc-avatar--executing .cc-anim-pointer { animation: cc-pointer-click 1.6s ease-in-out infinite; }
+.cc-avatar--executing .cc-anim-clock-fast {
+  transform-origin: 16px 16px;
+  animation: cc-spin-cw 1.6s linear infinite;
+}
+.cc-avatar--executing .cc-anim-clock-slow {
+  transform-origin: 16px 16px;
+  animation: cc-spin-cw 6s linear infinite;
+}

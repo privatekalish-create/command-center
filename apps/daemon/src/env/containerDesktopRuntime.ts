@@ -1,0 +1,2286 @@
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  normalizeAgentEnvironmentConfig,
+  type AgentRecord,
+  type DesktopContainerState,
+  type DesktopContainerStatus,
+  type DesktopImageBuildStatus,
+  type DockerHealthStatus,
+  type EnvActivityItem,
+  type EnvironmentFileEntry,
+  type RecordedStep,
+  type TerminalSessionState,
+} from '@command-center/shared';
+import type { CommandCenterStore } from '../db/database.js';
+import type { EventBus } from '../runtime/eventBus.js';
+import { SandboxViolationError } from '../runtime/workspaceManager.js';
+import type { SecretRedactor } from '../vault/secretRedactor.js';
+import {
+  RealDockerEngineClient,
+  WSL_CONFIG_SNIPPET,
+  resolveDesktopImageDir,
+  type DockerEngineTransport,
+  type DockerExecResult,
+} from './dockerClient.js';
+import type {
+  EnvironmentFileContent,
+  EnvironmentRuntime,
+  ExecCommandOptions,
+  ExecCommandResult,
+  TerminalStreamEvent,
+} from './environmentRuntime.js';
+
+const MAX_BUFFER_CHARS = 64 * 1024;
+const MAX_ACTIVITY_PER_AGENT = 200;
+const RECENT_HIGHLIGHT_MS = 10 * 60_000;
+const IDLE_CHECK_INTERVAL_MS = 30_000;
+const MAX_BUILD_LOGS = 400;
+
+const MIME_MAP: Record<string, string> = {
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.markdown': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.ts': 'text/plain; charset=utf-8',
+  '.py': 'text/plain; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.yml': 'text/yaml; charset=utf-8',
+  '.yaml': 'text/yaml; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.pdf': 'application/pdf',
+  '.odt': 'application/vnd.oasis.opendocument.text',
+  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+};
+
+function inferMime(filePath: string): string {
+  return MIME_MAP[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream';
+}
+
+function isWithinBase(baseReal: string, target: string): boolean {
+  const rel = path.relative(baseReal, target);
+  if (rel === '') return true;
+  return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function resolveContainedPath(rootDir: string, rawRelPath: string): string {
+  if (rawRelPath.includes('\0')) {
+    throw new SandboxViolationError('Null byte rejected in path');
+  }
+  const normalized = rawRelPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (path.isAbsolute(rawRelPath) || rawRelPath.replace(/\\/g, '/').startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
+    throw new SandboxViolationError(`Absolute or drive-qualified path rejected: ${rawRelPath}`);
+  }
+  if (normalized.split('/').some((seg) => seg === '..')) {
+    throw new SandboxViolationError(`Path traversal rejected: ${rawRelPath}`);
+  }
+
+  fs.mkdirSync(rootDir, { recursive: true });
+  const baseReal = fs.realpathSync(rootDir);
+  const resolved = normalized ? path.resolve(baseReal, normalized) : baseReal;
+  if (!isWithinBase(baseReal, resolved)) {
+    throw new SandboxViolationError(`Path escape outside sandbox rejected: ${rawRelPath}`);
+  }
+  if (fs.existsSync(resolved)) {
+    const targetReal = fs.realpathSync(resolved);
+    if (!isWithinBase(baseReal, targetReal)) {
+      throw new SandboxViolationError(`Symlink escape outside sandbox rejected: ${rawRelPath}`);
+    }
+    return targetReal;
+  }
+  let ancestor = path.dirname(resolved);
+  while (!fs.existsSync(ancestor)) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) break;
+    ancestor = parent;
+  }
+  if (fs.existsSync(ancestor)) {
+    const ancestorReal = fs.realpathSync(ancestor);
+    if (!isWithinBase(baseReal, ancestorReal)) {
+      throw new SandboxViolationError(`Ancestor symlink escape rejected: ${rawRelPath}`);
+    }
+  }
+  return resolved;
+}
+
+export interface DesktopWatcherSocket {
+  readyState: number;
+  send(data: string): void;
+}
+
+interface PendingTakeoverWaiter {
+  agentId: string;
+  channelId: string | null;
+  reason: string;
+  resolve: (result: { status: 'handed_back' | 'cancelled' }) => void;
+  cleanup: () => void;
+}
+
+interface ControlWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  cleanup: () => void;
+}
+
+interface DesktopMeta {
+  agentId: string;
+  status: DesktopContainerStatus;
+  containerId: string | null;
+  containerName: string;
+  vncPort: number | null;
+  cdpPort: number | null;
+  controlMode: 'agent' | 'human_takeover';
+  takeoverRequested: boolean;
+  takeoverReason: string | null;
+  lastActiveAt: number | null;
+  startedAt: string | null;
+  lastError: string | null;
+  updatedAt: string;
+  watchers: Set<DesktopWatcherSocket>;
+  frameTimer: ReturnType<typeof setInterval> | null;
+  capturingFrame: boolean;
+  immediateFrameTimer?: ReturnType<typeof setTimeout> | null;
+}
+
+const LONE_MODIFIER_KEYS = new Set([
+  'control',
+  'ctrl',
+  'shift',
+  'alt',
+  'meta',
+  'super',
+  'os',
+  'altgraph',
+  'capslock',
+  'numlock',
+  'scrolllock',
+]);
+
+const XDO_KEY_MAP: Record<string, string> = {
+  backspace: 'BackSpace',
+  enter: 'Return',
+  return: 'Return',
+  esc: 'Escape',
+  escape: 'Escape',
+  tab: 'Tab',
+  ' ': 'space',
+  space: 'space',
+  spacebar: 'space',
+  delete: 'Delete',
+  del: 'Delete',
+  insert: 'Insert',
+  ins: 'Insert',
+  home: 'Home',
+  end: 'End',
+  pageup: 'Prior',
+  prior: 'Prior',
+  pagedown: 'Next',
+  next: 'Next',
+  arrowup: 'Up',
+  up: 'Up',
+  arrowdown: 'Down',
+  down: 'Down',
+  arrowleft: 'Left',
+  left: 'Left',
+  arrowright: 'Right',
+  right: 'Right',
+};
+
+export function normalizeXdoKey(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === ' ') return 'space';
+
+  // Split combos like "ctrl+shift+t" or "Alt+ArrowLeft" while preserving literal "+"
+  const rawParts = trimmed === '+' ? ['+'] : trimmed.split('+').map((p) => p.trim()).filter((p) => p.length > 0);
+  if (rawParts.length === 0) return null;
+
+  const mods: string[] = [];
+  const keys: string[] = [];
+  for (let i = 0; i < rawParts.length; i += 1) {
+    const part = rawParts[i];
+    const lower = part.toLowerCase();
+    const isLast = i === rawParts.length - 1;
+    if (!isLast || LONE_MODIFIER_KEYS.has(lower)) {
+      if (lower === 'ctrl' || lower === 'control') {
+        mods.push('ctrl');
+        continue;
+      }
+      if (lower === 'alt' || lower === 'altgraph') {
+        mods.push('alt');
+        continue;
+      }
+      if (lower === 'shift') {
+        mods.push('shift');
+        continue;
+      }
+      if (lower === 'meta' || lower === 'super' || lower === 'os' || lower === 'cmd') {
+        mods.push('super');
+        continue;
+      }
+      if (LONE_MODIFIER_KEYS.has(lower)) {
+        continue;
+      }
+    }
+
+    if (lower in XDO_KEY_MAP) {
+      keys.push(XDO_KEY_MAP[lower]);
+    } else if (/^f([1-9]|1[0-2])$/i.test(part)) {
+      keys.push(part.toUpperCase());
+    } else if (part.length === 1) {
+      keys.push(mods.length > 0 ? part.toLowerCase() : part);
+    } else {
+      keys.push(part);
+    }
+  }
+
+  // Lone modifier presses produce no X11 action key — ignore cleanly.
+  if (keys.length === 0) return null;
+  return [...mods, ...keys].join('+');
+}
+
+interface ContainerTerminalInternal {
+  agentId: string;
+  cwd: string;
+  controlMode: 'agent' | 'human_takeover';
+  runningCommand: string | null;
+  runningPidTag: string | null;
+  runningAbort: AbortController | null;
+  buffer: string;
+  lineDraft: string;
+  history: string[];
+  historyIdx: number;
+  listeners: Set<(ev: TerminalStreamEvent) => void>;
+  updatedAt: string;
+}
+
+export type DesktopStepListener = (agentId: string, step: Omit<RecordedStep, 'index' | 'timestamp'>) => void;
+
+export class ContainerDesktopRuntime implements EnvironmentRuntime {
+  public readonly kind = 'docker' as const;
+  public readonly sharedDir: string;
+  public readonly agentsDir: string;
+  public readonly transport: DockerEngineTransport;
+
+  private metas = new Map<string, DesktopMeta>();
+  private wakePromises = new Map<string, Promise<DesktopContainerState>>();
+  private inputQueues = new Map<string, Promise<void>>();
+  private pendingMouseMove = new Map<string, { x: number; y: number }>();
+  private terminalSessions = new Map<string, ContainerTerminalInternal>();
+  private activityByAgent = new Map<string, EnvActivityItem[]>();
+  private recentChanges = new Map<string, { action: 'created' | 'modified'; at: number }>();
+  private takeoverWaiters = new Map<string, PendingTakeoverWaiter>();
+  private controlWaiters = new Map<string, Set<ControlWaiter>>();
+  private stepListeners = new Set<DesktopStepListener>();
+  private beforeSleepHook: ((agentId: string) => Promise<void>) | null = null;
+  private idleTimer: ReturnType<typeof setInterval> | null = null;
+  private lastDockerOnline = false;
+  private buildAbort: AbortController | null = null;
+  private buildStatus: DesktopImageBuildStatus = {
+    running: false,
+    imageName: 'command-center-desktop:latest',
+    startedAt: null,
+    finishedAt: null,
+    exitCode: null,
+    error: null,
+    logs: [],
+  };
+
+  constructor(
+    private readonly dataDir: string,
+    private readonly store: CommandCenterStore,
+    private readonly eventBus: EventBus,
+    private readonly redactor?: SecretRedactor,
+    transport?: DockerEngineTransport,
+  ) {
+    this.sharedDir = path.join(dataDir, 'shared');
+    this.agentsDir = path.join(dataDir, 'agents');
+    fs.mkdirSync(this.sharedDir, { recursive: true });
+    fs.mkdirSync(this.agentsDir, { recursive: true });
+    this.transport = transport ?? new RealDockerEngineClient();
+    this.startIdleLoop();
+  }
+
+  public setBeforeSleepHook(fn: (agentId: string) => Promise<void>): void {
+    this.beforeSleepHook = fn;
+  }
+
+  public addDesktopStepListener(fn: DesktopStepListener): () => void {
+    this.stepListeners.add(fn);
+    return () => {
+      this.stepListeners.delete(fn);
+    };
+  }
+
+  private emitDesktopStep(agentId: string, step: Omit<RecordedStep, 'index' | 'timestamp'>): void {
+    for (const fn of this.stepListeners) {
+      try {
+        fn(agentId, step);
+      } catch {
+        // ignore listener failure
+      }
+    }
+  }
+
+  private scrub(text: string): string {
+    return this.redactor ? this.redactor.redact(text) : text;
+  }
+
+  public getHomeHostDir(agentId: string): string {
+    const safeId = agentId.replace(/[^a-zA-Z0-9._-]/g, '_');
+    return path.join(this.agentsDir, safeId, 'desktop-home');
+  }
+
+  public ensureHomeDirs(agentId: string): string {
+    const homeDir = this.getHomeHostDir(agentId);
+    for (const sub of ['Desktop', 'Documents', 'Downloads', path.join('.config', 'chromium-profile')]) {
+      fs.mkdirSync(path.join(homeDir, sub), { recursive: true });
+    }
+    return homeDir;
+  }
+
+  private getContainerName(agentId: string): string {
+    const clean = agentId.toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 40);
+    return `cc-desktop-${clean}`;
+  }
+
+  private getEffectiveLimits(agent: AgentRecord) {
+    const settings = this.store.getGlobalSettings().desktopEnvironments;
+    const cfg = normalizeAgentEnvironmentConfig(agent.environment ?? agent.toolPolicy?.environment);
+    return {
+      cfg,
+      settings,
+      memoryLimitMb: cfg.memoryLimitMb ?? settings.defaultMemoryLimitMb,
+      cpuCores: cfg.cpuCores ?? settings.defaultCpuCores,
+      idleTimeoutMinutes: cfg.idleTimeoutMinutes ?? settings.defaultIdleTimeoutMinutes,
+    };
+  }
+
+  private ensureMeta(agent: AgentRecord): DesktopMeta {
+    let m = this.metas.get(agent.id);
+    if (!m) {
+      m = {
+        agentId: agent.id,
+        status: this.lastDockerOnline ? 'asleep' : 'docker_offline',
+        containerId: null,
+        containerName: this.getContainerName(agent.id),
+        vncPort: null,
+        cdpPort: null,
+        controlMode: 'agent',
+        takeoverRequested: false,
+        takeoverReason: null,
+        lastActiveAt: null,
+        startedAt: null,
+        lastError: null,
+        updatedAt: new Date().toISOString(),
+        watchers: new Set(),
+        frameTimer: null,
+        capturingFrame: false,
+      };
+      this.metas.set(agent.id, m);
+    }
+    return m;
+  }
+
+  private toState(agent: AgentRecord, m: DesktopMeta): DesktopContainerState {
+    const { cfg, settings, memoryLimitMb, cpuCores, idleTimeoutMinutes } = this.getEffectiveLimits(agent);
+    return {
+      agentId: agent.id,
+      agentSlug: agent.slug,
+      agentName: agent.name,
+      mode: cfg.mode,
+      status: m.status,
+      containerId: m.containerId,
+      containerName: m.containerName,
+      imageName: settings.imageName,
+      homeHostDir: this.getHomeHostDir(agent.id),
+      mountSharedFolder: cfg.mountSharedFolder,
+      vncPort: m.vncPort,
+      cdpPort: m.cdpPort,
+      controlMode: m.controlMode,
+      takeoverRequested: m.takeoverRequested,
+      takeoverReason: m.takeoverReason,
+      watchersCount: m.watchers.size,
+      memoryLimitMb,
+      cpuCores,
+      idleTimeoutMinutes,
+      lastActiveAt: m.lastActiveAt ? new Date(m.lastActiveAt).toISOString() : null,
+      startedAt: m.startedAt,
+      lastError: m.lastError,
+      updatedAt: m.updatedAt,
+    };
+  }
+
+  private emitState(agent: AgentRecord): DesktopContainerState {
+    const m = this.ensureMeta(agent);
+    m.updatedAt = new Date().toISOString();
+    const state = this.toState(agent, m);
+    this.eventBus.emitEvent({ type: 'desktop_state', data: state });
+    const msg = JSON.stringify({ type: 'state', state });
+    for (const ws of m.watchers) {
+      if (ws.readyState === 1) {
+        try {
+          ws.send(msg);
+        } catch {
+          // ignore closed socket
+        }
+      }
+    }
+    return state;
+  }
+
+  private touch(agentId: string): void {
+    const m = this.metas.get(agentId);
+    if (m) m.lastActiveAt = Date.now();
+  }
+
+  // -------------------------------------------------------------------------
+  // Health & Image Build
+  // -------------------------------------------------------------------------
+
+  async getDockerHealth(): Promise<DockerHealthStatus> {
+    const settings = this.store.getGlobalSettings().desktopEnvironments;
+    const online = await this.transport.ping();
+    this.lastDockerOnline = online;
+
+    const wsl = await this.transport.checkWslStatus();
+    const dockerDesktopInstalled =
+      process.platform === 'win32'
+        ? fs.existsSync('C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe')
+        : false;
+    const wslConfigExists = fs.existsSync(path.join(os.homedir(), '.wslconfig'));
+    const runningDesktops = Array.from(this.metas.values()).filter((m) => m.status === 'running').length;
+
+    if (!online) {
+      for (const ag of this.store.listAgents()) {
+        const cfg = normalizeAgentEnvironmentConfig(ag.environment ?? ag.toolPolicy?.environment);
+        if (cfg.mode !== 'isolated_desktop') continue;
+        const m = this.ensureMeta(ag);
+        if (m.status === 'asleep' || m.status === 'running' || m.status === 'waking') {
+          m.status = 'docker_offline';
+          m.vncPort = null;
+          m.cdpPort = null;
+          this.emitState(ag);
+        }
+      }
+      return {
+        available: false,
+        endpoint: this.transport.endpoint,
+        dockerVersion: null,
+        apiVersion: null,
+        imagePresent: false,
+        imageName: settings.imageName,
+        imageId: null,
+        imageCreatedAt: null,
+        runningDesktops: 0,
+        maxConcurrentDesktops: settings.maxConcurrentDesktops,
+        platform: process.platform,
+        wslInstalled: wsl.installed,
+        wslVersion: wsl.version,
+        wslDistros: wsl.distros,
+        wslConfigSnippet: WSL_CONFIG_SNIPPET,
+        dockerDesktopInstalled,
+        wslConfigExists,
+        error: `Docker Engine is unreachable at ${this.transport.endpoint}.`,
+        checkedAt: new Date().toISOString(),
+      };
+    }
+
+    // Reconcile offline metas back to asleep when Docker comes back online
+    for (const ag of this.store.listAgents()) {
+      const cfg = normalizeAgentEnvironmentConfig(ag.environment ?? ag.toolPolicy?.environment);
+      if (cfg.mode !== 'isolated_desktop') continue;
+      const m = this.ensureMeta(ag);
+      if (m.status === 'docker_offline') {
+        m.status = 'asleep';
+        this.emitState(ag);
+      }
+    }
+
+    const ver = await this.transport.getVersion();
+    const img = await this.transport.inspectImage(settings.imageName);
+
+    return {
+      available: true,
+      endpoint: this.transport.endpoint,
+      dockerVersion: ver?.version ?? null,
+      apiVersion: ver?.apiVersion ?? null,
+      imagePresent: Boolean(img),
+      imageName: settings.imageName,
+      imageId: img?.id ?? null,
+      imageCreatedAt: img?.created ?? null,
+      runningDesktops,
+      maxConcurrentDesktops: settings.maxConcurrentDesktops,
+      platform: process.platform,
+      wslInstalled: wsl.installed,
+      wslVersion: wsl.version,
+      wslDistros: wsl.distros,
+      wslConfigSnippet: WSL_CONFIG_SNIPPET,
+      dockerDesktopInstalled: true,
+      wslConfigExists,
+      error: null,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  private autoBuildAttempted = false;
+
+  async maybeAutoBuildImage(): Promise<boolean> {
+    if (this.autoBuildAttempted || this.buildStatus.running) return false;
+    const settings = this.store.getGlobalSettings().desktopEnvironments;
+    if (settings.autoBuildImageOnStartup === false) return false;
+    const health = await this.getDockerHealth();
+    if (!health.available || health.imagePresent) return false;
+    this.autoBuildAttempted = true;
+    await this.startImageBuild();
+    return true;
+  }
+
+  writeRecommendedWslConfig(overwrite = false): { path: string; wrote: boolean } {
+    const configPath = path.join(os.homedir(), '.wslconfig');
+    if (!overwrite && fs.existsSync(configPath)) {
+      return { path: configPath, wrote: false };
+    }
+    fs.writeFileSync(configPath, `${WSL_CONFIG_SNIPPET.trim()}\n`, 'utf-8');
+    return { path: configPath, wrote: true };
+  }
+
+  startDockerDesktop(): { started: boolean; error?: string } {
+    if (process.platform === 'win32') {
+      const exe = 'C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe';
+      if (!fs.existsSync(exe)) {
+        return { started: false, error: 'Docker Desktop is not installed on this Windows machine.' };
+      }
+      const child = spawn(exe, [], { detached: true, stdio: 'ignore', windowsHide: false });
+      child.unref();
+      return { started: true };
+    }
+    if (process.platform === 'darwin') {
+      const child = spawn('open', ['-a', 'Docker'], { detached: true, stdio: 'ignore' });
+      child.unref();
+      return { started: true };
+    }
+    if (process.platform === 'linux') {
+      const child = spawn('sh', ['-c', 'systemctl --user start docker-desktop || systemctl start docker'], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      return { started: true };
+    }
+    return { started: false, error: `Docker auto-launch is not supported on platform "${process.platform}".` };
+  }
+
+  async ensureDockerStarted(opts?: {
+    agentId?: string;
+    waitForReady?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<{
+    ok: boolean;
+    alreadyRunning: boolean;
+    started: boolean;
+    ready: boolean;
+    dockerVersion: string | null;
+    imagePresent: boolean;
+    elapsedMs: number;
+    message: string;
+  }> {
+    const startTs = Date.now();
+    const waitForReady = opts?.waitForReady !== false;
+    const timeoutMs = Math.min(120_000, Math.max(5_000, opts?.timeoutMs ?? 60_000));
+
+    if (await this.transport.ping()) {
+      const health = await this.getDockerHealth();
+      return {
+        ok: true,
+        alreadyRunning: true,
+        started: false,
+        ready: true,
+        dockerVersion: health.dockerVersion,
+        imagePresent: health.imagePresent,
+        elapsedMs: Date.now() - startTs,
+        message: 'Docker Engine is already running.',
+      };
+    }
+
+    const launch = this.transport.startDocker
+      ? await this.transport.startDocker()
+      : this.startDockerDesktop();
+    if (!launch.started) {
+      return {
+        ok: false,
+        alreadyRunning: false,
+        started: false,
+        ready: false,
+        dockerVersion: null,
+        imagePresent: false,
+        elapsedMs: Date.now() - startTs,
+        message: launch.error ?? 'Unable to launch Docker Engine.',
+      };
+    }
+
+    if (opts?.agentId) {
+      this.recordActivity({
+        agentId: opts.agentId,
+        category: 'terminal',
+        title: 'Started Docker Engine',
+        detail: waitForReady ? `Waiting up to ${Math.round(timeoutMs / 1000)}s for readiness` : 'Launched in background',
+        status: 'ok',
+      });
+    }
+
+    if (!waitForReady) {
+      return {
+        ok: true,
+        alreadyRunning: false,
+        started: true,
+        ready: false,
+        dockerVersion: null,
+        imagePresent: false,
+        elapsedMs: Date.now() - startTs,
+        message: 'Launched Docker Engine (not waiting for readiness).',
+      };
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (opts?.signal?.aborted) {
+        throw new Error('Aborted while waiting for Docker Engine to start.');
+      }
+      if (await this.transport.ping()) {
+        const health = await this.getDockerHealth();
+        return {
+          ok: true,
+          alreadyRunning: false,
+          started: true,
+          ready: true,
+          dockerVersion: health.dockerVersion,
+          imagePresent: health.imagePresent,
+          elapsedMs: Date.now() - startTs,
+          message: 'Docker Engine started and is ready.',
+        };
+      }
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 500);
+        if (opts?.signal) {
+          const onAbort = () => {
+            clearTimeout(t);
+            resolve();
+          };
+          opts.signal.addEventListener('abort', onAbort, { once: true });
+        }
+      });
+    }
+
+    return {
+      ok: false,
+      alreadyRunning: false,
+      started: true,
+      ready: false,
+      dockerVersion: null,
+      imagePresent: false,
+      elapsedMs: Date.now() - startTs,
+      message: `Launched Docker, but Docker Engine did not respond within ${Math.round(timeoutMs / 1000)}s.`,
+    };
+  }
+
+  async launchWindowsPrerequisitesSetup(): Promise<{ launched: boolean; scriptPath?: string; error?: string }> {
+    if (process.platform !== 'win32') {
+      return { launched: false, error: 'Windows prerequisite setup is only supported on Windows.' };
+    }
+    const candidates = [
+      process.resourcesPath ? path.join(process.resourcesPath, 'scripts', 'setupPrerequisites.ps1') : '',
+      path.resolve(resolveDesktopImageDir(), '..', '..', 'apps', 'desktop', 'scripts', 'setupPrerequisites.ps1'),
+      path.resolve(process.cwd(), 'apps', 'desktop', 'scripts', 'setupPrerequisites.ps1'),
+    ].filter(Boolean);
+    const scriptPath = candidates.find((p) => fs.existsSync(p));
+    if (!scriptPath) {
+      return { launched: false, error: 'setupPrerequisites.ps1 was not found in the installation resources.' };
+    }
+
+    const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+    const psExe = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const esc = (s: string) => s.replace(/'/g, "''");
+    // Double-layer UTF-16LE Base64 -EncodedCommand avoids ALL quoting/space bugs
+    // with paths like "C:\Users\...\Command Center\..." across Start-Process -Verb RunAs.
+    const innerScript = `& '${esc(scriptPath)}'`;
+    const innerB64 = Buffer.from(innerScript, 'utf16le').toString('base64');
+    const outerScript = [
+      "$ErrorActionPreference = 'Stop'",
+      `Start-Process -FilePath '${esc(psExe)}' -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${innerB64}')`,
+    ].join('; ');
+    const outerB64 = Buffer.from(outerScript, 'utf16le').toString('base64');
+
+    return new Promise((resolve) => {
+      let stderr = '';
+      let settled = false;
+      const done = (res: { launched: boolean; scriptPath?: string; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      const child = spawn(
+        psExe,
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', outerB64],
+        { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: false },
+      );
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch {}
+        done({ launched: false, scriptPath, error: 'Timed out waiting for the Windows UAC elevation prompt (60s).' });
+      }, 60_000);
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.on('error', (err) => {
+        done({ launched: false, scriptPath, error: `Failed to start PowerShell: ${err.message}` });
+      });
+      child.on('close', (code) => {
+        if (code === 0) {
+          done({ launched: true, scriptPath });
+        } else {
+          const cleanErr = stderr
+            .replace(/#< CLIXML[\s\S]*$/m, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const cancelled = /canceled by the user|cancelled by the user|1223/i.test(cleanErr);
+          done({
+            launched: false,
+            scriptPath,
+            error: cancelled
+              ? 'UAC prompt was cancelled. Click again and choose Yes, or use Copy Commands in an Admin PowerShell.'
+              : cleanErr || `Elevated setup failed to launch (exit code ${code ?? 'unknown'}). Try Copy Commands in an Admin PowerShell.`,
+          });
+        }
+      });
+    });
+  }
+
+  getImageBuildStatus(): DesktopImageBuildStatus {
+    return { ...this.buildStatus, logs: [...this.buildStatus.logs] };
+  }
+
+  async startImageBuild(): Promise<DesktopImageBuildStatus> {
+    if (this.buildStatus.running) return this.getImageBuildStatus();
+    const settings = this.store.getGlobalSettings().desktopEnvironments;
+    const online = await this.transport.ping();
+    if (!online) {
+      this.buildStatus = {
+        running: false,
+        imageName: settings.imageName,
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        exitCode: 1,
+        error: 'Docker Engine is offline. Install or start Docker Desktop first.',
+        logs: ['[build] Aborted: Docker Engine is offline. Install or start Docker Desktop first.'],
+      };
+      this.eventBus.emitEvent({ type: 'desktop_image_build', data: this.getImageBuildStatus() });
+      return this.getImageBuildStatus();
+    }
+    const contextDir = resolveDesktopImageDir();
+    this.buildAbort = new AbortController();
+    this.buildStatus = {
+      running: true,
+      imageName: settings.imageName,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      exitCode: null,
+      error: null,
+      logs: [`[build] Starting docker build -t ${settings.imageName} "${contextDir}"`],
+    };
+    this.eventBus.emitEvent({ type: 'desktop_image_build', data: this.getImageBuildStatus() });
+
+    void this.transport
+      .buildImage({
+        contextDir,
+        imageName: settings.imageName,
+        signal: this.buildAbort.signal,
+        onLog: (line) => {
+          this.buildStatus.logs.push(line);
+          if (this.buildStatus.logs.length > MAX_BUILD_LOGS) {
+            this.buildStatus.logs.splice(0, this.buildStatus.logs.length - MAX_BUILD_LOGS);
+          }
+          this.eventBus.emitEvent({ type: 'desktop_image_build', data: this.getImageBuildStatus() });
+        },
+      })
+      .then((res) => {
+        this.buildStatus.running = false;
+        this.buildStatus.finishedAt = new Date().toISOString();
+        this.buildStatus.exitCode = res.exitCode;
+        this.buildStatus.error = res.error ?? null;
+        this.buildStatus.logs.push(
+          res.exitCode === 0
+            ? `[build] Completed successfully (${settings.imageName}).`
+            : `[build] Failed (exit=${res.exitCode}): ${res.error ?? 'unknown error'}`,
+        );
+        this.eventBus.emitEvent({ type: 'desktop_image_build', data: this.getImageBuildStatus() });
+      })
+      .catch((err) => {
+        this.buildStatus.running = false;
+        this.buildStatus.finishedAt = new Date().toISOString();
+        this.buildStatus.exitCode = 1;
+        this.buildStatus.error = err instanceof Error ? err.message : String(err);
+        this.eventBus.emitEvent({ type: 'desktop_image_build', data: this.getImageBuildStatus() });
+      });
+
+    return this.getImageBuildStatus();
+  }
+
+  // -------------------------------------------------------------------------
+  // State Queries & On-Demand Wake / Sleep Lifecycle
+  // -------------------------------------------------------------------------
+
+  listDesktopStates(): DesktopContainerState[] {
+    return this.store
+      .listAgents()
+      .filter((a) => normalizeAgentEnvironmentConfig(a.environment ?? a.toolPolicy?.environment).mode === 'isolated_desktop')
+      .map((a) => this.toState(a, this.ensureMeta(a)));
+  }
+
+  getDesktopState(agent: AgentRecord): DesktopContainerState {
+    return this.toState(agent, this.ensureMeta(agent));
+  }
+
+  getVncProxyTarget(agentId: string): { url: string; controlMode: 'agent' | 'human_takeover' } | null {
+    const m = this.metas.get(agentId);
+    if (!m || m.status !== 'running' || !m.vncPort) return null;
+    return {
+      url: `ws://127.0.0.1:${m.vncPort}/websockify`,
+      controlMode: m.controlMode,
+    };
+  }
+
+  getControlMode(agentId: string): 'agent' | 'human_takeover' {
+    return this.metas.get(agentId)?.controlMode ?? 'agent';
+  }
+
+  private async readContainerLogTail(containerId: string, tail = 25): Promise<string> {
+    if (!this.transport.getContainerLogs) return '';
+    try {
+      const logs = await this.transport.getContainerLogs(containerId, tail);
+      return logs.trim();
+    } catch {
+      return '';
+    }
+  }
+
+  private async waitForCdpReady(containerId: string, cdpPort: number, timeoutMs = 15_000): Promise<void> {
+    // Only probe real HTTP CDP port when using the real HttpDockerEngineTransport (mock transports expose Playwright CDP directly).
+    if (!this.transport.getContainerLogs) return;
+    const url = `http://127.0.0.1:${cdpPort}/json/version`;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const live = await this.transport.inspectContainer(containerId);
+      if (!live || !live.state.running) {
+        const tail = await this.readContainerLogTail(containerId, 25);
+        throw new Error(
+          `Isolated desktop container stopped before CDP became ready${tail ? `.\nContainer logs:\n${tail}` : '.'}`,
+        );
+      }
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(1_000) });
+        if (res.ok) return;
+      } catch {
+        // retry until Chromium finishes booting
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    const tail = await this.readContainerLogTail(containerId, 25);
+    throw new Error(
+      `Timed out waiting for Chromium CDP on 127.0.0.1:${cdpPort} after ${Math.round(timeoutMs / 1000)}s${tail ? `.\nContainer logs:\n${tail}` : '.'}`,
+    );
+  }
+
+  private async waitForDesktopReady(
+    containerId: string,
+    cdpPort: number | null,
+    timeoutMs = 18_000,
+  ): Promise<void> {
+    // Only poll real Docker containers (mock transports do not implement getContainerLogs or Xvnc).
+    if (!this.transport.getContainerLogs) return;
+    const deadline = Date.now() + timeoutMs;
+
+    // Phase A: Wait for X11 :1 AND Openbox window manager (_NET_SUPPORTING_WM_CHECK).
+    let wmReady = false;
+    while (Date.now() < deadline) {
+      const live = await this.transport.inspectContainer(containerId);
+      if (!live || !live.state.running) {
+        const tail = await this.readContainerLogTail(containerId, 25);
+        throw new Error(
+          `Isolated desktop container stopped before desktop WM became ready${tail ? `.\nContainer logs:\n${tail}` : '.'}`,
+        );
+      }
+      try {
+        const probe = await this.transport.execCommand(containerId, {
+          cmd: ['xprop', '-root', '-display', ':1', '_NET_SUPPORTING_WM_CHECK'],
+          env: ['DISPLAY=:1'],
+          timeoutMs: 2_000,
+        });
+        if (probe.exitCode === 0 && /window id #/i.test(probe.stdout)) {
+          wmReady = true;
+          break;
+        }
+      } catch {
+        // retry until Xvnc + Openbox finish initializing
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!wmReady) {
+      const tail = await this.readContainerLogTail(containerId, 25);
+      throw new Error(
+        `Timed out waiting for X11 display :1 and Openbox WM after ${Math.round(timeoutMs / 1000)}s${tail ? `.\nContainer logs:\n${tail}` : '.'}`,
+      );
+    }
+
+    // Phase B: Best-effort wait for Chromium CDP so the initial window has painted before cold-boot screenshot.
+    if (cdpPort) {
+      const url = `http://127.0.0.1:${cdpPort}/json/version`;
+      while (Date.now() < deadline) {
+        const live = await this.transport.inspectContainer(containerId);
+        if (!live || !live.state.running) {
+          const tail = await this.readContainerLogTail(containerId, 25);
+          throw new Error(
+            `Isolated desktop container stopped while waiting for Chromium paint${tail ? `.\nContainer logs:\n${tail}` : '.'}`,
+          );
+        }
+        try {
+          const res = await fetch(url, { signal: AbortSignal.timeout(1_000) });
+          if (res.ok) break;
+        } catch {
+          // retry until Chromium binds CDP
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+
+    // Short settle for initial framebuffer paint (prevents solid black cold-boot scrot captures).
+    await new Promise((r) => setTimeout(r, 300));
+  }
+
+  async ensureCdpEndpoint(agent: AgentRecord): Promise<string> {
+    const state = await this.wakeDesktop(agent);
+    if (!state.cdpPort || !state.containerId) {
+      throw new Error(`Desktop container for ${agent.name} has no loopback CDP port exposed.`);
+    }
+    await this.waitForCdpReady(state.containerId, state.cdpPort, 15_000);
+    this.touch(agent.id);
+    return `http://127.0.0.1:${state.cdpPort}`;
+  }
+
+  private async enforceConcurrentCap(targetAgentId: string, maxConcurrent: number): Promise<void> {
+    const running = Array.from(this.metas.values()).filter(
+      (m) => m.agentId !== targetAgentId && (m.status === 'running' || m.status === 'waking'),
+    );
+    if (running.length < maxConcurrent) return;
+
+    // Auto-sleep oldest idle unwatched container first
+    const candidates = running
+      .filter((m) => {
+        const term = this.terminalSessions.get(m.agentId);
+        return (
+          m.status === 'running' &&
+          m.watchers.size === 0 &&
+          m.controlMode === 'agent' &&
+          !term?.runningCommand
+        );
+      })
+      .sort((a, b) => (a.lastActiveAt ?? 0) - (b.lastActiveAt ?? 0));
+
+    while (running.length >= maxConcurrent && candidates.length > 0) {
+      const oldest = candidates.shift()!;
+      await this.sleepDesktop(oldest.agentId, 'concurrency_cap');
+      const idx = running.findIndex((r) => r.agentId === oldest.agentId);
+      if (idx >= 0) running.splice(idx, 1);
+    }
+
+    if (running.length >= maxConcurrent) {
+      throw new Error(
+        `Maximum concurrent isolated desktops reached (${maxConcurrent}). Sleep an idle desktop or increase Max Concurrent Desktops in Global Settings > Environments.`,
+      );
+    }
+  }
+
+  async wakeDesktop(agent: AgentRecord): Promise<DesktopContainerState> {
+    const existingWake = this.wakePromises.get(agent.id);
+    if (existingWake) return existingWake;
+
+    const task = this.doWakeDesktop(agent).finally(() => {
+      this.wakePromises.delete(agent.id);
+    });
+    this.wakePromises.set(agent.id, task);
+    return task;
+  }
+
+  private async doWakeDesktop(agent: AgentRecord): Promise<DesktopContainerState> {
+    const m = this.ensureMeta(agent);
+    const { cfg, settings, memoryLimitMb, cpuCores } = this.getEffectiveLimits(agent);
+    if (cfg.mode !== 'isolated_desktop') {
+      throw new Error(`Agent "${agent.name}" is configured for native mode, not isolated_desktop.`);
+    }
+
+    if (m.status === 'running' && m.containerId && m.cdpPort && m.vncPort) {
+      // Pre-flight verify live container state & image freshness (handles crashed/exited containers & rebuilt images)
+      const live = await this.transport.inspectContainer(m.containerId);
+      const settingsCheck = this.store.getGlobalSettings().desktopEnvironments;
+      const latestImg = await this.transport.inspectImage(settingsCheck.imageName);
+      const imageMatches = !latestImg || !live?.imageId || live.imageId === latestImg.id;
+      if (live?.state.running && imageMatches) {
+        this.touch(agent.id);
+        return this.toState(agent, m);
+      }
+      // Container crashed, stopped externally, or base image was rebuilt — reset and recreate/restart cleanly
+      m.status = 'asleep';
+      m.vncPort = null;
+      m.cdpPort = null;
+    }
+
+    const online = await this.transport.ping();
+    this.lastDockerOnline = online;
+    if (!online) {
+      m.status = 'docker_offline';
+      const dockerDesktopInstalled =
+        process.platform === 'win32'
+          ? fs.existsSync('C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe')
+          : false;
+      const hint = dockerDesktopInstalled
+        ? 'Docker Desktop appears to be stopped — you can call desktop_start_docker to launch it, or click Start Docker in Global Settings > Environments.'
+        : 'WSL2 and Docker Desktop are not installed yet — open Global Settings > Environments to install them, or switch this agent\'s Environment Mode to Native to use the built-in browser without Docker.';
+      m.lastError = `Docker Engine is offline (${this.transport.endpoint}). ${hint}`;
+      this.emitState(agent);
+      throw new Error(m.lastError);
+    }
+
+    const img = await this.transport.inspectImage(settings.imageName);
+    if (!img) {
+      m.status = 'error';
+      m.lastError = `Desktop image "${settings.imageName}" not built yet. Open Global Settings > Environments and click Build / Update Desktop Image.`;
+      this.emitState(agent);
+      throw new Error(m.lastError);
+    }
+
+    await this.enforceConcurrentCap(agent.id, settings.maxConcurrentDesktops);
+
+    m.status = 'waking';
+    m.lastError = null;
+    this.emitState(agent);
+
+    try {
+      const homeHostDir = this.ensureHomeDirs(agent.id);
+      // STRICT isolation: mount ONLY this agent's desktop-home/ and optionally Shared/ (zero host drives, zero Vault files!)
+      const binds: string[] = [`${homeHostDir}:/home/agent:rw`];
+      if (cfg.mountSharedFolder === 'read-only') {
+        binds.push(`${this.sharedDir}:/home/agent/Shared:ro`);
+      } else if (cfg.mountSharedFolder === 'read-write') {
+        binds.push(`${this.sharedDir}:/home/agent/Shared:rw`);
+      }
+
+      // Check existing container (recreate if mountSharedFolder or base image changed)
+      let inspected = await this.transport.inspectContainer(m.containerName);
+      if (inspected) {
+        const expectedShared =
+          cfg.mountSharedFolder === 'none'
+            ? null
+            : { dest: '/home/agent/Shared', rw: cfg.mountSharedFolder === 'read-write' };
+        const actualShared = inspected.mounts.find((mt) => mt.destination === '/home/agent/Shared') ?? null;
+        const sharedMismatch =
+          (expectedShared === null && actualShared !== null) ||
+          (expectedShared !== null &&
+            (!actualShared || actualShared.rw !== expectedShared.rw));
+        const imageMismatch = Boolean(inspected.imageId && img.id && inspected.imageId !== img.id);
+        if (sharedMismatch || imageMismatch) {
+          await this.transport.removeContainer(inspected.id, true);
+          inspected = null;
+        }
+      }
+
+      let containerId = inspected?.id ?? null;
+      if (!containerId) {
+        const created = await this.transport.createContainer({
+          name: m.containerName,
+          image: settings.imageName,
+          labels: {
+            'cc.managed': 'true',
+            'cc.agentId': agent.id,
+            'cc.agentSlug': agent.slug,
+          },
+          binds,
+          // NEVER pass host env vars or Vault secrets into container!
+          env: [
+            `CC_AGENT_ID=${agent.id}`,
+            `CC_AGENT_SLUG=${agent.slug}`,
+          ],
+          memoryBytes: memoryLimitMb * 1024 * 1024,
+          nanoCpus: Math.round(cpuCores * 1_000_000_000),
+          pidsLimit: settings.pidsLimit,
+          screenWidth: settings.screenWidth,
+          screenHeight: settings.screenHeight,
+        });
+        containerId = created.id;
+      }
+
+      await this.transport.startContainer(containerId);
+      const runningInfo = await this.transport.inspectContainer(containerId);
+      if (!runningInfo || !runningInfo.state.running) {
+        const tail = await this.readContainerLogTail(containerId, 25);
+        throw new Error(
+          `Container started but exited unexpectedly (exitCode=${runningInfo?.state.exitCode ?? 'unknown'})${tail ? `.\nContainer logs:\n${tail}` : '.'}`,
+        );
+      }
+
+      const vncPortRaw = runningInfo.ports['6901/tcp']?.[0]?.hostPort;
+      const cdpPortRaw = runningInfo.ports['9222/tcp']?.[0]?.hostPort;
+
+      // Wait for X11 :1 + Openbox WM + Chromium CDP paint so cold-boot desktop_screenshot never captures a black frame.
+      await this.waitForDesktopReady(containerId, cdpPortRaw ? Number(cdpPortRaw) : null, 18_000);
+
+      m.containerId = containerId;
+      m.vncPort = vncPortRaw ? Number(vncPortRaw) : null;
+      m.cdpPort = cdpPortRaw ? Number(cdpPortRaw) : null;
+      m.status = 'running';
+      m.startedAt = runningInfo.state.startedAt ?? new Date().toISOString();
+      m.lastActiveAt = Date.now();
+      m.lastError = null;
+      this.recordActivity({
+        agentId: agent.id,
+        category: 'terminal',
+        title: 'Isolated desktop woken',
+        detail: `${m.containerName} (RAM ${memoryLimitMb}MB, ${cpuCores} CPU)`,
+        status: 'ok',
+      });
+      if (m.watchers.size > 0) this.ensureFrameLoop(agent);
+      return this.emitState(agent);
+    } catch (err) {
+      m.status = 'error';
+      m.lastError = err instanceof Error ? err.message : String(err);
+      this.emitState(agent);
+      throw err;
+    }
+  }
+
+  async sleepDesktop(agentId: string, reason = 'manual'): Promise<DesktopContainerState | null> {
+    const agent = this.store.getAgent(agentId);
+    const m = this.metas.get(agentId);
+    if (!m) return agent ? this.getDesktopState(agent) : null;
+
+    this.stopFrameLoop(m);
+    if (m.status === 'asleep' || m.status === 'docker_offline') {
+      return agent ? this.toState(agent, m) : null;
+    }
+
+    m.status = 'stopping';
+    if (agent) this.emitState(agent);
+
+    // Flush/disconnect host CDP bridge before stopping container so cookies flush cleanly (bounded timeout)
+    if (this.beforeSleepHook) {
+      try {
+        await Promise.race([
+          this.beforeSleepHook(agentId),
+          new Promise<void>((r) => setTimeout(r, 3000)),
+        ]);
+      } catch {
+        // ignore disconnect failure
+      }
+    }
+    this.killRunningCommand(agentId);
+
+    try {
+      if (m.containerId) {
+        await this.transport.stopContainer(m.containerId, 8);
+      }
+    } catch {
+      // ignore if already stopped
+    }
+
+    m.status = this.lastDockerOnline ? 'asleep' : 'docker_offline';
+    m.vncPort = null;
+    m.cdpPort = null;
+    m.controlMode = 'agent';
+    m.takeoverRequested = false;
+    m.takeoverReason = null;
+    this.abortTakeoverWaiter(agentId);
+    if (agent) {
+      this.recordActivity({
+        agentId,
+        category: 'terminal',
+        title: 'Isolated desktop asleep',
+        detail: `reason=${reason} (home folder preserved)`,
+        status: 'info',
+      });
+      return this.emitState(agent);
+    }
+    return null;
+  }
+
+  async stopAllDesktops(reason = 'stop_all'): Promise<number> {
+    let count = 0;
+    for (const m of Array.from(this.metas.values())) {
+      if (m.status === 'running' || m.status === 'waking' || m.containerId) {
+        await this.sleepDesktop(m.agentId, reason);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async removeAgentDesktop(agentId: string, opts?: { removeHomeDir?: boolean }): Promise<void> {
+    await this.sleepDesktop(agentId, 'agent_deleted');
+    const m = this.metas.get(agentId);
+    if (m?.containerId) {
+      try {
+        await this.transport.removeContainer(m.containerId, true);
+      } catch {
+        // ignore
+      }
+    }
+    this.metas.delete(agentId);
+    this.terminalSessions.delete(agentId);
+    this.activityByAgent.delete(agentId);
+    if (opts?.removeHomeDir) {
+      const agentRoot = path.dirname(this.getHomeHostDir(agentId));
+      try {
+        if (fs.existsSync(agentRoot)) {
+          fs.rmSync(agentRoot, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore locked files
+      }
+    }
+  }
+
+  private startIdleLoop(): void {
+    this.idleTimer = setInterval(() => {
+      const now = Date.now();
+      for (const m of Array.from(this.metas.values())) {
+        if (m.status !== 'running') continue;
+        if (m.watchers.size > 0 || m.controlMode === 'human_takeover') continue;
+        const term = this.terminalSessions.get(m.agentId);
+        if (term?.runningCommand) continue;
+        const agent = this.store.getAgent(m.agentId);
+        if (!agent) continue;
+        const { idleTimeoutMinutes } = this.getEffectiveLimits(agent);
+        const lastActive = m.lastActiveAt ?? now;
+        if (now - lastActive >= idleTimeoutMinutes * 60_000) {
+          void this.sleepDesktop(m.agentId, 'idle_timeout');
+        }
+      }
+    }, IDLE_CHECK_INTERVAL_MS);
+    this.idleTimer.unref?.();
+  }
+
+  // -------------------------------------------------------------------------
+  // Watch / Take Over Gate & Live Frame Watchers
+  // -------------------------------------------------------------------------
+
+  private captureAndBroadcastFrame(agent: AgentRecord): void {
+    const m = this.ensureMeta(agent);
+    if (m.watchers.size === 0 || m.status !== 'running' || !m.containerId || m.capturingFrame) return;
+    if (!this.transport.captureScreenshot) return;
+    m.capturingFrame = true;
+    void this.transport
+      .captureScreenshot(m.containerId)
+      .then((buf) => {
+        const payload = JSON.stringify({
+          type: 'frame',
+          mime: 'image/png',
+          data: buf.toString('base64'),
+          timestamp: Date.now(),
+        });
+        for (const ws of m.watchers) {
+          if (ws.readyState === 1) {
+            try {
+              ws.send(payload);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        m.capturingFrame = false;
+      });
+  }
+
+  private scheduleImmediateFrame(agent: AgentRecord, delayMs = 80): void {
+    const m = this.ensureMeta(agent);
+    if (m.watchers.size === 0 || m.status !== 'running') return;
+    if (m.immediateFrameTimer) return;
+    m.immediateFrameTimer = setTimeout(() => {
+      m.immediateFrameTimer = null;
+      this.captureAndBroadcastFrame(agent);
+    }, delayMs);
+    m.immediateFrameTimer.unref?.();
+  }
+
+  private ensureFrameLoop(agent: AgentRecord): void {
+    const m = this.ensureMeta(agent);
+    if (m.frameTimer || m.watchers.size === 0 || m.status !== 'running' || !m.containerId) return;
+    if (!this.transport.captureScreenshot) return;
+    const fps = Math.max(1, Math.min(10, this.store.getGlobalSettings().desktopEnvironments.vncMaxFps));
+    const intervalMs = Math.max(150, Math.round(1000 / Math.min(fps, 5)));
+    m.frameTimer = setInterval(() => {
+      this.captureAndBroadcastFrame(agent);
+    }, intervalMs);
+    m.frameTimer.unref?.();
+  }
+
+  private stopFrameLoop(m: DesktopMeta): void {
+    if (m.frameTimer) {
+      clearInterval(m.frameTimer);
+      m.frameTimer = null;
+    }
+    if (m.immediateFrameTimer) {
+      clearTimeout(m.immediateFrameTimer);
+      m.immediateFrameTimer = null;
+    }
+  }
+
+  attachDesktopWatcher(agent: AgentRecord, ws: DesktopWatcherSocket): () => void {
+    const m = this.ensureMeta(agent);
+    m.watchers.add(ws);
+    this.touch(agent.id);
+    if (m.status === 'running') {
+      this.ensureFrameLoop(agent);
+    }
+    this.emitState(agent);
+    return () => {
+      m.watchers.delete(ws);
+      if (m.watchers.size === 0) {
+        this.stopFrameLoop(m);
+      }
+      this.emitState(agent);
+    };
+  }
+
+  async takeOverDesktop(agent: AgentRecord, reason?: string): Promise<DesktopContainerState> {
+    const m = this.ensureMeta(agent);
+    m.controlMode = 'human_takeover';
+    m.takeoverRequested = false;
+    m.takeoverReason = reason ?? null;
+    this.touch(agent.id);
+    this.recordActivity({
+      agentId: agent.id,
+      category: 'browser',
+      title: 'Operator took over desktop',
+      detail: reason ?? 'Manual control active',
+      status: 'info',
+    });
+    return this.emitState(agent);
+  }
+
+  async handBackDesktop(agent: AgentRecord): Promise<DesktopContainerState> {
+    const m = this.ensureMeta(agent);
+    m.controlMode = 'agent';
+    m.takeoverRequested = false;
+    m.takeoverReason = null;
+    this.touch(agent.id);
+
+    const waiter = this.takeoverWaiters.get(agent.id);
+    if (waiter) {
+      this.takeoverWaiters.delete(agent.id);
+      waiter.cleanup();
+      waiter.resolve({ status: 'handed_back' });
+    }
+
+    const ctrlSet = this.controlWaiters.get(agent.id);
+    if (ctrlSet) {
+      this.controlWaiters.delete(agent.id);
+      for (const w of ctrlSet) {
+        w.cleanup();
+        w.resolve();
+      }
+    }
+
+    this.recordActivity({
+      agentId: agent.id,
+      category: 'browser',
+      title: 'Desktop handed back to agent',
+      detail: 'Agent control resumed',
+      status: 'ok',
+    });
+    return this.emitState(agent);
+  }
+
+  async waitForAgentControl(agent: AgentRecord, signal?: AbortSignal): Promise<void> {
+    const m = this.ensureMeta(agent);
+    if (m.controlMode === 'agent') return;
+    await new Promise<void>((resolve, reject) => {
+      const set = this.controlWaiters.get(agent.id) ?? new Set<ControlWaiter>();
+      this.controlWaiters.set(agent.id, set);
+      const onAbort = () => {
+        w.cleanup();
+        reject(new Error('Desktop action aborted while awaiting hand-back.'));
+      };
+      const w: ControlWaiter = {
+        resolve,
+        reject,
+        cleanup: () => {
+          set.delete(w);
+          signal?.removeEventListener('abort', onAbort);
+        },
+      };
+      set.add(w);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  async requestTakeoverAndWait(
+    agent: AgentRecord,
+    params: { channelId?: string; reason: string; waitForHandBack: boolean; signal?: AbortSignal },
+  ): Promise<{ ok: boolean; status: 'waiting' | 'handed_back' | 'cancelled' }> {
+    const m = this.ensureMeta(agent);
+    m.takeoverRequested = true;
+    m.takeoverReason = params.reason;
+    m.controlMode = 'human_takeover';
+    this.emitState(agent);
+
+    const chId = params.channelId ?? agent.dmChannelId;
+    if (chId) {
+      const msg = this.store.createMessage({
+        channelId: chId,
+        senderType: 'system',
+        contentMd: `**Desktop Take Over Needed (${agent.name}):** ${params.reason}\n\nOpen the **Desktop** tab, complete the action, and click **Hand Back** to resume.`,
+        metadata: {
+          cardType: 'desktop_takeover',
+          agentId: agent.id,
+          reason: params.reason,
+        },
+      });
+      this.eventBus.emitEvent({ type: 'message_created', data: msg });
+    }
+
+    this.eventBus.emitEvent({
+      type: 'notification',
+      data: {
+        id: `ntf-${crypto.randomUUID().slice(0, 10)}`,
+        level: 'warning',
+        title: `Desktop Take Over Needed — ${agent.name}`,
+        body: params.reason,
+        agentId: agent.id,
+        channelId: chId ?? undefined,
+        createdAt: new Date().toISOString(),
+      },
+    });
+    this.eventBus.emitEvent({
+      type: 'desktop_takeover_requested',
+      data: { agentId: agent.id, agentName: agent.name, reason: params.reason, channelId: chId ?? null },
+    });
+
+    if (!params.waitForHandBack) {
+      return { ok: true, status: 'waiting' };
+    }
+
+    this.abortTakeoverWaiter(agent.id);
+    const result = await new Promise<{ status: 'handed_back' | 'cancelled' }>((resolve) => {
+      const onAbort = () => {
+        this.takeoverWaiters.delete(agent.id);
+        cleanup();
+        resolve({ status: 'cancelled' });
+      };
+      const cleanup = () => {
+        params.signal?.removeEventListener('abort', onAbort);
+      };
+      this.takeoverWaiters.set(agent.id, {
+        agentId: agent.id,
+        channelId: chId ?? null,
+        reason: params.reason,
+        resolve,
+        cleanup,
+      });
+      params.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+
+    return { ok: result.status === 'handed_back', status: result.status };
+  }
+
+  private abortTakeoverWaiter(agentId: string): void {
+    const waiter = this.takeoverWaiters.get(agentId);
+    if (waiter) {
+      this.takeoverWaiters.delete(agentId);
+      waiter.cleanup();
+      waiter.resolve({ status: 'cancelled' });
+    }
+    const ctrlSet = this.controlWaiters.get(agentId);
+    if (ctrlSet) {
+      this.controlWaiters.delete(agentId);
+      for (const w of ctrlSet) {
+        w.cleanup();
+        w.reject(new Error('Desktop takeover cancelled.'));
+      }
+    }
+  }
+
+  abortAllTakeovers(): void {
+    for (const agentId of Array.from(this.takeoverWaiters.keys())) {
+      this.abortTakeoverWaiter(agentId);
+    }
+    for (const agentId of Array.from(this.controlWaiters.keys())) {
+      this.abortTakeoverWaiter(agentId);
+    }
+  }
+
+  private enqueueInput<T>(agentId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.inputQueues.get(agentId) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.inputQueues.set(agentId, tail);
+    void tail.finally(() => {
+      if (this.inputQueues.get(agentId) === tail) {
+        this.inputQueues.delete(agentId);
+      }
+    });
+    return next;
+  }
+
+  private checkXdoResult(res: DockerExecResult): { forwarded: boolean; reason?: string } {
+    if (res.exitCode !== 0 && res.exitCode !== null) {
+      const detail = (res.stderr || res.stdout || '').trim();
+      return {
+        forwarded: false,
+        reason: detail || `xdotool exited with code ${res.exitCode}`,
+      };
+    }
+    return { forwarded: true };
+  }
+
+  // Forward human input from WS /ws/desktop/:agentId or REST fallback ONLY when controlMode === 'human_takeover'
+  async forwardHumanInput(
+    agent: AgentRecord,
+    msg: Record<string, unknown>,
+  ): Promise<{ forwarded: boolean; reason?: string }> {
+    const m = this.ensureMeta(agent);
+    if (m.controlMode !== 'human_takeover') {
+      return { forwarded: false, reason: 'Watch mode is view-only. Click Take Over to send input.' };
+    }
+    if (m.status !== 'running' || !m.containerId) {
+      return { forwarded: false, reason: 'Desktop container is not running.' };
+    }
+    this.touch(agent.id);
+    const containerId = m.containerId;
+    const type = String(msg.type ?? '');
+
+    if (type === 'mouse') {
+      const x = Math.round(Number(msg.x ?? 0));
+      const y = Math.round(Number(msg.y ?? 0));
+      const eventType = String(msg.eventType ?? 'click');
+      const buttonNum = msg.button === 'right' ? '3' : msg.button === 'middle' ? '2' : '1';
+
+      if (eventType === 'mouseMoved') {
+        const hadPending = this.pendingMouseMove.has(agent.id);
+        this.pendingMouseMove.set(agent.id, { x, y });
+        if (hadPending) {
+          return { forwarded: true };
+        }
+        return this.enqueueInput(agent.id, async () => {
+          const latest = this.pendingMouseMove.get(agent.id);
+          this.pendingMouseMove.delete(agent.id);
+          if (!latest || m.controlMode !== 'human_takeover' || m.status !== 'running' || !m.containerId) {
+            return { forwarded: false, reason: 'Desktop input skipped.' };
+          }
+          const res = await this.transport.execCommand(m.containerId, {
+            cmd: ['xdotool', 'mousemove', String(latest.x), String(latest.y)],
+            env: ['DISPLAY=:1'],
+            timeoutMs: 3_000,
+          });
+          return this.checkXdoResult(res);
+        });
+      }
+
+      return this.enqueueInput(agent.id, async () => {
+        this.pendingMouseMove.delete(agent.id);
+        if (m.controlMode !== 'human_takeover' || m.status !== 'running' || !m.containerId) {
+          return { forwarded: false, reason: 'Desktop container is not accepting input.' };
+        }
+        let cmd: string[];
+        if (eventType === 'mousePressed') {
+          cmd = ['xdotool', 'mousemove', '--sync', String(x), String(y), 'mousedown', buttonNum];
+        } else if (eventType === 'mouseReleased') {
+          cmd = ['xdotool', 'mousemove', '--sync', String(x), String(y), 'mouseup', buttonNum];
+        } else if (eventType === 'dblclick') {
+          cmd = ['xdotool', 'mousemove', '--sync', String(x), String(y), 'click', '--repeat', '2', buttonNum];
+        } else {
+          cmd = ['xdotool', 'mousemove', '--sync', String(x), String(y), 'click', buttonNum];
+        }
+        const res = await this.transport.execCommand(containerId, {
+          cmd,
+          env: ['DISPLAY=:1'],
+          timeoutMs: 5_000,
+        });
+        const checked = this.checkXdoResult(res);
+        if (checked.forwarded && (eventType === 'click' || eventType === 'dblclick' || eventType === 'mousePressed' || eventType === 'mouseReleased')) {
+          if (eventType !== 'mouseReleased') {
+            this.emitDesktopStep(agent.id, { action: 'click', url: 'desktop://', label: `Desktop ${eventType} (${x}, ${y})` });
+          }
+          this.scheduleImmediateFrame(agent);
+        }
+        return checked;
+      });
+    }
+
+    if (type === 'wheel') {
+      const dx = Number(msg.deltaX ?? 0);
+      const dy = Number(msg.deltaY ?? 0);
+      const hasCoords = typeof msg.x === 'number' && typeof msg.y === 'number';
+      const x = hasCoords ? Math.round(msg.x as number) : null;
+      const y = hasCoords ? Math.round(msg.y as number) : null;
+      const isHoriz = Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 0;
+      const btn = isHoriz ? (dx < 0 ? '6' : '7') : (dy < 0 ? '4' : '5');
+      const mag = isHoriz ? Math.abs(dx) : Math.abs(dy);
+      const ticks = Math.max(1, Math.min(8, Math.round(mag / 40) || 1));
+
+      return this.enqueueInput(agent.id, async () => {
+        if (m.controlMode !== 'human_takeover' || m.status !== 'running' || !m.containerId) {
+          return { forwarded: false, reason: 'Desktop container is not accepting input.' };
+        }
+        const cmd =
+          x !== null && y !== null
+            ? ['xdotool', 'mousemove', '--sync', String(x), String(y), 'click', '--repeat', String(ticks), btn]
+            : ['xdotool', 'click', '--repeat', String(ticks), btn];
+        const res = await this.transport.execCommand(containerId, {
+          cmd,
+          env: ['DISPLAY=:1'],
+          timeoutMs: 4_000,
+        });
+        const checked = this.checkXdoResult(res);
+        if (checked.forwarded) this.scheduleImmediateFrame(agent);
+        return checked;
+      });
+    }
+
+    if (type === 'key') {
+      const normalizedKey = normalizeXdoKey(String(msg.key ?? ''));
+      if (!normalizedKey) {
+        return { forwarded: true };
+      }
+      return this.enqueueInput(agent.id, async () => {
+        if (m.controlMode !== 'human_takeover' || m.status !== 'running' || !m.containerId) {
+          return { forwarded: false, reason: 'Desktop container is not accepting input.' };
+        }
+        const res = await this.transport.execCommand(containerId, {
+          cmd: ['xdotool', 'key', '--clearmodifiers', normalizedKey],
+          env: ['DISPLAY=:1'],
+          timeoutMs: 4_000,
+        });
+        const checked = this.checkXdoResult(res);
+        if (checked.forwarded) {
+          this.emitDesktopStep(agent.id, { action: 'press', url: 'desktop://', value: normalizedKey, label: `Key ${normalizedKey}` });
+          this.scheduleImmediateFrame(agent);
+        }
+        return checked;
+      });
+    }
+
+    if (type === 'insert_text') {
+      const text = String(msg.text ?? '');
+      if (!text) return { forwarded: true };
+      return this.enqueueInput(agent.id, async () => {
+        if (m.controlMode !== 'human_takeover' || m.status !== 'running' || !m.containerId) {
+          return { forwarded: false, reason: 'Desktop container is not accepting input.' };
+        }
+        const res = await this.transport.execCommand(containerId, {
+          cmd: ['xdotool', 'type', '--clearmodifiers', '--delay', '8', '--', text],
+          env: ['DISPLAY=:1'],
+          timeoutMs: 8_000,
+        });
+        const checked = this.checkXdoResult(res);
+        if (checked.forwarded) {
+          this.emitDesktopStep(agent.id, { action: 'fill', url: 'desktop://', value: text.slice(0, 120), label: 'Desktop text input' });
+          this.scheduleImmediateFrame(agent);
+        }
+        return checked;
+      });
+    }
+
+    if (type === 'clipboard') {
+      const text = String(msg.text ?? '');
+      return this.enqueueInput(agent.id, async () => {
+        if (m.controlMode !== 'human_takeover' || m.status !== 'running' || !m.containerId) {
+          return { forwarded: false, reason: 'Desktop container is not accepting input.' };
+        }
+        const res = await this.transport.execCommand(containerId, {
+          cmd: ['/bin/sh', '-c', 'printf %s "$1" | DISPLAY=:1 xclip -selection clipboard', '_', text],
+          env: ['DISPLAY=:1'],
+          timeoutMs: 4_000,
+        });
+        return this.checkXdoResult(res);
+      });
+    }
+
+    return { forwarded: false, reason: `Unknown input type: ${type}` };
+  }
+
+  // -------------------------------------------------------------------------
+  // Hybrid Agent Desktop Automation Tools (argv-only, no shell injection)
+  // -------------------------------------------------------------------------
+
+  async desktopScreenshot(agent: AgentRecord): Promise<Buffer> {
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    this.touch(agent.id);
+    if (!this.transport.captureScreenshot) {
+      throw new Error('Screenshot capture unsupported by current Docker transport.');
+    }
+    return this.transport.captureScreenshot(state.containerId);
+  }
+
+  async desktopOpenFile(agent: AgentRecord, relPath: string): Promise<{ ok: boolean; containerPath: string }> {
+    const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normalized || normalized.includes('..') || /^[a-zA-Z]:/.test(normalized)) {
+      throw new SandboxViolationError(`Invalid desktop file path: ${relPath}`);
+    }
+
+    // Verify existence inside the agent's allowed host mount before waking/launching xdg-open.
+    if (normalized === 'Shared' || normalized.startsWith('Shared/')) {
+      const { cfg } = this.getEffectiveLimits(agent);
+      if (cfg.mountSharedFolder === 'none') {
+        throw new Error(`File not found: ${normalized}`);
+      }
+      const sharedRoot = path.resolve(this.sharedDir);
+      const sub = normalized.slice('Shared'.length).replace(/^\/+/, '');
+      const resolved = path.resolve(sharedRoot, sub);
+      if (resolved !== sharedRoot && !resolved.startsWith(sharedRoot + path.sep)) {
+        throw new SandboxViolationError(`Invalid desktop file path: ${relPath}`);
+      }
+      if (!fs.existsSync(resolved)) {
+        throw new Error(`File not found: ${normalized}`);
+      }
+    } else {
+      const homeRoot = path.resolve(this.getHomeHostDir(agent.id));
+      const resolved = path.resolve(homeRoot, normalized);
+      if (resolved !== homeRoot && !resolved.startsWith(homeRoot + path.sep)) {
+        throw new SandboxViolationError(`Invalid desktop file path: ${relPath}`);
+      }
+      if (!fs.existsSync(resolved)) {
+        throw new Error(`File not found: ${normalized}`);
+      }
+    }
+
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const containerPath = `/home/agent/${normalized}`;
+    const res = await this.transport.execCommand(state.containerId, {
+      cmd: [
+        '/bin/sh',
+        '-c',
+        'if [ ! -e "$1" ]; then echo "File not found: $1" >&2; exit 44; fi; nohup xdg-open "$1" >/dev/null 2>&1 &',
+        '_',
+        containerPath,
+      ],
+      env: ['DISPLAY=:1'],
+      timeoutMs: 8_000,
+    });
+    if (res.exitCode === 44) {
+      throw new Error(`File not found: ${normalized}`);
+    }
+    if (res.exitCode !== 0 && res.exitCode !== null) {
+      throw new Error(`Failed to open ${normalized}: ${(res.stderr || res.stdout).trim() || `exit ${res.exitCode}`}`);
+    }
+    this.touch(agent.id);
+    this.recordActivity({
+      agentId: agent.id,
+      category: 'file',
+      title: `Opened ${normalized}`,
+      detail: 'xdg-open in isolated desktop',
+      status: 'ok',
+    });
+    return { ok: true, containerPath };
+  }
+
+  async desktopClick(
+    agent: AgentRecord,
+    params: { x: number; y: number; button?: 'left' | 'right' | 'middle'; clickCount?: number },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; x: number; y: number }> {
+    await this.waitForAgentControl(agent, signal);
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const btn = params.button === 'right' ? '3' : params.button === 'middle' ? '2' : '1';
+    const repeat = Math.max(1, Math.min(3, params.clickCount ?? 1));
+    await this.transport.execCommand(state.containerId, {
+      cmd: ['xdotool', 'mousemove', String(Math.round(params.x)), String(Math.round(params.y)), 'click', '--repeat', String(repeat), btn],
+      env: ['DISPLAY=:1'],
+      signal,
+      timeoutMs: 8_000,
+    });
+    this.touch(agent.id);
+    return { ok: true, x: Math.round(params.x), y: Math.round(params.y) };
+  }
+
+  async desktopType(agent: AgentRecord, text: string, signal?: AbortSignal): Promise<{ ok: boolean; length: number }> {
+    await this.waitForAgentControl(agent, signal);
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    await this.transport.execCommand(state.containerId, {
+      cmd: ['xdotool', 'type', '--delay', '12', '--', text],
+      env: ['DISPLAY=:1'],
+      signal,
+      timeoutMs: 15_000,
+    });
+    this.touch(agent.id);
+    return { ok: true, length: text.length };
+  }
+
+  async desktopHotkey(agent: AgentRecord, keys: string, signal?: AbortSignal): Promise<{ ok: boolean; keys: string }> {
+    await this.waitForAgentControl(agent, signal);
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const xdoKeys = keys
+      .trim()
+      .split(/\s*\+\s*/)
+      .map((k) => {
+        const lk = k.toLowerCase();
+        if (lk === 'ctrl' || lk === 'control') return 'ctrl';
+        if (lk === 'alt') return 'alt';
+        if (lk === 'shift') return 'shift';
+        if (lk === 'meta' || lk === 'super' || lk === 'cmd') return 'super';
+        if (lk === 'enter') return 'Return';
+        if (lk === 'esc' || lk === 'escape') return 'Escape';
+        if (lk === 'tab') return 'Tab';
+        return k;
+      })
+      .join('+');
+    await this.transport.execCommand(state.containerId, {
+      cmd: ['xdotool', 'key', xdoKeys],
+      env: ['DISPLAY=:1'],
+      signal,
+      timeoutMs: 8_000,
+    });
+    this.touch(agent.id);
+    return { ok: true, keys: xdoKeys };
+  }
+
+  // -------------------------------------------------------------------------
+  // EnvironmentRuntime — Terminal via docker exec
+  // -------------------------------------------------------------------------
+
+  private ensureTerminalSession(agent: AgentRecord): ContainerTerminalInternal {
+    let sess = this.terminalSessions.get(agent.id);
+    if (!sess) {
+      sess = {
+        agentId: agent.id,
+        cwd: '/home/agent',
+        controlMode: 'agent',
+        runningCommand: null,
+        runningPidTag: null,
+        runningAbort: null,
+        buffer: `\x1b[36m[Command Center Isolated Desktop Terminal]\x1b[0m /home/agent\r\n`,
+        lineDraft: '',
+        history: [],
+        historyIdx: 0,
+        listeners: new Set(),
+        updatedAt: new Date().toISOString(),
+      };
+      this.terminalSessions.set(agent.id, sess);
+    }
+    return sess;
+  }
+
+  private toTerminalState(sess: ContainerTerminalInternal): TerminalSessionState {
+    return {
+      agentId: sess.agentId,
+      cwd: sess.cwd,
+      shell: 'docker exec /bin/bash',
+      active: sess.listeners.size > 0 || sess.runningCommand !== null,
+      controlMode: sess.controlMode,
+      runningCommand: sess.runningCommand,
+      runningPid: null,
+      runtimeKind: 'docker',
+      updatedAt: sess.updatedAt,
+    };
+  }
+
+  private emitTerminalState(sess: ContainerTerminalInternal): TerminalSessionState {
+    sess.updatedAt = new Date().toISOString();
+    const state = this.toTerminalState(sess);
+    this.eventBus.emitEvent({ type: 'terminal_state', data: state });
+    for (const fn of sess.listeners) {
+      try {
+        fn({ type: 'state', state });
+      } catch {
+        // ignore
+      }
+    }
+    return state;
+  }
+
+  private appendTerminalOutput(sess: ContainerTerminalInternal, chunk: string): void {
+    const safe = this.scrub(chunk).replace(/\r?\n/g, '\r\n');
+    sess.buffer += safe;
+    if (sess.buffer.length > MAX_BUFFER_CHARS) sess.buffer = sess.buffer.slice(-MAX_BUFFER_CHARS);
+    for (const fn of sess.listeners) {
+      try {
+        fn({ type: 'output', data: safe });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  getTerminalState(agent: AgentRecord): TerminalSessionState {
+    return this.toTerminalState(this.ensureTerminalSession(agent));
+  }
+
+  getTerminalBuffer(agentId: string): string {
+    return this.terminalSessions.get(agentId)?.buffer ?? '';
+  }
+
+  subscribeTerminal(agent: AgentRecord, listener: (ev: TerminalStreamEvent) => void): () => void {
+    const sess = this.ensureTerminalSession(agent);
+    sess.listeners.add(listener);
+    this.emitTerminalState(sess);
+    return () => {
+      sess.listeners.delete(listener);
+      this.emitTerminalState(sess);
+    };
+  }
+
+  setTerminalTakeover(agent: AgentRecord, enabled: boolean): TerminalSessionState {
+    const sess = this.ensureTerminalSession(agent);
+    sess.controlMode = enabled ? 'human_takeover' : 'agent';
+    sess.lineDraft = '';
+    this.appendTerminalOutput(
+      sess,
+      enabled ? '\r\n\x1b[33m[Operator took over container terminal]\x1b[0m\r\nagent$ ' : '\r\n\x1b[32m[Terminal handed back to agent]\x1b[0m\r\n',
+    );
+    return this.emitTerminalState(sess);
+  }
+
+  sendTerminalInput(agent: AgentRecord, data: string): void {
+    const sess = this.ensureTerminalSession(agent);
+    if (sess.controlMode !== 'human_takeover') return;
+    if (data.includes('\x03')) {
+      this.appendTerminalOutput(sess, '^C\r\n');
+      this.killRunningCommand(agent.id);
+      sess.lineDraft = '';
+      this.appendTerminalOutput(sess, 'agent$ ');
+      return;
+    }
+    for (const ch of data) {
+      if (ch === '\r' || ch === '\n') {
+        const cmd = sess.lineDraft.trim();
+        sess.lineDraft = '';
+        this.appendTerminalOutput(sess, '\r\n');
+        if (!cmd) {
+          this.appendTerminalOutput(sess, 'agent$ ');
+          continue;
+        }
+        void this.runCommand(agent, cmd, { initiatedBy: 'human' }).finally(() => {
+          if (sess.controlMode === 'human_takeover' && !sess.runningCommand) {
+            this.appendTerminalOutput(sess, 'agent$ ');
+          }
+        });
+      } else if (ch === '\x7f' || ch === '\b') {
+        if (sess.lineDraft.length > 0) {
+          sess.lineDraft = sess.lineDraft.slice(0, -1);
+          for (const fn of sess.listeners) fn({ type: 'output', data: '\b \b' });
+        }
+      } else if (ch >= ' ') {
+        sess.lineDraft += ch;
+        for (const fn of sess.listeners) fn({ type: 'output', data: ch });
+      }
+    }
+  }
+
+  async runCommand(agent: AgentRecord, command: string, opts: ExecCommandOptions): Promise<ExecCommandResult> {
+    const sess = this.ensureTerminalSession(agent);
+    const trimmed = command.trim();
+    if (!trimmed) {
+      return { command: '', exitCode: 0, stdout: '', stderr: '', killed: false, durationMs: 0 };
+    }
+    if (opts.initiatedBy === 'agent' && sess.controlMode === 'human_takeover') {
+      throw new Error('Container terminal is taken over by operator.');
+    }
+    if (sess.runningCommand) {
+      throw new Error(`Another command is already running: ${sess.runningCommand}`);
+    }
+
+    const startedAt = Date.now();
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable.');
+
+    const pidTag = crypto.randomUUID().slice(0, 8);
+    const localAbort = new AbortController();
+    const forwardAbort = () => localAbort.abort();
+    opts.signal?.addEventListener('abort', forwardAbort, { once: true });
+
+    sess.runningCommand = trimmed;
+    sess.runningPidTag = pidTag;
+    sess.runningAbort = localAbort;
+    this.emitTerminalState(sess);
+    this.appendTerminalOutput(
+      sess,
+      `${opts.initiatedBy === 'agent' ? '\x1b[32m' : '\x1b[36m'}[${opts.initiatedBy.toUpperCase()}@container] $\x1b[0m ${trimmed}\r\n`,
+    );
+
+    const res = await this.transport.execCommand(state.containerId, {
+      cmd: ['/bin/sh', '-c', trimmed],
+      cwd: sess.cwd,
+      user: 'agent',
+      signal: localAbort.signal,
+      timeoutMs: opts.timeoutMs,
+      maxOutputBytes: opts.maxOutputBytes,
+      pidTag,
+      onStdout: (c) => this.appendTerminalOutput(sess, c),
+      onStderr: (c) => this.appendTerminalOutput(sess, `\x1b[31m${c}\x1b[0m`),
+    });
+
+    opts.signal?.removeEventListener('abort', forwardAbort);
+    if (sess.runningPidTag === pidTag) {
+      sess.runningCommand = null;
+      sess.runningPidTag = null;
+      sess.runningAbort = null;
+      this.emitTerminalState(sess);
+    }
+
+    const durationMs = Date.now() - startedAt;
+    this.touch(agent.id);
+    this.recordActivity({
+      agentId: agent.id,
+      category: 'terminal',
+      title: res.killed ? `Killed: ${trimmed.slice(0, 60)}` : `Ran: ${trimmed.slice(0, 60)}`,
+      detail: `docker exec exit=${res.exitCode ?? 'killed'} (${durationMs}ms)`,
+      status: res.killed ? 'warning' : res.exitCode === 0 ? 'ok' : 'error',
+    });
+
+    return {
+      command: trimmed,
+      exitCode: res.exitCode,
+      stdout: this.scrub(res.stdout),
+      stderr: this.scrub(res.stderr),
+      killed: res.killed,
+      durationMs,
+    };
+  }
+
+  killRunningCommand(agentId: string): boolean {
+    const sess = this.terminalSessions.get(agentId);
+    if (!sess?.runningAbort) return false;
+    const pidTag = sess.runningPidTag;
+    const containerId = this.metas.get(agentId)?.containerId;
+    sess.runningAbort.abort();
+    if (pidTag && containerId) {
+      void this.transport.killExec(containerId, pidTag);
+    }
+    sess.runningCommand = null;
+    sess.runningPidTag = null;
+    sess.runningAbort = null;
+    this.appendTerminalOutput(sess, '\r\n\x1b[31m[Killed by Kill Switch]\x1b[0m\r\n');
+    this.emitTerminalState(sess);
+    return true;
+  }
+
+  killAll(): number {
+    this.abortAllTakeovers();
+    let count = 0;
+    for (const agentId of Array.from(this.terminalSessions.keys())) {
+      if (this.killRunningCommand(agentId)) count += 1;
+    }
+    return count;
+  }
+
+  // -------------------------------------------------------------------------
+  // Direct Host Files Access (works even while container is asleep!)
+  // -------------------------------------------------------------------------
+
+  private getSharedMode(agent: AgentRecord) {
+    return normalizeAgentEnvironmentConfig(agent.environment ?? agent.toolPolicy?.environment).mountSharedFolder;
+  }
+
+  private getScopeRoot(agent: AgentRecord, scope: 'workspace' | 'shared', isWrite: boolean): string {
+    if (scope === 'shared') {
+      const mode = this.getSharedMode(agent);
+      if (mode === 'none') {
+        const err = new SandboxViolationError(`Shared folder is not mounted for ${agent.name} (mountSharedFolder=none).`);
+        throw err;
+      }
+      if (isWrite && mode === 'read-only') {
+        const err = new SandboxViolationError(`Shared folder is mounted read-only for ${agent.name}.`);
+        throw err;
+      }
+      return this.sharedDir;
+    }
+    return this.ensureHomeDirs(agent.id);
+  }
+
+  private walkFiles(rootDir: string, scope: 'workspace' | 'shared', agentId: string): EnvironmentFileEntry[] {
+    if (!fs.existsSync(rootDir)) return [];
+    const results: EnvironmentFileEntry[] = [];
+    const now = Date.now();
+    const walk = (dir: string, relPrefix: string, depth: number) => {
+      if (depth > 4 || results.length > 300) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name.startsWith('.') && entry.name !== '.config') continue;
+        if (entry.name === '.config') continue;
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        let safePath: string;
+        let stat: fs.Stats;
+        try {
+          safePath = resolveContainedPath(rootDir, rel);
+          stat = fs.statSync(safePath);
+        } catch {
+          continue;
+        }
+        const changeKey = `${scope}:${scope === 'shared' ? 'global' : agentId}:${rel}`;
+        const recent = this.recentChanges.get(changeKey);
+        results.push({
+          scope,
+          path: rel,
+          name: entry.name,
+          size: stat.size,
+          isDirectory: entry.isDirectory(),
+          updatedAt: stat.mtime.toISOString(),
+          recentAction: recent && now - recent.at < RECENT_HIGHLIGHT_MS ? recent.action : null,
+        });
+        if (entry.isDirectory()) walk(safePath, rel, depth + 1);
+      }
+    };
+    walk(rootDir, '', 0);
+    return results.sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  listFiles(agent: AgentRecord, scope: 'workspace' | 'shared' | 'all' = 'all'): EnvironmentFileEntry[] {
+    const out: EnvironmentFileEntry[] = [];
+    if (scope === 'workspace' || scope === 'all') {
+      out.push(...this.walkFiles(this.ensureHomeDirs(agent.id), 'workspace', agent.id));
+    }
+    if ((scope === 'shared' || scope === 'all') && this.getSharedMode(agent) !== 'none') {
+      out.push(...this.walkFiles(this.sharedDir, 'shared', agent.id));
+    }
+    return out;
+  }
+
+  readFile(agent: AgentRecord, scope: 'workspace' | 'shared', relPath: string): EnvironmentFileContent {
+    const root = this.getScopeRoot(agent, scope, false);
+    const target = resolveContainedPath(root, relPath);
+    if (!fs.existsSync(target)) {
+      const err = new Error(`File not found: ${relPath}`) as Error & { statusCode?: number };
+      err.statusCode = 404;
+      throw err;
+    }
+    const stat = fs.statSync(target);
+    if (stat.isDirectory()) {
+      const err = new Error(`Path is a directory: ${relPath}`) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    if (stat.size > 15 * 1024 * 1024) {
+      const err = new Error('File exceeds 15 MB download limit') as Error & { statusCode?: number };
+      err.statusCode = 413;
+      throw err;
+    }
+    const bytes = fs.readFileSync(target);
+    const mimeType = inferMime(target);
+    const isBinary = mimeType.startsWith('image/') || mimeType === 'application/pdf' || bytes.subarray(0, 512).includes(0);
+    return {
+      scope,
+      path: relPath.replace(/\\/g, '/'),
+      name: path.basename(target),
+      size: stat.size,
+      mimeType,
+      isBinary,
+      content: isBinary ? undefined : bytes.subarray(0, 512 * 1024).toString('utf-8'),
+      bytes,
+    };
+  }
+
+  writeFile(agent: AgentRecord, scope: 'workspace' | 'shared', relPath: string, bytes: Buffer): EnvironmentFileEntry {
+    const root = this.getScopeRoot(agent, scope, true);
+    const target = resolveContainedPath(root, relPath);
+    const existed = fs.existsSync(target);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const verified = resolveContainedPath(root, relPath);
+    fs.writeFileSync(verified, bytes);
+    const normRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const action = existed ? 'modified' : 'created';
+    this.recentChanges.set(`${scope}:${scope === 'shared' ? 'global' : agent.id}:${normRel}`, { action, at: Date.now() });
+    this.eventBus.emitEvent({
+      type: 'env_file_changed',
+      data: { agentId: agent.id, scope, path: normRel, event: action, timestamp: new Date().toISOString() },
+    });
+    const stat = fs.statSync(verified);
+    return {
+      scope,
+      path: normRel,
+      name: path.basename(verified),
+      size: stat.size,
+      isDirectory: false,
+      updatedAt: stat.mtime.toISOString(),
+      recentAction: action,
+    };
+  }
+
+  deleteFile(agent: AgentRecord, scope: 'workspace' | 'shared', relPath: string): boolean {
+    const root = this.getScopeRoot(agent, scope, true);
+    const target = resolveContainedPath(root, relPath);
+    if (path.resolve(target) === path.resolve(fs.realpathSync(root))) {
+      throw new SandboxViolationError('Cannot delete root directory');
+    }
+    if (!fs.existsSync(target)) return false;
+    if (fs.statSync(target).isDirectory()) {
+      throw new SandboxViolationError('Refusing to recursively delete directory');
+    }
+    fs.unlinkSync(target);
+    const normRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    this.eventBus.emitEvent({
+      type: 'env_file_changed',
+      data: { agentId: agent.id, scope, path: normRel, event: 'deleted', timestamp: new Date().toISOString() },
+    });
+    return true;
+  }
+
+  ensureWatcher(_agent: AgentRecord): void {
+    // Desktop-home files are polled cleanly on open & updated immediately on write/delete.
+  }
+
+  recordActivity(item: Omit<EnvActivityItem, 'id' | 'timestamp'>): EnvActivityItem {
+    const full: EnvActivityItem = {
+      id: `dact-${crypto.randomUUID().slice(0, 10)}`,
+      timestamp: new Date().toISOString(),
+      ...item,
+      detail: this.scrub(item.detail).slice(0, 280),
+    };
+    const list = this.activityByAgent.get(item.agentId) ?? [];
+    list.unshift(full);
+    if (list.length > MAX_ACTIVITY_PER_AGENT) list.length = MAX_ACTIVITY_PER_AGENT;
+    this.activityByAgent.set(item.agentId, list);
+    this.eventBus.emitEvent({ type: 'env_activity', data: full });
+    return full;
+  }
+
+  listActivity(agentId: string, limit = 100): EnvActivityItem[] {
+    return (this.activityByAgent.get(agentId) ?? []).slice(0, limit);
+  }
+
+  dispose(): void {
+    if (this.idleTimer) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = null;
+    }
+    this.buildAbort?.abort();
+    this.killAll();
+    for (const m of this.metas.values()) {
+      this.stopFrameLoop(m);
+      if (m.containerId) {
+        void this.transport.stopContainer(m.containerId, 5).catch(() => {});
+      }
+    }
+  }
+}

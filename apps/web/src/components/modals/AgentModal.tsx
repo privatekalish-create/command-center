@@ -1,0 +1,1019 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  formatReasoningEffortLabel,
+  type AgentApprovalMode,
+  type AgentIconId,
+  type AgentRecord,
+  type AgentStatus,
+  type BrowserProfileRecord,
+  type EnvironmentMode,
+  type ModelCatalogEntry,
+  type ProviderRecord,
+  type ReasoningEffort,
+  type SharedFolderMountMode,
+} from '@command-center/shared';
+import { Globe, Lock, Monitor, MousePointerClick, RefreshCw, Trash2, X } from 'lucide-react';
+import { api } from '../../lib/api.js';
+import { AGENT_ICON_CATALOG, AgentAvatarIcon, getAgentIconMeta } from '../icons/AgentAvatarIcon.js';
+
+function formatContextWindow(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+  return String(tokens);
+}
+
+interface AgentModalProps {
+  open: boolean;
+  editingAgent: AgentRecord | null;
+  providers: ProviderRecord[];
+  browserProfiles?: BrowserProfileRecord[];
+  onClose: () => void;
+  onSaved: (agent: AgentRecord) => Promise<void>;
+  onDeleted: (agentId: string) => Promise<void>;
+}
+
+export function AgentModal({ open, editingAgent, providers, browserProfiles = [], onClose, onSaved, onDeleted }: AgentModalProps) {
+  const [name, setName] = useState('');
+  const [division, setDivision] = useState('Command');
+  const [role, setRole] = useState('');
+  const [icon, setIcon] = useState<AgentIconId>('terminal-dev');
+  const [previewStatus, setPreviewStatus] = useState<AgentStatus>('executing');
+  const [primaryProviderId, setPrimaryProviderId] = useState<string>('');
+  const [fallbackProviderId, setFallbackProviderId] = useState<string>('');
+  const [modelOverride, setModelOverride] = useState('');
+  const [useCustomModel, setUseCustomModel] = useState(false);
+  const [reasoningEffort, setReasoningEffort] = useState<'' | ReasoningEffort>('');
+  const [privacyStrict, setPrivacyStrict] = useState(false);
+  const [approvalMode, setApprovalMode] = useState<AgentApprovalMode>('inherit_global');
+  const [createIsolatedBrowser, setCreateIsolatedBrowser] = useState(true);
+  const [autoApproveBenignBrowserClicks, setAutoApproveBenignBrowserClicks] = useState(false);
+  const [compactMode, setCompactMode] = useState<'inherit' | 'custom'>('inherit');
+  const [compactThresholdPct, setCompactThresholdPct] = useState(60);
+  const [compactKeepTurns, setCompactKeepTurns] = useState(8);
+  const [excludeFromAutoReset, setExcludeFromAutoReset] = useState(false);
+  const [envMode, setEnvMode] = useState<EnvironmentMode>('native');
+  const [mountSharedFolder, setMountSharedFolder] = useState<SharedFolderMountMode>('none');
+  const [envIdleMinutes, setEnvIdleMinutes] = useState<string>('');
+  const [envMemoryMb, setEnvMemoryMb] = useState<string>('');
+  const [envCpuCores, setEnvCpuCores] = useState<string>('');
+  const [browserProfileId, setBrowserProfileId] = useState<string>('');
+  const [soulMd, setSoulMd] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [refreshedCatalogByProvider, setRefreshedCatalogByProvider] = useState<Record<string, ModelCatalogEntry[]>>({});
+  const [error, setError] = useState<string | null>(null);
+
+  const providersRef = useRef(providers);
+  providersRef.current = providers;
+  const editingAgentRef = useRef(editingAgent);
+  editingAgentRef.current = editingAgent;
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setRefreshingModels(false);
+    const currentEditing = editingAgentRef.current;
+    const currentProviders = providersRef.current;
+    if (currentEditing) {
+      setName(currentEditing.name);
+      setDivision(currentEditing.division);
+      setRole(currentEditing.role);
+      setIcon(currentEditing.icon ?? 'terminal-dev');
+      setPreviewStatus('executing');
+      setPrimaryProviderId(currentEditing.primaryProviderId ?? '');
+      setFallbackProviderId(currentEditing.fallbackProviderId ?? '');
+      setModelOverride(currentEditing.modelOverride ?? '');
+      setReasoningEffort((currentEditing.reasoningEffort as ReasoningEffort | null) ?? '');
+      const prov = currentProviders.find((p) => p.id === currentEditing.primaryProviderId);
+      const knownIds = new Set([
+        ...(prov?.modelCatalog?.map((m) => m.id) ?? []),
+        ...(prov?.availableModels ?? []),
+      ]);
+      setUseCustomModel(Boolean(currentEditing.modelOverride && !knownIds.has(currentEditing.modelOverride)));
+      setPrivacyStrict(currentEditing.privacyStrict);
+      setApprovalMode(currentEditing.approvalMode ?? 'inherit_global');
+      setAutoApproveBenignBrowserClicks(Boolean(currentEditing.toolPolicy?.autoApproveBenignBrowserClicks));
+      const cc = currentEditing.toolPolicy?.contextCompaction as
+        | { mode?: string; compactThresholdPercent?: number; keepRecentTurns?: number; excludeFromAutoReset?: boolean }
+        | undefined;
+      setCompactMode(cc?.mode === 'custom' ? 'custom' : 'inherit');
+      setCompactThresholdPct(typeof cc?.compactThresholdPercent === 'number' ? cc.compactThresholdPercent : 60);
+      setCompactKeepTurns(typeof cc?.keepRecentTurns === 'number' ? cc.keepRecentTurns : 8);
+      setExcludeFromAutoReset(Boolean(cc?.excludeFromAutoReset));
+      const env = currentEditing.environment;
+      setEnvMode(env?.mode ?? 'native');
+      setMountSharedFolder(env?.mountSharedFolder ?? 'none');
+      setEnvIdleMinutes(env?.idleTimeoutMinutes != null ? String(env.idleTimeoutMinutes) : '');
+      setEnvMemoryMb(env?.memoryLimitMb != null ? String(env.memoryLimitMb) : '');
+      setEnvCpuCores(env?.cpuCores != null ? String(env.cpuCores) : '');
+      setBrowserProfileId(currentEditing.browserProfileId ?? '');
+      setSoulMd('');
+    } else {
+      setName('');
+      setDivision('Operations');
+      setRole('Specialist Agent');
+      setIcon('terminal-dev');
+      setPreviewStatus('executing');
+      setPrimaryProviderId(currentProviders[0]?.id ?? '');
+      setFallbackProviderId('');
+      setModelOverride('');
+      setUseCustomModel(false);
+      setReasoningEffort('');
+      setPrivacyStrict(false);
+      setApprovalMode('inherit_global');
+      setCreateIsolatedBrowser(true);
+      setAutoApproveBenignBrowserClicks(false);
+      setCompactMode('inherit');
+      setCompactThresholdPct(60);
+      setCompactKeepTurns(8);
+      setExcludeFromAutoReset(false);
+      setEnvMode('native');
+      setMountSharedFolder('none');
+      setEnvIdleMinutes('');
+      setEnvMemoryMb('');
+      setEnvCpuCores('');
+      setBrowserProfileId('');
+      setSoulMd('');
+    }
+  }, [open, editingAgent?.id]);
+
+  // Non-destructively fill initial provider when creating if list loads after modal opens
+  useEffect(() => {
+    if (!open || editingAgent || primaryProviderId || providers.length === 0) return;
+    setPrimaryProviderId(providers[0].id);
+  }, [open, editingAgent, primaryProviderId, providers]);
+
+  if (!open) return null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setError('Agent name is required.');
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      if (editingAgent) {
+        const updated = await api.updateAgent(editingAgent.id, {
+          name: name.trim(),
+          division: division.trim() || 'Command',
+          role: role.trim() || 'Specialist Agent',
+          icon,
+          primaryProviderId: primaryProviderId || null,
+          fallbackProviderId: fallbackProviderId || null,
+          modelOverride: modelOverride.trim() || null,
+          reasoningEffort: reasoningEffort || null,
+          browserProfileId: browserProfileId || null,
+          privacyStrict,
+          approvalMode,
+          environment: {
+            mode: envMode,
+            mountSharedFolder,
+            idleTimeoutMinutes: envIdleMinutes.trim() ? Math.max(1, Number(envIdleMinutes)) : null,
+            memoryLimitMb: envMemoryMb.trim() ? Math.max(512, Number(envMemoryMb)) : null,
+            cpuCores: envCpuCores.trim() ? Math.max(0.5, Number(envCpuCores)) : null,
+          },
+          toolPolicy: {
+            ...(editingAgent.toolPolicy ?? {}),
+            autoApproveBenignBrowserClicks,
+            contextCompaction:
+              compactMode === 'custom'
+                ? {
+                    mode: 'custom',
+                    autoCompactEnabled: true,
+                    compactThresholdPercent: compactThresholdPct,
+                    keepRecentTurns: compactKeepTurns,
+                    excludeFromAutoReset,
+                  }
+                : { mode: 'inherit', excludeFromAutoReset },
+          },
+        });
+        await onSaved(updated);
+      } else {
+        const created = await api.createAgent({
+          name: name.trim(),
+          division: division.trim() || 'Command',
+          role: role.trim() || 'Specialist Agent',
+          icon,
+          primaryProviderId: primaryProviderId || null,
+          fallbackProviderId: fallbackProviderId || null,
+          modelOverride: modelOverride.trim() || null,
+          reasoningEffort: reasoningEffort || null,
+          browserProfileId: browserProfileId || null,
+          privacyStrict,
+          approvalMode,
+          createIsolatedBrowser: browserProfileId ? false : createIsolatedBrowser,
+          autoApproveBenignBrowserClicks,
+          environment: {
+            mode: envMode,
+            mountSharedFolder,
+            idleTimeoutMinutes: envIdleMinutes.trim() ? Math.max(1, Number(envIdleMinutes)) : null,
+            memoryLimitMb: envMemoryMb.trim() ? Math.max(512, Number(envMemoryMb)) : null,
+            cpuCores: envCpuCores.trim() ? Math.max(0.5, Number(envCpuCores)) : null,
+          },
+          soulMd: soulMd.trim() || undefined,
+        });
+        await onSaved(created);
+      }
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!editingAgent) return;
+    setSaving(true);
+    try {
+      await api.deleteAgent(editingAgent.id);
+      await onDeleted(editingAgent.id);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={editingAgent ? `Edit ${editingAgent.name}` : 'Create Agent'}
+        className="w-full max-w-2xl max-h-[90vh] flex flex-col border panel-radius overflow-hidden"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+      >
+        <div
+          className="shrink-0 px-4 py-3 border-b flex items-center justify-between"
+          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+        >
+          <h2 className="font-mono-tech text-xs font-semibold tracking-[0.16em]" style={{ color: 'var(--accent-primary)' }}>
+            {editingAgent ? `EDIT AGENT — ${editingAgent.name.toUpperCase()}` : 'CREATE AGENT'}
+          </h2>
+          <button
+            type="button"
+            aria-label="Close agent modal"
+            onClick={onClose}
+            className="p-1 cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSubmit(e)} className="flex-1 overflow-y-auto p-4 space-y-3 text-xs">
+          {error && (
+            <div
+              className="p-2 border text-xs"
+              style={{
+                backgroundColor: 'var(--status-danger-bg)',
+                borderColor: 'var(--status-danger)',
+                color: 'var(--status-danger)',
+              }}
+            >
+              {error}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="space-y-1">
+              <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                AGENT NAME
+              </span>
+              <input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full px-2.5 py-1.5 border outline-none"
+                style={{
+                  backgroundColor: 'var(--bg-input)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+                placeholder="e.g. Analyst"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                TEAM
+              </span>
+              <input
+                value={division}
+                onChange={(e) => setDivision(e.target.value)}
+                className="w-full px-2.5 py-1.5 border outline-none"
+                style={{
+                  backgroundColor: 'var(--bg-input)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+                placeholder="Operations / Engineering / Research"
+              />
+            </label>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+              ROLE / SPECIALIZATION
+            </span>
+            <input
+              value={role}
+              onChange={(e) => setRole(e.target.value)}
+              className="w-full px-2.5 py-1.5 border outline-none"
+              style={{
+                backgroundColor: 'var(--bg-input)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+              placeholder="e.g. Code Review & Systems Architecture"
+            />
+          </label>
+
+          {/* Animated Agent Icon Picker (20 Original Command Center Icons) */}
+          <div
+            className="p-3 border control-radius space-y-2.5"
+            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <AgentAvatarIcon icon={icon} status={previewStatus} size={44} showBadge />
+                <div className="min-w-0">
+                  <div className="font-mono-tech text-[10px] tracking-[0.14em]" style={{ color: 'var(--accent-primary)' }}>
+                    AGENT ICON ({AGENT_ICON_CATALOG.length} ANIMATED)
+                  </div>
+                  <div className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                    {getAgentIconMeta(icon).label}
+                  </div>
+                  <div className="font-mono-tech text-[10px]" style={{ color: 'var(--status-success)' }}>
+                    {previewStatus === 'executing'
+                      ? `WORKING: ${getAgentIconMeta(icon).workingHint}`
+                      : previewStatus === 'awaiting_auth'
+                        ? 'STATE: Awaiting approval'
+                        : 'STATE: Idle'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1" role="group" aria-label="Preview icon animation state">
+                {(
+                  [
+                    { id: 'idle', label: 'IDLE' },
+                    { id: 'executing', label: 'WORKING' },
+                    { id: 'awaiting_auth', label: 'AUTH' },
+                  ] as const
+                ).map((mode) => {
+                  const active = previewStatus === mode.id;
+                  return (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => setPreviewStatus(mode.id)}
+                      className="px-2 py-1 border font-mono-tech text-[9.5px] cursor-pointer"
+                      style={{
+                        backgroundColor: active ? 'var(--accent-bg-strong)' : 'var(--bg-input)',
+                        borderColor: active ? 'var(--border-focus)' : 'var(--border-subtle)',
+                        color:
+                          active
+                            ? mode.id === 'executing'
+                              ? 'var(--status-success)'
+                              : mode.id === 'awaiting_auth'
+                                ? 'var(--status-danger)'
+                                : 'var(--accent-primary)'
+                            : 'var(--text-muted)',
+                      }}
+                    >
+                      {mode.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-4 sm:grid-cols-5 gap-1.5" role="radiogroup" aria-label="Select agent icon">
+              {AGENT_ICON_CATALOG.map((item) => {
+                const selected = item.id === icon;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-label={`${item.label} (${item.workingHint})`}
+                    aria-pressed={selected}
+                    onClick={() => setIcon(item.id)}
+                    className="flex flex-col items-center gap-1 p-1.5 border control-radius cursor-pointer transition-colors hover:brightness-115"
+                    style={{
+                      backgroundColor: selected ? 'var(--accent-bg)' : 'var(--bg-input)',
+                      borderColor: selected ? 'var(--border-focus)' : 'var(--border-subtle)',
+                    }}
+                  >
+                    <AgentAvatarIcon icon={item.id} status={previewStatus} size={32} />
+                    <span
+                      className="font-mono-tech text-[8.5px] leading-tight text-center truncate w-full"
+                      style={{ color: selected ? 'var(--accent-primary)' : 'var(--text-secondary)' }}
+                    >
+                      {item.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="space-y-1">
+              <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                PRIMARY PROVIDER
+              </span>
+              <select
+                value={primaryProviderId}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setPrimaryProviderId(nextId);
+                  setModelOverride('');
+                  setUseCustomModel(false);
+                  setReasoningEffort('');
+                }}
+                className="w-full px-2 py-1.5 border outline-none"
+                style={{
+                  backgroundColor: 'var(--bg-input)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <option value="">-- Unassigned --</option>
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                BACKUP / FALLBACK MODEL
+              </span>
+              <select
+                value={fallbackProviderId}
+                onChange={(e) => setFallbackProviderId(e.target.value)}
+                className="w-full px-2 py-1.5 border outline-none"
+                style={{
+                  backgroundColor: 'var(--bg-input)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <option value="">None</option>
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <span className="block text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                Default None — never spends another provider&apos;s quota unless explicitly configured.
+              </span>
+            </label>
+          </div>
+
+          {(() => {
+            const selectedProv = providers.find((p) => p.id === primaryProviderId) ?? null;
+            const catalog =
+              (primaryProviderId ? refreshedCatalogByProvider[primaryProviderId] : undefined) ??
+              selectedProv?.modelCatalog ??
+              [];
+            const catalogIds = new Set(catalog.map((m) => m.id));
+            const extraModels = (selectedProv?.availableModels ?? []).filter((id) => !catalogIds.has(id));
+            const handleRefreshModels = async () => {
+              if (!primaryProviderId || refreshingModels) return;
+              setRefreshingModels(true);
+              setError(null);
+              try {
+                const res = await api.refreshProviderModels(primaryProviderId);
+                if (res.models.length > 0) {
+                  setRefreshedCatalogByProvider((prev) => ({ ...prev, [primaryProviderId]: res.models }));
+                }
+              } catch (err) {
+                setError(err instanceof Error ? err.message : String(err));
+              } finally {
+                setRefreshingModels(false);
+              }
+            };
+            const activeModelId =
+              modelOverride ||
+              (typeof selectedProv?.config?.model === 'string' ? selectedProv.config.model : '') ||
+              '';
+            const selectedCatalogEntry =
+              catalog.find((m) => m.id === activeModelId) ??
+              (modelOverride ? catalog.find((m) => m.id === modelOverride) : undefined);
+            const supportsReasoning = Boolean(
+              selectedCatalogEntry?.supportsReasoningEffort ?? selectedProv?.supportsReasoningEffort,
+            );
+            const reasoningLevels: ReasoningEffort[] =
+              selectedCatalogEntry?.reasoningLevels && selectedCatalogEntry.reasoningLevels.length > 0
+                ? selectedCatalogEntry.reasoningLevels
+                : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+            const defaultModelId =
+              typeof selectedProv?.config?.model === 'string' && selectedProv.config.model.trim()
+                ? selectedProv.config.model.trim()
+                : '';
+            const defaultModelLabel = defaultModelId
+              ? `Provider Default (${defaultModelId})`
+              : 'Provider Default';
+            const selectValue = useCustomModel ? '__custom__' : modelOverride;
+
+            return (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="block space-y-1">
+                    <span className="flex items-center justify-between gap-2 font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                      <span>MODEL</span>
+                      {primaryProviderId && (
+                        <button
+                          type="button"
+                          data-testid="agent-modal-refresh-models-btn"
+                          disabled={refreshingModels}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            void handleRefreshModels();
+                          }}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 border font-mono-tech text-[9px] tracking-wider cursor-pointer disabled:opacity-50"
+                          style={{
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--accent-primary)',
+                            backgroundColor: 'var(--bg-elevated)',
+                          }}
+                          title="Fetch latest models from this provider without clearing your form"
+                        >
+                          <RefreshCw className={`w-2.5 h-2.5 ${refreshingModels ? 'animate-spin' : ''}`} />
+                          {refreshingModels ? 'REFRESHING...' : 'REFRESH'}
+                        </button>
+                      )}
+                    </span>
+                    <select
+                      aria-label="Model"
+                      value={selectValue}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === '__custom__') {
+                          setUseCustomModel(true);
+                        } else {
+                          setUseCustomModel(false);
+                          setModelOverride(val);
+                          const targetId = val || defaultModelId;
+                          const entry = catalog.find((m) => m.id === targetId);
+                          if (entry && !entry.supportsReasoningEffort) {
+                            setReasoningEffort('');
+                          } else if (
+                            reasoningEffort &&
+                            entry?.reasoningLevels &&
+                            !entry.reasoningLevels.includes(reasoningEffort)
+                          ) {
+                            setReasoningEffort('');
+                          }
+                        }
+                      }}
+                      className="w-full px-2 py-1.5 border outline-none font-mono-tech text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <option value="">{defaultModelLabel}</option>
+                      {catalog.map((m) => {
+                        const tags = [
+                          m.contextWindow ? formatContextWindow(m.contextWindow) : null,
+                          m.supportsVision ? 'Vision' : null,
+                          m.supportsReasoningEffort ? 'Reasoning' : null,
+                        ].filter(Boolean);
+                        return (
+                          <option key={m.id} value={m.id}>
+                            {m.label || m.id}
+                            {tags.length > 0 ? ` (${tags.join(' · ')})` : ''}
+                          </option>
+                        );
+                      })}
+                      {extraModels.map((id) => (
+                        <option key={id} value={id}>
+                          {id}
+                        </option>
+                      ))}
+                      <option value="__custom__">Custom model ID...</option>
+                    </select>
+                  </label>
+
+                  {supportsReasoning ? (
+                    <label className="block space-y-1">
+                      <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                        REASONING / THINKING EFFORT
+                      </span>
+                      <select
+                        aria-label="Reasoning / Thinking Effort"
+                        value={reasoningEffort}
+                        onChange={(e) => setReasoningEffort(e.target.value as '' | ReasoningEffort)}
+                        className="w-full px-2 py-1.5 border outline-none font-mono-tech text-[11px]"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <option value="">Default</option>
+                        {reasoningLevels.map((lvl) => (
+                          <option key={lvl} value={lvl}>
+                            {formatReasoningEffortLabel(lvl)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : (
+                    <div className="flex items-end pb-1.5 text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                      {selectedCatalogEntry
+                        ? `Context: ${formatContextWindow(selectedCatalogEntry.contextWindow)} · ${
+                            selectedCatalogEntry.supportsVision ? 'Vision' : 'Text-only'
+                          }${selectedCatalogEntry.supportsTools ? ' · Tools' : ''}`
+                        : selectedProv
+                          ? `${selectedProv.supportsVision ? 'Vision' : 'Text-only'}${
+                              selectedProv.supportsTools ? ' · Tools' : ''
+                            }`
+                          : 'Select a primary provider to see models.'}
+                    </div>
+                  )}
+                </div>
+
+                {useCustomModel && (
+                  <label className="block space-y-1">
+                    <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                      CUSTOM MODEL ID
+                    </span>
+                    <input
+                      value={modelOverride}
+                      onChange={(e) => setModelOverride(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                      }}
+                      placeholder="e.g. gemini-helium, claude-sonnet-5-6, gpt-6.2-sol, grok-4.7"
+                    />
+                  </label>
+                )}
+
+                {supportsReasoning && selectedCatalogEntry && (
+                  <div className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    Context: {formatContextWindow(selectedCatalogEntry.contextWindow)} ·{' '}
+                    {selectedCatalogEntry.supportsVision ? 'Vision' : 'Text-only'}
+                    {selectedCatalogEntry.supportsTools ? ' · Tools' : ''} · Effort:{' '}
+                    {reasoningLevels.map(formatReasoningEffortLabel).join(' / ')}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          <label
+            className="flex items-start gap-2.5 p-2.5 border cursor-pointer"
+            style={{
+              backgroundColor: privacyStrict ? 'var(--status-success-bg)' : 'var(--bg-panel)',
+              borderColor: privacyStrict ? 'var(--status-success-muted)' : 'var(--border-subtle)',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={privacyStrict}
+              onChange={(e) => setPrivacyStrict(e.target.checked)}
+              className="mt-0.5"
+            />
+            <div>
+              <div className="flex items-center gap-1 font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--status-success)' }}>
+                <Lock className="w-3 h-3" />
+                PRIVACY STRICT (LOCAL-ONLY LOCK)
+              </div>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Blocks failover to any cloud provider if the local server goes offline.
+              </div>
+            </div>
+          </label>
+
+          {browserProfiles.some((p) => p.agentId === null) && (
+            <label className="block space-y-1">
+              <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                BROWSER PROFILE ASSIGNMENT
+              </span>
+              <select
+                value={browserProfileId}
+                onChange={(e) => setBrowserProfileId(e.target.value)}
+                className="w-full px-2 py-1.5 border outline-none text-[11px]"
+                style={{
+                  backgroundColor: 'var(--bg-input)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <option value="">Isolated Profile (Default)</option>
+                {browserProfiles
+                  .filter((p) => p.agentId === null)
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      Shared: {p.name} ({p.slug})
+                    </option>
+                  ))}
+              </select>
+            </label>
+          )}
+
+          {!editingAgent && !browserProfileId && (
+            <label
+              className="flex items-start gap-2.5 p-2.5 border cursor-pointer"
+              style={{
+                backgroundColor: createIsolatedBrowser ? 'var(--accent-bg)' : 'var(--bg-panel)',
+                borderColor: createIsolatedBrowser ? 'var(--border-focus)' : 'var(--border-subtle)',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={createIsolatedBrowser}
+                onChange={(e) => setCreateIsolatedBrowser(e.target.checked)}
+                className="mt-0.5"
+              />
+              <div>
+                <div
+                  className="flex items-center gap-1 font-mono-tech text-[10px] font-semibold"
+                  style={{ color: 'var(--accent-primary)' }}
+                >
+                  <Globe className="w-3 h-3" />
+                  ISOLATED AGENT ENVIRONMENT (DEFAULT)
+                </div>
+                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Creates a dedicated persistent Chromium browser profile, private workspace folder (<code>files/</code>, <code>skills/</code>, <code>SOUL.md</code>, <code>AGENTS.md</code>, <code>MEMORY.md</code>), and scoped terminal directory for this agent.
+                </div>
+              </div>
+            </label>
+          )}
+
+          <label className="block space-y-1">
+            <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+              APPROVAL MODE (PER AGENT)
+            </span>
+            <select
+              data-testid="agent-approval-mode-select"
+              value={approvalMode}
+              onChange={(e) => setApprovalMode(e.target.value as AgentApprovalMode)}
+              className="w-full px-2 py-1.5 border outline-none text-[11px]"
+              style={{
+                backgroundColor: 'var(--bg-input)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <option value="inherit_global">Inherit Global Default</option>
+              <option value="manual">Manual (Ask before every mutating action)</option>
+              <option value="smart_auto">Smart Auto-Approve (Safe work auto-runs; unsafe always pauses)</option>
+              <option value="unrestricted">Unrestricted (Auto-run all allowed tools; payment cards stay gated)</option>
+            </select>
+          </label>
+
+          <label
+            className="flex items-start gap-2.5 p-2.5 border cursor-pointer"
+            style={{
+              backgroundColor: autoApproveBenignBrowserClicks ? 'var(--status-success-bg)' : 'var(--bg-panel)',
+              borderColor: autoApproveBenignBrowserClicks ? 'var(--status-success-muted)' : 'var(--border-subtle)',
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={autoApproveBenignBrowserClicks}
+              onChange={(e) => setAutoApproveBenignBrowserClicks(e.target.checked)}
+              className="mt-0.5"
+            />
+            <div>
+              <div
+                className="flex items-center gap-1 font-mono-tech text-[10px] font-semibold"
+                style={{ color: autoApproveBenignBrowserClicks ? 'var(--status-success)' : 'var(--text-primary)' }}
+              >
+                <MousePointerClick className="w-3 h-3" />
+                AUTO-APPROVE BENIGN BROWSING CLICKS
+              </div>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Allows navigation links, tabs, and non-submit UI toggles without prompting. Payments, transfers, form submits, Vault fills, deletions, and canvas clicks always require approval.
+              </div>
+            </div>
+          </label>
+
+          {/* Environment Mode (Native vs On-Demand Isolated Linux Desktop Container) */}
+          <div className="p-2.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-panel)', borderColor: envMode === 'isolated_desktop' ? 'var(--accent-primary)' : 'var(--border-subtle)' }}>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="inline-flex items-center gap-1.5 font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                <Monitor className="w-3.5 h-3.5" />
+                ENVIRONMENT MODE
+              </span>
+              <select
+                aria-label="Environment Mode"
+                data-testid="agent-env-mode-select"
+                value={envMode}
+                onChange={(e) => setEnvMode(e.target.value as EnvironmentMode)}
+                className="px-2 py-1 border font-mono-tech text-[10px] outline-none"
+                style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+              >
+                <option value="native">Native (Default — no Docker required)</option>
+                <option value="isolated_desktop">Isolated Desktop (Linux Container via Docker)</option>
+              </select>
+            </div>
+            {envMode === 'isolated_desktop' && (
+              <div className="space-y-2 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                  Runs a private Debian/Openbox Linux desktop container with its own <code>/home/agent</code> folder and Chromium profile. Vault secrets stay strictly on the host and are never mounted into the container.
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <label className="space-y-0.5 col-span-2 sm:col-span-1">
+                    <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>SHARED FOLDER</span>
+                    <select
+                      aria-label="Mount Shared Folder"
+                      value={mountSharedFolder}
+                      onChange={(e) => setMountSharedFolder(e.target.value as SharedFolderMountMode)}
+                      className="w-full px-1.5 py-1 border font-mono-tech text-[10px] outline-none"
+                      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                    >
+                      <option value="none">None (Strict)</option>
+                      <option value="read-only">Read-only</option>
+                      <option value="read-write">Read-write</option>
+                    </select>
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>IDLE (MIN)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      placeholder="Global"
+                      value={envIdleMinutes}
+                      onChange={(e) => setEnvIdleMinutes(e.target.value)}
+                      className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none"
+                      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>RAM (MB)</span>
+                    <input
+                      type="number"
+                      min={512}
+                      step={256}
+                      placeholder="Global"
+                      value={envMemoryMb}
+                      onChange={(e) => setEnvMemoryMb(e.target.value)}
+                      className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none"
+                      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>CPU CORES</span>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={16}
+                      step={0.5}
+                      placeholder="Global"
+                      value={envCpuCores}
+                      onChange={(e) => setEnvCpuCores(e.target.value)}
+                      className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none"
+                      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {editingAgent && (
+            <div className="p-2.5 border control-radius space-y-2" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                  CONTEXT AUTO-COMPACT
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    aria-label="Context Auto-Compact Mode"
+                    value={compactMode}
+                    onChange={(e) => setCompactMode(e.target.value as 'inherit' | 'custom')}
+                    className="px-2 py-0.5 border font-mono-tech text-[10px] outline-none"
+                    style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                  >
+                    <option value="inherit">Inherit Global</option>
+                    <option value="custom">Custom for this Agent</option>
+                  </select>
+                  {compactMode === 'custom' && (
+                    <button
+                      type="button"
+                      onClick={() => setCompactMode('inherit')}
+                      className="px-1.5 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+              </div>
+              {compactMode === 'custom' && (
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-0.5">
+                    <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>THRESHOLD %</span>
+                    <input
+                      type="number"
+                      min={15}
+                      max={95}
+                      value={compactThresholdPct}
+                      onChange={(e) => setCompactThresholdPct(Math.max(15, Math.min(95, Number(e.target.value) || 60)))}
+                      className="w-full px-2 py-1 border font-mono-tech text-[10.5px] outline-none"
+                      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                    />
+                  </label>
+                  <label className="space-y-0.5">
+                    <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>KEEP RECENT TURNS</span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={50}
+                      value={compactKeepTurns}
+                      onChange={(e) => setCompactKeepTurns(Math.max(2, Math.min(50, Number(e.target.value) || 8)))}
+                      className="w-full px-2 py-1 border font-mono-tech text-[10.5px] outline-none"
+                      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                    />
+                  </label>
+                </div>
+              )}
+              <label className="flex items-center gap-2 text-[10.5px] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={excludeFromAutoReset}
+                  onChange={(e) => setExcludeFromAutoReset(e.target.checked)}
+                />
+                <span style={{ color: 'var(--text-secondary)' }}>Exclude from automatic fresh-chat reset</span>
+              </label>
+            </div>
+          )}
+
+          {!editingAgent && (
+            <label className="block space-y-1">
+              <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                INITIAL SOUL.MD (OPTIONAL)
+              </span>
+              <textarea
+                value={soulMd}
+                onChange={(e) => setSoulMd(e.target.value)}
+                rows={3}
+                className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                style={{
+                  backgroundColor: 'var(--bg-input)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+                placeholder="Voice, temperament, core principles (editable anytime in the Soul tab)"
+              />
+            </label>
+          )}
+
+          <div className="pt-2 flex items-center justify-between gap-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+            {editingAgent ? (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleDelete()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 border font-mono-tech text-[10px] cursor-pointer"
+                style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger)' }}
+              >
+                <Trash2 className="w-3 h-3" />
+                DELETE AGENT
+              </button>
+            ) : (
+              <div />
+            )}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-3 py-1.5 border font-mono-tech text-[10px] cursor-pointer"
+                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+              >
+                CANCEL
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-4 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                style={{
+                  backgroundColor: 'var(--accent-bg-strong)',
+                  borderColor: 'var(--border-focus)',
+                  color: 'var(--accent-primary)',
+                }}
+              >
+                {saving ? 'SAVING...' : editingAgent ? 'SAVE CHANGES' : 'CREATE'}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

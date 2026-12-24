@@ -1,0 +1,393 @@
+import {
+  AgentToolPolicySchema,
+  normalizeAgentEnvironmentConfig,
+  type AgentMcpBindingRecord,
+  type AgentRecord,
+  type AgentToolPolicy,
+  type RiskCategory,
+  type RiskTier,
+  type SecuritySettings,
+} from '@command-center/shared';
+import { HARD_APPROVAL_TIERS } from './riskClassifier.js';
+import { classifyToolSafety, resolveEffectiveApprovalMode } from './safetyClassifier.js';
+
+export { resolveEffectiveApprovalMode };
+
+export const DEFAULT_BUILTIN_TOOLS = [
+  'workspace_list_files',
+  'workspace_read_file',
+  'workspace_write_file',
+  'workspace_delete_file',
+  'memory_search',
+  'memory_save',
+  'report_quiet_exit',
+  'browser_open',
+  'browser_list_tabs',
+  'browser_navigate',
+  'browser_snapshot',
+  'browser_click',
+  'browser_hover',
+  'browser_drag',
+  'browser_type',
+  'browser_fill_fields',
+  'browser_scroll',
+  'browser_select',
+  'browser_wait',
+  'browser_screenshot',
+  'browser_close_tab',
+  'browser_vault_fill',
+  'vault_fill_login',
+  'vault_fill_totp',
+  'vault_fill_card',
+  'vault_fill_contact',
+  'terminal_exec',
+  'browser_request_takeover',
+  'delegate_task',
+  'table_query',
+  'table_upsert_row',
+  'dashboard_list',
+  'dashboard_create',
+  'dashboard_upsert_widget',
+  'dashboard_delete_widget',
+  'ui_get_appearance',
+  'ui_update_appearance',
+  'desktop_start_docker',
+  'desktop_screenshot',
+  'desktop_open_file',
+  'desktop_exec',
+  'desktop_click',
+  'desktop_type',
+  'desktop_hotkey',
+  'desktop_request_takeover',
+  'agent_list_creation_options',
+  'agent_create',
+];
+
+export const STANDING_GRANT_FORBIDDEN_TIERS: ReadonlySet<RiskTier> = new Set<RiskTier>([
+  'FINANCIAL',
+  'DESTRUCTIVE',
+  'SETTINGS_CHANGE',
+]);
+
+export const STANDING_GRANT_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set<string>([
+  'vault_fill_card',
+  'workspace_delete_file',
+]);
+
+export const VAULT_LOGIN_GRANT_TOOLS: ReadonlySet<string> = new Set<string>([
+  'vault_fill_login',
+  'vault_fill_totp',
+  'browser_vault_fill',
+  'vault_fill_contact',
+]);
+
+export const BROWSER_INTERACTION_GRANT_TOOLS: ReadonlySet<string> = new Set<string>([
+  'browser_click',
+  'browser_type',
+  'browser_fill_fields',
+  'browser_select',
+  'browser_drag',
+]);
+
+export function isStandingGrantEligible(toolName: string, riskTier: RiskTier): boolean {
+  if (STANDING_GRANT_FORBIDDEN_TOOLS.has(toolName)) return false;
+  if (STANDING_GRANT_FORBIDDEN_TIERS.has(riskTier)) return false;
+  return true;
+}
+
+export function normalizeAgentToolPolicy(raw: Record<string, unknown> | undefined | null): AgentToolPolicy {
+  const parsed = AgentToolPolicySchema.safeParse({
+    allowedBuiltInTools: Array.isArray(raw?.allowedBuiltInTools) ? raw.allowedBuiltInTools : DEFAULT_BUILTIN_TOOLS,
+    autoApproveWorkspaceWrites:
+      typeof raw?.autoApproveWorkspaceWrites === 'boolean' ? raw.autoApproveWorkspaceWrites : false,
+    autoApproveBenignBrowserClicks:
+      typeof raw?.autoApproveBenignBrowserClicks === 'boolean' ? raw.autoApproveBenignBrowserClicks : false,
+    maxToolSteps: typeof raw?.maxToolSteps === 'number' ? raw.maxToolSteps : 8,
+  });
+  if (parsed.success) return parsed.data;
+  return {
+    allowedBuiltInTools: [...DEFAULT_BUILTIN_TOOLS],
+    autoApproveWorkspaceWrites: false,
+    autoApproveBenignBrowserClicks: false,
+    maxToolSteps: 8,
+  };
+}
+
+export type PolicyDecision =
+  | {
+      action: 'allow';
+      reason: string;
+      autoApproved?: boolean;
+      riskCategory?: RiskCategory;
+      riskReason?: string;
+      neverPermanentBypass?: boolean;
+    }
+  | {
+      action: 'require_approval';
+      reason: string;
+      autoApproved?: false;
+      riskCategory: RiskCategory;
+      riskReason: string;
+      neverPermanentBypass: boolean;
+    }
+  | { action: 'deny'; reason: string };
+
+export interface EvaluateToolCallInput {
+  agent: AgentRecord;
+  qualifiedToolName: string;
+  rawToolName: string;
+  source: 'builtin' | 'mcp' | 'acp';
+  riskTier: RiskTier;
+  mcpServerId?: string;
+  serverAccountLabel?: string;
+  binding?: AgentMcpBindingRecord | null;
+  args: Record<string, unknown>;
+  turnTainted: boolean;
+  browserTargetBenign?: boolean;
+  security?: Pick<
+    SecuritySettings,
+    | 'defaultApprovalMode'
+    | 'smartAutoAlwaysAskShell'
+    | 'smartAutoAlwaysAskBrowserClick'
+    | 'smartAutoAlwaysAskOutsideWorkspace'
+  >;
+  sharedRoot?: string | null;
+}
+
+const DEFAULT_SECURITY_POLICY: Pick<
+  SecuritySettings,
+  | 'defaultApprovalMode'
+  | 'smartAutoAlwaysAskShell'
+  | 'smartAutoAlwaysAskBrowserClick'
+  | 'smartAutoAlwaysAskOutsideWorkspace'
+> = {
+  defaultApprovalMode: 'manual',
+  smartAutoAlwaysAskShell: false,
+  smartAutoAlwaysAskBrowserClick: true,
+  smartAutoAlwaysAskOutsideWorkspace: true,
+};
+
+/**
+ * Hard code-level policy engine. Never delegates security decisions to prompts.
+ */
+export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
+  const policy = normalizeAgentToolPolicy(input.agent.toolPolicy);
+  const security = input.security ?? DEFAULT_SECURITY_POLICY;
+  const effectiveMode = resolveEffectiveApprovalMode(input.agent, security);
+
+  // 1. Strict allowlist checks
+  if (input.source === 'builtin') {
+    if (!policy.allowedBuiltInTools.includes(input.rawToolName)) {
+      return {
+        action: 'deny',
+        reason: `Tool "${input.rawToolName}" is not in ${input.agent.name}'s allowed built-in tool list.`,
+      };
+    }
+    if (
+      input.rawToolName === 'desktop_start_docker' &&
+      normalizeAgentEnvironmentConfig(input.agent.environment ?? input.agent.toolPolicy?.environment).mode !==
+        'isolated_desktop'
+    ) {
+      return {
+        action: 'deny',
+        reason: 'desktop_start_docker is restricted to agents granted an isolated desktop VM.',
+      };
+    }
+  } else if (input.source === 'mcp') {
+    if (!input.binding) {
+      return {
+        action: 'deny',
+        reason: `Agent "${input.agent.name}" has no MCP binding for server "${input.mcpServerId ?? 'unknown'}".`,
+      };
+    }
+    if (input.serverAccountLabel && input.binding.accountScope !== input.serverAccountLabel) {
+      return {
+        action: 'deny',
+        reason: `Account scope mismatch: binding expects "${input.binding.accountScope}" but MCP server is scoped to "${input.serverAccountLabel}".`,
+      };
+    }
+    if (!input.binding.allowedTools.includes(input.rawToolName)) {
+      return {
+        action: 'deny',
+        reason: `MCP tool "${input.rawToolName}" is not allowed for ${input.agent.name} on account "${input.binding.accountScope}".`,
+      };
+    }
+  }
+
+  // 2. Deterministic fail-closed safety classification
+  const safety = classifyToolSafety({
+    agent: input.agent,
+    rawToolName: input.rawToolName,
+    source: input.source,
+    riskTier: input.riskTier,
+    args: input.args,
+    turnTainted: input.turnTainted,
+    browserTargetBenign: input.browserTargetBenign,
+    security,
+    sharedRoot: input.sharedRoot ?? null,
+  });
+
+  // 2b. Explicit per-tool approval override on MCP binding always pauses
+  if (input.source === 'mcp' && input.binding?.requireApprovalOverrides?.[input.rawToolName] === true) {
+    return {
+      action: 'require_approval',
+      reason: `Per-agent binding requires operator approval for "${input.rawToolName}".`,
+      riskCategory: safety.safeToAutoApprove ? 'MANUAL_APPROVAL' : safety.riskCategory,
+      riskReason: `Per-agent MCP binding requires operator approval for "${input.rawToolName}".`,
+      neverPermanentBypass: safety.neverPermanentBypass,
+    };
+  }
+
+  // 3. Unrestricted Mode: auto-run all allowed tools except payment cards / FINANCIAL
+  if (effectiveMode === 'unrestricted') {
+    if (input.riskTier === 'FINANCIAL' || input.rawToolName === 'vault_fill_card') {
+      const reason = `Payment/Financial action "${input.rawToolName}" always requires Payment Approval even in Unrestricted mode.`;
+      return {
+        action: 'require_approval',
+        reason,
+        riskCategory: 'PAYMENT_VAULT',
+        riskReason: reason,
+        neverPermanentBypass: true,
+      };
+    }
+    const isReadOnly =
+      input.riskTier === 'READ_ONLY' &&
+      input.rawToolName !== 'terminal_exec' &&
+      input.rawToolName !== 'desktop_exec';
+    return {
+      action: 'allow',
+      autoApproved: !isReadOnly,
+      riskCategory: safety.riskCategory,
+      riskReason: isReadOnly
+        ? 'Allowed by read-only policy.'
+        : 'Auto-approved (Unrestricted mode)',
+      neverPermanentBypass: false,
+      reason: isReadOnly
+        ? 'Allowed by read-only policy.'
+        : 'Auto-approved (Unrestricted mode).',
+    };
+  }
+
+  // 4. Smart Auto-Approve Mode: auto-run safe reversible work, fail closed on unsafe rules
+  if (effectiveMode === 'smart_auto') {
+    if (safety.safeToAutoApprove) {
+      // Distinguish pure read-only allowed vs mutating/shell auto_approved
+      const isReadOnly =
+        input.riskTier === 'READ_ONLY' &&
+        input.rawToolName !== 'terminal_exec' &&
+        input.rawToolName !== 'desktop_exec';
+      return {
+        action: 'allow',
+        autoApproved: !isReadOnly,
+        riskCategory: safety.riskCategory,
+        riskReason: safety.riskReason,
+        neverPermanentBypass: false,
+        reason: isReadOnly
+          ? 'Allowed by read-only policy.'
+          : `Auto-approved (Smart Auto-Approve): ${safety.riskReason}`,
+      };
+    }
+    return {
+      action: 'require_approval',
+      reason: safety.riskReason,
+      riskCategory: safety.riskCategory,
+      riskReason: safety.riskReason,
+      neverPermanentBypass: safety.neverPermanentBypass,
+    };
+  }
+
+  // 4. Manual Mode (default)
+  // Optional per-agent auto-approve for verified benign browsing clicks/drags ONLY.
+  // Never applies to FINANCIAL, DESTRUCTIVE, SETTINGS_CHANGE, form submits, Vault fills, or canvas clicks.
+  if (
+    input.source === 'builtin' &&
+    (input.rawToolName === 'browser_click' || input.rawToolName === 'browser_drag') &&
+    input.riskTier === 'EXTERNAL_SIDE_EFFECT' &&
+    input.browserTargetBenign === true &&
+    policy.autoApproveBenignBrowserClicks === true
+  ) {
+    return {
+      action: 'allow',
+      reason: `Allowed verified benign browser interaction (autoApproveBenignBrowserClicks is on for ${input.agent.name}).`,
+    };
+  }
+
+  // Hard approval floor for risky tiers
+  if (HARD_APPROVAL_TIERS.has(input.riskTier)) {
+    const category = safety.safeToAutoApprove ? 'MANUAL_APPROVAL' : safety.riskCategory;
+    const reason = safety.safeToAutoApprove
+      ? `Manual approval mode: ${input.riskTier} action requires operator approval.`
+      : safety.riskReason;
+    return {
+      action: 'require_approval',
+      reason,
+      riskCategory: category,
+      riskReason: reason,
+      neverPermanentBypass: safety.neverPermanentBypass,
+    };
+  }
+
+  // Workspace write rules (tainted turns ALWAYS force approval)
+  if (input.riskTier === 'WORKSPACE_WRITE') {
+    if (input.turnTainted) {
+      const reason = 'Turn contains untrusted external/file data (tainted); write requires operator approval.';
+      return {
+        action: 'require_approval',
+        reason,
+        riskCategory: 'UNTRUSTED_CONTENT',
+        riskReason: reason,
+        neverPermanentBypass: true,
+      };
+    }
+    if (input.source === 'builtin' && input.rawToolName === 'ui_update_appearance') {
+      return { action: 'allow', reason: 'Allowed UI appearance update on clean user-initiated turn.' };
+    }
+    if (!policy.autoApproveWorkspaceWrites) {
+      const reason = `Manual approval mode: workspace write requires operator approval for ${input.agent.name}.`;
+      return {
+        action: 'require_approval',
+        reason,
+        riskCategory: safety.safeToAutoApprove ? 'MANUAL_APPROVAL' : safety.riskCategory,
+        riskReason: safety.safeToAutoApprove ? reason : safety.riskReason,
+        neverPermanentBypass: safety.neverPermanentBypass,
+      };
+    }
+    return { action: 'allow', reason: 'Allowed by workspace write policy (clean untainted turn).' };
+  }
+
+  // Safety check even on read-only tools if accessing secret files or outside workspace
+  if (!safety.safeToAutoApprove) {
+    return {
+      action: 'require_approval',
+      reason: safety.riskReason,
+      riskCategory: safety.riskCategory,
+      riskReason: safety.riskReason,
+      neverPermanentBypass: safety.neverPermanentBypass,
+    };
+  }
+
+  // Read-only tools allowed once allowlist & safety checks pass
+  return { action: 'allow', reason: 'Allowed by read-only policy.' };
+}
+
+export function buildScopeSummary(params: {
+  source: 'builtin' | 'mcp' | 'acp';
+  rawToolName: string;
+  riskTier: RiskTier;
+  accountScope: string | null;
+  args: Record<string, unknown>;
+  reason: string;
+}): string {
+  const scopePart = params.accountScope ? ` [account: ${params.accountScope}]` : '';
+  const targetHint =
+    typeof params.args.name === 'string'
+      ? ` name=${params.args.name}`
+      : typeof params.args.path === 'string'
+        ? ` path=${params.args.path}`
+        : typeof params.args.to === 'string'
+          ? ` to=${params.args.to}`
+          : typeof params.args.amount !== 'undefined'
+            ? ` amount=${String(params.args.amount)}`
+            : '';
+  return `${params.source.toUpperCase()} ${params.rawToolName}${scopePart}${targetHint} — ${params.reason}`;
+}

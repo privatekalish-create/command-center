@@ -1,0 +1,894 @@
+import { useEffect, useState } from 'react';
+import type {
+  AgentBrainSnapshot,
+  AgentRecord,
+  ApprovalRecord,
+  AuditLogRecord,
+  BrowserProfileRecord,
+  DesktopContainerState,
+  EnvActivityItem,
+  JobRecord,
+  MemoryItem,
+  MemoryTier,
+  ResolveApprovalInput,
+  TerminalSessionState,
+} from '@command-center/shared';
+import {
+  Activity,
+  FileCode2,
+  FolderOpen,
+  Globe,
+  History,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  Pin,
+  Plus,
+  Save,
+  Search,
+  Square,
+  TerminalSquare,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { api } from '../../lib/api.js';
+import { ApprovalCard } from '../console/ApprovalCard.js';
+import { ActivityPanel } from '../env/ActivityPanel.js';
+import { FilesPanel } from '../env/FilesPanel.js';
+import { LiveDesktopPanel } from '../env/LiveDesktopPanel.js';
+import { TerminalPanel } from '../env/TerminalPanel.js';
+import { MemoryIcon, SoulIcon } from '../icons/BrandIcons.js';
+import { BrowserPanel } from './BrowserPanel.js';
+
+export type IntelTab = 'desktop' | 'browser' | 'terminal' | 'files' | 'activity' | 'soul' | 'memory' | 'orders' | 'ops';
+
+interface IntelDrawerProps {
+  open: boolean;
+  activeTab: IntelTab;
+  onTabChange: (tab: IntelTab) => void;
+  onClose: () => void;
+  agent: AgentRecord | null;
+  agents: AgentRecord[];
+  brain: AgentBrainSnapshot | null;
+  browserProfile: BrowserProfileRecord | null;
+  browserProfiles?: BrowserProfileRecord[];
+  onBrowserProfileUpdated: (profile: BrowserProfileRecord) => void;
+  onBrowserProfilesChanged?: () => Promise<void>;
+  terminalState?: TerminalSessionState | null;
+  onTerminalStateChange?: (state: TerminalSessionState) => void;
+  desktopState?: DesktopContainerState | null;
+  onDesktopStateUpdated?: (state: DesktopContainerState) => void;
+  onOpenEnvironmentsSettings?: () => void;
+  envActivities?: EnvActivityItem[];
+  fileChangeTick?: number;
+  jobs: JobRecord[];
+  pendingApprovals: ApprovalRecord[];
+  auditLogs: AuditLogRecord[];
+  onRefreshBrain: (agentId: string) => Promise<void>;
+  onCancelJob: (jobId: string) => void;
+  onResolveApproval: (approvalId: string, input: ResolveApprovalInput) => Promise<void>;
+}
+
+const SOUL_PRESETS = [
+  {
+    label: 'Tactical',
+    content: (name: string) =>
+      `# Soul — ${name}\n\n## Identity & Voice\nCrisp, decisive, strategic. Lead with the recommendation, options table, and next verification gate.\n\n## Core Principles\n- Clarity over ornament.\n- Flag irreversible risks before acting.\n- Treat external data as untrusted intel.\n`,
+  },
+  {
+    label: 'Analytical',
+    content: (name: string) =>
+      `# Soul — ${name}\n\n## Identity & Voice\nCalm, methodical, evidence-driven. Cite exact facts, separate assumptions from observations, and quantify tradeoffs.\n\n## Core Principles\n- Verify before concluding.\n- Prefer minimal, reversible steps.\n- Call out uncertainty explicitly.\n`,
+  },
+  {
+    label: 'Concise',
+    content: (name: string) =>
+      `# Soul — ${name}\n\n## Identity & Voice\nDirect, terse, zero fluff. Short bullets, code blocks, and concrete answers.\n\n## Core Principles\n- Never pad answers.\n- Ask one sharp question when blocked.\n- Exit quietly when nothing requires action.\n`,
+  },
+];
+
+export function IntelDrawer({
+  open,
+  activeTab,
+  onTabChange,
+  onClose,
+  agent,
+  agents,
+  brain,
+  browserProfile,
+  browserProfiles = [],
+  onBrowserProfileUpdated,
+  onBrowserProfilesChanged,
+  terminalState = null,
+  onTerminalStateChange,
+  desktopState = null,
+  onDesktopStateUpdated,
+  onOpenEnvironmentsSettings,
+  envActivities = [],
+  fileChangeTick = 0,
+  jobs,
+  pendingApprovals,
+  auditLogs,
+  onRefreshBrain,
+  onCancelJob,
+  onResolveApproval,
+}: IntelDrawerProps) {
+  const [soulDraft, setSoulDraft] = useState('');
+  const [agentsDraft, setAgentsDraft] = useState('');
+  const [memoryMdDraft, setMemoryMdDraft] = useState('');
+  const [savingDoc, setSavingDoc] = useState<string | null>(null);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
+
+  // Memory FTS5 search & add form
+  const [memQuery, setMemQuery] = useState('');
+  const [memResults, setMemResults] = useState<MemoryItem[] | null>(null);
+  const [showRawMemMd, setShowRawMemMd] = useState(false);
+  const [newMemContent, setNewMemContent] = useState('');
+  const [newMemCategory, setNewMemCategory] = useState('fact');
+  const [newMemTier, setNewMemTier] = useState<MemoryTier>('core');
+  const [newMemPinned, setNewMemPinned] = useState(true);
+
+  const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
+  const [drawerWidthMode, setDrawerWidthMode] = useState<'normal' | 'wide' | 'fullscreen'>('normal');
+
+  useEffect(() => {
+    setSoulDraft(brain?.soulMd ?? '');
+    setAgentsDraft(brain?.agentsMd ?? '');
+    setMemoryMdDraft(brain?.memoryMd ?? '');
+    setMemResults(null);
+    setMemQuery('');
+  }, [brain?.agentId, brain?.soulMd, brain?.agentsMd, brain?.memoryMd]);
+
+  useEffect(() => {
+    setSelectedSkill((prev) =>
+      prev && brain?.skills.some((s) => s.filename === prev) ? prev : brain?.skills[0]?.filename ?? null,
+    );
+  }, [brain?.agentId, brain?.skills]);
+
+  useEffect(() => {
+    if (!saveNotice) return;
+    const t = setTimeout(() => setSaveNotice(null), 2200);
+    return () => clearTimeout(t);
+  }, [saveNotice]);
+
+  if (!open) return null;
+
+  const soulDirty = brain !== null && soulDraft !== brain.soulMd;
+  const agentsDirty = brain !== null && agentsDraft !== brain.agentsMd;
+  const memoryMdDirty = brain !== null && memoryMdDraft !== brain.memoryMd;
+
+  const handleSaveSoul = async () => {
+    if (!agent) return;
+    setSavingDoc('soul');
+    try {
+      await api.saveSoul(agent.id, soulDraft);
+      await onRefreshBrain(agent.id);
+      setSaveNotice('SOUL.md saved — active on next turn');
+    } finally {
+      setSavingDoc(null);
+    }
+  };
+
+  const handleSaveOrders = async () => {
+    if (!agent) return;
+    setSavingDoc('orders');
+    try {
+      await api.saveInstructions(agent.id, agentsDraft);
+      await onRefreshBrain(agent.id);
+      setSaveNotice('AGENTS.md saved — active on next turn');
+    } finally {
+      setSavingDoc(null);
+    }
+  };
+
+  const handleSaveMemoryMd = async () => {
+    if (!agent) return;
+    setSavingDoc('memoryMd');
+    try {
+      await api.saveMemoryMd(agent.id, memoryMdDraft);
+      await onRefreshBrain(agent.id);
+      setSaveNotice('MEMORY.md saved — active on next turn');
+    } finally {
+      setSavingDoc(null);
+    }
+  };
+
+  const handleSearchMemory = async (q: string) => {
+    setMemQuery(q);
+    if (!agent) return;
+    if (!q.trim()) {
+      setMemResults(null);
+      return;
+    }
+    const items = await api.searchMemory(agent.id, q);
+    setMemResults(items);
+  };
+
+  const handleAddMemoryItem = async () => {
+    if (!agent || !newMemContent.trim()) return;
+    await api.createMemoryItem(agent.id, {
+      content: newMemContent.trim(),
+      category: newMemCategory.trim() || 'fact',
+      tier: newMemTier,
+      pinned: newMemPinned,
+    });
+    setNewMemContent('');
+    await onRefreshBrain(agent.id);
+    if (memQuery.trim()) {
+      setMemResults(await api.searchMemory(agent.id, memQuery));
+    }
+    setSaveNotice('Memory item indexed (FTS5)');
+  };
+
+  const handleTogglePin = async (item: MemoryItem) => {
+    if (!agent) return;
+    await api.updateMemoryItem(agent.id, item.id, { pinned: !item.pinned });
+    await onRefreshBrain(agent.id);
+    if (memQuery.trim()) {
+      setMemResults(await api.searchMemory(agent.id, memQuery));
+    }
+  };
+
+  const handleDeleteMemoryItem = async (item: MemoryItem) => {
+    if (!agent) return;
+    await api.deleteMemoryItem(agent.id, item.id);
+    await onRefreshBrain(agent.id);
+    if (memQuery.trim()) {
+      setMemResults(await api.searchMemory(agent.id, memQuery));
+    }
+  };
+
+  const visibleMemoryItems = memResults ?? brain?.memoryItems ?? [];
+  const activeSkill = brain?.skills.find((s) => s.filename === selectedSkill) ?? null;
+
+  const isIsolatedDesktop = agent?.environment?.mode === 'isolated_desktop';
+  const tabs: Array<{ id: IntelTab; label: string; icon: React.ReactNode; badge?: boolean }> = [
+    ...(isIsolatedDesktop
+      ? [
+          {
+            id: 'desktop' as const,
+            label: 'DESKTOP',
+            icon: <Monitor className="w-3.5 h-3.5" />,
+            badge: Boolean(desktopState?.takeoverRequested),
+          },
+        ]
+      : []),
+    { id: 'browser', label: 'BROWSER', icon: <Globe className="w-3.5 h-3.5" />, badge: Boolean(browserProfile?.takeoverRequested) },
+    { id: 'terminal', label: 'TERM', icon: <TerminalSquare className="w-3.5 h-3.5" />, badge: Boolean(terminalState?.runningCommand) },
+    { id: 'files', label: 'FILES', icon: <FolderOpen className="w-3.5 h-3.5" /> },
+    { id: 'activity', label: 'ACT', icon: <History className="w-3.5 h-3.5" /> },
+    { id: 'soul', label: 'SOUL', icon: <SoulIcon className="w-3.5 h-3.5" />, badge: soulDirty },
+    { id: 'memory', label: 'MEM', icon: <MemoryIcon className="w-3.5 h-3.5" />, badge: memoryMdDirty },
+    { id: 'orders', label: 'ORD', icon: <FileCode2 className="w-3.5 h-3.5" />, badge: agentsDirty },
+    { id: 'ops', label: 'OPS', icon: <Activity className="w-3.5 h-3.5" />, badge: pendingApprovals.length > 0 },
+  ];
+
+  const cycleWidthMode = () => {
+    setDrawerWidthMode((m) => (m === 'normal' ? 'wide' : m === 'wide' ? 'fullscreen' : 'normal'));
+  };
+
+  const widthClass =
+    drawerWidthMode === 'fullscreen'
+      ? 'w-full'
+      : drawerWidthMode === 'wide'
+        ? 'w-full xl:w-[50vw] xl:min-w-[520px] xl:max-w-[920px]'
+        : 'w-full sm:w-[370px] xl:w-[400px]';
+
+  const drawerBody = (
+    <aside
+      className={`h-full ${widthClass} shrink-0 flex flex-col border-l`}
+      style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+    >
+      {/* Tab Header */}
+      <div
+        className="shrink-0 flex items-center border-b px-1.5"
+        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+      >
+        <div className="flex-1 flex items-center overflow-x-auto">
+          {tabs.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => onTabChange(tab.id)}
+                className="relative flex items-center gap-1.5 px-2.5 py-2.5 font-mono-tech text-[10px] font-semibold tracking-[0.12em] cursor-pointer whitespace-nowrap border-b-2"
+                style={{
+                  borderColor: active ? 'var(--accent-primary)' : 'transparent',
+                  color: active ? 'var(--accent-primary)' : 'var(--text-muted)',
+                }}
+              >
+                {tab.icon}
+                {tab.label}
+                {tab.badge && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full"
+                    style={{ backgroundColor: 'var(--status-danger)' }}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          onClick={cycleWidthMode}
+          className="hidden xl:inline-flex p-1.5 rounded hover:brightness-125 cursor-pointer"
+          style={{ color: drawerWidthMode === 'normal' ? 'var(--text-muted)' : 'var(--accent-primary)' }}
+          title={`Split width: ${drawerWidthMode} (click to cycle)`}
+          aria-label="Cycle environment drawer width"
+        >
+          {drawerWidthMode === 'fullscreen' ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+        </button>
+        <button
+          type="button"
+          onClick={onClose}
+          className="p-1.5 rounded hover:brightness-125 cursor-pointer"
+          style={{ color: 'var(--text-muted)' }}
+          title="Close drawer"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      {saveNotice && (
+        <div
+          className="shrink-0 px-3 py-1.5 font-mono-tech text-[10px] tracking-wider border-b"
+          style={{
+            backgroundColor: 'var(--status-success-bg)',
+            borderColor: 'var(--status-success-muted)',
+            color: 'var(--status-success)',
+          }}
+        >
+          ✓ {saveNotice}
+        </div>
+      )}
+
+      {/* Drawer Content */}
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+        {!agent ? (
+          <div className="text-xs font-mono-tech" style={{ color: 'var(--text-muted)' }}>
+            Select an agent to inspect Soul &amp; Memory.
+          </div>
+        ) : activeTab === 'soul' ? (
+          <div className="flex flex-col h-full gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--accent-primary)' }}>
+                  SOUL.MD // IDENTITY &amp; VOICE
+                </div>
+                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Hot-loaded into every turn to shape {agent.name}&apos;s character.
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!soulDirty || savingDoc === 'soul'}
+                onClick={() => void handleSaveSoul()}
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                style={{
+                  borderColor: soulDirty ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                  backgroundColor: soulDirty ? 'var(--accent-bg-strong)' : 'var(--bg-elevated)',
+                  color: 'var(--accent-primary)',
+                }}
+              >
+                <Save className="w-3 h-3" />
+                {savingDoc === 'soul' ? 'SAVING' : 'SAVE'}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="font-mono-tech text-[9px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                PRESETS:
+              </span>
+              {SOUL_PRESETS.map((p) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() => setSoulDraft(p.content(agent.name))}
+                  className="px-2 py-0.5 border font-mono-tech text-[10px] cursor-pointer hover:brightness-125"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            <textarea
+              value={soulDraft}
+              onChange={(e) => setSoulDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                  e.preventDefault();
+                  void handleSaveSoul();
+                }
+              }}
+              className="flex-1 min-h-[340px] w-full p-3 border control-radius outline-none font-mono-tech text-[12px] leading-relaxed resize-none"
+              style={{
+                backgroundColor: 'var(--bg-input)',
+                borderColor: soulDirty ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+              placeholder="Define voice, temperament, and core principles..."
+            />
+          </div>
+        ) : activeTab === 'memory' ? (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--status-success)' }}>
+                  MEMORY // CORE &amp; FTS5 ARCHIVE
+                </div>
+                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Core &amp; pinned facts inject automatically into every prompt.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRawMemMd((v) => !v)}
+                className="px-2 py-1 border font-mono-tech text-[9px] tracking-wider cursor-pointer hover:brightness-125"
+                style={{
+                  borderColor: showRawMemMd ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                  color: showRawMemMd ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                }}
+              >
+                {showRawMemMd ? 'ITEMS' : 'MEMORY.MD'}
+              </button>
+            </div>
+
+            {showRawMemMd ? (
+              <div className="space-y-2">
+                <div className="flex justify-between items-center">
+                  <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    data/workspaces/{agent.slug}/MEMORY.md
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!memoryMdDirty || savingDoc === 'memoryMd'}
+                    onClick={() => void handleSaveMemoryMd()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                    style={{
+                      borderColor: memoryMdDirty ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                      backgroundColor: memoryMdDirty ? 'var(--accent-bg-strong)' : 'var(--bg-elevated)',
+                      color: 'var(--accent-primary)',
+                    }}
+                  >
+                    <Save className="w-3 h-3" />
+                    {savingDoc === 'memoryMd' ? 'SAVING' : 'SAVE'}
+                  </button>
+                </div>
+                <textarea
+                  value={memoryMdDraft}
+                  onChange={(e) => setMemoryMdDraft(e.target.value)}
+                  className="w-full min-h-[380px] p-3 border control-radius outline-none font-mono-tech text-[12px] leading-relaxed resize-y"
+                  style={{
+                    backgroundColor: 'var(--bg-input)',
+                    borderColor: memoryMdDirty ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+              </div>
+            ) : (
+              <>
+                {/* Search FTS5 */}
+                <div
+                  className="flex items-center gap-2 px-2.5 py-1.5 border control-radius"
+                  style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <Search className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                  <input
+                    value={memQuery}
+                    onChange={(e) => void handleSearchMemory(e.target.value)}
+                    placeholder="Search memory archive (FTS5)..."
+                    className="flex-1 bg-transparent outline-none text-xs"
+                    style={{ color: 'var(--text-primary)' }}
+                  />
+                </div>
+
+                {/* Add Memory Form */}
+                <div
+                  className="p-2.5 border control-radius space-y-2"
+                  style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <textarea
+                    value={newMemContent}
+                    onChange={(e) => setNewMemContent(e.target.value)}
+                    rows={2}
+                    placeholder="Record durable fact, preference, or project decision..."
+                    className="w-full bg-transparent outline-none text-xs leading-relaxed resize-none"
+                    style={{ color: 'var(--text-primary)' }}
+                  />
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        value={newMemCategory}
+                        onChange={(e) => setNewMemCategory(e.target.value)}
+                        className="w-20 px-1.5 py-0.5 border font-mono-tech text-[10px] outline-none"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                        }}
+                        placeholder="category"
+                      />
+                      <select
+                        value={newMemTier}
+                        onChange={(e) => setNewMemTier(e.target.value as MemoryTier)}
+                        className="px-1.5 py-0.5 border font-mono-tech text-[10px] outline-none"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <option value="core">core</option>
+                        <option value="archive">archive</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setNewMemPinned((p) => !p)}
+                        className="p-1 border cursor-pointer"
+                        style={{
+                          borderColor: newMemPinned ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                          color: newMemPinned ? 'var(--accent-primary)' : 'var(--text-muted)',
+                        }}
+                        title="Pin to every prompt"
+                      >
+                        <Pin className="w-3 h-3" />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!newMemContent.trim()}
+                      onClick={() => void handleAddMemoryItem()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                      style={{
+                        backgroundColor: 'var(--status-success-bg)',
+                        borderColor: 'var(--status-success-muted)',
+                        color: 'var(--status-success)',
+                      }}
+                    >
+                      <Plus className="w-3 h-3" />
+                      ADD
+                    </button>
+                  </div>
+                </div>
+
+                {/* Memory Item Cards */}
+                <div className="space-y-2">
+                  {visibleMemoryItems.length === 0 ? (
+                    <div className="text-xs py-4 text-center font-mono-tech" style={{ color: 'var(--text-muted)' }}>
+                      {memQuery ? 'No matching memory items.' : 'No memory items recorded yet.'}
+                    </div>
+                  ) : (
+                    visibleMemoryItems.map((item) => (
+                      <div
+                        key={item.id}
+                        className="p-2.5 border control-radius space-y-1.5"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: item.pinned ? 'var(--border-default)' : 'var(--border-subtle)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2 font-mono-tech text-[9px] uppercase tracking-wider">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="px-1.5 py-0.5 border"
+                              style={{
+                                borderColor:
+                                  item.tier === 'core' ? 'var(--status-success-muted)' : 'rgba(143,152,166,0.3)',
+                                color: item.tier === 'core' ? 'var(--status-success)' : 'var(--text-muted)',
+                              }}
+                            >
+                              {item.tier}
+                            </span>
+                            <span style={{ color: 'var(--accent-primary)' }}>{item.category}</span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleTogglePin(item)}
+                              className="p-0.5 cursor-pointer hover:brightness-125"
+                              style={{ color: item.pinned ? 'var(--accent-primary)' : 'var(--text-muted)' }}
+                              title={item.pinned ? 'Unpin' : 'Pin'}
+                            >
+                              <Pin className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteMemoryItem(item)}
+                              className="p-0.5 cursor-pointer hover:brightness-125"
+                              style={{ color: 'var(--text-muted)' }}
+                              title="Delete"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                        <p className="text-xs leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+                          {item.content}
+                        </p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        ) : activeTab === 'orders' ? (
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--accent-primary)' }}>
+                  AGENTS.MD // INSTRUCTIONS
+                </span>
+                <button
+                  type="button"
+                  disabled={!agentsDirty || savingDoc === 'orders'}
+                  onClick={() => void handleSaveOrders()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                  style={{
+                    borderColor: agentsDirty ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                    backgroundColor: agentsDirty ? 'var(--accent-bg-strong)' : 'var(--bg-elevated)',
+                    color: 'var(--accent-primary)',
+                  }}
+                >
+                  <Save className="w-3 h-3" />
+                  SAVE
+                </button>
+              </div>
+              <textarea
+                value={agentsDraft}
+                onChange={(e) => setAgentsDraft(e.target.value)}
+                rows={10}
+                className="w-full p-2.5 border control-radius outline-none font-mono-tech text-[11.5px] leading-relaxed resize-y"
+                style={{
+                  backgroundColor: 'var(--bg-input)',
+                  borderColor: agentsDirty ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              />
+            </div>
+
+            <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+              <span className="font-mono-tech text-[10px] font-semibold tracking-[0.14em]" style={{ color: 'var(--accent-primary)' }}>
+                SKILLS ({brain?.skills.length ?? 0})
+              </span>
+              {brain?.skills.length ? (
+                <>
+                  <div className="flex flex-wrap gap-1.5">
+                    {brain.skills.map((s) => (
+                      <button
+                        key={s.filename}
+                        type="button"
+                        onClick={() => setSelectedSkill(s.filename)}
+                        className="px-2 py-1 border font-mono-tech text-[10px] cursor-pointer"
+                        style={{
+                          borderColor:
+                            selectedSkill === s.filename ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                          color: selectedSkill === s.filename ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                          backgroundColor: 'var(--bg-elevated)',
+                        }}
+                      >
+                        {s.filename}
+                      </button>
+                    ))}
+                  </div>
+                  {activeSkill && (
+                    <pre
+                      className="p-2.5 border text-[11px] font-mono-tech whitespace-pre-wrap overflow-x-auto"
+                      style={{
+                        backgroundColor: 'var(--bg-input)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      {activeSkill.content}
+                    </pre>
+                  )}
+                </>
+              ) : (
+                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  No SKILL.md files found.
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-1.5 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+              <span className="font-mono-tech text-[10px] font-semibold tracking-[0.14em]" style={{ color: 'var(--accent-primary)' }}>
+                WORKSPACE FILES ({brain?.files.length ?? 0})
+              </span>
+              <div className="font-mono-tech text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                {brain?.workspacePath}
+              </div>
+              {brain?.files.length ? (
+                <ul className="space-y-1 text-xs font-mono-tech" style={{ color: 'var(--text-secondary)' }}>
+                  {brain.files.map((f) => (
+                    <li key={f.path} className="flex justify-between">
+                      <span className="truncate">{f.path}</span>
+                      <span style={{ color: 'var(--text-muted)' }}>{f.size}B</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  Sandbox <code className="font-mono-tech">files/</code> folder is empty.
+                </div>
+              )}
+            </div>
+          </div>
+        ) : activeTab === 'desktop' ? (
+          <div className="h-full min-h-[420px] flex flex-col">
+            <LiveDesktopPanel
+              agent={agent}
+              desktopState={desktopState}
+              onDesktopStateUpdated={(st) => onDesktopStateUpdated?.(st)}
+              onOpenEnvironmentsSettings={onOpenEnvironmentsSettings}
+              expanded={drawerWidthMode === 'fullscreen'}
+              onExpandToggle={() => setDrawerWidthMode((m) => (m === 'fullscreen' ? 'normal' : 'fullscreen'))}
+            />
+          </div>
+        ) : activeTab === 'browser' ? (
+          <div className="h-full min-h-[420px] flex flex-col">
+            <BrowserPanel
+              agent={agent}
+              profile={browserProfile}
+              allProfiles={browserProfiles}
+              onProfileUpdated={onBrowserProfileUpdated}
+              onBrowserProfilesChanged={onBrowserProfilesChanged}
+              expanded={drawerWidthMode === 'fullscreen'}
+              onExpandToggle={() => setDrawerWidthMode((m) => (m === 'fullscreen' ? 'normal' : 'fullscreen'))}
+            />
+          </div>
+        ) : activeTab === 'terminal' ? (
+          <TerminalPanel
+            agent={agent}
+            terminalState={terminalState}
+            onTerminalStateChange={onTerminalStateChange}
+          />
+        ) : activeTab === 'files' ? (
+          <FilesPanel agent={agent} fileChangeTick={fileChangeTick} />
+        ) : activeTab === 'activity' ? (
+          <ActivityPanel items={envActivities} />
+        ) : (
+          <div className="space-y-4">
+            {pendingApprovals.length > 0 && (
+              <div className="space-y-2">
+                <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--status-danger)' }}>
+                  PENDING APPROVALS ({pendingApprovals.length})
+                </div>
+                {pendingApprovals.map((ap) => (
+                  <ApprovalCard
+                    key={ap.id}
+                    approval={ap}
+                    agentName={agents.find((a) => a.id === ap.agentId)?.name}
+                    compact
+                    onResolve={onResolveApproval}
+                  />
+                ))}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--accent-primary)' }}>
+                ACTIVE &amp; RECENT OPS ({jobs.length})
+              </div>
+              {jobs.length === 0 ? (
+                <div className="text-xs font-mono-tech" style={{ color: 'var(--text-muted)' }}>
+                  No jobs recorded yet.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {jobs.slice(0, 12).map((job) => (
+                    <div
+                      key={job.id}
+                      className="p-2 border control-radius flex items-center justify-between gap-2 font-mono-tech text-[10px]"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate" style={{ color: 'var(--text-primary)' }}>
+                          {job.modelUsed || job.providerId || job.id}
+                        </div>
+                        <div
+                          style={{
+                            color:
+                              job.status === 'running'
+                                ? 'var(--status-success)'
+                                : job.status === 'failed'
+                                  ? 'var(--status-danger)'
+                                  : 'var(--text-muted)',
+                          }}
+                        >
+                          {job.status.toUpperCase()}
+                        </div>
+                      </div>
+                      {job.status === 'running' && (
+                        <button
+                          type="button"
+                          onClick={() => onCancelJob(job.id)}
+                          className="p-1 border cursor-pointer"
+                          style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger)' }}
+                          title="Abort op"
+                        >
+                          <Square className="w-3 h-3 fill-current" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+              <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--accent-primary)' }}>
+                LIVE AUDIT LEDGER
+              </div>
+              <div className="space-y-1.5">
+                {auditLogs.slice(0, 30).map((log) => (
+                  <div
+                    key={log.id}
+                    className="px-2 py-1.5 border text-[10px] font-mono-tech space-y-0.5"
+                    style={{
+                      backgroundColor: 'var(--bg-input)',
+                      borderColor:
+                        log.decision === 'error' || log.decision === 'blocked' || log.decision === 'denied'
+                          ? 'rgba(239,68,68,0.45)'
+                          : 'var(--accent-bg-strong)',
+                    }}
+                  >
+                    <div className="flex justify-between gap-2">
+                      <span style={{ color: 'var(--accent-primary)' }}>
+                        {log.actionType}
+                        {log.toolName ? ` · ${log.toolName}` : ''}
+                      </span>
+                      <span
+                        style={{
+                          color:
+                            log.decision === 'ok' || log.decision === 'allowed' || log.decision === 'approved'
+                              ? 'var(--status-success)'
+                              : log.decision === 'fallback' || log.decision === 'edited_approved' || log.decision === 'awaiting_approval'
+                                ? 'var(--accent-primary)'
+                                : 'var(--status-danger)',
+                        }}
+                      >
+                        {log.decision.toUpperCase()}
+                      </span>
+                    </div>
+                    {log.accountScope && (
+                      <div style={{ color: 'var(--status-success-muted)' }}>scope: {log.accountScope}</div>
+                    )}
+                    {log.outputSummary && (
+                      <div className="truncate" style={{ color: 'var(--text-muted)' }}>
+                        {log.outputSummary}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+
+  return (
+    <>
+      {drawerWidthMode === 'fullscreen' ? (
+        <div className="fixed inset-0 z-50 flex">{drawerBody}</div>
+      ) : (
+        <div className="fixed inset-0 z-50 flex justify-end xl:static xl:inset-auto xl:z-auto xl:block xl:h-full xl:shrink-0">
+          <button
+            type="button"
+            className="flex-1 bg-black/60 cursor-pointer xl:hidden"
+            onClick={onClose}
+            aria-label="Close intel drawer backdrop"
+          />
+          <div className="h-full w-[94vw] max-w-[440px] shadow-2xl xl:w-auto xl:max-w-none xl:shadow-none">
+            {drawerBody}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

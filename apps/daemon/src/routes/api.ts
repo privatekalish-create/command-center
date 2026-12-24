@@ -1,0 +1,2064 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import {
+  APP_VERSION,
+  ApprovalStatusSchema,
+  BrowserInteractInputSchema,
+  CHANGELOG,
+  CreateAgentInputSchema,
+  CreateApprovalGrantInputSchema,
+  CreateBrowserProfileInputSchema,
+  CreateChannelInputSchema,
+  CreateDashboardInputSchema,
+  CreateMcpServerInputSchema,
+  CreateMemoryItemInputSchema,
+  CreateProviderInputSchema,
+  CreateRoutineInputSchema,
+  CreateSharedTableInputSchema,
+  CreateVaultEntryInputSchema,
+  CreateWebhookInputSchema,
+  GlobalSettingsPatchSchema,
+  GlobalSettingsSchema,
+  GlobalSettingsSectionSchema,
+  MarkdownContentInputSchema,
+  ResolveApprovalInputSchema,
+  resolveEffectiveCompactionPolicy,
+  SaveTeachSkillInputSchema,
+  SendMessageInputSchema,
+  SetAgentApprovalModeInputSchema,
+  StartTeachInputSchema,
+  UpdateAgentInputSchema,
+  UpdateDashboardInputSchema,
+  UpdateMcpServerInputSchema,
+  UpdateMemoryItemInputSchema,
+  UpdateProviderInputSchema,
+  UpdateRemoteAccessInputSchema,
+  UpdateRoutineInputSchema,
+  UpdateVaultEntryInputSchema,
+  UpdateWebhookInputSchema,
+  UploadAttachmentInputSchema,
+  UploadBackgroundInputSchema,
+  UpsertAgentMcpBindingInputSchema,
+  UpsertDashboardWidgetInputSchema,
+  UpsertSharedRowInputSchema,
+  type AgentBrainSnapshot,
+  type AgentCompactionStatus,
+  type DiskUsageBreakdown,
+  type RemoteAccessSettings,
+  type SseEvent,
+} from '@command-center/shared';
+import { computeNextRun, parseCronExpression } from '../automation/cronParser.js';
+import type { RoutineScheduler } from '../automation/routineScheduler.js';
+import { generateWebhookSecret, hashWebhookSecret } from '../automation/webhookRouter.js';
+import type { BrowserManager } from '../browser/browserManager.js';
+import type { TeachRecorder } from '../browser/teachRecorder.js';
+import { persistRemoteAccessConfig, type DaemonConfig } from '../config/config.js';
+import type { CommandCenterStore } from '../db/database.js';
+import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
+import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
+import type { McpHub } from '../mcp/mcpHub.js';
+import type { AuthFlowManager } from '../providers/authFlowManager.js';
+import type { ModelRouter } from '../providers/modelRouter.js';
+import { getFamilyMeta, getProviderFamily, providerVaultHandle } from '../providers/providerCatalog.js';
+import { probeCliRuntime } from '../providers/processUtils.js';
+import { AgentProvisionError, provisionAgent } from '../runtime/agentProvisioner.js';
+import type { EventBus } from '../runtime/eventBus.js';
+import type { AgentOrchestrator } from '../runtime/orchestrator.js';
+import { extractSafeTextPreview, SandboxViolationError, type WorkspaceManager } from '../runtime/workspaceManager.js';
+import type { ApprovalGate } from '../safety/approvalGate.js';
+import {
+  BROWSER_INTERACTION_GRANT_TOOLS,
+  DEFAULT_BUILTIN_TOOLS,
+  isStandingGrantEligible,
+  normalizeAgentToolPolicy,
+  resolveEffectiveApprovalMode,
+  VAULT_LOGIN_GRANT_TOOLS,
+} from '../safety/policyEngine.js';
+import { classifyToolRisk } from '../safety/riskClassifier.js';
+import { BUILTIN_TOOL_CATALOG } from '../tools/builtinTools.js';
+import type { VaultService } from '../vault/vaultService.js';
+
+function slugify(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return base || `agent-${Date.now()}`;
+}
+
+export interface ApiDependencies {
+  config: DaemonConfig;
+  store: CommandCenterStore;
+  workspaces: WorkspaceManager;
+  router: ModelRouter;
+  authFlowManager?: AuthFlowManager;
+  orchestrator: AgentOrchestrator;
+  eventBus: EventBus;
+  approvalGate: ApprovalGate;
+  mcpHub: McpHub;
+  vaultService: VaultService;
+  browserManager: BrowserManager;
+  environmentRuntime?: EnvironmentRuntime;
+  desktopRuntime?: ContainerDesktopRuntime;
+  teachRecorder: TeachRecorder;
+  routineScheduler: RoutineScheduler;
+}
+
+export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): void {
+  const {
+    config,
+    store,
+    workspaces,
+    router,
+    authFlowManager,
+    orchestrator,
+    eventBus,
+    approvalGate,
+    mcpHub,
+    vaultService,
+    browserManager,
+    environmentRuntime,
+    desktopRuntime,
+    teachRecorder,
+    routineScheduler,
+  } = deps;
+
+  // Optional bearer token guard for LAN/Tailscale remote access mode
+  app.addHook('onRequest', async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!config.remoteAccess.enabled || !config.remoteAccess.bearerToken) return;
+    const urlPath = req.url.split('?')[0];
+    if ((!urlPath.startsWith('/api/') && !urlPath.startsWith('/ws/')) || urlPath === '/api/health') return;
+
+    const authHeader = req.headers.authorization;
+    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const queryToken = typeof (req.query as Record<string, unknown>)?.token === 'string'
+      ? ((req.query as Record<string, unknown>).token as string)
+      : '';
+    const supplied = bearer || queryToken;
+    if (supplied !== config.remoteAccess.bearerToken) {
+      return reply.code(401).send({ error: 'Unauthorized: valid Command Center bearer token required' });
+    }
+  });
+
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof SandboxViolationError) {
+      return reply.code(403).send({ error: err.message });
+    }
+    const maybeZod = err as { name?: string; issues?: unknown; statusCode?: number; message?: string };
+    if (maybeZod.name === 'ZodError') {
+      return reply.code(400).send({ error: 'Validation error', issues: maybeZod.issues });
+    }
+    const statusCode = maybeZod.statusCode ?? 500;
+    return reply.code(statusCode).send({ error: maybeZod.message ?? 'Internal server error' });
+  });
+
+  // -------------------------------------------------------------------------
+  // Health & Telemetry
+  // -------------------------------------------------------------------------
+
+  app.get('/api/health', async () => ({
+    ok: true,
+    service: 'command-center-daemon',
+    version: APP_VERSION,
+    remoteAuthEnabled: config.remoteAccess.enabled,
+    timestamp: new Date().toISOString(),
+  }));
+
+  app.get('/api/changelog', async () => ({
+    version: APP_VERSION,
+    entries: CHANGELOG,
+  }));
+
+  app.get('/api/telemetry', async () => orchestrator.getTelemetrySnapshot());
+
+  // -------------------------------------------------------------------------
+  // SSE Event Stream
+  // -------------------------------------------------------------------------
+
+  app.get('/api/events', async (req, reply) => {
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+
+    const writeEvent = (ev: SseEvent) => {
+      if (reply.raw.destroyed || reply.raw.writableEnded) return;
+      reply.raw.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+    };
+
+    writeEvent({ type: 'telemetry_snapshot', data: orchestrator.getTelemetrySnapshot() });
+
+    const unsubscribe = eventBus.subscribe(writeEvent);
+    const keepalive = setInterval(() => {
+      if (reply.raw.destroyed || reply.raw.writableEnded) return;
+      reply.raw.write(': keepalive\n\n');
+    }, 15_000);
+    keepalive.unref?.();
+
+    const cleanup = () => {
+      clearInterval(keepalive);
+      unsubscribe();
+    };
+    req.raw.on('close', cleanup);
+    req.raw.on('error', cleanup);
+  });
+
+  // -------------------------------------------------------------------------
+  // Providers (Google, Claude, ChatGPT, Grok, Local)
+  // -------------------------------------------------------------------------
+
+  const sanitizeProviderConfigWithVault = (
+    providerId: string,
+    providerName: string,
+    kind: string,
+    rawConfig: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const next = { ...rawConfig };
+    const rawKey = typeof next.apiKey === 'string' ? next.apiKey.trim() : '';
+    if (rawKey) {
+      const handle =
+        typeof next.vaultKeyHandle === 'string' && next.vaultKeyHandle.trim()
+          ? next.vaultKeyHandle.trim()
+          : providerVaultHandle(providerId);
+      const familyMeta = getFamilyMeta(getProviderFamily(kind as Parameters<typeof getProviderFamily>[0]));
+      vaultService.upsertProviderApiKey(handle, `${providerName} API Key`, familyMeta.domainScope, rawKey);
+      next.vaultKeyHandle = handle;
+      delete next.apiKey;
+    }
+    return next;
+  };
+
+  app.get('/api/providers', async () => ({ providers: router.listProvidersWithTelemetry() }));
+
+  app.get('/api/providers/catalog', async () => ({
+    families: router.getFamilyCatalogStatus(),
+    providers: router.listProvidersWithTelemetry(),
+  }));
+
+  app.post('/api/providers', async (req, reply) => {
+    const input = CreateProviderInputSchema.parse(req.body);
+    const id = input.id ?? `prov-${crypto.randomUUID().slice(0, 10)}`;
+    const sanitizedConfig = sanitizeProviderConfigWithVault(id, input.name, input.kind, input.config);
+    const created = store.createProvider({ ...input, id, config: sanitizedConfig });
+    router.rebuildProvider(created.id);
+    const health = created.enabled ? await router.checkProviderHealth(created.id) : null;
+    const provider = router.listProvidersWithTelemetry().find((p) => p.id === created.id) ?? created;
+    return reply.code(201).send({ provider, health });
+  });
+
+  app.patch('/api/providers/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const patch = UpdateProviderInputSchema.parse(req.body);
+    const existing = store.getProvider(id);
+    if (!existing) return reply.code(404).send({ error: 'Provider not found' });
+    const nextConfig = patch.config
+      ? sanitizeProviderConfigWithVault(
+          id,
+          patch.name ?? existing.name,
+          patch.kind ?? existing.kind,
+          { ...existing.config, ...patch.config },
+        )
+      : undefined;
+    const updated = store.updateProvider(id, { ...patch, ...(nextConfig ? { config: nextConfig } : {}) });
+    if (!updated) return reply.code(404).send({ error: 'Provider not found' });
+    router.rebuildProvider(id);
+    const provider = router.listProvidersWithTelemetry().find((p) => p.id === id) ?? updated;
+    return { provider };
+  });
+
+  app.delete('/api/providers/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    authFlowManager?.cancelAuthFlow(id);
+    const existing = store.getProvider(id);
+    const handle = existing && typeof existing.config.vaultKeyHandle === 'string' ? existing.config.vaultKeyHandle : '';
+    const deleted = store.deleteProvider(id);
+    if (!deleted) return reply.code(404).send({ error: 'Provider not found' });
+    if (handle) vaultService.deleteEntry(handle);
+    router.rebuildProvider(id);
+    return { ok: true };
+  });
+
+  app.post('/api/providers/:id/health', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const telemetry = await router.checkProviderHealth(id);
+    if (!telemetry) return reply.code(404).send({ error: 'Provider not found' });
+    return { telemetry };
+  });
+
+  app.post('/api/providers/:id/refresh-models', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getProvider(id);
+    if (!existing) return reply.code(404).send({ error: 'Provider not found' });
+    return await router.refreshProviderModels(id);
+  });
+
+  app.post('/api/providers/:id/api-key', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getProvider(id);
+    if (!existing) return reply.code(404).send({ error: 'Provider not found' });
+    const body = (req.body ?? {}) as { apiKey?: string };
+    const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+    if (!apiKey) return reply.code(400).send({ error: 'apiKey is required' });
+    const nextConfig = sanitizeProviderConfigWithVault(id, existing.name, existing.kind, {
+      ...existing.config,
+      apiKey,
+    });
+    store.updateProvider(id, { config: nextConfig, enabled: true });
+    router.rebuildProvider(id);
+    await router.checkProviderHealth(id);
+    const provider = router.listProvidersWithTelemetry().find((p) => p.id === id) ?? existing;
+    return { provider };
+  });
+
+  app.post('/api/providers/:id/auth/start', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getProvider(id);
+    if (!existing) return reply.code(404).send({ error: 'Provider not found' });
+    if (!authFlowManager) return reply.code(503).send({ error: 'AuthFlowManager unavailable' });
+    try {
+      const session = authFlowManager.startAuthFlow(existing);
+      return { session };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/providers/:id/auth/status', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getProvider(id);
+    if (!existing) return reply.code(404).send({ error: 'Provider not found' });
+    return { session: authFlowManager?.getSession(id) ?? null };
+  });
+
+  app.post('/api/providers/:id/auth/cancel', async (req) => {
+    const { id } = req.params as { id: string };
+    return { cancelled: authFlowManager?.cancelAuthFlow(id) ?? false };
+  });
+
+  app.post('/api/providers/:id/disconnect', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getProvider(id);
+    if (!existing) return reply.code(404).send({ error: 'Provider not found' });
+    authFlowManager?.cancelAuthFlow(id);
+    await router.resetProviderPool(id);
+    const handle = typeof existing.config.vaultKeyHandle === 'string' ? existing.config.vaultKeyHandle : '';
+    if (handle) vaultService.deleteEntry(handle);
+    const nextConfig = { ...existing.config };
+    delete nextConfig.apiKey;
+    delete nextConfig.vaultKeyHandle;
+    store.updateProvider(id, { config: nextConfig });
+    store.updateProviderHealth(id, 'not_configured', null, 'Disconnected by user');
+    router.rebuildProvider(id);
+    const provider = router.listProvidersWithTelemetry().find((p) => p.id === id) ?? existing;
+    return { provider };
+  });
+
+  app.post('/api/providers/install-agy', async (_req, reply) => {
+    const cmd =
+      process.platform === 'win32'
+        ? {
+            file: 'powershell.exe',
+            args: [
+              '-NoProfile',
+              '-ExecutionPolicy',
+              'Bypass',
+              '-Command',
+              'irm https://antigravity.google/cli/install.ps1 | iex',
+            ],
+          }
+        : {
+            file: 'sh',
+            args: ['-c', 'curl -fsSL https://antigravity.google/cli/install.sh | sh'],
+          };
+    const result = await new Promise<{ ok: boolean; output: string }>((resolve) => {
+      execFile(
+        cmd.file,
+        cmd.args,
+        { timeout: 120_000, maxBuffer: 2 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          const combined = [stdout, stderr, err ? String(err.message) : '']
+            .filter(Boolean)
+            .join('\n')
+            .trim();
+          resolve({ ok: !err, output: combined.slice(-2000) });
+        },
+      );
+    });
+    const probe = probeCliRuntime('agy', ['--version']);
+    for (const p of store.listProviders()) {
+      if (p.kind === 'google_acp') {
+        await router.checkProviderHealth(p.id).catch(() => {});
+      }
+    }
+    return reply.code(probe.installed || result.ok ? 200 : 500).send({
+      ok: probe.installed,
+      installed: probe.installed,
+      path: probe.path,
+      version: probe.version,
+      output: result.output,
+    });
+  });
+
+  app.post('/api/providers/:id/reset-pool', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const provider = store.getProvider(id);
+    if (!provider) return reply.code(404).send({ error: 'Provider not found' });
+    const cleared = await router.resetProviderPool(id);
+    const telemetry = router.getProviderTelemetry(id);
+    return { ok: true, cleared, telemetry };
+  });
+
+  // -------------------------------------------------------------------------
+  // Agents & Soul / Memory / Orders / Skills / Files
+  // -------------------------------------------------------------------------
+
+  app.get('/api/agents', async () => ({ agents: store.listAgents() }));
+
+  app.post('/api/agents', async (req, reply) => {
+    try {
+      const result = provisionAgent(req.body as Record<string, unknown>, {
+        store,
+        workspaces,
+        browserManager,
+        environmentRuntime,
+        desktopRuntime,
+        eventBus,
+      });
+      return reply.code(201).send(result);
+    } catch (err) {
+      if (err instanceof AgentProvisionError) {
+        return reply.code(err.statusCode).send({ error: err.message });
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/agents/:id/browser-profile', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+
+    const body = (req.body ?? {}) as { profileId?: string | null };
+    let profile;
+    if (typeof body.profileId === 'string' && body.profileId.trim()) {
+      const target = browserManager.getProfile(body.profileId.trim());
+      if (!target) return reply.code(404).send({ error: 'Target browser profile not found' });
+      store.updateAgent(agent.id, { browserProfileId: target.id });
+      profile = target;
+    } else {
+      if (agent.browserProfileId) {
+        store.updateAgent(agent.id, { browserProfileId: null });
+      }
+      profile = browserManager.ensureProfileForAgent(agent.id);
+    }
+
+    const browserTools = [
+      'browser_open',
+      'browser_list_tabs',
+      'browser_navigate',
+      'browser_snapshot',
+      'browser_click',
+      'browser_hover',
+      'browser_drag',
+      'browser_type',
+      'browser_fill_fields',
+      'browser_scroll',
+      'browser_select',
+      'browser_wait',
+      'browser_screenshot',
+      'browser_close_tab',
+      'browser_vault_fill',
+      'browser_request_takeover',
+    ];
+    const existingRaw = agent.toolPolicy ?? {};
+    if (existingRaw.isolatedBrowser === false || Array.isArray(existingRaw.allowedBuiltInTools)) {
+      const normalized = normalizeAgentToolPolicy(existingRaw);
+      const mergedTools = Array.from(new Set([...normalized.allowedBuiltInTools, ...browserTools]));
+      const nextPolicy: Record<string, unknown> = {
+        ...existingRaw,
+        allowedBuiltInTools: mergedTools,
+        autoApproveWorkspaceWrites: normalized.autoApproveWorkspaceWrites,
+        autoApproveBenignBrowserClicks: normalized.autoApproveBenignBrowserClicks,
+        maxToolSteps: normalized.maxToolSteps,
+      };
+      delete nextPolicy.isolatedBrowser;
+      store.updateAgent(agent.id, { toolPolicy: nextPolicy });
+    }
+
+    const audit = store.logAudit({
+      agentId: agent.id,
+      actionType: 'browser_profile_provisioned',
+      decision: 'ok',
+      outputSummary: `Provisioned isolated browser profile (${profile.slug}) for ${agent.name}`,
+    });
+    eventBus.emitEvent({ type: 'audit_logged', data: audit });
+
+    return { profile };
+  });
+
+  app.patch('/api/agents/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const patch = UpdateAgentInputSchema.parse(req.body);
+    const existing = store.getAgent(id);
+    if (!existing) return reply.code(404).send({ error: 'Agent not found' });
+    let nextToolPolicy = patch.toolPolicy;
+    if (patch.environment) {
+      const basePolicy = { ...(patch.toolPolicy ?? existing.toolPolicy ?? {}) };
+      basePolicy.environment = {
+        ...(existing.environment ?? { mode: 'native', mountSharedFolder: 'none', idleTimeoutMinutes: null, memoryLimitMb: null, cpuCores: null }),
+        ...patch.environment,
+      };
+      nextToolPolicy = basePolicy;
+    }
+    const updated = store.updateAgent(id, {
+      ...patch,
+      ...(nextToolPolicy ? { toolPolicy: nextToolPolicy } : {}),
+    });
+    if (!updated) return reply.code(404).send({ error: 'Agent not found' });
+    if (updated.environment?.mode === 'isolated_desktop' && desktopRuntime) {
+      desktopRuntime.ensureHomeDirs(updated.id);
+    }
+    if (
+      patch.primaryProviderId !== undefined ||
+      patch.fallbackProviderId !== undefined ||
+      patch.modelOverride !== undefined ||
+      patch.reasoningEffort !== undefined
+    ) {
+      await router.invalidateAgentSessions(id);
+    }
+    eventBus.emitEvent({ type: 'agent_updated', data: updated });
+    eventBus.emitEvent({ type: 'agent_status', data: { agentId: updated.id, status: updated.status } });
+    return { agent: updated };
+  });
+
+  app.patch('/api/agents/:agentId/approval-mode', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const input = SetAgentApprovalModeInputSchema.parse(req.body);
+    const existing = store.getAgent(agentId);
+    if (!existing) return reply.code(404).send({ error: 'Agent not found' });
+    const updated = store.updateAgent(agentId, { approvalMode: input.approvalMode });
+    if (!updated) return reply.code(404).send({ error: 'Agent not found' });
+    const effectiveApprovalMode = resolveEffectiveApprovalMode(updated, store.getGlobalSettings().security);
+    const audit = store.logAudit({
+      agentId: updated.id,
+      actionType: 'approval_mode_changed',
+      decision: 'ok',
+      outputSummary: `Approval mode set to ${input.approvalMode} (effective: ${effectiveApprovalMode}) for ${updated.name}`,
+    });
+    eventBus.emitEvent({ type: 'audit_logged', data: audit });
+    eventBus.emitEvent({ type: 'agent_updated', data: updated });
+    return { agent: updated, effectiveApprovalMode };
+  });
+
+  app.delete('/api/agents/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getAgent(id);
+    if (!existing) return reply.code(404).send({ error: 'Agent not found' });
+    await router.invalidateAgentSessions(id);
+    environmentRuntime?.killRunningCommand(id);
+    await desktopRuntime?.removeAgentDesktop(id, { removeHomeDir: true });
+    await browserManager.deleteProfileForAgent(id, { removeDir: true });
+    const deleted = store.deleteAgent(id);
+    if (!deleted) return reply.code(404).send({ error: 'Agent not found' });
+    try {
+      workspaces.deleteAgentWorkspace(existing.workspacePath);
+    } catch {
+      // ignore non-contained/locked path
+    }
+    store.deleteEmptyOrphanedRooms();
+    return { ok: true };
+  });
+
+  app.get('/api/agents/:id/brain', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+
+    const snapshot: AgentBrainSnapshot = {
+      agentId: agent.id,
+      slug: agent.slug,
+      workspacePath: agent.workspacePath,
+      soulMd: workspaces.readSoul(agent.workspacePath),
+      agentsMd: workspaces.readAgentsMd(agent.workspacePath),
+      memoryMd: workspaces.readMemoryMd(agent.workspacePath),
+      memoryItems: store.listMemoryItems(agent.id),
+      skills: workspaces.listSkills(agent.workspacePath),
+      files: workspaces.listFiles(agent.workspacePath),
+    };
+    return snapshot;
+  });
+
+  app.put('/api/agents/:id/soul', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const { content } = MarkdownContentInputSchema.parse(req.body);
+    workspaces.writeSoul(agent.workspacePath, content);
+    store.logAudit({
+      agentId: agent.id,
+      actionType: 'soul_updated',
+      decision: 'ok',
+      outputSummary: `Updated SOUL.md (${content.length} chars)`,
+    });
+    return { ok: true, soulMd: content };
+  });
+
+  app.put('/api/agents/:id/instructions', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const { content } = MarkdownContentInputSchema.parse(req.body);
+    workspaces.writeAgentsMd(agent.workspacePath, content);
+    store.logAudit({
+      agentId: agent.id,
+      actionType: 'instructions_updated',
+      decision: 'ok',
+      outputSummary: `Updated AGENTS.md (${content.length} chars)`,
+    });
+    return { ok: true, agentsMd: content };
+  });
+
+  app.put('/api/agents/:id/memory', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const { content } = MarkdownContentInputSchema.parse(req.body);
+    workspaces.writeMemoryMd(agent.workspacePath, content);
+    store.logAudit({
+      agentId: agent.id,
+      actionType: 'memory_md_updated',
+      decision: 'ok',
+      outputSummary: `Updated MEMORY.md (${content.length} chars)`,
+    });
+    return { ok: true, memoryMd: content };
+  });
+
+  app.post('/api/agents/:id/memory/items', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const input = CreateMemoryItemInputSchema.parse(req.body);
+    const res = store.createMemoryItemWithCap({
+      agentId: agent.id,
+      tier: input.tier,
+      category: input.category,
+      content: input.content,
+      pinned: input.pinned,
+    });
+    if (!res.saved) {
+      eventBus.emitEvent({
+        type: 'notification',
+        data: {
+          id: `ntf-memcap-${Date.now()}`,
+          level: 'warning',
+          title: `Memory Limit Reached — ${agent.name}`,
+          body: res.error ?? `Agent reached its maximum of ${res.limit} memories.`,
+          agentId: agent.id,
+          createdAt: new Date().toISOString(),
+        },
+      });
+      return reply.code(409).send({
+        error: res.error ?? 'Memory limit reached',
+        capReached: true,
+        currentCount: res.currentCount,
+        limit: res.limit,
+      });
+    }
+    return reply.code(201).send({ item: res.item, prunedCount: res.prunedCount });
+  });
+
+  app.patch('/api/agents/:id/memory/items/:itemId', async (req, reply) => {
+    const { id, itemId } = req.params as { id: string; itemId: string };
+    const patch = UpdateMemoryItemInputSchema.parse(req.body);
+    const item = store.updateMemoryItem(id, itemId, patch);
+    if (!item) return reply.code(404).send({ error: 'Memory item not found' });
+    return { item };
+  });
+
+  app.delete('/api/agents/:id/memory/items/:itemId', async (req, reply) => {
+    const { id, itemId } = req.params as { id: string; itemId: string };
+    const ok = store.deleteMemoryItem(id, itemId);
+    if (!ok) return reply.code(404).send({ error: 'Memory item not found' });
+    return { ok: true };
+  });
+
+  app.get('/api/agents/:id/memory/search', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const q = String((req.query as Record<string, unknown>)?.q ?? '');
+    return { items: store.searchMemory(agent.id, q) };
+  });
+
+  app.put('/api/agents/:id/skills/:filename', async (req, reply) => {
+    const { id, filename } = req.params as { id: string; filename: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const { content } = MarkdownContentInputSchema.parse(req.body);
+    const skill = workspaces.writeSkill(agent.workspacePath, filename, content);
+    return { skill };
+  });
+
+  app.get('/api/agents/:id/files/*', async (req, reply) => {
+    const { id, '*': wildcard } = req.params as { id: string; '*': string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    // Inspect the raw URL portion as well, because Fastify/URL normalization can collapse `..` segments!
+    const rawAfterFiles = req.raw.url?.split('/files/')[1]?.split('?')[0] ?? wildcard ?? '';
+    const decoded = decodeURIComponent(rawAfterFiles);
+    const file = workspaces.readWorkspaceFile(agent.workspacePath, decoded);
+    return file;
+  });
+
+  // -------------------------------------------------------------------------
+  // Channels & Messages
+  // -------------------------------------------------------------------------
+
+  app.get('/api/channels', async () => ({ channels: store.listChannelsWithMembers() }));
+
+  app.post('/api/channels', async (req, reply) => {
+    const input = CreateChannelInputSchema.parse(req.body);
+    const coord = store.getAgent(input.coordinatorAgentId);
+    if (!coord) return reply.code(404).send({ error: 'Coordinator agent not found' });
+    let slug = input.slug ?? slugify(input.name);
+    if (store.listChannels().some((c) => c.slug === slug)) {
+      slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
+    }
+    const channel = store.createRoomChannel({
+      name: input.name,
+      slug,
+      coordinatorAgentId: input.coordinatorAgentId,
+      memberAgentIds: input.memberAgentIds,
+      maxHandoffHops: input.maxHandoffHops,
+    });
+    eventBus.emitEvent({ type: 'channel_created', data: channel });
+    return reply.code(201).send({ channel });
+  });
+
+  app.delete('/api/channels/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const deleted = store.deleteChannel(id);
+    if (!deleted) return reply.code(404).send({ error: 'Room channel not found' });
+    return { ok: true };
+  });
+
+  app.get('/api/channels/:id/messages', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const channel = store.getChannel(id);
+    if (!channel) return reply.code(404).send({ error: 'Channel not found' });
+    const limit = Number((req.query as Record<string, unknown>)?.limit ?? 100);
+    return { messages: store.listMessages(id, Number.isFinite(limit) ? limit : 100) };
+  });
+
+  app.post('/api/channels/:id/messages', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const { content, attachmentIds } = SendMessageInputSchema.parse(req.body);
+    const result = orchestrator.startUserTurn(id, content, attachmentIds);
+    return reply.code(202).send(result);
+  });
+
+  app.get('/api/messages/:messageId/steps', async (req, reply) => {
+    const { messageId } = req.params as { messageId: string };
+    const message = store.getMessage(messageId);
+    if (!message) return reply.code(404).send({ error: 'Message not found' });
+    const steps = store.listMessageSteps(messageId);
+    return { messageId, steps };
+  });
+
+  // -------------------------------------------------------------------------
+  // Message Attachments (Images & Files)
+  // -------------------------------------------------------------------------
+
+  const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
+
+  app.post('/api/attachments', async (req, reply) => {
+    const input = UploadAttachmentInputSchema.parse(req.body);
+    const agent = store.getAgent(input.agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const channel = store.getChannel(input.channelId);
+    if (!channel) return reply.code(404).send({ error: 'Channel not found' });
+
+    const cleanB64 = input.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+    const bytes = Buffer.from(cleanB64, 'base64');
+    if (bytes.length === 0) {
+      return reply.code(400).send({ error: 'Attachment file is empty.' });
+    }
+
+    const adv = store.getGlobalSettings().advanced;
+    const normalizedMime = input.mimeType.toLowerCase() === 'image/jpg' ? 'image/jpeg' : input.mimeType.toLowerCase();
+    const isImage = ALLOWED_IMAGE_MIMES.has(normalizedMime);
+    const maxBytes = (isImage ? adv.maxImageUploadMb : adv.maxFileUploadMb) * 1024 * 1024;
+    if (bytes.length > maxBytes) {
+      const limitLabel = `${isImage ? adv.maxImageUploadMb : adv.maxFileUploadMb} MB`;
+      return reply.code(413).send({
+        error: `"${input.filename}" exceeds the ${limitLabel} ${isImage ? 'image' : 'file'} upload limit.`,
+      });
+    }
+
+    const attId = `att-${crypto.randomUUID().slice(0, 12)}`;
+    const saved = workspaces.saveAttachmentFile(agent.workspacePath, attId, input.filename, bytes);
+    const textPreview = isImage ? null : extractSafeTextPreview(bytes, input.filename, normalizedMime);
+
+    const attachment = store.createAttachment({
+      id: attId,
+      agentId: agent.id,
+      channelId: channel.id,
+      kind: isImage ? 'image' : 'file',
+      filename: input.filename,
+      storedName: saved.storedName,
+      workspaceRelPath: saved.workspaceRelPath,
+      mimeType: normalizedMime || 'application/octet-stream',
+      sizeBytes: saved.sizeBytes,
+      textPreview,
+    });
+    return reply.code(201).send({ attachment });
+  });
+
+  app.get('/api/attachments/:id/content', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const attachment = store.getAttachment(id);
+    if (!attachment) return reply.code(404).send({ error: 'Attachment not found' });
+    const agent = store.getAgent(attachment.agentId);
+    if (!agent) return reply.code(404).send({ error: 'Owning agent not found' });
+
+    const fullPath = workspaces.resolveAttachmentPath(agent.workspacePath, attachment.workspaceRelPath);
+    if (!fs.existsSync(fullPath)) return reply.code(404).send({ error: 'Attachment file missing on disk' });
+
+    const download = String((req.query as Record<string, unknown>)?.download ?? '') === '1';
+    const lowerMime = attachment.mimeType.toLowerCase();
+    const isUnsafeInline =
+      lowerMime.includes('html') ||
+      lowerMime.includes('svg') ||
+      lowerMime.includes('javascript');
+
+    const safeFilename = attachment.filename.replace(/["\r\n]/g, '_');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Cache-Control', 'private, max-age=3600');
+
+    if (download) {
+      reply.header('Content-Type', attachment.mimeType || 'application/octet-stream');
+      reply.header('Content-Disposition', `attachment; filename="${safeFilename}"`);
+    } else if (isUnsafeInline) {
+      reply.header('Content-Type', 'text/plain; charset=utf-8');
+      reply.header('Content-Disposition', `inline; filename="${safeFilename}"`);
+    } else {
+      reply.header('Content-Type', attachment.mimeType || 'application/octet-stream');
+      reply.header('Content-Disposition', `inline; filename="${safeFilename}"`);
+    }
+
+    return reply.send(fs.readFileSync(fullPath));
+  });
+
+  app.delete('/api/attachments/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const attachment = store.getAttachment(id);
+    if (!attachment) return reply.code(404).send({ error: 'Attachment not found' });
+    if (attachment.messageId) {
+      return reply.code(409).send({ error: 'Cannot delete an attachment already linked to a sent message.' });
+    }
+    const agent = store.getAgent(attachment.agentId);
+    if (agent) {
+      workspaces.deleteAttachmentFile(agent.workspacePath, attachment.workspaceRelPath);
+    }
+    store.deleteAttachment(id);
+    return { ok: true };
+  });
+
+  // -------------------------------------------------------------------------
+  // Jobs & Audit Logs
+  // -------------------------------------------------------------------------
+
+  app.get('/api/jobs', async () => ({ jobs: store.listJobs(50) }));
+
+  app.post('/api/jobs/cancel-all', async () => {
+    const result = orchestrator.cancelAllJobs();
+    return { ok: true, ...result };
+  });
+
+  app.post('/api/jobs/:id/cancel', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const job = orchestrator.cancelJob(id);
+    if (!job) return reply.code(404).send({ error: 'Job not found' });
+    return { job };
+  });
+
+  // -------------------------------------------------------------------------
+  // Live Agent Environment (Terminal, Scoped Files + Shared, Activity)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/env/:agentId/terminal', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
+    return {
+      state: environmentRuntime.getTerminalState(agent),
+      buffer: environmentRuntime.getTerminalBuffer(agent.id),
+    };
+  });
+
+  app.post('/api/env/:agentId/terminal/takeover', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
+    const body = (req.body ?? {}) as { enabled?: boolean };
+    return { state: environmentRuntime.setTerminalTakeover(agent, Boolean(body.enabled)) };
+  });
+
+  app.post('/api/env/:agentId/terminal/kill', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
+    const killed = environmentRuntime.killRunningCommand(agent.id);
+    return { ok: true, killed, state: environmentRuntime.getTerminalState(agent) };
+  });
+
+  app.get('/api/env/:agentId/files', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
+    const q = (req.query ?? {}) as { scope?: string };
+    const scope = q.scope === 'workspace' || q.scope === 'shared' ? q.scope : 'all';
+    return {
+      files: environmentRuntime.listFiles(agent, scope),
+      sharedDir: environmentRuntime.sharedDir,
+    };
+  });
+
+  app.get('/api/env/:agentId/files/content', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
+    const q = (req.query ?? {}) as { scope?: string; path?: string; download?: string };
+    const scope: 'workspace' | 'shared' = q.scope === 'shared' ? 'shared' : 'workspace';
+    const relPath = String(q.path ?? '');
+    if (!relPath) return reply.code(400).send({ error: 'path query param is required' });
+    const file = environmentRuntime.readFile(agent, scope, relPath);
+    if (q.download === '1' || file.isBinary) {
+      reply.header('Content-Type', file.mimeType);
+      reply.header('X-Content-Type-Options', 'nosniff');
+      if (q.download === '1') {
+        reply.header('Content-Disposition', `attachment; filename="${file.name.replace(/"/g, '')}"`);
+      }
+      return reply.send(file.bytes ?? Buffer.from(file.content ?? '', 'utf-8'));
+    }
+    return {
+      scope: file.scope,
+      path: file.path,
+      name: file.name,
+      size: file.size,
+      mimeType: file.mimeType,
+      content: file.content ?? '',
+    };
+  });
+
+  app.post('/api/env/:agentId/files/upload', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
+    const body = (req.body ?? {}) as { scope?: string; path?: string; dataBase64?: string; content?: string };
+    const scope: 'workspace' | 'shared' = body.scope === 'shared' ? 'shared' : 'workspace';
+    const relPath = String(body.path ?? '').trim();
+    if (!relPath) return reply.code(400).send({ error: 'path is required' });
+    const bytes =
+      typeof body.dataBase64 === 'string'
+        ? Buffer.from(body.dataBase64, 'base64')
+        : Buffer.from(String(body.content ?? ''), 'utf-8');
+    if (bytes.length > 20 * 1024 * 1024) {
+      return reply.code(413).send({ error: 'File exceeds 20 MB upload limit' });
+    }
+    const entry = environmentRuntime.writeFile(agent, scope, relPath, bytes);
+    return reply.code(201).send({ file: entry });
+  });
+
+  app.delete('/api/env/:agentId/files', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
+    const q = (req.query ?? {}) as { scope?: string; path?: string };
+    const scope: 'workspace' | 'shared' = q.scope === 'shared' ? 'shared' : 'workspace';
+    const relPath = String(q.path ?? '');
+    if (!relPath) return reply.code(400).send({ error: 'path query param is required' });
+    const deleted = environmentRuntime.deleteFile(agent, scope, relPath);
+    return { ok: true, deleted };
+  });
+
+  app.get('/api/env/:agentId/activity', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
+    const q = (req.query ?? {}) as { limit?: string };
+    const limit = Math.min(Math.max(Number(q.limit ?? 100) || 100, 1), 200);
+    return { items: environmentRuntime.listActivity(agent.id, limit) };
+  });
+
+  app.get('/api/audit', async (req) => {
+    const query = req.query as { agentId?: string; limit?: string };
+    const limit = query.limit ? Number(query.limit) : 60;
+    return {
+      logs: store.listAuditLogs({
+        agentId: query.agentId || undefined,
+        limit: Number.isFinite(limit) ? limit : 60,
+      }),
+    };
+  });
+
+  // -------------------------------------------------------------------------
+  // Approvals (operator approval Queue)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/approvals', async (req) => {
+    const query = req.query as { status?: string; channelId?: string; agentId?: string; limit?: string };
+    const statusParsed = query.status ? ApprovalStatusSchema.safeParse(query.status) : null;
+    const limit = query.limit ? Number(query.limit) : 100;
+    return {
+      approvals: store.listApprovals({
+        status: statusParsed?.success ? statusParsed.data : undefined,
+        channelId: query.channelId || undefined,
+        agentId: query.agentId || undefined,
+        limit: Number.isFinite(limit) ? limit : 100,
+      }),
+    };
+  });
+
+  app.post('/api/approvals/:id/resolve', async (req) => {
+    const { id } = req.params as { id: string };
+    const input = ResolveApprovalInputSchema.parse(req.body);
+    const approval = approvalGate.resolveApproval(id, input);
+    return { approval };
+  });
+
+  // Standing Approval Grants (Scoped, Revocable Long-Term Approvals)
+  app.get('/api/approvals/grants', async (req) => {
+    const query = req.query as { agentId?: string; includeRevoked?: string };
+    const includeRevoked = query.includeRevoked === '1' || query.includeRevoked === 'true';
+    return {
+      grants: store.listApprovalGrants({
+        agentId: query.agentId || undefined,
+        includeRevoked,
+      }),
+    };
+  });
+
+  app.post('/api/approvals/grants', async (req, reply) => {
+    const input = CreateApprovalGrantInputSchema.parse(req.body);
+    const agent = store.getAgent(input.agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+
+    const rawTool = input.toolName.trim();
+    const inferredRisk = classifyToolRisk(rawTool);
+    if (!isStandingGrantEligible(rawTool, inferredRisk)) {
+      return reply.code(400).send({
+        error: `Standing approvals are forbidden for "${rawTool}" (${inferredRisk}). Payments, transfers, deletions, and settings changes always require manual approval.`,
+      });
+    }
+
+    const cleanHandle = input.vaultHandle
+      ? input.vaultHandle.replace(/^vault:\/\//i, '').trim().toLowerCase()
+      : null;
+    const cleanDomain = input.domainScope?.trim() || null;
+
+    if (VAULT_LOGIN_GRANT_TOOLS.has(rawTool)) {
+      if (!cleanHandle) {
+        return reply.code(400).send({ error: `vaultHandle is required for standing grant on "${rawTool}".` });
+      }
+      if (!cleanDomain) {
+        return reply.code(400).send({ error: `domainScope is required for standing grant on "${rawTool}".` });
+      }
+    }
+    if (BROWSER_INTERACTION_GRANT_TOOLS.has(rawTool) && !cleanDomain) {
+      return reply.code(400).send({ error: `domainScope is required for standing grant on "${rawTool}".` });
+    }
+
+    const expiresAt =
+      input.expiresAt !== undefined
+        ? input.expiresAt
+        : typeof input.durationHours === 'number' && Number.isFinite(input.durationHours) && input.durationHours > 0
+          ? new Date(Date.now() + input.durationHours * 3600_000).toISOString()
+          : null;
+
+    const grant = store.createApprovalGrant({
+      agentId: agent.id,
+      toolName: rawTool,
+      vaultHandle: cleanHandle,
+      domainScope: cleanDomain,
+      accountScope: input.accountScope ?? (cleanHandle ? `vault://${cleanHandle}` : null),
+      label: input.label?.trim() || `${rawTool}${cleanDomain ? ` @ ${cleanDomain}` : ''}`,
+      expiresAt,
+    });
+    eventBus.emitEvent({ type: 'approval_grants_updated', data: { agentId: agent.id } });
+    const audit = store.logAudit({
+      agentId: agent.id,
+      actionType: 'approval_grant_created',
+      toolName: rawTool,
+      accountScope: grant.accountScope,
+      inputSummary: JSON.stringify({
+        grantId: grant.id,
+        vaultHandle: grant.vaultHandle,
+        domainScope: grant.domainScope,
+        expiresAt: grant.expiresAt,
+      }),
+      outputSummary: `Standing grant created: ${grant.label}`,
+      decision: 'grant_created',
+    });
+    eventBus.emitEvent({ type: 'audit_logged', data: audit });
+    return reply.code(201).send({ grant });
+  });
+
+  app.delete('/api/approvals/grants/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const grant = store.revokeApprovalGrant(id);
+    if (!grant) return reply.code(404).send({ error: 'Approval grant not found' });
+    eventBus.emitEvent({ type: 'approval_grants_updated', data: { agentId: grant.agentId } });
+    const audit = store.logAudit({
+      agentId: grant.agentId,
+      actionType: 'approval_grant_revoked',
+      toolName: grant.toolName,
+      accountScope: grant.accountScope,
+      inputSummary: JSON.stringify({ grantId: grant.id }),
+      outputSummary: `Standing grant revoked: ${grant.label}`,
+      decision: 'grant_revoked',
+    });
+    eventBus.emitEvent({ type: 'audit_logged', data: audit });
+    return { ok: true, grant };
+  });
+
+  // -------------------------------------------------------------------------
+  // Built-in Tools Catalog & MCP Client Hub
+  // -------------------------------------------------------------------------
+
+  app.get('/api/tools/builtin', async () => ({ tools: BUILTIN_TOOL_CATALOG }));
+
+  app.get('/api/mcp/servers', async () => ({ servers: store.listMcpServers() }));
+
+  app.post('/api/mcp/servers', async (req, reply) => {
+    const input = CreateMcpServerInputSchema.parse(req.body);
+    const server = store.createMcpServer(input);
+    eventBus.emitEvent({ type: 'mcp_status', data: server });
+    return reply.code(201).send({ server });
+  });
+
+  app.patch('/api/mcp/servers/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const patch = UpdateMcpServerInputSchema.parse(req.body);
+    const updated = store.updateMcpServer(id, patch);
+    if (!updated) return reply.code(404).send({ error: 'MCP server not found' });
+    eventBus.emitEvent({ type: 'mcp_status', data: updated });
+    return { server: updated };
+  });
+
+  app.delete('/api/mcp/servers/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    await mcpHub.disconnectServer(id, false);
+    const deleted = store.deleteMcpServer(id);
+    if (!deleted) return reply.code(404).send({ error: 'MCP server not found' });
+    return { ok: true };
+  });
+
+  app.post('/api/mcp/servers/:id/connect', async (req) => {
+    const { id } = req.params as { id: string };
+    const server = await mcpHub.connectServer(id);
+    return { server };
+  });
+
+  app.post('/api/mcp/servers/:id/disconnect', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const server = await mcpHub.disconnectServer(id, true);
+    if (!server) return reply.code(404).send({ error: 'MCP server not found' });
+    return { server };
+  });
+
+  app.get('/api/agents/:id/mcp-bindings', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    return { bindings: store.listAgentMcpBindings(id) };
+  });
+
+  app.put('/api/agents/:id/mcp-bindings/:serverId', async (req, reply) => {
+    const { id, serverId } = req.params as { id: string; serverId: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const server = store.getMcpServer(serverId);
+    if (!server) return reply.code(404).send({ error: 'MCP server not found' });
+    const input = UpsertAgentMcpBindingInputSchema.parse(req.body);
+    const binding = store.upsertAgentMcpBinding({
+      agentId: id,
+      mcpServerId: serverId,
+      accountScope: input.accountScope,
+      allowedTools: input.allowedTools,
+      requireApprovalOverrides: input.requireApprovalOverrides,
+    });
+    return { binding };
+  });
+
+  app.delete('/api/agents/:id/mcp-bindings/:serverId', async (req, reply) => {
+    const { id, serverId } = req.params as { id: string; serverId: string };
+    const deleted = store.deleteAgentMcpBinding(id, serverId);
+    if (!deleted) return reply.code(404).send({ error: 'MCP binding not found' });
+    return { ok: true };
+  });
+
+  // -------------------------------------------------------------------------
+  // Cron Routines
+  // -------------------------------------------------------------------------
+
+  app.get('/api/routines', async () => ({ routines: store.listRoutines() }));
+
+  app.post('/api/routines', async (req, reply) => {
+    const input = CreateRoutineInputSchema.parse(req.body);
+    parseCronExpression(input.cronExpr);
+    const agent = store.getAgent(input.agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const channelId = input.channelId ?? agent.dmChannelId;
+    if (!channelId) return reply.code(400).send({ error: 'Agent has no target channel' });
+    const nextRunAt = input.enabled ? computeNextRun(input.cronExpr, new Date(), input.timezone) : null;
+    const routine = store.createRoutine({
+      name: input.name,
+      agentId: agent.id,
+      channelId,
+      cronExpr: input.cronExpr,
+      timezone: input.timezone,
+      promptMd: input.promptMd,
+      quietExitEnabled: input.quietExitEnabled,
+      enabled: input.enabled,
+      nextRunAt,
+    });
+    eventBus.emitEvent({ type: 'routine_updated', data: routine });
+    return reply.code(201).send({ routine });
+  });
+
+  app.patch('/api/routines/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getRoutine(id);
+    if (!existing) return reply.code(404).send({ error: 'Routine not found' });
+    const patch = UpdateRoutineInputSchema.parse(req.body);
+    const nextCron = patch.cronExpr ?? existing.cronExpr;
+    const nextTz = patch.timezone ?? existing.timezone;
+    const nextEnabled = patch.enabled ?? existing.enabled;
+    parseCronExpression(nextCron);
+    const nextRunAt = nextEnabled ? computeNextRun(nextCron, new Date(), nextTz) : null;
+    const routine = store.updateRoutine(id, { ...patch, nextRunAt })!;
+    eventBus.emitEvent({ type: 'routine_updated', data: routine });
+    return { routine };
+  });
+
+  app.delete('/api/routines/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const ok = store.deleteRoutine(id);
+    if (!ok) return reply.code(404).send({ error: 'Routine not found' });
+    return { ok: true };
+  });
+
+  app.post('/api/routines/:id/run', async (req) => {
+    const { id } = req.params as { id: string };
+    const job = routineScheduler.runRoutineNow(id);
+    return { job };
+  });
+
+  // -------------------------------------------------------------------------
+  // Local Webhooks
+  // -------------------------------------------------------------------------
+
+  app.get('/api/webhooks', async () => ({ webhooks: store.listWebhooks() }));
+
+  app.post('/api/webhooks', async (req, reply) => {
+    const input = CreateWebhookInputSchema.parse(req.body);
+    const agent = store.getAgent(input.agentId);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const channelId = input.channelId ?? agent.dmChannelId;
+    if (!channelId) return reply.code(400).send({ error: 'Agent has no target channel' });
+    const slug = input.slug ?? `${slugify(input.name)}-${Date.now().toString(36).slice(-4)}`;
+    const secret = generateWebhookSecret();
+    const webhook = store.createWebhook({
+      name: input.name,
+      slug,
+      agentId: agent.id,
+      channelId,
+      secretHash: hashWebhookSecret(secret),
+      promptTemplate: input.promptTemplate,
+      quietExitEnabled: input.quietExitEnabled,
+      enabled: input.enabled,
+    });
+    // Secret is returned ONCE upon creation and never retrievable again.
+    return reply.code(201).send({ webhook, secret });
+  });
+
+  app.patch('/api/webhooks/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const patch = UpdateWebhookInputSchema.parse(req.body);
+    const webhook = store.updateWebhook(id, patch);
+    if (!webhook) return reply.code(404).send({ error: 'Webhook not found' });
+    return { webhook };
+  });
+
+  app.post('/api/webhooks/:id/rotate-secret', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const secret = generateWebhookSecret();
+    const webhook = store.updateWebhook(id, { secretHash: hashWebhookSecret(secret) });
+    if (!webhook) return reply.code(404).send({ error: 'Webhook not found' });
+    return { webhook, secret };
+  });
+
+  app.delete('/api/webhooks/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const ok = store.deleteWebhook(id);
+    if (!ok) return reply.code(404).send({ error: 'Webhook not found' });
+    return { ok: true };
+  });
+
+  // -------------------------------------------------------------------------
+  // Encrypted Local Vault (metadata only on GET — NEVER returns plaintext!)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/vault/handles', async () => ({
+    keySource: vaultService.keySource,
+    handles: vaultService.listHandles(),
+  }));
+
+  app.post('/api/vault/handles', async (req, reply) => {
+    const input = CreateVaultEntryInputSchema.parse(req.body);
+    const handle = vaultService.createEntry(input);
+    return reply.code(201).send({ handle });
+  });
+
+  app.patch('/api/vault/handles/:handle', async (req, reply) => {
+    const { handle } = req.params as { handle: string };
+    const patch = UpdateVaultEntryInputSchema.parse(req.body);
+    const updated = vaultService.updateEntry(handle, patch);
+    if (!updated) return reply.code(404).send({ error: 'Vault handle not found' });
+    return { handle: updated };
+  });
+
+  app.delete('/api/vault/handles/:handle', async (req, reply) => {
+    const { handle } = req.params as { handle: string };
+    const deleted = vaultService.deleteEntry(handle);
+    if (!deleted) return reply.code(404).send({ error: 'Vault handle not found' });
+    return { ok: true };
+  });
+
+  // -------------------------------------------------------------------------
+  // Isolated Persistent Browser Profiles & Human Takeover
+  // -------------------------------------------------------------------------
+
+  app.get('/api/browser/profiles', async () => ({ profiles: browserManager.listProfiles() }));
+
+  app.post('/api/browser/profiles', async (req, reply) => {
+    const input = CreateBrowserProfileInputSchema.parse(req.body);
+    const profile = browserManager.createProfile(input);
+    return reply.code(201).send({ profile });
+  });
+
+  app.delete('/api/browser/profiles/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const ok = await browserManager.deleteProfile(id, { removeDir: true });
+    if (!ok) return reply.code(404).send({ error: 'Browser profile not found' });
+    return { ok: true };
+  });
+
+  app.post('/api/browser/profiles/:id/navigate', async (req) => {
+    const { id } = req.params as { id: string };
+    const body = req.body as { url?: string };
+    const result = await browserManager.navigate(id, String(body?.url ?? ''));
+    return { result, profile: browserManager.getProfile(id) };
+  });
+
+  app.get('/api/browser/profiles/:id/screenshot', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const buf = await browserManager.captureScreenshot(id);
+    reply.header('Content-Type', 'image/jpeg');
+    reply.header('Cache-Control', 'no-store');
+    return reply.send(buf);
+  });
+
+  app.post('/api/browser/profiles/:id/interact', async (req) => {
+    const { id } = req.params as { id: string };
+    const input = BrowserInteractInputSchema.parse(req.body);
+    const profile = await browserManager.interact(id, input);
+    return { profile };
+  });
+
+  app.post('/api/browser/profiles/:id/takeover', async (req) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { reason?: string; headed?: boolean };
+    const profile = body.headed
+      ? await browserManager.startHeadedTakeover(id, body.reason)
+      : await browserManager.takeOver(id, body.reason);
+    return { profile };
+  });
+
+  app.post('/api/browser/profiles/:id/hand-back', async (req) => {
+    const { id } = req.params as { id: string };
+    const profile = await browserManager.handBack(id);
+    return { profile };
+  });
+
+  app.get('/api/browser/profiles/:id/tabs', async (req) => {
+    const { id } = req.params as { id: string };
+    return { tabs: browserManager.listTabs(id) };
+  });
+
+  app.post('/api/browser/profiles/:id/tabs', async (req) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { url?: string; pinned?: boolean; temporary?: boolean };
+    return await browserManager.openTab(id, body);
+  });
+
+  app.post('/api/browser/profiles/:id/tabs/:tabId/switch', async (req) => {
+    const { id, tabId } = req.params as { id: string; tabId: string };
+    return { profile: await browserManager.switchTab(id, tabId) };
+  });
+
+  app.post('/api/browser/profiles/:id/tabs/:tabId/pin', async (req) => {
+    const { id, tabId } = req.params as { id: string; tabId: string };
+    const body = (req.body ?? {}) as { pinned?: boolean };
+    return { profile: browserManager.pinTab(id, tabId, Boolean(body.pinned)) };
+  });
+
+  app.delete('/api/browser/profiles/:id/tabs/:tabId', async (req) => {
+    const { id, tabId } = req.params as { id: string; tabId: string };
+    return await browserManager.closeTab(id, tabId);
+  });
+
+  app.post('/api/browser/profiles/:id/tabs/close-temp', async (req) => {
+    const { id } = req.params as { id: string };
+    const closed = await browserManager.closeTemporaryTabs(id);
+    return { closed, profile: browserManager.getProfile(id) };
+  });
+
+  app.post('/api/browser/profiles/:id/back', async (req) => {
+    const { id } = req.params as { id: string };
+    return { profile: await browserManager.goBack(id) };
+  });
+
+  app.post('/api/browser/profiles/:id/forward', async (req) => {
+    const { id } = req.params as { id: string };
+    return { profile: await browserManager.goForward(id) };
+  });
+
+  app.post('/api/browser/profiles/:id/reload', async (req) => {
+    const { id } = req.params as { id: string };
+    return { profile: await browserManager.reload(id) };
+  });
+
+  app.post('/api/browser/profiles/:id/resume', async (req) => {
+    const { id } = req.params as { id: string };
+    const profile = await browserManager.resumeHeadless(id);
+    return { profile };
+  });
+
+  app.post('/api/browser/profiles/:id/stop', async (req) => {
+    const { id } = req.params as { id: string };
+    const profile = await browserManager.stopProfile(id);
+    return { profile };
+  });
+
+  // -------------------------------------------------------------------------
+  // Teach a Task Workflow Recorder (Phase 4)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/teach', async () => ({ recordings: teachRecorder ? store.listTeachRecordings() : [] }));
+
+  app.post('/api/teach/start', async (req, reply) => {
+    const input = StartTeachInputSchema.parse(req.body);
+    const recording = await teachRecorder.startRecording(input);
+    return reply.code(201).send({ recording });
+  });
+
+  app.post('/api/teach/:id/stop', async (req) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { channelId?: string; postToChat?: boolean; name?: string };
+    const recording = await teachRecorder.stopAndDraft(id, {
+      channelId: typeof body.channelId === 'string' ? body.channelId : undefined,
+      postToChat: Boolean(body.postToChat),
+      name: typeof body.name === 'string' ? body.name : undefined,
+    });
+    return { recording };
+  });
+
+  app.post('/api/teach/:id/cancel', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const ok = await teachRecorder.cancelRecording(id);
+    if (!ok) return reply.code(404).send({ error: 'Recording not found' });
+    return { ok: true };
+  });
+
+  app.post('/api/teach/:id/dismiss', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { channelId?: string };
+    const ok = teachRecorder.dismissDraft(id, typeof body.channelId === 'string' ? body.channelId : undefined);
+    if (!ok) return reply.code(404).send({ error: 'Recording not found' });
+    return { ok: true };
+  });
+
+  app.post('/api/teach/:id/save', async (req) => {
+    const { id } = req.params as { id: string };
+    const input = SaveTeachSkillInputSchema.parse(req.body);
+    return teachRecorder.saveSkill(id, input);
+  });
+
+  app.delete('/api/teach/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const ok = store.deleteTeachRecording(id);
+    if (!ok) return reply.code(404).send({ error: 'Recording not found' });
+    return { ok: true };
+  });
+
+  // -------------------------------------------------------------------------
+  // Shared Structured Tables (Phase 4)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/tables', async () => ({ tables: store.listSharedTables() }));
+
+  app.post('/api/tables', async (req, reply) => {
+    const input = CreateSharedTableInputSchema.parse(req.body);
+    let slug = input.slug ?? slugify(input.name);
+    if (store.getSharedTable(slug)) {
+      slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
+    }
+    const table = store.createSharedTable({
+      name: input.name,
+      slug,
+      description: input.description,
+      columns: input.columns,
+    });
+    return reply.code(201).send({ table });
+  });
+
+  app.delete('/api/tables/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const ok = store.deleteSharedTable(id);
+    if (!ok) return reply.code(404).send({ error: 'Table not found' });
+    return { ok: true };
+  });
+
+  app.get('/api/tables/:id/rows', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const table = store.getSharedTable(id);
+    if (!table) return reply.code(404).send({ error: 'Table not found' });
+    return { table, rows: store.listSharedRows(table.id) };
+  });
+
+  app.post('/api/tables/:id/rows', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const table = store.getSharedTable(id);
+    if (!table) return reply.code(404).send({ error: 'Table not found' });
+    const input = UpsertSharedRowInputSchema.parse(req.body);
+    const row = store.upsertSharedRow({
+      tableId: table.id,
+      rowId: input.rowId,
+      data: input.data,
+      createdBy: input.createdBy,
+    });
+    eventBus.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
+    return reply.code(201).send({ row });
+  });
+
+  app.patch('/api/tables/:id/rows/:rowId', async (req, reply) => {
+    const { id, rowId } = req.params as { id: string; rowId: string };
+    const table = store.getSharedTable(id);
+    if (!table) return reply.code(404).send({ error: 'Table not found' });
+    const input = UpsertSharedRowInputSchema.parse(req.body);
+    const row = store.upsertSharedRow({
+      tableId: table.id,
+      rowId,
+      data: input.data,
+      createdBy: input.createdBy,
+    });
+    eventBus.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
+    return { row };
+  });
+
+  app.delete('/api/tables/:id/rows/:rowId', async (req, reply) => {
+    const { id, rowId } = req.params as { id: string; rowId: string };
+    const table = store.getSharedTable(id);
+    const ok = store.deleteSharedRow(id, rowId);
+    if (!ok) return reply.code(404).send({ error: 'Row not found' });
+    if (table) {
+      eventBus.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
+    }
+    return { ok: true };
+  });
+
+  // -------------------------------------------------------------------------
+  // Agent-Maintained Dashboards
+  // -------------------------------------------------------------------------
+
+  app.get('/api/dashboards', async () => ({ dashboards: store.listDashboards() }));
+
+  app.get('/api/dashboards/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const dashboard = store.getDashboard(id);
+    if (!dashboard) return reply.code(404).send({ error: 'Dashboard not found' });
+    return { dashboard, resolvedTables: store.resolveDashboardTables(dashboard) };
+  });
+
+  app.post('/api/dashboards', async (req, reply) => {
+    const input = CreateDashboardInputSchema.parse(req.body);
+    let slug = input.slug ?? slugify(input.title);
+    if (store.getDashboard(slug)) {
+      slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
+    }
+    const dashboard = store.createDashboard({
+      slug,
+      title: input.title,
+      description: input.description,
+      ownerAgentId: input.ownerAgentId ?? null,
+      widgets: input.widgets,
+      createdBy: input.createdBy,
+    });
+    eventBus.emitEvent({ type: 'dashboard_updated', data: dashboard });
+    return reply.code(201).send({ dashboard });
+  });
+
+  app.patch('/api/dashboards/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const patch = UpdateDashboardInputSchema.parse(req.body);
+    const updated = store.updateDashboard(id, patch);
+    if (!updated) return reply.code(404).send({ error: 'Dashboard not found' });
+    eventBus.emitEvent({ type: 'dashboard_updated', data: updated });
+    return { dashboard: updated };
+  });
+
+  app.post('/api/dashboards/:id/widgets', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const { widget } = UpsertDashboardWidgetInputSchema.parse(req.body);
+    const result = store.upsertDashboardWidget(id, widget, 'user');
+    if (!result) return reply.code(404).send({ error: 'Dashboard not found' });
+    eventBus.emitEvent({ type: 'dashboard_updated', data: result.dashboard });
+    return result;
+  });
+
+  app.delete('/api/dashboards/:id/widgets/:widgetId', async (req, reply) => {
+    const { id, widgetId } = req.params as { id: string; widgetId: string };
+    const updated = store.deleteDashboardWidget(id, widgetId);
+    if (!updated) return reply.code(404).send({ error: 'Dashboard not found' });
+    eventBus.emitEvent({ type: 'dashboard_updated', data: updated });
+    return { dashboard: updated };
+  });
+
+  app.delete('/api/dashboards/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getDashboard(id);
+    if (!existing) return reply.code(404).send({ error: 'Dashboard not found' });
+    store.deleteDashboard(existing.id);
+    eventBus.emitEvent({ type: 'dashboard_deleted', data: { dashboardId: existing.id } });
+    return { ok: true };
+  });
+
+  // -------------------------------------------------------------------------
+  // Telemetry Analytics & Remote / Tailscale Settings (Phase 4)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/telemetry/analytics', async () => store.getTelemetryAnalytics());
+
+  app.get('/api/settings/remote-access', async () => {
+    const settings: RemoteAccessSettings = {
+      host: config.host,
+      port: config.port,
+      enabled: config.remoteAccess.enabled,
+      hasToken: config.remoteAccess.bearerToken.length > 0,
+      tailscaleHint: `tailscale serve https / http://127.0.0.1:${config.port}`,
+    };
+    return { settings };
+  });
+
+  app.post('/api/settings/remote-access', async (req) => {
+    const input = UpdateRemoteAccessInputSchema.parse(req.body);
+    let bearerToken = config.remoteAccess.bearerToken;
+    let newToken: string | null = null;
+    if (input.rotateToken || (input.enabled && !bearerToken)) {
+      bearerToken = `cc_${crypto.randomBytes(24).toString('hex')}`;
+      newToken = bearerToken;
+    }
+    persistRemoteAccessConfig(config, { enabled: input.enabled, bearerToken });
+    const settings: RemoteAccessSettings = {
+      host: config.host,
+      port: config.port,
+      enabled: config.remoteAccess.enabled,
+      hasToken: config.remoteAccess.bearerToken.length > 0,
+      tailscaleHint: `tailscale serve https / http://127.0.0.1:${config.port}`,
+    };
+    return { settings, generatedToken: newToken };
+  });
+
+  // -------------------------------------------------------------------------
+  // Unified Global Settings, Custom Backgrounds, Disk Usage & Online Backups
+  // -------------------------------------------------------------------------
+
+  const backgroundsDir = path.join(config.dataDir, 'backgrounds');
+  const backupsDir = path.join(config.dataDir, 'backups');
+  fs.mkdirSync(backgroundsDir, { recursive: true });
+  fs.mkdirSync(backupsDir, { recursive: true });
+
+  const buildCompactionStatus = (settings: ReturnType<typeof store.getGlobalSettings>): AgentCompactionStatus[] => {
+    const provs = new Map(store.listProviders().map((p) => [p.id, p]));
+    return store.listAgents().map((agent) => {
+      const primary = agent.primaryProviderId ? provs.get(agent.primaryProviderId) : null;
+      const isLocal = primary?.kind === 'openai_compat';
+      const raw = agent.toolPolicy?.contextCompaction as { mode?: string } | undefined;
+      const mode: 'inherit' | 'custom' = raw?.mode === 'custom' ? 'custom' : 'inherit';
+      return {
+        agentId: agent.id,
+        agentName: agent.name,
+        mode,
+        isLocalProvider: Boolean(isLocal),
+        effective: resolveEffectiveCompactionPolicy(agent, settings, Boolean(isLocal)),
+      };
+    });
+  };
+
+  const applySettingsSideEffects = (settings: ReturnType<typeof store.getGlobalSettings>) => {
+    browserManager.cdpBridge.setQualityLimits({
+      maxQuality: settings.advanced.screencastQuality,
+      maxFps: settings.advanced.screencastMaxFps,
+    });
+  };
+
+  const computeDirSize = (dir: string): number => {
+    if (!fs.existsSync(dir)) return 0;
+    let total = 0;
+    const stack = [dir];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(cur, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        const full = path.join(cur, e.name);
+        try {
+          if (e.isDirectory()) {
+            stack.push(full);
+          } else if (e.isFile()) {
+            total += fs.statSync(full).size;
+          }
+        } catch {
+          // ignore transient locked files
+        }
+      }
+    }
+    return total;
+  };
+
+  app.get('/api/settings/global', async () => {
+    const settings = store.getGlobalSettings();
+    return {
+      settings,
+      backgrounds: store.listBackgroundAssets(),
+      compactionStatus: buildCompactionStatus(settings),
+    };
+  });
+
+  app.patch('/api/settings/global', async (req) => {
+    const patch = GlobalSettingsPatchSchema.parse(req.body);
+    const prev = store.getGlobalSettings();
+    const settings = store.patchGlobalSettings(patch);
+    applySettingsSideEffects(settings);
+    if (
+      !prev.providers.localModelsPaused &&
+      settings.providers.localModelsPaused &&
+      settings.desktopEnvironments.stopDesktopsOnGamingMode &&
+      desktopRuntime
+    ) {
+      void desktopRuntime.stopAllDesktops('gaming_mode');
+    }
+    if (patch.contextMemory?.maxMemoriesPerAgent !== undefined || patch.contextMemory?.memoryCapBehavior === 'prune_oldest') {
+      if (settings.contextMemory.memoryCapBehavior === 'prune_oldest') {
+        for (const ag of store.listAgents()) {
+          store.enforceMemoryCapForAgent(ag.id, settings.contextMemory.maxMemoriesPerAgent, 'prune_oldest', 0);
+        }
+      }
+    }
+    eventBus.emitEvent({ type: 'settings_updated', data: settings });
+    return {
+      settings,
+      compactionStatus: buildCompactionStatus(settings),
+    };
+  });
+
+  app.post('/api/settings/global/reset', async (req) => {
+    const body = (req.body ?? {}) as { section?: string };
+    const parsedSection = body.section ? GlobalSettingsSectionSchema.parse(body.section) : undefined;
+    const settings = store.resetGlobalSettings(parsedSection);
+    applySettingsSideEffects(settings);
+    eventBus.emitEvent({ type: 'settings_updated', data: settings });
+    return {
+      settings,
+      compactionStatus: buildCompactionStatus(settings),
+    };
+  });
+
+  app.get('/api/settings/global/export', async () => ({
+    exportedAt: new Date().toISOString(),
+    version: APP_VERSION,
+    settings: store.getGlobalSettings(),
+  }));
+
+  app.post('/api/settings/global/import', async (req) => {
+    const rawBody = (req.body ?? {}) as Record<string, unknown>;
+    const candidate = rawBody.settings && typeof rawBody.settings === 'object' ? rawBody.settings : rawBody;
+    const validated = GlobalSettingsSchema.parse(candidate);
+    const settings = store.patchGlobalSettings(validated);
+    applySettingsSideEffects(settings);
+    eventBus.emitEvent({ type: 'settings_updated', data: settings });
+    return {
+      settings,
+      compactionStatus: buildCompactionStatus(settings),
+    };
+  });
+
+  const ALLOWED_BG_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
+  const MAX_BG_BYTES = 15 * 1024 * 1024;
+
+  app.post('/api/settings/backgrounds', async (req, reply) => {
+    const input = UploadBackgroundInputSchema.parse(req.body);
+    const cleanMime = input.mimeType.toLowerCase() === 'image/jpg' ? 'image/jpeg' : input.mimeType.toLowerCase();
+    if (!ALLOWED_BG_MIMES.has(cleanMime)) {
+      return reply.code(400).send({ error: 'Only .png, .jpg, and .webp background images are supported.' });
+    }
+    const cleanB64 = input.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+    const bytes = Buffer.from(cleanB64, 'base64');
+    if (bytes.length === 0) return reply.code(400).send({ error: 'Background image is empty.' });
+    if (bytes.length > MAX_BG_BYTES) {
+      return reply.code(413).send({ error: 'Background image exceeds the 15 MB limit.' });
+    }
+
+    const ext = cleanMime === 'image/png' ? '.png' : cleanMime === 'image/webp' ? '.webp' : '.jpg';
+    const id = `bg-${crypto.randomUUID().slice(0, 12)}`;
+    const storedName = `${id}${ext}`;
+    fs.mkdirSync(backgroundsDir, { recursive: true });
+    fs.writeFileSync(path.join(backgroundsDir, storedName), bytes);
+
+    const asset = store.createBackgroundAsset({
+      id,
+      filename: input.filename,
+      storedName,
+      mimeType: cleanMime,
+      sizeBytes: bytes.length,
+    });
+    return reply.code(201).send({ asset });
+  });
+
+  app.get('/api/settings/backgrounds/:id/content', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const asset = store.getBackgroundAsset(id);
+    if (!asset) return reply.code(404).send({ error: 'Background image not found' });
+    const fullPath = path.resolve(backgroundsDir, path.basename(asset.storedName));
+    if (!fs.existsSync(fullPath)) return reply.code(404).send({ error: 'Background file missing on disk' });
+    reply.header('Content-Type', asset.mimeType);
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Cache-Control', 'private, max-age=86400');
+    return reply.send(fs.readFileSync(fullPath));
+  });
+
+  app.delete('/api/settings/backgrounds/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const asset = store.getBackgroundAsset(id);
+    if (!asset) return reply.code(404).send({ error: 'Background image not found' });
+    const fullPath = path.resolve(backgroundsDir, path.basename(asset.storedName));
+    try {
+      if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+    } catch {
+      // ignore
+    }
+    store.deleteBackgroundAsset(id);
+
+    const current = store.getGlobalSettings();
+    if (current.appearance.backgroundImageId === id) {
+      const next = store.patchGlobalSettings({
+        appearance: { backgroundImageId: null, backgroundSource: 'none' },
+      });
+      eventBus.emitEvent({ type: 'settings_updated', data: next });
+    }
+    return { ok: true };
+  });
+
+  app.get('/api/settings/disk-usage', async () => {
+    let sqliteBytes = 0;
+    for (const f of [config.dbPath, `${config.dbPath}-wal`, `${config.dbPath}-shm`]) {
+      try {
+        if (fs.existsSync(f)) sqliteBytes += fs.statSync(f).size;
+      } catch {
+        // ignore
+      }
+    }
+    let uploadsBytes = 0;
+    if (fs.existsSync(config.workspacesDir)) {
+      try {
+        for (const entry of fs.readdirSync(config.workspacesDir, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          uploadsBytes += computeDirSize(path.join(config.workspacesDir, entry.name, 'files', 'attachments'));
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const backgroundsBytes = computeDirSize(backgroundsDir);
+    const browserProfilesBytes = computeDirSize(path.join(config.dataDir, 'browser-profiles'));
+    const desktopHomesBytes = computeDirSize(path.join(config.dataDir, 'agents'));
+    const backupsBytes = computeDirSize(backupsDir);
+    const breakdown: DiskUsageBreakdown = {
+      sqliteBytes,
+      uploadsBytes,
+      backgroundsBytes,
+      browserProfilesBytes,
+      desktopHomesBytes,
+      backupsBytes,
+      totalBytes:
+        sqliteBytes + uploadsBytes + backgroundsBytes + browserProfilesBytes + desktopHomesBytes + backupsBytes,
+    };
+    return breakdown;
+  });
+
+  // ── On-Demand Isolated Desktop Container APIs ─────────────────────────────
+  app.get('/api/desktops/health', async () => {
+    if (!desktopRuntime) return { available: false, error: 'Desktop runtime not initialized' };
+    return desktopRuntime.getDockerHealth();
+  });
+
+  app.get('/api/desktops', async () => ({
+    desktops: desktopRuntime ? desktopRuntime.listDesktopStates() : [],
+  }));
+
+  app.get('/api/desktops/image/status', async () => {
+    if (!desktopRuntime) return { running: false, imageName: '', startedAt: null, finishedAt: null, exitCode: null, error: 'Unavailable', logs: [] };
+    return desktopRuntime.getImageBuildStatus();
+  });
+
+  app.post('/api/desktops/image/build', async (_req, reply) => {
+    if (!desktopRuntime) return reply.code(503).send({ error: 'Desktop runtime unavailable' });
+    return desktopRuntime.startImageBuild();
+  });
+
+  app.post('/api/environments/setup/wslconfig', async (req, reply) => {
+    if (!desktopRuntime) return reply.code(503).send({ error: 'Desktop runtime unavailable' });
+    const body = (req.body ?? {}) as { overwrite?: boolean };
+    return desktopRuntime.writeRecommendedWslConfig(Boolean(body.overwrite));
+  });
+
+  app.post('/api/environments/setup/start-docker', async (_req, reply) => {
+    if (!desktopRuntime) return reply.code(503).send({ error: 'Desktop runtime unavailable' });
+    return desktopRuntime.startDockerDesktop();
+  });
+
+  app.post('/api/environments/setup/prerequisites', async (_req, reply) => {
+    if (!desktopRuntime) return reply.code(503).send({ error: 'Desktop runtime unavailable' });
+    return await desktopRuntime.launchWindowsPrerequisitesSetup();
+  });
+
+  app.post('/api/desktops/stop-all', async (_req, reply) => {
+    if (!desktopRuntime) return reply.code(503).send({ error: 'Desktop runtime unavailable' });
+    const stopped = await desktopRuntime.stopAllDesktops('manual_stop_all');
+    return { ok: true, stopped };
+  });
+
+  app.get('/api/desktops/:agentId', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent || !desktopRuntime) return reply.code(404).send({ error: 'Desktop not found' });
+    return { desktop: desktopRuntime.getDesktopState(agent) };
+  });
+
+  app.post('/api/desktops/:agentId/wake', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent || !desktopRuntime) return reply.code(404).send({ error: 'Agent not found' });
+    try {
+      const desktop = await desktopRuntime.wakeDesktop(agent);
+      return { desktop };
+    } catch (err) {
+      return reply.code(503).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/desktops/:agentId/sleep', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent || !desktopRuntime) return reply.code(404).send({ error: 'Agent not found' });
+    const desktop = await desktopRuntime.sleepDesktop(agentId, 'manual');
+    return { desktop };
+  });
+
+  app.post('/api/desktops/:agentId/takeover', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent || !desktopRuntime) return reply.code(404).send({ error: 'Agent not found' });
+    const desktop = await desktopRuntime.takeOverDesktop(agent);
+    return { desktop };
+  });
+
+  app.post('/api/desktops/:agentId/hand-back', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent || !desktopRuntime) return reply.code(404).send({ error: 'Agent not found' });
+    const desktop = await desktopRuntime.handBackDesktop(agent);
+    return { desktop };
+  });
+
+  app.post('/api/desktops/:agentId/input', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent || !desktopRuntime) return reply.code(404).send({ error: 'Agent not found' });
+    const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const result = await desktopRuntime.forwardHumanInput(agent, payload);
+    return result;
+  });
+
+  app.post('/api/settings/backup-now', async () => {
+    fs.mkdirSync(backupsDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const dbBackupName = `command-center-${stamp}.db`;
+    const dbBackupPath = path.join(backupsDir, dbBackupName);
+    const settingsBackupPath = path.join(backupsDir, `settings-${stamp}.json`);
+
+    store.createOnlineBackup(dbBackupPath);
+    const settingsSnapshot = store.getGlobalSettings();
+    fs.writeFileSync(
+      settingsBackupPath,
+      JSON.stringify({ exportedAt: new Date().toISOString(), version: APP_VERSION, settings: settingsSnapshot }, null, 2) + '\n',
+      'utf-8',
+    );
+
+    // Enforce retention policy on dated backups
+    const keep = settingsSnapshot.notificationsBackup.backupRetentionCount;
+    const dbBackups = fs
+      .readdirSync(backupsDir)
+      .filter((n) => n.startsWith('command-center-') && n.endsWith('.db'))
+      .sort()
+      .reverse();
+    for (const stale of dbBackups.slice(keep)) {
+      try {
+        fs.unlinkSync(path.join(backupsDir, stale));
+        const pairJson = stale.replace(/^command-center-/, 'settings-').replace(/\.db$/, '.json');
+        const pairPath = path.join(backupsDir, pairJson);
+        if (fs.existsSync(pairPath)) fs.unlinkSync(pairPath);
+      } catch {
+        // ignore
+      }
+    }
+
+    const sizeBytes = fs.existsSync(dbBackupPath) ? fs.statSync(dbBackupPath).size : 0;
+    const createdAt = new Date().toISOString();
+    const updated = store.patchGlobalSettings({
+      notificationsBackup: { lastBackupAt: createdAt, lastBackupPath: dbBackupPath },
+    });
+    eventBus.emitEvent({ type: 'settings_updated', data: updated });
+    return { ok: true, backupPath: dbBackupPath, settingsPath: settingsBackupPath, sizeBytes, createdAt };
+  });
+}

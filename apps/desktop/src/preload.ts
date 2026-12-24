@@ -1,0 +1,21 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+declare const __APP_VERSION__: string | undefined;
+
+contextBridge.exposeInMainWorld('commandCenterDesktop', {
+  isDesktop: true,
+  appVersion: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.6.0',
+  openDataFolder: (): Promise<void> => ipcRenderer.invoke('cc:open-data-folder'),
+  openInBrowser: (): Promise<void> => ipcRenderer.invoke('cc:open-in-browser'),
+  getUpdateState: () => ipcRenderer.invoke('cc:get-update-state'),
+  checkForUpdates: () => ipcRenderer.invoke('cc:check-for-updates'),
+  installUpdate: () => ipcRenderer.invoke('cc:install-update'),
+  setAutoUpdateOnLaunch: (enabled: boolean) => ipcRenderer.invoke('cc:set-auto-update', enabled),
+  onUpdateState: (cb: (state: unknown) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: unknown) => cb(state);
+    ipcRenderer.on('cc:update-state', handler);
+    return () => {
+      ipcRenderer.removeListener('cc:update-state', handler);
+    };
+  },
+});

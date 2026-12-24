@@ -1,0 +1,783 @@
+import type {
+  AgentBrainSnapshot,
+  AgentCompactionStatus,
+  AgentMcpBindingRecord,
+  AgentRecord,
+  ApprovalGrantRecord,
+  ApprovalRecord,
+  AuditLogRecord,
+  BackgroundAssetRecord,
+  BrowserInteractInput,
+  BrowserProfileRecord,
+  BuiltInToolMetadata,
+  ChangelogEntry,
+  ChannelWithMembers,
+  CreateAgentInput,
+  CreateApprovalGrantInput,
+  CreateBrowserProfileInput,
+  CreateChannelInput,
+  CreateDashboardInput,
+  CreateMcpServerInput,
+  CreateMemoryItemInput,
+  CreateProviderInput,
+  CreateRoutineInput,
+  CreateSharedTableInput,
+  CreateVaultEntryInput,
+  CreateWebhookInput,
+  DashboardDetailResponse,
+  DashboardRecord,
+  DashboardWidget,
+  DashboardWidgetInput,
+  DesktopContainerState,
+  DesktopImageBuildStatus,
+  DiskUsageBreakdown,
+  DockerHealthStatus,
+  EnvActivityItem,
+  EnvironmentFileEntry,
+  GlobalSettings,
+  GlobalSettingsPatch,
+  GlobalSettingsSection,
+  JobRecord,
+  McpServerRecord,
+  MemoryItem,
+  MessageActivityStep,
+  MessageAttachmentRecord,
+  MessageRecord,
+  ModelCatalogEntry,
+  ProviderAuthSession,
+  ProviderFamilyCatalogItem,
+  ProviderRecord,
+  ProviderTelemetry,
+  RemoteAccessSettings,
+  ResolveApprovalInput,
+  RoutineRecord,
+  SaveTeachSkillInput,
+  SharedRowRecord,
+  SharedTableRecord,
+  SkillFile,
+  SseEvent,
+  StartTeachInput,
+  TeachRecordingRecord,
+  TelemetryAnalytics,
+  AgentApprovalMode,
+  EffectiveApprovalMode,
+  TelemetrySnapshot,
+  TerminalSessionState,
+  UpdateAgentInput,
+  UpdateDashboardInput,
+  UpdateMcpServerInput,
+  UpdateMemoryItemInput,
+  UpdateProviderInput,
+  UpdateRemoteAccessInput,
+  UpdateRoutineInput,
+  UpdateVaultEntryInput,
+  UpdateWebhookInput,
+  UploadAttachmentInput,
+  UpsertAgentMcpBindingInput,
+  UpsertSharedRowInput,
+  VaultHandleRecord,
+  WebhookRecord,
+} from '@command-center/shared';
+
+function getAuthToken(): string {
+  try {
+    return localStorage.getItem('cc_auth_token') ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function buildWsUrl(wsPath: string, extraParams?: Record<string, string | number | boolean>): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const params = new URLSearchParams();
+  const token = getAuthToken();
+  if (token) params.set('token', token);
+  if (extraParams) {
+    for (const [k, v] of Object.entries(extraParams)) {
+      params.set(k, String(v));
+    }
+  }
+  const qs = params.toString();
+  return `${proto}//${window.location.host}${wsPath}${qs ? `?${qs}` : ''}`;
+}
+
+async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+  if (init?.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  const res = await fetch(url, { ...init, headers });
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const data = (await res.json()) as { error?: string };
+      if (data.error) message = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  getTelemetry: () => apiFetch<TelemetrySnapshot>('/api/telemetry'),
+  getChangelog: () => apiFetch<{ version: string; entries: ChangelogEntry[] }>('/api/changelog'),
+
+  listProviders: () => apiFetch<{ providers: ProviderRecord[] }>('/api/providers').then((r) => r.providers),
+  getProviderCatalog: () =>
+    apiFetch<{ families: ProviderFamilyCatalogItem[]; providers: ProviderRecord[] }>('/api/providers/catalog'),
+  createProvider: (input: CreateProviderInput) =>
+    apiFetch<{ provider: ProviderRecord; health: ProviderTelemetry | null }>('/api/providers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateProvider: (id: string, patch: UpdateProviderInput) =>
+    apiFetch<{ provider: ProviderRecord }>(`/api/providers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.provider),
+  deleteProvider: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  checkProviderHealth: (id: string) =>
+    apiFetch<{ telemetry: ProviderTelemetry }>(`/api/providers/${encodeURIComponent(id)}/health`, {
+      method: 'POST',
+    }).then((r) => r.telemetry),
+  resetProviderPool: (id: string) =>
+    apiFetch<{ ok: boolean; cleared: number; telemetry: ProviderTelemetry | null }>(
+      `/api/providers/${encodeURIComponent(id)}/reset-pool`,
+      { method: 'POST' },
+    ),
+  refreshProviderModels: (id: string) =>
+    apiFetch<{ provider: ProviderRecord | null; models: ModelCatalogEntry[] }>(
+      `/api/providers/${encodeURIComponent(id)}/refresh-models`,
+      { method: 'POST' },
+    ),
+  saveProviderApiKey: (id: string, apiKey: string) =>
+    apiFetch<{ provider: ProviderRecord }>(`/api/providers/${encodeURIComponent(id)}/api-key`, {
+      method: 'POST',
+      body: JSON.stringify({ apiKey }),
+    }).then((r) => r.provider),
+  startProviderAuth: (id: string) =>
+    apiFetch<{ session: ProviderAuthSession }>(`/api/providers/${encodeURIComponent(id)}/auth/start`, {
+      method: 'POST',
+    }).then((r) => r.session),
+  getProviderAuthStatus: (id: string) =>
+    apiFetch<{ session: ProviderAuthSession | null }>(`/api/providers/${encodeURIComponent(id)}/auth/status`).then(
+      (r) => r.session,
+    ),
+  cancelProviderAuth: (id: string) =>
+    apiFetch<{ cancelled: boolean }>(`/api/providers/${encodeURIComponent(id)}/auth/cancel`, { method: 'POST' }),
+  disconnectProvider: (id: string) =>
+    apiFetch<{ provider: ProviderRecord }>(`/api/providers/${encodeURIComponent(id)}/disconnect`, { method: 'POST' }).then(
+      (r) => r.provider,
+    ),
+
+  listAgents: () => apiFetch<{ agents: AgentRecord[] }>('/api/agents').then((r) => r.agents),
+  createAgent: (input: CreateAgentInput) =>
+    apiFetch<{ agent: AgentRecord; browserProfile?: BrowserProfileRecord | null }>('/api/agents', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.agent),
+  ensureAgentBrowserProfile: (agentId: string, profileId?: string | null) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/agents/${encodeURIComponent(agentId)}/browser-profile`, {
+      method: 'POST',
+      body: JSON.stringify(profileId ? { profileId } : {}),
+    }).then((r) => r.profile),
+  updateAgent: (id: string, patch: UpdateAgentInput) =>
+    apiFetch<{ agent: AgentRecord }>(`/api/agents/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.agent),
+  setAgentApprovalMode: (agentId: string, approvalMode: AgentApprovalMode) =>
+    apiFetch<{ agent: AgentRecord; effectiveApprovalMode: EffectiveApprovalMode }>(
+      `/api/agents/${encodeURIComponent(agentId)}/approval-mode`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ approvalMode }),
+      },
+    ),
+  deleteAgent: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  getAgentBrain: (id: string) => apiFetch<AgentBrainSnapshot>(`/api/agents/${encodeURIComponent(id)}/brain`),
+  saveSoul: (id: string, content: string) =>
+    apiFetch<{ ok: boolean; soulMd: string }>(`/api/agents/${encodeURIComponent(id)}/soul`, {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  saveInstructions: (id: string, content: string) =>
+    apiFetch<{ ok: boolean; agentsMd: string }>(`/api/agents/${encodeURIComponent(id)}/instructions`, {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  saveMemoryMd: (id: string, content: string) =>
+    apiFetch<{ ok: boolean; memoryMd: string }>(`/api/agents/${encodeURIComponent(id)}/memory`, {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  createMemoryItem: (id: string, input: CreateMemoryItemInput) =>
+    apiFetch<{ item: MemoryItem }>(`/api/agents/${encodeURIComponent(id)}/memory/items`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.item),
+  updateMemoryItem: (agentId: string, itemId: string, patch: UpdateMemoryItemInput) =>
+    apiFetch<{ item: MemoryItem }>(
+      `/api/agents/${encodeURIComponent(agentId)}/memory/items/${encodeURIComponent(itemId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ).then((r) => r.item),
+  deleteMemoryItem: (agentId: string, itemId: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/agents/${encodeURIComponent(agentId)}/memory/items/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' },
+    ),
+  searchMemory: (agentId: string, q: string) =>
+    apiFetch<{ items: MemoryItem[] }>(
+      `/api/agents/${encodeURIComponent(agentId)}/memory/search?q=${encodeURIComponent(q)}`,
+    ).then((r) => r.items),
+  saveSkill: (agentId: string, filename: string, content: string) =>
+    apiFetch<{ skill: SkillFile }>(
+      `/api/agents/${encodeURIComponent(agentId)}/skills/${encodeURIComponent(filename)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ content }),
+      },
+    ).then((r) => r.skill),
+
+  listChannels: () => apiFetch<{ channels: ChannelWithMembers[] }>('/api/channels').then((r) => r.channels),
+  createChannel: (input: CreateChannelInput) =>
+    apiFetch<{ channel: ChannelWithMembers }>('/api/channels', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.channel),
+  deleteChannel: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/channels/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listMessages: (channelId: string) =>
+    apiFetch<{ messages: MessageRecord[] }>(`/api/channels/${encodeURIComponent(channelId)}/messages`).then(
+      (r) => r.messages,
+    ),
+  sendMessage: (channelId: string, content: string, attachmentIds: string[] = []) =>
+    apiFetch<{ userMessage: MessageRecord; job: JobRecord }>(
+      `/api/channels/${encodeURIComponent(channelId)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ content, attachmentIds }),
+      },
+    ),
+  getMessageSteps: (messageId: string) =>
+    apiFetch<{ messageId: string; steps: MessageActivityStep[] }>(
+      `/api/messages/${encodeURIComponent(messageId)}/steps`,
+    ),
+
+  uploadAttachment: (input: UploadAttachmentInput) =>
+    apiFetch<{ attachment: MessageAttachmentRecord }>('/api/attachments', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.attachment),
+  deleteAttachment: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/attachments/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  listJobs: () => apiFetch<{ jobs: JobRecord[] }>('/api/jobs').then((r) => r.jobs),
+  cancelJob: (jobId: string) =>
+    apiFetch<{ job: JobRecord }>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }).then(
+      (r) => r.job,
+    ),
+  cancelAllJobs: () =>
+    apiFetch<{ ok: boolean; cancelledJobs: number; killedTerminals: number }>('/api/jobs/cancel-all', {
+      method: 'POST',
+    }),
+
+  // Live Environment (Terminal, Files + Shared, Activity)
+  killAgentTerminal: (agentId: string) =>
+    apiFetch<{ ok: boolean; killed: boolean; state: TerminalSessionState }>(
+      `/api/env/${encodeURIComponent(agentId)}/terminal/kill`,
+      { method: 'POST' },
+    ),
+  listEnvFiles: (agentId: string, scope: 'workspace' | 'shared' | 'all' = 'all') =>
+    apiFetch<{ files: EnvironmentFileEntry[]; sharedDir: string }>(
+      `/api/env/${encodeURIComponent(agentId)}/files?scope=${scope}`,
+    ),
+  getEnvFileContent: (agentId: string, scope: 'workspace' | 'shared', filePath: string) =>
+    apiFetch<{ scope: 'workspace' | 'shared'; path: string; name: string; size: number; mimeType: string; content: string }>(
+      `/api/env/${encodeURIComponent(agentId)}/files/content?scope=${scope}&path=${encodeURIComponent(filePath)}`,
+    ),
+  uploadEnvFile: (agentId: string, input: { scope: 'workspace' | 'shared'; path: string; dataBase64?: string; content?: string }) =>
+    apiFetch<{ file: EnvironmentFileEntry }>(`/api/env/${encodeURIComponent(agentId)}/files/upload`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.file),
+  deleteEnvFile: (agentId: string, scope: 'workspace' | 'shared', filePath: string) =>
+    apiFetch<{ ok: boolean; deleted: boolean }>(
+      `/api/env/${encodeURIComponent(agentId)}/files?scope=${scope}&path=${encodeURIComponent(filePath)}`,
+      { method: 'DELETE' },
+    ),
+  listEnvActivity: (agentId: string, limit = 100) =>
+    apiFetch<{ items: EnvActivityItem[] }>(`/api/env/${encodeURIComponent(agentId)}/activity?limit=${limit}`).then(
+      (r) => r.items,
+    ),
+
+  listAudit: (agentId?: string) =>
+    apiFetch<{ logs: AuditLogRecord[] }>(
+      agentId ? `/api/audit?agentId=${encodeURIComponent(agentId)}&limit=80` : '/api/audit?limit=80',
+    ).then((r) => r.logs),
+
+  // Approvals (Approval)
+  listApprovals: (status?: string) =>
+    apiFetch<{ approvals: ApprovalRecord[] }>(
+      status ? `/api/approvals?status=${encodeURIComponent(status)}` : '/api/approvals',
+    ).then((r) => r.approvals),
+  resolveApproval: (id: string, input: ResolveApprovalInput) =>
+    apiFetch<{ approval: ApprovalRecord }>(`/api/approvals/${encodeURIComponent(id)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.approval),
+  listApprovalGrants: (agentId?: string, includeRevoked = false) => {
+    const params = new URLSearchParams();
+    if (agentId) params.set('agentId', agentId);
+    if (includeRevoked) params.set('includeRevoked', '1');
+    const qs = params.toString();
+    return apiFetch<{ grants: ApprovalGrantRecord[] }>(`/api/approvals/grants${qs ? `?${qs}` : ''}`).then(
+      (r) => r.grants,
+    );
+  },
+  createApprovalGrant: (input: CreateApprovalGrantInput) =>
+    apiFetch<{ grant: ApprovalGrantRecord }>('/api/approvals/grants', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.grant),
+  revokeApprovalGrant: (id: string) =>
+    apiFetch<{ ok: boolean; grant: ApprovalGrantRecord }>(`/api/approvals/grants/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  // Built-in Tools & MCP Hub
+  listBuiltInTools: () => apiFetch<{ tools: BuiltInToolMetadata[] }>('/api/tools/builtin').then((r) => r.tools),
+  listMcpServers: () => apiFetch<{ servers: McpServerRecord[] }>('/api/mcp/servers').then((r) => r.servers),
+  createMcpServer: (input: CreateMcpServerInput) =>
+    apiFetch<{ server: McpServerRecord }>('/api/mcp/servers', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.server),
+  updateMcpServer: (id: string, patch: UpdateMcpServerInput) =>
+    apiFetch<{ server: McpServerRecord }>(`/api/mcp/servers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.server),
+  deleteMcpServer: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/mcp/servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  connectMcpServer: (id: string) =>
+    apiFetch<{ server: McpServerRecord }>(`/api/mcp/servers/${encodeURIComponent(id)}/connect`, {
+      method: 'POST',
+    }).then((r) => r.server),
+  disconnectMcpServer: (id: string) =>
+    apiFetch<{ server: McpServerRecord }>(`/api/mcp/servers/${encodeURIComponent(id)}/disconnect`, {
+      method: 'POST',
+    }).then((r) => r.server),
+  listAgentMcpBindings: (agentId: string) =>
+    apiFetch<{ bindings: AgentMcpBindingRecord[] }>(`/api/agents/${encodeURIComponent(agentId)}/mcp-bindings`).then(
+      (r) => r.bindings,
+    ),
+  upsertAgentMcpBinding: (agentId: string, serverId: string, input: UpsertAgentMcpBindingInput) =>
+    apiFetch<{ binding: AgentMcpBindingRecord }>(
+      `/api/agents/${encodeURIComponent(agentId)}/mcp-bindings/${encodeURIComponent(serverId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    ).then((r) => r.binding),
+  deleteAgentMcpBinding: (agentId: string, serverId: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/agents/${encodeURIComponent(agentId)}/mcp-bindings/${encodeURIComponent(serverId)}`,
+      { method: 'DELETE' },
+    ),
+
+  // Cron Routines & Local Webhooks
+  listRoutines: () => apiFetch<{ routines: RoutineRecord[] }>('/api/routines').then((r) => r.routines),
+  createRoutine: (input: CreateRoutineInput) =>
+    apiFetch<{ routine: RoutineRecord }>('/api/routines', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.routine),
+  updateRoutine: (id: string, patch: UpdateRoutineInput) =>
+    apiFetch<{ routine: RoutineRecord }>(`/api/routines/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.routine),
+  deleteRoutine: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/routines/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  runRoutineNow: (id: string) =>
+    apiFetch<{ job: JobRecord }>(`/api/routines/${encodeURIComponent(id)}/run`, { method: 'POST' }).then((r) => r.job),
+
+  listWebhooks: () => apiFetch<{ webhooks: WebhookRecord[] }>('/api/webhooks').then((r) => r.webhooks),
+  createWebhook: (input: CreateWebhookInput) =>
+    apiFetch<{ webhook: WebhookRecord; secret: string }>('/api/webhooks', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateWebhook: (id: string, patch: UpdateWebhookInput) =>
+    apiFetch<{ webhook: WebhookRecord }>(`/api/webhooks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.webhook),
+  deleteWebhook: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/webhooks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // Encrypted Local Vault (metadata only on GET)
+  listVaultHandles: () =>
+    apiFetch<{ keySource: string; handles: VaultHandleRecord[] }>('/api/vault/handles'),
+  createVaultEntry: (input: CreateVaultEntryInput) =>
+    apiFetch<{ handle: VaultHandleRecord }>('/api/vault/handles', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.handle),
+  updateVaultEntry: (handle: string, patch: UpdateVaultEntryInput) =>
+    apiFetch<{ handle: VaultHandleRecord }>(`/api/vault/handles/${encodeURIComponent(handle)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.handle),
+  deleteVaultEntry: (handle: string) =>
+    apiFetch<{ ok: boolean }>(`/api/vault/handles/${encodeURIComponent(handle)}`, { method: 'DELETE' }),
+
+  // Isolated Persistent Browsers
+  listBrowserProfiles: () => apiFetch<{ profiles: BrowserProfileRecord[] }>('/api/browser/profiles').then((r) => r.profiles),
+  createBrowserProfile: (input: CreateBrowserProfileInput) =>
+    apiFetch<{ profile: BrowserProfileRecord }>('/api/browser/profiles', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.profile),
+  deleteBrowserProfile: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/browser/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  navigateBrowser: (id: string, url: string) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/navigate`, {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }).then((r) => r.profile),
+  interactBrowser: (id: string, input: BrowserInteractInput) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/interact`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.profile),
+  takeoverBrowser: (id: string, reason?: string, headed = false) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/takeover`, {
+      method: 'POST',
+      body: JSON.stringify({ reason, headed }),
+    }).then((r) => r.profile),
+  handBackBrowser: (id: string) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/hand-back`, {
+      method: 'POST',
+    }).then((r) => r.profile),
+  openBrowserTab: (id: string, opts?: { url?: string; pinned?: boolean }) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/tabs`, {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    }).then((r) => r.profile),
+  switchBrowserTab: (id: string, tabId: string) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/tabs/${encodeURIComponent(tabId)}/switch`, {
+      method: 'POST',
+    }).then((r) => r.profile),
+  pinBrowserTab: (id: string, tabId: string, pinned: boolean) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/tabs/${encodeURIComponent(tabId)}/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ pinned }),
+    }).then((r) => r.profile),
+  closeBrowserTab: (id: string, tabId: string) =>
+    apiFetch<{ profile: BrowserProfileRecord | null }>(`/api/browser/profiles/${encodeURIComponent(id)}/tabs/${encodeURIComponent(tabId)}`, {
+      method: 'DELETE',
+    }).then((r) => r.profile),
+  closeTempBrowserTabs: (id: string) =>
+    apiFetch<{ closed: number; profile: BrowserProfileRecord | null }>(`/api/browser/profiles/${encodeURIComponent(id)}/tabs/close-temp`, {
+      method: 'POST',
+    }),
+  browserBack: (id: string) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/back`, { method: 'POST' }).then((r) => r.profile),
+  browserForward: (id: string) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/forward`, { method: 'POST' }).then((r) => r.profile),
+  browserReload: (id: string) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/reload`, { method: 'POST' }).then((r) => r.profile),
+  resumeBrowser: (id: string) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/resume`, {
+      method: 'POST',
+    }).then((r) => r.profile),
+  stopBrowser: (id: string) =>
+    apiFetch<{ profile: BrowserProfileRecord }>(`/api/browser/profiles/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+    }).then((r) => r.profile),
+
+  // Teach a Task Recorder
+  listTeachRecordings: () =>
+    apiFetch<{ recordings: TeachRecordingRecord[] }>('/api/teach').then((r) => r.recordings),
+  startTeachRecording: (input: StartTeachInput) =>
+    apiFetch<{ recording: TeachRecordingRecord }>('/api/teach/start', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.recording),
+  stopTeachRecording: (id: string, opts?: { channelId?: string; postToChat?: boolean; name?: string }) =>
+    apiFetch<{ recording: TeachRecordingRecord }>(`/api/teach/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    }).then((r) => r.recording),
+  cancelTeachRecording: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/teach/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  dismissTeachDraft: (id: string, channelId?: string) =>
+    apiFetch<{ ok: boolean }>(`/api/teach/${encodeURIComponent(id)}/dismiss`, {
+      method: 'POST',
+      body: JSON.stringify({ channelId }),
+    }),
+  saveTeachSkill: (id: string, input: SaveTeachSkillInput) =>
+    apiFetch<{ recording: TeachRecordingRecord; skillFilename: string; routineId?: string }>(
+      `/api/teach/${encodeURIComponent(id)}/save`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    ),
+  deleteTeachRecording: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/teach/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // Shared Structured Tables
+  listTables: () => apiFetch<{ tables: SharedTableRecord[] }>('/api/tables').then((r) => r.tables),
+  createTable: (input: CreateSharedTableInput) =>
+    apiFetch<{ table: SharedTableRecord }>('/api/tables', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.table),
+  deleteTable: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/tables/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listTableRows: (tableId: string) =>
+    apiFetch<{ table: SharedTableRecord; rows: SharedRowRecord[] }>(`/api/tables/${encodeURIComponent(tableId)}/rows`),
+  upsertTableRow: (tableId: string, input: UpsertSharedRowInput) =>
+    apiFetch<{ row: SharedRowRecord }>(`/api/tables/${encodeURIComponent(tableId)}/rows`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.row),
+  deleteTableRow: (tableId: string, rowId: string) =>
+    apiFetch<{ ok: boolean }>(
+      `/api/tables/${encodeURIComponent(tableId)}/rows/${encodeURIComponent(rowId)}`,
+      { method: 'DELETE' },
+    ),
+
+  // Agent-Maintained Dashboards
+  listDashboards: () => apiFetch<{ dashboards: DashboardRecord[] }>('/api/dashboards').then((r) => r.dashboards),
+  getDashboard: (idOrSlug: string) =>
+    apiFetch<DashboardDetailResponse>(`/api/dashboards/${encodeURIComponent(idOrSlug)}`),
+  createDashboard: (input: CreateDashboardInput) =>
+    apiFetch<{ dashboard: DashboardRecord }>('/api/dashboards', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.dashboard),
+  updateDashboard: (idOrSlug: string, patch: UpdateDashboardInput) =>
+    apiFetch<{ dashboard: DashboardRecord }>(`/api/dashboards/${encodeURIComponent(idOrSlug)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.dashboard),
+  upsertDashboardWidget: (idOrSlug: string, widget: DashboardWidgetInput) =>
+    apiFetch<{ dashboard: DashboardRecord; widget: DashboardWidget }>(
+      `/api/dashboards/${encodeURIComponent(idOrSlug)}/widgets`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ widget }),
+      },
+    ),
+  deleteDashboardWidget: (idOrSlug: string, widgetId: string) =>
+    apiFetch<{ dashboard: DashboardRecord }>(
+      `/api/dashboards/${encodeURIComponent(idOrSlug)}/widgets/${encodeURIComponent(widgetId)}`,
+      { method: 'DELETE' },
+    ).then((r) => r.dashboard),
+  deleteDashboard: (idOrSlug: string) =>
+    apiFetch<{ ok: boolean }>(`/api/dashboards/${encodeURIComponent(idOrSlug)}`, {
+      method: 'DELETE',
+    }),
+
+  // Telemetry Analytics & Remote Access
+  getAnalytics: () => apiFetch<TelemetryAnalytics>('/api/telemetry/analytics'),
+  getRemoteAccess: () =>
+    apiFetch<{ settings: RemoteAccessSettings }>('/api/settings/remote-access').then((r) => r.settings),
+  updateRemoteAccess: (input: UpdateRemoteAccessInput) =>
+    apiFetch<{ settings: RemoteAccessSettings; generatedToken: string | null }>('/api/settings/remote-access', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  // Unified Global Settings, Backgrounds, Disk Usage & Backups
+  getGlobalSettings: () =>
+    apiFetch<{ settings: GlobalSettings; backgrounds: BackgroundAssetRecord[]; compactionStatus: AgentCompactionStatus[] }>(
+      '/api/settings/global',
+    ),
+  patchGlobalSettings: (patch: GlobalSettingsPatch) =>
+    apiFetch<{ settings: GlobalSettings; compactionStatus: AgentCompactionStatus[] }>('/api/settings/global', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  resetGlobalSettings: (section?: GlobalSettingsSection) =>
+    apiFetch<{ settings: GlobalSettings; compactionStatus: AgentCompactionStatus[] }>('/api/settings/global/reset', {
+      method: 'POST',
+      body: JSON.stringify(section ? { section } : {}),
+    }),
+  uploadBackground: (input: { filename: string; mimeType: string; dataBase64: string }) =>
+    apiFetch<{ asset: BackgroundAssetRecord }>('/api/settings/backgrounds', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.asset),
+  deleteBackground: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/settings/backgrounds/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getDiskUsage: () => apiFetch<DiskUsageBreakdown>('/api/settings/disk-usage'),
+  runBackupNow: () =>
+    apiFetch<{ ok: boolean; backupPath: string; settingsPath: string; sizeBytes: number; createdAt: string }>(
+      '/api/settings/backup-now',
+      { method: 'POST' },
+    ),
+  exportGlobalSettings: () =>
+    apiFetch<{ exportedAt: string; version: string; settings: GlobalSettings }>('/api/settings/global/export'),
+  importGlobalSettings: (settings: GlobalSettings) =>
+    apiFetch<{ settings: GlobalSettings; compactionStatus: AgentCompactionStatus[] }>('/api/settings/global/import', {
+      method: 'POST',
+      body: JSON.stringify({ settings }),
+    }),
+
+  // On-Demand Isolated Desktop Containers
+  getDockerHealth: () => apiFetch<DockerHealthStatus>('/api/desktops/health'),
+  listDesktops: () => apiFetch<{ desktops: DesktopContainerState[] }>('/api/desktops').then((r) => r.desktops),
+  getDesktopState: (agentId: string) =>
+    apiFetch<{ desktop: DesktopContainerState }>(`/api/desktops/${encodeURIComponent(agentId)}`).then((r) => r.desktop),
+  wakeDesktop: (agentId: string) =>
+    apiFetch<{ desktop: DesktopContainerState }>(`/api/desktops/${encodeURIComponent(agentId)}/wake`, { method: 'POST' }).then((r) => r.desktop),
+  sleepDesktop: (agentId: string) =>
+    apiFetch<{ desktop: DesktopContainerState | null }>(`/api/desktops/${encodeURIComponent(agentId)}/sleep`, { method: 'POST' }).then((r) => r.desktop),
+  takeOverDesktop: (agentId: string) =>
+    apiFetch<{ desktop: DesktopContainerState }>(`/api/desktops/${encodeURIComponent(agentId)}/takeover`, { method: 'POST' }).then((r) => r.desktop),
+  handBackDesktop: (agentId: string) =>
+    apiFetch<{ desktop: DesktopContainerState }>(`/api/desktops/${encodeURIComponent(agentId)}/hand-back`, { method: 'POST' }).then((r) => r.desktop),
+  sendDesktopInput: (agentId: string, payload: Record<string, unknown>) =>
+    apiFetch<{ forwarded: boolean; reason?: string }>(`/api/desktops/${encodeURIComponent(agentId)}/input`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  stopAllDesktops: () =>
+    apiFetch<{ ok: boolean; stopped: number }>('/api/desktops/stop-all', { method: 'POST' }),
+  getDesktopImageStatus: () => apiFetch<DesktopImageBuildStatus>('/api/desktops/image/status'),
+  buildDesktopImage: () =>
+    apiFetch<DesktopImageBuildStatus>('/api/desktops/image/build', { method: 'POST' }),
+  writeRecommendedWslConfig: (overwrite = false) =>
+    apiFetch<{ path: string; wrote: boolean }>('/api/environments/setup/wslconfig', {
+      method: 'POST',
+      body: JSON.stringify({ overwrite }),
+    }),
+  startDockerDesktop: () =>
+    apiFetch<{ started: boolean; error?: string }>('/api/environments/setup/start-docker', { method: 'POST' }),
+  launchPrerequisitesSetup: () =>
+    apiFetch<{ launched: boolean; scriptPath?: string; error?: string }>('/api/environments/setup/prerequisites', {
+      method: 'POST',
+    }),
+  installAntigravityCli: () =>
+    apiFetch<{ ok: boolean; installed: boolean; path: string | null; version: string | null; output: string }>(
+      '/api/providers/install-agy',
+      { method: 'POST' },
+    ),
+};
+
+export function subscribeSettingsWs(onSettings: (settings: GlobalSettings) => void): () => void {
+  let disposed = false;
+  let ws: WebSocket | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const connect = () => {
+    if (disposed) return;
+    try {
+      ws = new WebSocket(buildWsUrl('/ws/events'));
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as { type?: string; data?: GlobalSettings };
+          if ((msg.type === 'settings:updated' || msg.type === 'settings:init') && msg.data) {
+            onSettings(msg.data);
+          }
+        } catch {
+          // ignore malformed message
+        }
+      };
+      ws.onclose = () => {
+        if (disposed) return;
+        retryTimer = setTimeout(connect, 3000);
+      };
+      ws.onerror = () => {
+        // onclose handles retry
+      };
+    } catch {
+      retryTimer = setTimeout(connect, 3000);
+    }
+  };
+
+  connect();
+  return () => {
+    disposed = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    ws?.close();
+  };
+}
+
+export function subscribeSse(onEvent: (event: SseEvent) => void, onStatus?: (connected: boolean) => void): () => void {
+  const token = getAuthToken();
+  const url = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
+  const es = new EventSource(url);
+
+  const eventTypes: SseEvent['type'][] = [
+    'telemetry_snapshot',
+    'agent_status',
+    'provider_telemetry',
+    'message_created',
+    'message_updated',
+    'message_delta',
+    'message_completed',
+    'job_updated',
+    'audit_logged',
+    'approval_requested',
+    'approval_resolved',
+    'approval_grants_updated',
+    'tool_activity',
+    'mcp_status',
+    'notification',
+    'routine_updated',
+    'browser_state',
+    'teach_step_recorded',
+    'teach_recording_updated',
+    'teach_recording_removed',
+    'channel_created',
+    'dashboard_updated',
+    'dashboard_deleted',
+    'table_updated',
+    'env_activity',
+    'env_file_changed',
+    'terminal_state',
+    'desktop_state',
+    'desktop_image_build',
+    'desktop_takeover_requested',
+    'settings_updated',
+    'error',
+  ];
+
+  for (const t of eventTypes) {
+    es.addEventListener(t, (ev: Event) => {
+      const msg = ev as MessageEvent<string>;
+      try {
+        onEvent(JSON.parse(msg.data) as SseEvent);
+      } catch {
+        // ignore malformed event
+      }
+    });
+  }
+
+  es.onopen = () => onStatus?.(true);
+  es.onerror = () => onStatus?.(false);
+
+  return () => {
+    es.close();
+  };
+}

@@ -1,0 +1,308 @@
+# Changelog
+
+All notable changes to **Command Center** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.14.4] - 2026-12-23 — Token Efficiency Optimizations (ACP Cache Fix, Tool Gating & Compact Snapshots)
+### Changed
+- **Fixed System Prompt Cache Buster (`contextBuilder.ts`):** Changed `Current Time: ${new Date().toISOString()}` to date-only `Current Date: YYYY-MM-DD` so `systemPrompt` stays byte-identical across turns on the same day—restoring warm `GoogleAcpAdapter` pooled session reuse and cloud prefix prompt caching.
+- **Context-Gated Tool Schema Exposure (`toolRegistry.ts`, `orchestrator.ts`, `acpToolBridge.ts`):** Excluded all 8 `desktop_*` tools for `native` agents, `delegate_task` in 1-on-1 DMs, `report_quiet_exit` when quiet exit is disabled, and all 5 `vault_*` fill tools when an agent has zero assigned Vault handles (reducing native DM schema payloads by ~20%).
+- **Compact `browser_snapshot` & Tool Output Caps (`builtinTools.ts`, `orchestrator.ts`):** Added `formatCompactBrowserSnapshot()` (dropping redundant `elements`/`inputs`/`buttons` arrays from LLM-facing outputs — **76% smaller** while keeping `BrowserManager.snapshot()` unchanged), `truncateToolOutputForLlm()` (head + tail preservation for `workspace_read_file`, `terminal_exec`, and `desktop_exec`), and automatic pruning of superseded earlier `browser_snapshot` results inside multi-step tool loops.
+
+### Added
+- **`verify:tokens` Suite (`apps/daemon/src/dev/verifyTokenEfficiency.ts`):** Automated checks verifying prompt stability, context-gated tool schemas, compact snapshot size savings, and head+tail truncation (**3/3** passed, alongside **44/44** regression checks).
+
+## [0.14.3] - 2026-12-23 — Fixed VM Take Over Mouse, Keyboard, Drag, Wheel & Coordinate Mapping
+### Fixed
+- **Ordered Per-Agent Input Queue & X11 Keysym Normalization (`containerDesktopRuntime.ts`):** Added a sequential per-agent `inputQueues` serializer (coalescing rapid `mouseMoved` events), `normalizeXdoKey()` mapping DOM `KeyboardEvent.key` names to valid `xdotool` X11 keysyms (`BackSpace`, `Return`, `Up`/`Down`/`Left`/`Right`, `Prior`/`Next`, `space`, etc.) while ignoring lone modifier keys, and `res.exitCode` error reporting instead of silently swallowing failures.
+- **Full Mouse, Drag, Double-Click, Wheel-at-Cursor & Immediate Frame Push:** Added `mousemove --sync` support for `mousePressed`, `mouseReleased`, `dblclick`, `click`, `mouseMoved`, vertical/horizontal `wheel` at cursor coordinates, `--clearmodifiers` for keys/typing, and an 80ms debounced immediate frame push after human input.
+- **Exact Coordinate Mapping, Auto-Focus & Reconnect (`LiveDesktopPanel.tsx`):** Fixed `object-contain` letterbox coordinate offsets by computing exact painted-image bounds from `naturalWidth`/`naturalHeight`, wrapped the viewport in a focusable container that auto-focuses on **Take Over** and click (showing `INPUT LIVE · FOCUSED` / `CLICK DESKTOP TO TYPE`), wired full `onMouseDown`/`onMouseUp`/`onMouseMove`/`onDoubleClick`/`onWheel`/`onKeyDown` handlers (ignoring text inputs), surfaced `input_ignored`/`error` notices, and added WebSocket auto-reconnect.
+- **REST Input Fallback (`POST /api/desktops/:agentId/input`):** Added REST fallback endpoint (`api.ts`) and client helper (`api.sendDesktopInput`) so clicks and keys never silently drop if the desktop WebSocket is momentarily reconnecting.
+- **Verification:** Expanded Check 7 of `verify:desktop-env` (`11/11` passed) and live-verified the exact `xdotool` click/hotkey/type/Enter/BackSpace/Up/wheel sequence against real Chromium inside the hardened container (`CDP_TAB_VERIFIED title=TAKEOVER_OK`).
+
+## [0.14.2] - 2026-12-23 — Isolated Desktop VM Apps, CLI Utilities & Lifecycle Fixes
+### Added
+- **GUI Desktop Apps (`docker/desktop-image/Dockerfile`):** Installed `xfce4-terminal`, `pcmanfm`, `mousepad`, `evince`, `ristretto`, and `feh` so isolated desktops have a terminal emulator, file manager, text editor, PDF viewer, and image viewers ready out of the box.
+- **CLI & Diagnostic Utilities:** Installed `iputils-ping`, `dnsutils`, `netcat-openbsd`, `zip`, `unzip`, `file`, `less`, `nano`, `vim`, `nodejs`, `npm`, and `ffmpeg`.
+- **Clean Taskbar Launchers (`docker/desktop-image/tint2rc`):** Added `# cc-desktop-tint2rc-v2` marker and valid launchers for Chromium, `pcmanfm`, and `xfce4-terminal`.
+
+### Fixed
+- **Cold-Boot Black Frame on `desktop_screenshot`:** Replaced `waitForX11Ready()` with `waitForDesktopReady()` in `containerDesktopRuntime.ts`, waiting for Openbox `_NET_SUPPORTING_WM_CHECK`, best-effort Chromium CDP `/json/version`, and a short framebuffer paint settle before marking a container `running`.
+- **Stale `tint2rc` Upgrade on Existing Volumes:** Updated `docker/desktop-image/entrypoint.sh` to automatically upgrade legacy Debian/v1 `tint2rc` files referencing `iceweasel.desktop`, `tint2conf.desktop`, `firefox.desktop`, or `google-chrome.desktop` on persistent `/home/agent` mounts.
+- **Chromium Shutdown Subshell Bug & `"Restore pages?"` Popup:** Fixed `run_chromium_loop()` signal forwarding so `SIGTERM` cleanly terminates and flushes Chromium before tearing down Xvnc/Openbox, reset `exit_type: "Normal"` / `exited_cleanly: true` in `Default/Preferences` before launch, and added `--hide-crash-restore-bubble`.
+
+## [0.14.1] - 2026-12-23 — VM-Only `desktop_start_docker` Tool
+### Added
+- **VM-Gated `desktop_start_docker` Tool:** Added built-in tool `desktop_start_docker` (`waitForReady`, `timeoutMs`) allowing agents granted an isolated desktop VM (`environment.mode === 'isolated_desktop'`) to start Docker Engine / Docker Desktop (Windows, macOS, Linux) and poll until ready with Kill Switch abort support.
+- **Multi-Layer Access Control & Safety:** Hidden from `listAllowedToolsForAgent()` for `native` agents, explicitly denied in `policyEngine.evaluateToolCall()` and `executeBuiltInTool()` if not `isolated_desktop`, classified as `WORKSPACE_WRITE` (auto-approved on clean turns in `smart_auto`/`unrestricted`; pauses in `manual` mode and on tainted turns with `UNTRUSTED_CONTENT`), and labeled `Start Docker` in `AgentActivityBox`.
+- **Idempotent Backfill & Prompts:** Added `migration_desktop_start_docker_v1` in `database.ts`, documented `desktop_start_docker` inside `<isolated_desktop>` (`contextBuilder.ts`), and updated Docker-offline recovery hints (`containerDesktopRuntime.ts`).
+- **Verification:** Added Check 11 to `verify:desktop-env` (`11/11` passed), plus `verify:approval-modes` (`8/8`) and `verify:activity` (`5/5`).
+
+## [0.14.0] - 2026-12-23 — Agent Activity Box, Animated Working Dots & Verbose Mode
+### Added
+- **Live Working / Thinking Indicator (`AgentActivityBox.tsx`):** Assistant message bubbles now show a smooth animated 3-dot status row with live phase labels (`Thinking`, `Running <tool>`, `Waiting for approval`, `Writing`), elapsed timer, and step counter while active, collapsing into a quiet summary bar (`Completed in Xs • N steps` or `Stopped after Xs • N steps`) when finished or aborted.
+- **Expandable Activity Dropdown:** Added a collapsible `Show activity` / `Hide activity` inline drawer (collapsed by default in Standard mode) listing chronological steps with status icons, human-friendly tool labels, target previews, and per-step durations, with respectful auto-scroll that only follows output when already near the bottom.
+- **Optional Verbose Mode:** Added a **Verbose Mode** toggle in the chat composer footer (and **Global Settings > Appearance > Activity Display Mode**, persisted in SQLite as `appearance.verboseActivityMode`). Verbose Mode auto-expands the live activity drawer and displays raw reasoning text, formatted tool input arguments, truncated/expandable tool output (`Show full output`), Approval Safety Classifier verdicts (`auto_approved` / `user_approved` / `user_denied` / `riskCategory`), model name, and token counts.
+- **Structured Turn-Activity SSE Streaming & SQLite Persistence:** Added `status_change`, `thinking_delta`, `tool_start`, `tool_output`, `tool_end`, `approval_wait`, and `turn_summary` SSE events across both standard tool loops and ACP bridged tools, plus the `message_steps` SQLite table and `GET /api/messages/:messageId/steps` endpoint so past message dropdowns survive page reloads.
+- **Strict Activity Secret Redaction:** Extended `SecretRedactor` with `redactSensitiveText()` and `redactSensitiveValue()` to scrub Vault secrets, TOTP codes, Bearer/Basic tokens, known API keys (`sk-`, `sk-ant-`, `sk-proj-`, `AIza`, `xai-`, `ghp_`, `xox*`, `AKIA`), PEM private keys, `Cookie`/`Set-Cookie` headers, and sensitive `.env`/JSON keys before streaming or persisting activity steps—even in Verbose Mode.
+- **Automated Tests:** Added `verify:activity` (`apps/daemon/src/dev/verifyActivityTrace.ts`, 5/5 checks) and `scripts/verify-activity-box-ui.mjs` (4/4 Playwright UI checks).
+
+## [0.13.2] - 2026-12-23 — Isolated Desktop Cold-Boot X11 Readiness, File Checks & Image Polish
+### Fixed
+- **Cold-Boot X11 Readiness Wait:** Added `waitForX11Ready()` (`containerDesktopRuntime.ts`) polling `xdpyinfo -display :1` inside `doWakeDesktop()` so the first `desktop_screenshot`, `desktop_open_file`, `desktop_click`, `desktop_type`, or `desktop_hotkey` call on a waking container waits until `Xvnc :1` is ready instead of racing startup.
+- **`desktop_open_file` Existence Verification:** Validated target file existence inside the agent's allowed host mount (`desktop-home/` or mounted `Shared/`) and inside the container (`test -e "$1"`) before invoking `xdg-open`, returning a `File not found` error for missing files while preserving path-traversal protection (`Invalid desktop file path`).
+- **CJK Font Support:** Installed `fonts-wqy-zenhei` in `docker/desktop-image/Dockerfile` so Chinese and CJK glyphs render cleanly in Chromium inside isolated desktops.
+- **Clean Chromium Flags & No Warning Infobar:** Removed redundant `--disable-setuid-sandbox` and added `--test-type`, `--password-store=basic`, `--disable-component-update`, and `--disable-features=MediaRouter,WebBluetooth` in `docker/desktop-image/entrypoint.sh` to suppress the unsupported-flag banner and reduce log noise.
+- **Clean `tint2` Panel & D-Bus Session Bus:** Added a minimal neutral `docker/desktop-image/tint2rc` pointing solely at `/usr/share/applications/chromium.desktop` (eliminating broken launcher icons and missing `.desktop` warnings) and initialized a container-scoped D-Bus session bus (`dbus-launch --sh-syntax`) in `entrypoint.sh`.
+- **`browser_screenshot` Schema Alignment:** Updated the `browser_screenshot` tool description and `filename` parameter description in `builtinTools.ts` to match the actual save path (`files/attachments/shot-<filename>`, default `browser-<timestamp>.jpg`).
+
+## [0.13.1] - 2026-12-23 — Isolated Desktop Chromium Sandbox Fix, Pre-Flight Health Checks & Log Diagnostics
+### Fixed
+- **Hardened Container Chromium Startup:** Added `--no-sandbox`, `--disable-setuid-sandbox`, `--disable-gpu`, and `--disable-software-rasterizer` to Chromium inside `docker/desktop-image/entrypoint.sh` so Chromium runs reliably inside hardened containers (`User=agent`, `CapDrop=ALL`, `no-new-privileges:true`), where the container itself is the outer sandbox.
+- **Decoupled Chromium Supervisor & Non-Zero Exit Codes:** Supervised Chromium separately with exponential backoff (up to 5 retries) so browser crashes never tear down Xvnc/Openbox or mask exit codes as `0`; display server exits now propagate their real exit code.
+- **Pre-Flight Container Liveness & Image-Rebuild Upgrade:** `ContainerDesktopRuntime.doWakeDesktop()` now verifies live `State.Running` and image ID before reusing a container, automatically recreating containers whenever `command-center-desktop:latest` is rebuilt.
+- **CDP Readiness Poll & Container Log Tails:** Added `getContainerLogs()` (`dockerClient.ts`) and `waitForCdpReady()` (`containerDesktopRuntime.ts`) to wait for Chromium `/json/version` and surface container log tails instead of raw `ECONNREFUSED` or `container is not running` errors.
+- **Accurate `browser_list_tabs` Status:** For `isolated_desktop` agents, `browser_list_tabs` now reports `containerStatus` and `error` whenever the container is in `error` or `docker_offline` state.
+- **Dockerfile Cleanup:** Installed `python3-xdg`, pre-created `/tmp/.X11-unix` (`1777`), and added a default `/var/lib/openbox/debian-menu.xml` to eliminate startup warnings.
+- **Approval Notification Polish:** Fixed notification title capitalization to `Approval Required (<tier>)` and truncated long tool/command strings in toast bodies to 100 chars.
+
+## [0.13.0] - 2026-12-23 — Full Neutral Codebase Refactor
+### Changed
+- **100% Neutral Internal Codebase:** Renamed all legacy themed internal identifiers, files, CSS custom properties, classes, icon IDs, dashboard tone tokens, audit action types, and changelog entries to clean modern neutral names while keeping backwards-compatible idempotent SQLite migrations for existing databases:
+  - Consolidated UI icons into `BrandIcons.tsx` (`AppLogoIcon`, `SoulIcon`, `MemoryIcon`, `ApprovalShieldIcon`) and standardized approvals on `ApprovalCard.tsx`.
+  - Replaced all 20 animated avatar IDs in `AGENT_ICON_IDS` / `AgentAvatarIcon.tsx` with neutral IDs (`terminal-dev`, `code-editor`, `strategy-map`, `doc-writer`, `gear-engine`, `hover-bot`, `signal-tower`, `radar-scanner`, `security-shield`, `observer-eye`, `builder-hammer`, `lab-flask`, `data-matrix`, `beacon-tower`, `fast-dispatch`, `balance-scales`, `monitor-pod`, `neural-net`, `scheduler-clock`, `web-browser`) with automatic SQLite migration (`migration_neutral_icons_v1`).
+  - Replaced all CSS tokens and classes (`--bg-base`, `--bg-surface`, `--border-default`, `--border-subtle`, `--border-focus`, `--accent-primary`, `--status-success`, `--status-danger`, `--ring-*`, `.app-shell`, `.markdown-body`, `.panel-radius`, `.control-radius`, `.cc-anim-pen`, `.cc-anim-pod`).
+  - Updated dashboard tones to `accent | success | danger | neutral`, approval IDs to `appr-*`, and audit actions to `approval_requested` / `approval_decision`.
+  - Removed obsolete one-time legacy cleanup module after moving default provider upgrades and orphan room cleanup into `migration_default_provider_upgrade_v1`.
+
+## [0.12.1] - 2026-12-23 — Unrestricted Mode, ACP Permission Fix, Windows UAC Setup & Friendly Docker Hints
+### Added
+- **Unrestricted Approval Mode:** Added **`unrestricted`** alongside **Manual** and **Smart Auto-Approve** in the composer footer pill, Create/Edit Agent modal, and **Global Settings > Vault & Security** default selector. Auto-runs all allowed tools (file writes, deletes, shell, browser, external, config, tainted turns) without asking while keeping **payment cards (`FINANCIAL` / `vault_fill_card`)** gated, **Kill Switch** active, and full **audit logging** recorded as `auto_approved`.
+- Added `LAUNCHING UAC...` loading state and a **COPY COMMANDS** button next to **1-CLICK INSTALL WSL2 & DOCKER** in **Global Settings > Environments**.
+
+### Fixed
+- **ACP Bridged Tool Delegation:** Eliminated duplicate/spurious **Approval Required** cards during Google Antigravity (`agy acp`) turns. Bridged Command Center tools (`MCP Tool <name>`) now delegate directly to `ToolRegistry` so `READ_ONLY` calls run immediately and mutating calls follow per-agent **Approval Mode** + **SafetyClassifier** once.
+- **ACP-Native Read & Smart Auto-Approve:** Non-bridged ACP read calls (`kind === 'read'` or safe `READ_ONLY`) auto-allow without prompting, and Smart Auto-Approve now applies cleanly to ACP-native calls with `riskCategory`/`riskReason` populated on pauses.
+- **Complete `BUILTIN_RISK_MAP`:** Added all remaining built-in tools (`browser_open`, `browser_list_tabs`, `browser_scroll`, `browser_wait`, `browser_screenshot`, `browser_close_tab`, `browser_type`, `browser_fill_fields`, `browser_select`, `vault_fill_*`, `terminal_exec`, `dashboard_*`) to `riskClassifier.ts`.
+- **Windows UAC 1-Click Install Fix:** Replaced the broken single-quoted PowerShell launcher in `launchWindowsPrerequisitesSetup()` with absolute `powershell.exe` + double-layer UTF-16LE Base64 `-EncodedCommand`, awaiting exit (60s timeout) and reporting real cancellation/errors.
+- **Actionable Docker-Offline Hints:** Preserved `Docker Engine is offline (//./pipe/docker_engine).` and appended clear guidance based on whether Docker Desktop is stopped or not installed (including switching the agent to **Native** mode).
+
+## [0.12.0] - 2026-12-23 — Per-Agent Approval Modes (Manual vs Smart Auto-Approve) & Fail-Closed Safety Classifier
+### Added
+- **Per-Agent Approval Modes:** Added `approvalMode` (`inherit_global` | `manual` | `smart_auto`) stored per agent in SQLite (`agents.approval_mode`), live endpoint `PATCH /api/agents/:agentId/approval-mode`, and real-time `agent_updated` SSE updates.
+- **Deterministic Fail-Closed `SafetyClassifier`:** Enforces 6 hard unsafe rules in backend code (never LLM self-policing) whenever **Smart Auto-Approve** is active: destructive commands/deletes, payment/Vault cards, external sends/submissions, privilege escalation/secrets/obfuscated/piped/chained shell, outside-workspace/config changes, and untrusted-content taint guard.
+- **Composer Footer Switcher:** Added a compact **Approval Mode** pill switcher (`Manual` / `Auto-Approve (Safe)`) on the **right side directly below the chat input box** with an upward popover strictly scoped to the active agent.
+- **Global Settings & Agent Modal:** Added **DEFAULT APPROVAL MODE** and Smart Auto-Approve strictness checkboxes (*Always ask before any shell command*, *Always ask before any browser click/submit*, *Always ask before editing or accessing files outside workspace*) under **Global Settings > Vault & Security**, plus **APPROVAL MODE** in the Create/Edit Agent modal.
+- **Enhanced Approval Cards & Activity Audit Log:** Added Risk Category badges (`DESTRUCTIVE`, `PAYMENT / VAULT`, `EXTERNAL SEND`, `PRIVILEGE / SECRETS`, `UNVERIFIED SHELL`, `OUTSIDE WORKSPACE`, `CONFIG CHANGE`, `UNTRUSTED CONTENT`, `MANUAL APPROVAL`), 1-line plain-English reasons, `APPROVE ONCE` enforcement, and `auto_approved` / `user_approved` / `user_denied` decision badges in the **Activity** tab.
+
+## [0.11.5] - 2026-12-23 — Antigravity CLI (`agy acp`), Legacy Cleanup & Ready-to-Go Setup
+### Fixed
+- **Google Antigravity ACP Migration:** Migrated the default Google ACP provider from deprecated `gemini --acp` (which returned *"This client is no longer supported for Gemini Code Assist for individuals"*) to official **`agy acp`** (`Google Antigravity (ACP)`), with automatic fallback discovery of `%LOCALAPPDATA%\agy\bin\agy.exe` (and `~/.local/bin/agy`).
+- **Dynamic ACP Model & Thinking Level Selection:** `GoogleAcpAdapter` now negotiates `model` and `thought_level` over ACP JSON-RPC (`session/set_config_option` / `session/set_model`) instead of CLI flags when running `agy acp`, supporting `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`, `claude-opus-5-5`, `claude-sonnet-5-5`, and `low`/`medium`/`high`/`xhigh` (`Extra`).
+- **Stuck `BUILDING...` Button Fix:** `ContainerDesktopRuntime.startImageBuild()` now checks Docker Engine availability before entering the building state, emits immediate failure status when Docker is offline, and `GlobalSettingsModal` now receives live `desktop_image_build` SSE updates + polling.
+- **Legacy Preset & Label Cleanup:** Renamed legacy default provider labels to `"Local Server (OpenAI-Compat)"`, migrated untouched default `google-acp-default` to `agy acp`, cleaned legacy UI copy in `IntelDrawer`, and standardized approval wording in `agent_create` / `<agent_creation>` to `"Approval card"`.
+
+### Added
+- **Ready-to-Go Installer & 1-Click Setup:**
+  - Bundled `apps/desktop/scripts/installer.nsh` (best-effort auto-install of `agy` CLI and tuned `%USERPROFILE%\.wslconfig` during NSIS setup) and `apps/desktop/scripts/setupPrerequisites.ps1`.
+  - Added 1-click **INSTALL ANTIGRAVITY CLI** (`POST /api/providers/install-agy`) in **Settings > Providers**, plus **1-CLICK INSTALL WSL2 & DOCKER**, **START DOCKER DESKTOP**, **WRITE .WSLCONFIG**, and **Auto-build desktop base image on startup when Docker is online** in **Global Settings > Environments**.
+
+## [0.11.4] - 2026-12-23 — Google-Hosted Claude 5.5 Models & Agent Creation Tools
+### Added
+- Added **`claude-opus-5-5`** (**Claude Opus 5.5 (via Google)**) and **`claude-sonnet-5-5`** (**Claude Sonnet 5.5 (via Google)**) to the Google provider catalog (`providerCatalog.ts`) with thinking levels `low`, `medium`, `high`, and `max`, per official Google Antigravity documentation.
+- Added Antigravity CLI (`agy` / `antigravity`) `--effort` flag forwarding in `GoogleAcpAdapter.buildAcpArgs()` (mapping `minimal` → `low`; leaving `gemini` CLI untouched) and updated `refreshModels()` to assign `200K` context and `['low', 'medium', 'high', 'max']` for discovered `claude-*` models.
+- Added **Agent Creation & Customization Tools** so agents can create new agents when explicitly asked by the user:
+  - `agent_list_creation_options` (`READ_ONLY`) inspects available providers, current models & capabilities, supported effort levels, all 20 animated icons, shared browser profiles, environment modes (`native` / `isolated_desktop`), and existing agents.
+  - `agent_create` (`SETTINGS_CHANGE` — **always requires explicit operator approval via an Approval card**) supports full customization: `name`, `slug`, `division`, `role`, `icon`, `primaryProviderId`, `fallbackProviderId`, `modelOverride`, `reasoningEffort` (validated against the model's supported levels), `privacyStrict`, `createIsolatedBrowser` / `browserProfileId`, `autoApproveBenignBrowserClicks`, `environment`, `contextCompaction`, and `SOUL.md` / `AGENTS.md` / `MEMORY.md`.
+- Extracted shared `provisionAgent()` helper (`apps/daemon/src/runtime/agentProvisioner.ts`) used by both `POST /api/agents` and `agent_create`, added `migration_agent_creation_tools_v1` backfill for existing agents, and added live `agent_created` SSE updates so newly created agents immediately appear in the sidebar roster.
+
+### Changed
+- Filtered `GeminiApiAdapter` (direct `GEMINI_API_KEY`) to first-party Gemini models only, since partner Claude models are only available through Google Antigravity / Google subscription plans (not `generativelanguage.googleapis.com`).
+
+## [0.11.3] - 2026-12-23 — Full Reasoning / Thinking Effort Support Across All Models
+### Added
+- Expanded `ReasoningEffortSchema` to all 7 official effort levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`, plus shared `formatReasoningEffortLabel()` (`None (Off)`, `Minimal`, `Low`, `Medium`, `High`, `XHigh`, `Max`).
+- Added official per-model `reasoningLevels` across every current provider family:
+  - **Google:** `gemini-helium` (`minimal`, `low`, `medium`, `high`, `xhigh`), `gemini-4-carbon` (`low`, `medium`, `high`), `gemini-4-neon` (`low`, `medium`, `high`, `xhigh`), `gemini-4-argon` (`low`, `medium`, `high`).
+  - **Claude:** `claude-opus-5-6`, `claude-sonnet-5-6`, **`claude-haiku-5-5`** (newly enabled), and `claude-fable-5-2` (`low`, `medium`, `high`, `xhigh`, `max`).
+  - **ChatGPT:** `gpt-6.3-astra` (`low`, `medium`, `high`, `xhigh`, `max`), `gpt-6.2-sol` & `gpt-6.1-terra` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`), `gpt-6-luna` (`none`, `minimal`, `low`, `medium`, `high`).
+  - **Grok:** `grok-4.7` & `grok-build-0.1` (`low`, `medium`, `high`, `xhigh`).
+- Added `buildGeminiThinkingConfig()` to forward `thinkingConfig.thinkingLevel` (`MINIMAL` / `LOW` / `MEDIUM` / `HIGH` / `XHIGH`) and `thinkingBudget: 0` for `none` in `GeminiApiAdapter`.
+- Added automatic reasoning-model inference and `reasoning_effort` forwarding in `OpenAICompatAdapter` for local reasoning models.
+
+### Fixed
+- Fixed `AnthropicApiAdapter` to send `output_config: { effort }` alongside `thinking.budget_tokens`, and removed the `!== 'xhigh'` filter in `ClaudeCliAdapter` so `xhigh` and `max` forward cleanly.
+- Fixed `OpenAIApiAdapter` to stop downgrading `xhigh` to `high`, safely clamping `none` → `low` only on models that reject `none` (`astra`, `o1`/`o3`/`o4`), and matched that guard in `CodexCliAdapter`.
+- Fixed `XaiApiAdapter` to forward `low`/`medium`/`high`/`xhigh` natively for `grok-4.7` and `grok-build-0.1` (while keeping `grok-3-mini` mapped to `low`/`high`), and added `--effort` forwarding in `GrokCliAdapter`.
+- Updated `AgentModal` to display all 7 effort labels, list supported effort levels in the model summary, and reset `reasoningEffort` automatically when switching to a model that does not support the previously selected level.
+- Added `reasoningEffort` to `GoogleAcpAdapter` session fingerprint calculation and aligned live-discovery fallback effort levels across all adapters.
+
+## [0.11.2] - 2026-12-23 — Current-Only Model Picker (Gemini Helium Replaces Hydrogen)
+### Changed
+- Trimmed all cloud provider catalogs (`providerCatalog.ts`) and defaults (`types.ts`, `seed.ts`) to **only the most current generation models**, replacing `gemini-4-hydrogen` with **`gemini-helium`** (**Gemini Helium**):
+  - **Google:** `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-argon`, `gemini-helium`
+  - **Claude:** `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`, `claude-fable-5-2`
+  - **ChatGPT:** `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`
+  - **Grok:** `grok-4.7`, `grok-build-0.1`
+- Updated live `refreshModels()` filters in `googleAcpAdapter.ts` and `geminiApiAdapter.ts` to exclude legacy `gemini-1.x`/`2.x`/`3.x` and `hydrogen` IDs so refreshed pickers stay strictly current-only.
+
+## [0.11.1] - 2026-12-23 — Modal Form Stability Fix & Up-to-Date Model Picker / Live Discovery
+### Fixed
+- **Form Clearing on Live SSE Updates:** Removed live SSE-updated `providers`, `agents`, and `editingAgent` object references from form-initialization `useEffect` dependency arrays in `AgentModal`, `ChannelModal`, `AutomationModal`, `McpHubModal`, and `TeachTaskModal`, preventing periodic health checks from wiping typed text, checkboxes, or dropdown selections.
+- Split skill selection out of the `SOUL.md` / `AGENTS.md` / `MEMORY.md` reset effect in `IntelDrawer` so adding or updating skills never discards unsaved edits.
+
+### Added
+- Inline **Refresh** button next to the **MODEL** dropdown in `AgentModal` to pull live model catalogs without resetting form fields.
+- Live `refreshModels()` discovery for **Google ACP / Gemini CLI** (`gemini --list-models -o json`, lazily populated after health check) and **Gemini API** (`GET /v1beta/models`), merged with current default catalogs.
+- Updated `ModelRouter.checkProviderHealth` to keep cached `modelCatalog` synced whenever adapters refresh live models.
+
+### Changed
+- Updated curated `providerCatalog.ts` and schema defaults to current December 2026 models across all cloud providers: **Google** (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-pro-preview`, `gemini-3.1-flash-lite`, `gemini-2.5-pro`, `gemini-2.5-flash`), **Claude** (`claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`, `claude-fable-5-2`, `claude-opus-4-6`, `claude-sonnet-4-6`, `claude-haiku-4-5`), **ChatGPT** (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`, `gpt-5.3-codex`, `gpt-5-codex`), and **Grok** (`grok-4.7`, `grok-4.6`, `grok-4.5`, `grok-4.3`, `grok-4.20-0309-reasoning`, `grok-4.20-0309-non-reasoning`, `grok-build-0.1`, `grok-4`).
+- Updated GPT-6 vision/reasoning capability detection in `openaiApiAdapter.ts` and Claude Fable reasoning detection in `anthropicApiAdapter.ts`.
+
+## [0.11.0] - 2026-12-23 — On-Demand Isolated Desktop Environments (Docker / WSL2)
+### Added
+- Opt-in per-agent **`isolated_desktop`** environment mode (`AgentModal` & `PATCH /api/agents/:id`) alongside default `native` mode (zero Docker required for native agents).
+- Shared lightweight Linux base image (`docker/desktop-image/Dockerfile`, `entrypoint.sh`, `openbox-autostart`): `debian:bookworm-slim` with Openbox, `tint2`, KasmVNC (with TigerVNC+websockify fallback), Chromium with loopback CDP, LibreOffice, PDF utilities, Python 3, and non-root `agent` user (`uid=1000`). Bundled into Electron `extraResources` for one-click builds.
+- Windows 11 WSL2 (`//./pipe/docker_engine`) & Linux (`/var/run/docker.sock`) Docker Engine client (`dockerClient.ts`) with pluggable `DockerEngineTransport`, graceful **`Docker Offline`** fallback, WSL2 status detection, and copyable `.wslconfig` memory-cap snippet.
+- `ContainerDesktopRuntime` & `CompositeEnvironmentRuntime` implementing `EnvironmentRuntime`: strict per-agent `data/agents/<agentId>/desktop-home/` -> `/home/agent` isolation, optional `mountSharedFolder` (`none` | `read-only` | `read-write`, default `none`), host-only Vault boundary (zero secrets in container env/mounts), `CapDrop: ALL`, `no-new-privileges`, loopback-only ephemeral ports, hard RAM/CPU/PIDs limits, `maxConcurrentDesktops` cap, and idle auto-sleep timer (default 15m).
+- **Environment Drawer > `DESKTOP` Tab (`LiveDesktopPanel`)**: Authenticated `WS /ws/desktop/:agentId` frame/control stream and raw `WS /ws/desktop/:agentId/vnc` RFB proxy (drops input packets in Watch Mode), status pill (`Asleep`, `Waking...`, `Running`, `You Are in Control`, `Docker Offline`), Wake/Sleep/Recheck, Fullscreen, Take Over/Hand Back, clipboard sync, mobile text input, and Teach a Task desktop step recording.
+- **Global Settings > `Environments` Tab**: Docker/WSL2 health card, **Build / Update Desktop Image** with live build logs, global resource/idle/concurrency defaults, desktop agent list, Gaming Mode **Stop all running agent desktop containers** checkbox + **`STOP ALL DESKTOPS`** button, and `Isolated Desktop Homes` disk usage row.
+- Host-bridged Playwright CDP (`chromium.connectOverCDP`) inside `BrowserManager` preserving snapshot-driven browsing and host-only Vault autofill (`vault_fill_login`, `vault_fill_totp`, `vault_fill_card` + Payment Approval Card), plus 7 hybrid desktop tools (`desktop_screenshot`, `desktop_open_file`, `desktop_exec`, `desktop_click`, `desktop_type`, `desktop_hotkey`, `desktop_request_takeover`) via `migration_isolated_desktop_tools_v1`.
+- Direct host `Files` browsing (`DESKTOP HOME (/home/agent)`) while containers are asleep, `docker exec` container Terminal tab, and new automated `verify:desktop-env` suite (10/10 checks) + Playwright UI checks (4/4 checks).
+
+## [0.10.0] - 2026-12-23 — Unified Global Settings, Live Appearance & Wallpaper Engine, Context & Memory Caps
+### Added
+- **Global Settings** gear button pinned to the bottom of the left sidebar (`Ctrl+,` / `Cmd+,`) opening a responsive 7-tab Settings modal (`Appearance`, `Context & Memory`, `Providers & Local`, `Skills & Learning`, `Vault & Security`, `Alerts & Backups`, `Advanced`) with live visual preview, **Unsaved Changes / Save**, and **Reset Section to Defaults**.
+- Unified SQLite `global_settings` & `background_assets` tables with Zod-validated REST API (`GET/PATCH /api/settings/global`, `POST /api/settings/global/reset`, `GET/POST /api/settings/global/export|import`, `POST/DELETE /api/settings/backgrounds`, `GET /api/settings/disk-usage`, `POST /api/settings/backup-now`).
+- Realtime **`settings:updated`** WebSocket broadcast on `WS /ws/events` (plus SSE `settings_updated`) so every open desktop/mobile tab updates theme colors, wallpapers, and limits instantly.
+- **Appearance Engine** (`apps/web/src/lib/themeEngine.ts` + `BackgroundLayer.tsx`): Base theme (`Dark`/`Light`/`System`/`High Contrast`), 6 curated accent presets + 4 custom hex color pickers with automatic WCAG contrast safeguards, custom backgrounds (`None`, 5 built-in presets, uploaded `.png`/`.jpg`/`.webp` gallery stored under `data/backgrounds/`, or sandboxed HTML iframe), Dim/Blur sliders, Fit Mode (`Cover`/`Contain`/`Tile`), **Center Chat Readability Shield**, Avatar Motion (`Full`/`Subtle`/`Static`), and Chat Density (`Compact`/`Comfortable`).
+- **Global Context Auto-Compact & Per-Agent Override**: Master defaults + Cloud/Local provider overrides, live `Inherit Global` vs `Custom Override` badge, per-agent override controls in `AgentModal`, and automatic compaction in `orchestrator.ts` preserving full SQLite transcripts.
+- **Memory Limits & Prompt Budget Enforcement**: `maxMemoriesPerAgent` (`20–2000`, `prune_oldest` preserving pinned items vs `notify_stop` returning HTTP 409 + notification), `essentialMemoryBudgetBytes` enforced inside `ContextBuilder`, and auto post-turn extraction settings.
+- **Local Models Paused / Gaming Mode** enforcement inside `ModelRouter`, dynamic attachment upload MB limits, live CDP screencast FPS/quality cap hot-reload, online SQLite backup (`VACUUM INTO`), disk usage breakdown, and non-secret Settings JSON export/import.
+- Agent-callable UI appearance tools **`ui_get_appearance`** (`READ_ONLY`) and **`ui_update_appearance`** (`WORKSPACE_WRITE`, auto-allowed on clean user-initiated turns and hard-gated for approval on tainted turns) with preset color auto-fill, workspace image installation (`workspaceImagePath`), `<script>`-stripped sandboxed `backgroundHtml`, `<ui_appearance>` prompt context, and live gallery refresh on modal open.
+- Idempotent SQLite migration `migration_ui_appearance_tools_v1` granting the new UI appearance tools to existing agents.
+- New automated `verify:settings` suite (7/7 checks) and Playwright UI verification (desktop + mobile, 4/4 checks).
+
+## [0.9.3] - 2026-12-23 — Rename WEB Tab to BROWSER
+### Changed
+- Renamed the agent browser environment tab in `IntelDrawer` from `WEB` to `BROWSER`.
+
+## [0.9.2] - 2026-12-23 — Legacy Theme Cleanup & Full Per-Agent Isolated Environments
+### Added
+- One-time idempotent startup cleanup that purges legacy prebuilt browser profiles, orphaned workspace directories, and empty orphaned room channels without touching any user-created agents or data.
+- `DELETE /api/agents/:id` now terminates running terminal commands, closes and deletes the agent's browser profile directory, deletes its private workspace directory on disk, and removes any empty orphaned room channels.
+- `POST /api/agents` now checks disk workspace collisions and eagerly initializes each new agent's complete isolated environment (dedicated persistent browser profile, private workspace folder, and scoped terminal directory) immediately upon creation.
+- **Switch to Isolated Profile** and shared-profile delete controls in the Live Browser profile switcher popover (`LiveBrowserPanel`).
+- Added **Check 11** to `verify:environment` verifying orphan room cleanup and full create/delete agent environment isolation.
+
+### Changed
+- `AgentModal` creation card updated to **ISOLATED AGENT ENVIRONMENT (DEFAULT)** describing the dedicated browser profile, private workspace, and scoped terminal created for every new agent.
+- `DELETE /api/browser/profiles/:id` now clears any `agents.browser_profile_id` assignment and removes the profile directory on disk.
+
+## [0.9.1] - 2026-12-23 — Mouse Tools, Benign Click Auto-Approve & Scoped Standing Approvals
+### Added
+- Browser mouse tools `browser_hover` (`READ_ONLY`, tooltip/menu reveals), `browser_drag` (`EXTERNAL_SIDE_EFFECT`, ref/selector/coordinate drag-and-drop), and fallback viewport `(x, y)` click support (with `button` and `clickCount`) on `browser_click`.
+- Optional per-agent **Auto-approve benign browsing clicks** (`autoApproveBenignBrowserClicks`, default `false`) in `AgentModal` and `McpHubModal`. Verified navigation links, tabs, and non-submit UI toggles run automatically when enabled, while payments/transfers, form submits, Vault fills, deletions, and uninspectable `<canvas>`/iframe targets remain hard-gated.
+- Scoped, revocable **Long-Term Standing Approvals** (`approval_grants` SQLite table + `GET/POST/DELETE /api/approvals/grants`) enabling automated account login checks (e.g. bank logins) scoped strictly by `agentId`, `toolName`, `vaultHandle`, exact `domainScope`, and optional expiration (`24h`, `7d`, `30d`, `90d`, or `Until revoked`).
+- **Remember approval (scoped)** selector directly on grant-eligible approval cards (`ApprovalCard`), **ALLOW AUTO-LOGIN** quick-grant bar on login/TOTP Vault entries (`VaultModal`), and a **STANDING APPROVALS** tab (`McpHubModal`) with use count, last-used timestamp, and 1-click **REVOKE**.
+- Full audit logging (`decision: 'grant_approved'`, zero secret exposure) and hard non-bypassable backend safety floor blocking standing grants on `FINANCIAL`, `DESTRUCTIVE`, `SETTINGS_CHANGE`, `vault_fill_card`, and `workspace_delete_file`.
+- Expanded `verify:environment` E2E suite to 10/10 checks (Checks 9 & 10) plus Playwright UI checks covering all new controls.
+
+## [0.9.0] - 2026-12-23 — Embedded Agent Browser, Live Environment Panel & Payment Approval Cards
+### Added
+- Embedded **Live Browser** powered by Playwright + adaptive CDP `Page.startScreencast` over WebSocket (`WS /ws/browser/:profileId`), auto-pausing frame streaming when closed (zero external VNC or desktop popup required).
+- Shared named browser profiles (`agents.browser_profile_id`) alongside default isolated per-agent profiles, full tab strip (open/switch/pin/close/close-temp), Back/Forward/Reload/URL bar, and live agent action target highlights.
+- Seamless **Take Over** / **Hand Back to Agent** control gate with direct CDP mouse/wheel/keyboard/IME forwarding, plus blocking `browser_request_takeover` with in-chat **Take Over Needed** card and desktop/mobile push notifications.
+- Expandable **Environment Drawer / Split View** (`Normal`, `Wide 50%`, `Full-Screen`) with new `TERM` (`xterm.js` streaming shell + Take Over Terminal + Kill Command), `FILES` (private `files/` + mounted `Shared/` folder with previews & upload/download), and `ACT` (live chronological activity timeline) tabs.
+- Future-ready pluggable `EnvironmentRuntime` interface (`LocalEnvironmentRuntime` default on Windows 11/Linux; Docker-ready).
+- Full 13-tool browser toolset (`browser_open`, `browser_list_tabs`, `browser_navigate`, `browser_snapshot` with `data-cc-ref` refs, `browser_click`, `browser_type`, `browser_fill_fields`, `browser_scroll`, `browser_select`, `browser_wait`, `browser_screenshot`, `browser_close_tab`, `browser_request_takeover`) plus `terminal_exec`.
+- Expanded Encrypted Vault supporting `card` and `contact` entries, 4 blind autofill tools (`vault_fill_login`, `vault_fill_totp`, `vault_fill_card`, `vault_fill_contact`), domain-scope guards, and mandatory **Payment Approval Card** (`FINANCIAL` tier, brand + last-4 only — never PAN/CVV).
+- Global **STOP ALL** emergency Kill Switch button in the top bar aborting active LLM streams, browser takeover waits, and running terminal processes.
+- Automated `verify:environment` E2E verification suite (8/8 checks).
+
+### Changed
+- Teach a Task (`+` menu) now runs directly inside the embedded Live Browser in Take Over mode with zero popup window.
+- Remote LAN/Tailscale bearer auth guard now protects `/ws/*` WebSocket endpoints as well as `/api/*`.
+
+## [0.8.0] - 2026-12-23 — Multi-Provider Support: Google, Claude, ChatGPT, Grok & Local
+### Added
+- Official provider adapters for Claude (Claude Code CLI + Anthropic Messages API), ChatGPT (Codex CLI + OpenAI Responses API), and Grok (Grok CLI OAuth/device-code + xAI API) alongside Google and Local OpenAI-compatible servers.
+- Provider catalog (`GET /api/providers/catalog`) with CLI detection, install hints, curated model lists, context windows, and vision/tools/reasoning capability flags.
+- Vault-backed API key storage (`POST /api/providers/:id/api-key`) migrating all API keys out of SQLite into encrypted `vault.enc` (`allowedAgentIds: []`).
+- Official CLI OAuth / device-code sign-in manager (`AuthFlowManager`) with live verification link, copyable user code, and automatic post-login health verification.
+- Redesigned **Settings > Providers** modal with 5 family cards (Google, Claude, ChatGPT, Grok, Local), Auth Mode switch, Recheck CLI, Test Connection, Refresh Models, and Disconnect.
+- Model Picker & Reasoning / Thinking Effort selector in `AgentModal`, provider family badges in `RosterRail`, and inline `Auth Expired` / `Rate Limited` recovery banners (`Re-authenticate` / `Switch Model`) that preserve unsent chat drafts.
+- Automated `verify:providers` test suite covering official API adapters, Vault-only keys, mock CLIs, device-code login, quota isolation, kill-switch cancellation, and live model switching.
+
+### Changed
+- Backup / Fallback Model defaults explicitly to `None` so Command Center never silently spends another provider's quota.
+- Idempotent SQLite migration expands `providers.kind` and adds `agents.reasoning_effort` cleanly on existing databases.
+- Upgraded `googleAcpAdapter`, `geminiApiAdapter`, and `openAICompatAdapter` with capability metadata, Vault key resolution, and `killProcessTree` termination.
+
+## [0.7.0] - 2026-12-23 — Composer `+` Action Menu, Multimodal Attachments & Inline Teach a Task
+### Added
+- Keyboard-navigable `+` action menu inside the agent chat composer (`Insert Image`, `Insert File`, `Teach a Task`).
+- Multi-select upload, drag-and-drop onto chat, and `Ctrl+V` clipboard image paste with a pending attachment tray (thumbnails, file chips, upload spinners, and `×` remove).
+- Workspace-scoped attachment storage (`files/attachments/`), SQLite `message_attachments` metadata, `/api/attachments` upload/serve/delete endpoints, and XSS-safe content headers.
+- Multimodal vision delivery for Gemini API, ACP image-capable sessions, and vision-enabled OpenAI-compatible local models (with non-blocking notices on non-vision models).
+- Inline image rendering with full-size preview modal and clickable file cards with preview/download actions.
+- Inline Teach a Task recording bar above the composer (`Stop & Draft Skill/Routine` + `Cancel`) and editable `TeachDraftCard` posted directly into chat.
+- Automated `verify:composer` backend suite and desktop/mobile Playwright verification.
+
+### Changed
+- Removed the standalone `TEACH` button from the top bar so Teach a Task lives cleanly in the composer `+` menu.
+- Increased Fastify daemon JSON `bodyLimit` to 32 MB to support base64 image/file uploads up to 10 MB / 20 MB.
+- Added a `Vision-capable model` toggle for OpenAI-compatible providers in `ProvidersModal`.
+
+## [0.6.0] - 2026-12-23 — Version Tracking & In-App Changelog
+### Added
+- Single-source-of-truth changelog (`packages/shared/src/changelog.ts` and root `CHANGELOG.md`).
+- `GET /api/changelog` endpoint returning the running version and full release history.
+- Clickable `v0.6.0` version badge in the top bar opening the Changelog & Update Status modal.
+- `npm run version:bump <x.y.z>` helper (`scripts/syncVersion.mjs`) to synchronize versions across all packages.
+- SemVer comparison (`compareSemver`) and downgrade protection in the local auto-updater.
+
+### Changed
+- Propagated `APP_VERSION` dynamically to `/api/health`, ACP/MCP tool metadata, Electron preload, and Windows `.exe` file/product version headers.
+- `buildWin.mjs` removes stale previous-version installer/portable `.exe` and `.blockmap` files before packaging.
+- Google Drive sync tracks `CHANGELOG.md` and uses in-place `update_and_rename` when version numbers change.
+
+## [0.5.0] - 2026-12-23 — Default Isolated Browsers & Local Auto-Updater
+### Added
+- Every new agent automatically receives a dedicated, persistent, isolated Chromium/Playwright browser profile immediately on creation (`createIsolatedBrowser` defaults to `true`).
+- On-demand `POST /api/agents/:id/browser-profile` provisioning and Create Isolated Browser button in the WEB panel.
+- Local SHA-256-verified auto-updater with atomic `release/latest-build.json` feed, silent launch update, 5-minute anti-loop cooldown, live `fs.watch` detection, `UPDATE READY` top bar button, and System Tray update controls.
+- `npm run desktop:update` script and graceful `--quit` single-instance flag.
+
+### Changed
+- Collision-free `allocateUniqueProfile` ensures recreated agents never hit slug conflicts or inherit stale cookies from deleted profiles.
+- Deleting an agent cleanly closes its active browser session and removes its isolated profile row and directory.
+
+## [0.4.0] - 2026-12-23 — Modern Neutral UI Redesign
+### Changed
+- Replaced prior themed styling with Modern Neutral Dark (default), Light, and High Contrast modes.
+- Updated typography (`Inter` + `JetBrains Mono`), rounded card styling, neutral slate/blue/emerald desktop icon, and neutral UI copy.
+- Renamed starter team and dashboard to neutral defaults (`Coordinator`, `Engineer`, `Researcher`, and `Operations Overview`).
+
+## [0.3.0] - 2026-12-23 — Animated Agent Icons & Agent-Maintained Dashboards
+### Added
+- Library of 20 original animated SVG agent icons (`AgentAvatarIcon`) with role-specific active animations when an agent is working.
+- Declarative 6-widget Dashboards (`kpi`, `bar_chart`, `line_chart`, `table`, `status_list`, `markdown`) with live Shared Table bindings.
+- 4 built-in agent dashboard tools (`dashboard_list`, `dashboard_create`, `dashboard_upsert_widget`, `dashboard_delete_widget`) with live SSE updates.
+
+## [0.2.0] - 2026-12-23 — Google Drive Backup & ACP Bridge Upgrade
+### Added
+- Local loopback Bearer-authenticated MCP Tool Bridge (`acpToolBridge.ts`) exposing built-in and MCP tools to ACP runtimes (HTTP + inline stdio relay fallback).
+- Persistent pooled ACP sessions (`googleAcpAdapter.ts`) with automatic invalidation on `SOUL.md` / `AGENTS.md` / `MEMORY.md` edits and idle TTL cleanup.
+- Incremental SHA-256 Google Drive backup helper (`scripts/driveSyncHelper.mjs`).
+
+## [0.1.0] - 2026-12-23 — Core Multi-Agent Workspace MVP
+### Added
+- Local Node.js/Fastify daemon, React/Vite web UI, and SQLite storage with zero external cloud lock-in.
+- Unified provider layer supporting official Google ACP / Gemini API and local OpenAI-compatible servers with GPU slot throttling and privacy-strict locks.
+- Per-agent persistent workspaces with `SOUL.md`, `AGENTS.md`, `MEMORY.md`, FTS5 searchable memory archive, and `SKILL.md` procedures.
+- MCP Hub with per-agent tool allowlists, account scoping, untrusted data fencing, and hard code-level Approval Gate (Approve / Edit / Deny).
+- Cron routines, local HMAC/secret-authenticated webhooks, encrypted AES-256-GCM local Vault with TOTP, and persistent Playwright browsers with human takeover.
+- Multi-agent collaboration rooms with structured handoffs and anti-loop guards, Teach-a-Task workflow recorder, shared structured tables, and Windows desktop `.exe` packaging.

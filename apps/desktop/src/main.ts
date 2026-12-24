@@ -1,0 +1,357 @@
+import path from 'node:path';
+import {
+  app,
+  BrowserWindow,
+  Menu,
+  Notification,
+  Tray,
+  dialog,
+  ipcMain,
+  nativeImage,
+  nativeTheme,
+  shell,
+} from 'electron';
+import { createDaemonApp, type DaemonAppHandle } from '@command-center/daemon';
+import { createDesktopUpdater } from './updater';
+import type { DesktopUpdateState, LocalAutoUpdaterCore } from './updaterCore';
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let daemonHandle: DaemonAppHandle | null = null;
+let updater: LocalAutoUpdaterCore | null = null;
+let notifiedBuildId: string | null = null;
+let isQuitting = false;
+let didShutdown = false;
+let shownTrayNotice = false;
+let activeUrl = 'http://127.0.0.1:4040';
+let activeDataDir = '';
+
+function showAndFocusWindow(): void {
+  if (!mainWindow) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function getAssetsDir(): string {
+  return path.resolve(__dirname, '..', 'assets');
+}
+
+function getWebDistDir(): string {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'web-dist');
+  }
+  return path.resolve(__dirname, '..', 'web-dist');
+}
+
+function getDataDir(): string {
+  if (process.env.CC_DATA_DIR) {
+    return path.resolve(process.env.CC_DATA_DIR);
+  }
+  if (app.isPackaged) {
+    // Store persistent SQLite DB & agent workspaces under %APPDATA%\Command Center\data
+    // so single-file portable .exe never wipes state when its temp unpack folder exits.
+    return path.join(app.getPath('userData'), 'data');
+  }
+  return path.resolve(__dirname, '..', '..', '..', 'data');
+}
+
+async function shutdownDaemonGracefully(): Promise<void> {
+  updater?.dispose();
+  if (daemonHandle && !didShutdown) {
+    didShutdown = true;
+    const handle = daemonHandle;
+    daemonHandle = null;
+    await handle.close().catch(() => {});
+  }
+}
+
+function rebuildTrayMenu(): void {
+  if (!tray) return;
+  const updateState = updater?.getState();
+  const items: Electron.MenuItemConstructorOptions[] = [];
+
+  if (updateState?.status === 'available') {
+    items.push(
+      {
+        label: 'Install Update & Restart',
+        click: () => {
+          isQuitting = true;
+          void updater?.applyUpdateAndRestart(shutdownDaemonGracefully);
+        },
+      },
+      { type: 'separator' },
+    );
+  }
+
+  items.push(
+    {
+      label: 'Open Command Center',
+      click: () => showAndFocusWindow(),
+    },
+    {
+      label: 'Open in Web Browser',
+      click: () => void shell.openExternal(activeUrl),
+    },
+    {
+      label: 'Open Local Data Folder',
+      click: () => {
+        if (activeDataDir) void shell.openPath(activeDataDir);
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Check for Updates',
+      enabled: Boolean(updateState?.supported),
+      click: () => {
+        void updater?.checkForUpdates().then((st) => {
+          if (!Notification.isSupported()) return;
+          if (st.status === 'up_to_date') {
+            new Notification({
+              title: 'Command Center',
+              body: 'You are already running the latest build.',
+              silent: true,
+            }).show();
+          } else if (st.status === 'error' && st.message) {
+            new Notification({
+              title: 'Command Center — Update Check',
+              body: st.message,
+              silent: true,
+            }).show();
+          }
+        });
+      },
+    },
+    {
+      label: 'Auto-Update on Launch',
+      type: 'checkbox',
+      checked: updateState?.autoUpdateOnLaunch ?? true,
+      enabled: Boolean(updateState?.supported),
+      click: (menuItem) => {
+        updater?.setAutoUpdateOnLaunch(menuItem.checked);
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit Command Center',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  );
+
+  tray.setContextMenu(Menu.buildFromTemplate(items));
+}
+
+function handleUpdateStateChange(state: DesktopUpdateState): void {
+  mainWindow?.webContents.send('cc:update-state', state);
+  rebuildTrayMenu();
+
+  if (
+    state.status === 'available' &&
+    state.availableBuildId &&
+    notifiedBuildId !== state.availableBuildId &&
+    mainWindow &&
+    Notification.isSupported()
+  ) {
+    notifiedBuildId = state.availableBuildId;
+    new Notification({
+      title: 'Command Center Update Ready',
+      body: "A new build is available. Click 'Update Ready' or reopen Command Center to update.",
+      silent: true,
+    }).show();
+  }
+}
+
+function createWindow(): void {
+  const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
+  const iconPath = path.join(getAssetsDir(), iconFile);
+
+  mainWindow = new BrowserWindow({
+    width: 1440,
+    height: 920,
+    minWidth: 960,
+    minHeight: 620,
+    title: 'Command Center',
+    backgroundColor: '#0b0d11',
+    autoHideMenuBar: true,
+    icon: iconPath,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow?.show();
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!url.startsWith(activeUrl)) {
+      event.preventDefault();
+      if (url.startsWith('http://') || url.startsWith('https://')) {
+        void shell.openExternal(url);
+      }
+    }
+  });
+
+  mainWindow.on('close', (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      mainWindow?.hide();
+      if (!shownTrayNotice && Notification.isSupported()) {
+        shownTrayNotice = true;
+        new Notification({
+          title: 'Command Center',
+          body: 'Command Center is still running in the background. Right-click the tray icon to quit.',
+          silent: true,
+        }).show();
+      }
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+
+  void mainWindow.loadURL(activeUrl);
+}
+
+function createTray(): void {
+  const trayPath = path.join(getAssetsDir(), 'tray.png');
+  const trayImage = nativeImage.createFromPath(trayPath);
+  tray = new Tray(trayImage);
+  tray.setToolTip('Command Center — Running');
+  rebuildTrayMenu();
+  tray.on('double-click', () => showAndFocusWindow());
+}
+
+async function probeExistingDaemon(host: string, port: number): Promise<boolean> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    const res = await fetch(`http://${host}:${port}/api/health`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return false;
+    const body = (await res.json()) as { ok?: boolean; service?: string };
+    return body.ok === true && body.service === 'command-center-daemon';
+  } catch {
+    return false;
+  }
+}
+
+async function bootstrap(): Promise<void> {
+  nativeTheme.themeSource = 'dark';
+  activeDataDir = getDataDir();
+  const webDistDir = getWebDistDir();
+  const host = process.env.CC_HOST || '127.0.0.1';
+  const port = process.env.CC_PORT ? Number(process.env.CC_PORT) : 4040;
+
+  try {
+    daemonHandle = await createDaemonApp({
+      dataDir: activeDataDir,
+      webDistDir,
+      host,
+      port,
+      serveWeb: true,
+      logger: false,
+    });
+    activeUrl = daemonHandle.url.replace('0.0.0.0', '127.0.0.1');
+    activeDataDir = daemonHandle.dataDir;
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'EADDRINUSE' && (await probeExistingDaemon(host, port))) {
+      activeUrl = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}`;
+    } else {
+      dialog.showErrorBox(
+        'Command Center — Startup Fault',
+        `Could not start the local daemon on ${host}:${port}.\n\n${err instanceof Error ? err.message : String(err)}`,
+      );
+      isQuitting = true;
+      app.quit();
+      return;
+    }
+  }
+
+  ipcMain.handle('cc:open-data-folder', async () => {
+    if (activeDataDir) await shell.openPath(activeDataDir);
+  });
+
+  ipcMain.handle('cc:open-in-browser', async () => {
+    await shell.openExternal(activeUrl);
+  });
+
+  ipcMain.handle('cc:get-update-state', () => updater?.getState() ?? null);
+  ipcMain.handle('cc:check-for-updates', async () => (updater ? await updater.checkForUpdates() : null));
+  ipcMain.handle('cc:install-update', async () => {
+    if (!updater) return false;
+    isQuitting = true;
+    return await updater.applyUpdateAndRestart(shutdownDaemonGracefully);
+  });
+  ipcMain.handle('cc:set-auto-update', (_event, enabled: boolean) =>
+    updater ? updater.setAutoUpdateOnLaunch(Boolean(enabled)) : null,
+  );
+
+  createTray();
+  createWindow();
+  updater?.startWatching();
+}
+
+const singleLock = app.requestSingleInstanceLock();
+if (!singleLock) {
+  app.quit();
+} else if (process.argv.includes('--quit')) {
+  // No running instance existed; exit immediately without starting daemon/window.
+  app.quit();
+} else {
+  app.on('second-instance', (_event, argv) => {
+    if (argv.includes('--quit')) {
+      isQuitting = true;
+      app.quit();
+      return;
+    }
+    showAndFocusWindow();
+  });
+
+  app.whenReady().then(async () => {
+    updater = createDesktopUpdater(handleUpdateStateChange);
+    const updating = await updater.checkAndAutoApplyOnLaunch();
+    if (updating) return;
+    void bootstrap();
+  });
+
+  app.on('activate', () => {
+    showAndFocusWindow();
+  });
+
+  app.on('before-quit', (event) => {
+    isQuitting = true;
+    updater?.dispose();
+    if (daemonHandle && !didShutdown) {
+      didShutdown = true;
+      event.preventDefault();
+      const handle = daemonHandle;
+      daemonHandle = null;
+      void handle.close().finally(() => app.quit());
+    }
+  });
+
+  app.on('window-all-closed', () => {
+    // Keep running in the system tray until explicit Quit.
+    if (process.platform === 'darwin' && !isQuitting) return;
+  });
+}

@@ -1,0 +1,1976 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  AGENT_ICON_IDS,
+  AppearanceSettingsSchema,
+  DashboardWidgetInputSchema,
+  normalizeAgentEnvironmentConfig,
+  type AgentRecord,
+  type AppearanceSettings,
+  type BackgroundAssetRecord,
+  type BuiltInToolMetadata,
+  type DashboardWidgetInput,
+  type MemoryTier,
+  type ReasoningEffort,
+} from '@command-center/shared';
+import type { BrowserManager } from '../browser/browserManager.js';
+import type { BrowserSnapshotResult } from '../browser/snapshotEngine.js';
+import type { CommandCenterStore } from '../db/database.js';
+import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
+import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
+import type { ModelRouter } from '../providers/modelRouter.js';
+import { getProviderFamily } from '../providers/providerCatalog.js';
+import { provisionAgent } from '../runtime/agentProvisioner.js';
+import type { EventBus } from '../runtime/eventBus.js';
+import type { WorkspaceManager } from '../runtime/workspaceManager.js';
+import type { ApprovalGate } from '../safety/approvalGate.js';
+
+const UI_ACCENT_PRESETS: ReadonlyArray<{
+  id: string;
+  label: string;
+  accentColor: string;
+  surfaceTint: string;
+  userBubbleColor: string;
+  agentBubbleColor: string;
+}> = [
+  { id: 'slate-blue', label: 'Slate Blue', accentColor: '#60a5fa', surfaceTint: '#11141b', userBubbleColor: '#1d3557', agentBubbleColor: '#191e29' },
+  { id: 'emerald', label: 'Emerald', accentColor: '#22c55e', surfaceTint: '#0e1713', userBubbleColor: '#123824', agentBubbleColor: '#14201a' },
+  { id: 'amber', label: 'Amber', accentColor: '#f59e0b', surfaceTint: '#17140f', userBubbleColor: '#3b2b10', agentBubbleColor: '#211c15' },
+  { id: 'crimson', label: 'Crimson', accentColor: '#ef4444', surfaceTint: '#171012', userBubbleColor: '#3d151b', agentBubbleColor: '#211619' },
+  { id: 'violet', label: 'Violet', accentColor: '#a78bfa', surfaceTint: '#13111a', userBubbleColor: '#2d204d', agentBubbleColor: '#1c1826' },
+  { id: 'neutral', label: 'Neutral', accentColor: '#94a3b8', surfaceTint: '#121316', userBubbleColor: '#272b33', agentBubbleColor: '#1b1d22' },
+];
+
+const UI_BACKGROUND_PRESETS: ReadonlyArray<{ id: string; label: string; description: string }> = [
+  { id: 'subtle-grid', label: 'Subtle Grid', description: 'Fine architectural grid lines' },
+  { id: 'radial-aurora', label: 'Radial Aurora', description: 'Soft ambient corner glow' },
+  { id: 'dot-matrix', label: 'Dot Matrix', description: 'Clean drafting dot field' },
+  { id: 'horizon-glow', label: 'Horizon Glow', description: 'Warm bottom gradient wash' },
+  { id: 'blueprint-mesh', label: 'Blueprint Mesh', description: 'Dual-scale technical mesh' },
+];
+
+const MAX_UI_BG_BYTES = 15 * 1024 * 1024;
+const BG_EXT_TO_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+
+function stripScriptTags(html: string): string {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<script\b[^>]*\/?>/gi, '');
+}
+
+export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
+  {
+    name: 'workspace_list_files',
+    description: "List files inside this agent's isolated workspace files/ directory.",
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'workspace_read_file',
+    description: "Read a text file from this agent's isolated workspace files/ directory (output tagged as untrusted data).",
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside files/' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'workspace_write_file',
+    description: "Write or overwrite a text file inside this agent's isolated workspace files/ directory.",
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside files/' },
+        content: { type: 'string', description: 'UTF-8 file contents to write' },
+      },
+      required: ['path', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'workspace_delete_file',
+    description: "Permanently delete a single file inside this agent's isolated workspace files/ directory. Requires operator approval.",
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside files/' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'memory_search',
+    description: "Search this agent's persistent SQLite FTS5 long-term memory archive.",
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search query keywords' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'memory_save',
+    description: "Save a durable fact or note into this agent's persistent long-term memory (indexed by FTS5).",
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content: { type: 'string', description: 'Memory fact or note to record' },
+        category: { type: 'string', description: 'Category tag (e.g. fact, decision, project)' },
+        tier: { type: 'string', enum: ['core', 'archive'], description: 'core injects into every prompt; archive is searchable' },
+        pinned: { type: 'boolean', description: 'Pin to always include in system prompt' },
+      },
+      required: ['content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'report_quiet_exit',
+    description: 'End a scheduled routine or webhook check silently when there is nothing actionable to report.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', description: 'Short internal note explaining why no alert is needed' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_open',
+    description: "Open a new tab in this agent's browser profile (optionally pinned) and navigate to an http/https URL.",
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Optional http:// or https:// URL to open' },
+        pinned: { type: 'boolean', description: 'Pin tab so it stays open across cleanup' },
+        temporary: { type: 'boolean', description: 'Mark tab as temporary task tab' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_list_tabs',
+    description: "List all open tabs in this agent's browser profile (including tabId, url, title, active, pinned).",
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_navigate',
+    description: "Navigate this agent's active browser tab to an http/https URL (output tagged as untrusted data).",
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Full http:// or https:// URL' },
+        tabId: { type: 'string', description: 'Optional tabId to switch to before navigating' },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_snapshot',
+    description: 'Capture accessibility snapshot with stable element refs (e1, e2, ...), text, inputs, and buttons (untrusted data).',
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_click',
+    description:
+      'Click an element by snapshot ref (preferred), CSS selector, or fallback viewport coordinates (x, y). High-risk payment/checkout/delete/submit/canvas clicks require operator approval.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Snapshot element ref from browser_snapshot (preferred)' },
+        selector: { type: 'string', description: 'Fallback CSS selector to click' },
+        x: { type: 'number', description: 'Fallback viewport X coordinate (when ref/selector unavailable)' },
+        y: { type: 'number', description: 'Fallback viewport Y coordinate (when ref/selector unavailable)' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left)' },
+        clickCount: { type: 'number', description: 'Number of clicks (1-3, default 1)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_hover',
+    description: 'Move the mouse pointer over an element (by ref, selector, or fallback x/y) to reveal hover menus or tooltips.',
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Snapshot element ref from browser_snapshot' },
+        selector: { type: 'string', description: 'Fallback CSS selector' },
+        x: { type: 'number', description: 'Fallback viewport X coordinate' },
+        y: { type: 'number', description: 'Fallback viewport Y coordinate' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_drag',
+    description: 'Press, drag, and release the mouse between two elements (ref/selector) or viewport coordinates (fromX/fromY to toX/toY).',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fromRef: { type: 'string' },
+        fromSelector: { type: 'string' },
+        fromX: { type: 'number' },
+        fromY: { type: 'number' },
+        toRef: { type: 'string' },
+        toSelector: { type: 'string' },
+        toX: { type: 'number' },
+        toY: { type: 'number' },
+        steps: { type: 'number', description: 'Intermediate mousemove steps (1-30, default 10)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_type',
+    description: 'Type text into an input/textbox element by snapshot ref or CSS selector.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Snapshot element ref' },
+        selector: { type: 'string', description: 'Fallback CSS selector' },
+        text: { type: 'string', description: 'Text to type' },
+        clear: { type: 'boolean', description: 'Clear existing text first (default true)' },
+        submit: { type: 'boolean', description: 'Press Enter after typing' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_fill_fields',
+    description: 'Fill multiple form fields by ref/selector in one step, optionally submitting.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fields: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              ref: { type: 'string' },
+              selector: { type: 'string' },
+              value: { type: 'string' },
+            },
+            required: ['value'],
+          },
+        },
+        submitRef: { type: 'string' },
+        submitSelector: { type: 'string' },
+      },
+      required: ['fields'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_scroll',
+    description: 'Scroll the active browser tab up, down, top, or bottom.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        direction: { type: 'string', enum: ['up', 'down', 'top', 'bottom'] },
+        deltaY: { type: 'number', description: 'Optional pixel delta' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_select',
+    description: 'Select an option in a <select> dropdown by snapshot ref or CSS selector.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string' },
+        selector: { type: 'string' },
+        value: { type: 'string', description: 'Option value or label' },
+      },
+      required: ['value'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_wait',
+    description: 'Wait for a selector, text, or fixed delay (ms) on the active browser tab.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string' },
+        text: { type: 'string' },
+        ms: { type: 'number' },
+        timeoutMs: { type: 'number' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_screenshot',
+    description: 'Save a JPEG screenshot of the active browser tab into this agent workspace under files/attachments/shot-<filename>.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filename: { type: 'string', description: 'Optional filename suffix saved as files/attachments/shot-<filename> (default browser-<timestamp>.jpg)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_close_tab',
+    description: 'Close a browser tab by tabId (or the active tab if omitted).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'string', description: 'Optional tabId to close' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'terminal_exec',
+    description: "Execute a shell command inside this agent's scoped workspace files/ directory (streamed live to the Terminal tab; respects Kill Switch and human Take Over).",
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Shell command to execute inside workspace files/' },
+        timeoutMs: { type: 'number', description: 'Optional timeout in milliseconds (default 60000)' },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_fill_login',
+    description: 'Blindly inject Vault login credentials (username, password, optional TOTP) into the active browser page matching domainScope. Never exposes secrets.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        handle: { type: 'string' },
+        usernameRef: { type: 'string' },
+        usernameSelector: { type: 'string' },
+        passwordRef: { type: 'string' },
+        passwordSelector: { type: 'string' },
+        totpRef: { type: 'string' },
+        totpSelector: { type: 'string' },
+        submitRef: { type: 'string' },
+        submitSelector: { type: 'string' },
+      },
+      required: ['handle'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_fill_totp',
+    description: 'Generate and blindly inject a live 6-digit TOTP 2FA code from Vault into the active browser page matching domainScope.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        handle: { type: 'string' },
+        ref: { type: 'string' },
+        selector: { type: 'string' },
+        submitRef: { type: 'string' },
+        submitSelector: { type: 'string' },
+      },
+      required: ['handle'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_fill_card',
+    description: 'Blindly inject an encrypted Vault payment card into a checkout page matching domainScope. ALWAYS pauses for mandatory Payment Approval Card.',
+    riskTier: 'FINANCIAL',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        handle: { type: 'string' },
+        merchant: { type: 'string' },
+        item: { type: 'string' },
+        total: { type: 'string' },
+        cardholderRef: { type: 'string' },
+        cardholderSelector: { type: 'string' },
+        numberRef: { type: 'string' },
+        numberSelector: { type: 'string' },
+        expMonthRef: { type: 'string' },
+        expMonthSelector: { type: 'string' },
+        expYearRef: { type: 'string' },
+        expYearSelector: { type: 'string' },
+        expRef: { type: 'string' },
+        expSelector: { type: 'string' },
+        cvvRef: { type: 'string' },
+        cvvSelector: { type: 'string' },
+        zipRef: { type: 'string' },
+        zipSelector: { type: 'string' },
+      },
+      required: ['handle'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_fill_contact',
+    description: 'Blindly inject a Vault contact/address profile into the active browser page matching domainScope.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        handle: { type: 'string' },
+        nameRef: { type: 'string' },
+        nameSelector: { type: 'string' },
+        emailRef: { type: 'string' },
+        emailSelector: { type: 'string' },
+        phoneRef: { type: 'string' },
+        phoneSelector: { type: 'string' },
+        addressRef: { type: 'string' },
+        addressSelector: { type: 'string' },
+        cityRef: { type: 'string' },
+        citySelector: { type: 'string' },
+        stateRef: { type: 'string' },
+        stateSelector: { type: 'string' },
+        postalCodeRef: { type: 'string' },
+        postalCodeSelector: { type: 'string' },
+        countryRef: { type: 'string' },
+        countrySelector: { type: 'string' },
+      },
+      required: ['handle'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_vault_fill',
+    description: 'Inject encrypted Vault credentials (by handle only — never plaintext) directly into the active page matching domainScope. Requires operator approval.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        handle: { type: 'string', description: 'Vault handle name (e.g. work-portal)' },
+        usernameSelector: { type: 'string', description: 'CSS selector for username/email input' },
+        passwordSelector: { type: 'string', description: 'CSS selector for password input' },
+        totpSelector: { type: 'string', description: 'CSS selector for 2FA/TOTP input' },
+        submitSelector: { type: 'string', description: 'Optional CSS selector to click after filling' },
+      },
+      required: ['handle'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_request_takeover',
+    description: 'Pause and ask the human operator to take over the embedded browser (CAPTCHA, passkey, SMS/email 2FA, or manual sign-in). Resumes with a fresh snapshot when handed back.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', description: 'Reason human takeover is needed' },
+        waitForHandBack: { type: 'boolean', description: 'Pause turn until operator clicks Hand Back (default true)' },
+      },
+      required: ['reason'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'delegate_task',
+    description: 'Delegate a focused subtask to another specialist agent in this room channel using a structured Handoff Packet. Enforces cycle detection and maxHops in code.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toAgentSlug: { type: 'string', description: 'Target specialist slug (e.g. engineer, researcher)' },
+        taskGoal: { type: 'string', description: 'Clear, self-contained objective for the specialist' },
+        constraints: { type: 'string', description: 'Optional constraints or privacy rules' },
+        artifactPaths: { type: 'array', items: { type: 'string' }, description: 'Optional relevant workspace file paths' },
+      },
+      required: ['toAgentSlug', 'taskGoal'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'table_query',
+    description: 'List shared structured tables or fetch rows from a specific table by id or slug.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tableSlug: { type: 'string', description: 'Optional table slug or id. Omit to list all shared tables.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'table_upsert_row',
+    description: 'Insert or update a row inside a shared structured table.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tableSlug: { type: 'string', description: 'Target table slug or id' },
+        rowId: { type: 'string', description: 'Optional existing rowId to update' },
+        data: { type: 'object', description: 'Key/value row data matching table columns' },
+      },
+      required: ['tableSlug', 'data'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dashboard_list',
+    description: 'List all Command Center dashboards or inspect one dashboard (including widgets and live-resolved shared table rows).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dashboardSlug: { type: 'string', description: 'Optional dashboard slug or id. Omit to list all dashboards.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dashboard_create',
+    description: 'Create a new persistent visual dashboard with declarative widgets (kpi, bar_chart, line_chart, table, status_list, markdown).',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Dashboard title' },
+        slug: { type: 'string', description: 'Optional lowercase hyphenated slug' },
+        description: { type: 'string', description: 'Optional short summary' },
+        widgets: {
+          type: 'array',
+          description: 'Optional initial widget definitions',
+          items: { type: 'object' },
+        },
+      },
+      required: ['title'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dashboard_upsert_widget',
+    description: 'Add a new widget or update an existing widget (matched by id or case-insensitive title) on a dashboard.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dashboardSlug: { type: 'string', description: 'Target dashboard slug or id' },
+        widget: {
+          type: 'object',
+          description: 'Widget object: { type: kpi|bar_chart|line_chart|table|status_list|markdown, title, span?: 3|4|6|8|12, id?, ... }',
+        },
+      },
+      required: ['dashboardSlug', 'widget'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dashboard_delete_widget',
+    description: 'Remove a widget from a dashboard by widgetId.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dashboardSlug: { type: 'string', description: 'Target dashboard slug or id' },
+        widgetId: { type: 'string', description: 'Widget ID to remove' },
+      },
+      required: ['dashboardSlug', 'widgetId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ui_get_appearance',
+    description: 'Inspect current Command Center UI appearance settings, available accent presets, background presets, and uploaded background images.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ui_update_appearance',
+    description: 'Update Command Center UI theme, colors, accent preset, chat density, avatar motion, readability shield, dim/blur, or background/wallpaper live across all open windows.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        baseTheme: { type: 'string', enum: ['dark', 'light', 'system', 'high-contrast'] },
+        accentPreset: { type: 'string', description: 'Preset ID: slate-blue, emerald, amber, crimson, violet, or neutral' },
+        accentColor: { type: 'string', description: '6-digit hex color like #60a5fa' },
+        surfaceTint: { type: 'string', description: '6-digit hex color' },
+        userBubbleColor: { type: 'string', description: '6-digit hex color' },
+        agentBubbleColor: { type: 'string', description: '6-digit hex color' },
+        backgroundSource: { type: 'string', enum: ['none', 'preset', 'image', 'html'] },
+        backgroundPresetId: { type: 'string', description: 'Preset ID: subtle-grid, radial-aurora, dot-matrix, horizon-glow, blueprint-mesh' },
+        backgroundImageId: { type: ['string', 'null'], description: 'Uploaded background asset ID' },
+        workspaceImagePath: { type: 'string', description: 'Relative path inside files/ to a .png/.jpg/.webp image (<= 15 MB) to install as the app background' },
+        backgroundHtml: { type: 'string', description: 'Sandboxed CSS/HTML backdrop snippet (script tags are stripped)' },
+        dimOpacity: { type: 'number', minimum: 0, maximum: 90 },
+        blurPx: { type: 'number', minimum: 0, maximum: 24 },
+        fitMode: { type: 'string', enum: ['cover', 'contain', 'tile'] },
+        chatReadabilityShield: { type: 'boolean' },
+        avatarMotion: { type: 'string', enum: ['full', 'subtle', 'static'] },
+        chatDensity: { type: 'string', enum: ['comfortable', 'compact'] },
+        resetToDefaults: { type: 'boolean', description: 'Reset appearance settings to factory defaults first' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_start_docker',
+    description:
+      "Start Docker Engine / Docker Desktop on the host so this agent's isolated Linux desktop VM can wake, and optionally wait until Docker is ready. Only available to agents granted an isolated desktop VM.",
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        waitForReady: {
+          type: 'boolean',
+          description: 'Wait until Docker Engine responds to ping before returning (default true)',
+        },
+        timeoutMs: {
+          type: 'number',
+          minimum: 5000,
+          maximum: 120000,
+          description: 'Max milliseconds to wait for Docker readiness (default 60000)',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_screenshot',
+    description: "Capture a screenshot of this agent's isolated Linux desktop container and save it inside files/attachments/.",
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filename: { type: 'string', description: 'Optional PNG filename' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_open_file',
+    description: 'Open a file inside /home/agent in its default desktop Linux app (e.g. LibreOffice, PDF viewer).',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside /home/agent (e.g. Documents/report.odt)' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_exec',
+    description: "Run a shell command inside this agent's isolated Linux desktop container (wakes container on demand). Requires operator approval.",
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Command to execute inside /home/agent' },
+        timeoutMs: { type: 'number', description: 'Optional timeout in milliseconds' },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_click',
+    description: "Click screen coordinates (x, y) inside this agent's isolated Linux desktop container. Requires operator approval.",
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x: { type: 'number' },
+        y: { type: 'number' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'] },
+        clickCount: { type: 'number', minimum: 1, maximum: 3 },
+      },
+      required: ['x', 'y'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_type',
+    description: "Type text into the focused window inside this agent's isolated Linux desktop container. Requires operator approval.",
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_hotkey',
+    description: "Send a keyboard shortcut (e.g. Ctrl+s, Alt+Tab, Return) to this agent's isolated Linux desktop container. Requires operator approval.",
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        keys: { type: 'string', description: 'Key combination like Ctrl+s or Alt+F4' },
+      },
+      required: ['keys'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_request_takeover',
+    description: 'Pause and ask the operator to take over the isolated desktop (for manual app auth, dialogs, or checks), then resume when they click Hand Back.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', description: 'Clear explanation of what the operator needs to do' },
+        waitForHandBack: { type: 'boolean', description: 'Wait until operator clicks Hand Back (default true)' },
+      },
+      required: ['reason'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_list_creation_options',
+    description: 'Inspect available providers, current models with capabilities & supported effort levels, 20 animated agent icons, shared browser profiles, environment modes, and existing agents before calling agent_create.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_create',
+    description: 'Propose creating a new agent with full customization options (name, team/division, role, icon, provider, fallback provider, model, reasoning effort, isolated browser or shared profile, privacy strict lock, auto-approve benign clicks, native vs isolated_desktop environment, context compaction policy, and SOUL/AGENTS/MEMORY markdown). Always pauses for explicit operator approval via an Approval card.',
+    riskTier: 'SETTINGS_CHANGE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Display name for the new agent' },
+        slug: { type: 'string', description: 'Optional lowercase kebab-case slug' },
+        division: { type: 'string', description: 'Team or division (default Command)' },
+        role: { type: 'string', description: 'Role or specialization (default Specialist Agent)' },
+        icon: { type: 'string', enum: [...AGENT_ICON_IDS], description: 'Animated agent icon ID' },
+        primaryProviderId: { type: ['string', 'null'], description: 'Primary provider ID (defaults to your provider or first enabled provider)' },
+        fallbackProviderId: { type: ['string', 'null'], description: 'Optional backup provider ID (default null)' },
+        modelOverride: { type: ['string', 'null'], description: 'Optional model ID override' },
+        reasoningEffort: { type: ['string', 'null'], enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', null], description: 'Optional reasoning/thinking effort level supported by the selected model' },
+        privacyStrict: { type: 'boolean', description: 'Block failover to cloud providers if local server goes offline' },
+        createIsolatedBrowser: { type: 'boolean', description: 'Create a dedicated persistent Chromium profile (default true)' },
+        browserProfileId: { type: ['string', 'null'], description: 'Optional existing shared browser profile ID' },
+        autoApproveBenignBrowserClicks: { type: 'boolean', description: 'Allow verified benign browsing clicks without prompting (default false)' },
+        environment: {
+          type: 'object',
+          properties: {
+            mode: { type: 'string', enum: ['native', 'isolated_desktop'] },
+            mountSharedFolder: { type: 'string', enum: ['none', 'read-only', 'read-write'] },
+            idleTimeoutMinutes: { type: ['number', 'null'] },
+            memoryLimitMb: { type: ['number', 'null'] },
+            cpuCores: { type: ['number', 'null'] },
+          },
+          additionalProperties: false,
+        },
+        contextCompaction: {
+          type: 'object',
+          properties: {
+            mode: { type: 'string', enum: ['inherit', 'custom'] },
+            autoCompactEnabled: { type: 'boolean' },
+            compactThresholdPercent: { type: 'number', minimum: 15, maximum: 95 },
+            keepRecentTurns: { type: 'number', minimum: 1, maximum: 40 },
+            excludeFromAutoReset: { type: 'boolean' },
+          },
+          additionalProperties: false,
+        },
+        soulMd: { type: 'string', description: 'Optional initial SOUL.md contents' },
+        agentsMd: { type: 'string', description: 'Optional initial AGENTS.md contents' },
+        memoryMd: { type: 'string', description: 'Optional initial MEMORY.md contents' },
+      },
+      required: ['name'],
+      additionalProperties: false,
+    },
+  },
+];
+
+export function formatCompactBrowserSnapshot(snap: BrowserSnapshotResult): {
+  url: string;
+  title: string;
+  treeText: string;
+  text: string;
+  elementCount: number;
+} {
+  return {
+    url: snap.url,
+    title: snap.title,
+    treeText: snap.treeText,
+    text: snap.text.slice(0, 2500),
+    elementCount: Array.isArray(snap.elements) ? snap.elements.length : 0,
+  };
+}
+
+export function truncateToolOutputForLlm(text: string, maxChars = 16_000, headChars = 4_000): string {
+  if (!text || text.length <= maxChars) return text;
+  const safeHead = Math.max(0, Math.min(headChars, Math.floor(maxChars * 0.75)));
+  const tailChars = Math.max(256, maxChars - safeHead);
+  const omitted = text.length - safeHead - tailChars;
+  if (omitted <= 0) return text;
+  return `${text.slice(0, safeHead)}\n\n... [${omitted} characters omitted for token efficiency] ...\n\n${text.slice(text.length - tailChars)}`;
+}
+
+export type DelegateTaskHandler = (input: {
+  toAgentSlug: string;
+  taskGoal: string;
+  constraints?: string;
+  artifactPaths?: string[];
+}) => Promise<string>;
+
+export interface BuiltInExecutionContext {
+  agent: AgentRecord;
+  store: CommandCenterStore;
+  workspaces: WorkspaceManager;
+  browserManager?: BrowserManager;
+  environmentRuntime?: EnvironmentRuntime;
+  approvalGate?: ApprovalGate;
+  eventBus?: EventBus;
+  channelId?: string;
+  jobId?: string;
+  signal?: AbortSignal;
+  onDelegateTask?: DelegateTaskHandler;
+  dataDir?: string;
+  desktopRuntime?: ContainerDesktopRuntime;
+  router?: ModelRouter;
+}
+
+export function getBuiltInToolMeta(name: string): BuiltInToolMetadata | null {
+  return BUILTIN_TOOL_CATALOG.find((t) => t.name === name) ?? null;
+}
+
+export async function executeBuiltInTool(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: BuiltInExecutionContext,
+): Promise<{ output: string; tainted: boolean; mutatedBrain: boolean; quietExitReason?: string }> {
+  switch (name) {
+    case 'workspace_list_files': {
+      const files = ctx.workspaces.listFiles(ctx.agent.workspacePath);
+      return { output: JSON.stringify({ files }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'workspace_read_file': {
+      const relPath = String(args.path ?? '');
+      const file = ctx.workspaces.readWorkspaceFile(ctx.agent.workspacePath, relPath);
+      return {
+        output: truncateToolOutputForLlm(file.content, 32_000, 20_000),
+        tainted: true,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'workspace_write_file': {
+      const relPath = String(args.path ?? '');
+      const content = String(args.content ?? '');
+      const res = ctx.workspaces.writeWorkspaceFile(ctx.agent.workspacePath, relPath, content);
+      return { output: JSON.stringify({ ok: true, ...res }), tainted: false, mutatedBrain: true };
+    }
+
+    case 'workspace_delete_file': {
+      const relPath = String(args.path ?? '');
+      const res = ctx.workspaces.deleteWorkspaceFile(ctx.agent.workspacePath, relPath);
+      return { output: JSON.stringify({ ok: true, ...res }), tainted: false, mutatedBrain: true };
+    }
+
+    case 'memory_search': {
+      const query = String(args.query ?? '');
+      const items = ctx.store.searchMemory(ctx.agent.id, query);
+      return {
+        output: JSON.stringify({
+          count: items.length,
+          items: items.map((i) => ({ id: i.id, tier: i.tier, category: i.category, pinned: i.pinned, content: i.content })),
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'memory_save': {
+      const content = String(args.content ?? '').trim();
+      if (!content) {
+        throw new Error('memory_save requires non-empty content');
+      }
+      const category = typeof args.category === 'string' && args.category.trim() ? args.category.trim() : 'fact';
+      const tier: MemoryTier = args.tier === 'archive' ? 'archive' : 'core';
+      const pinned = typeof args.pinned === 'boolean' ? args.pinned : tier === 'core';
+      const res = ctx.store.createMemoryItemWithCap({
+        agentId: ctx.agent.id,
+        tier,
+        category,
+        content,
+        pinned,
+      });
+      if (!res.saved) {
+        ctx.eventBus?.emitEvent({
+          type: 'notification',
+          data: {
+            id: `ntf-memcap-${Date.now()}`,
+            level: 'warning',
+            title: `Memory Limit Reached — ${ctx.agent.name}`,
+            body: res.error ?? `Agent reached its maximum of ${res.limit} memories.`,
+            agentId: ctx.agent.id,
+            channelId: ctx.channelId ?? null,
+            jobId: ctx.jobId ?? null,
+            createdAt: new Date().toISOString(),
+          },
+        });
+        return {
+          output: JSON.stringify({
+            ok: false,
+            capReached: true,
+            currentCount: res.currentCount,
+            limit: res.limit,
+            message: res.error,
+          }),
+          tainted: false,
+          mutatedBrain: false,
+        };
+      }
+      return {
+        output: JSON.stringify({ ok: true, item: res.item, prunedCount: res.prunedCount }),
+        tainted: false,
+        mutatedBrain: true,
+      };
+    }
+
+    case 'report_quiet_exit': {
+      const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : 'Nothing actionable to report';
+      return {
+        output: JSON.stringify({ ok: true, quietExit: true, reason }),
+        tainted: false,
+        mutatedBrain: false,
+        quietExitReason: reason,
+      };
+    }
+
+    case 'browser_open': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const opened = await ctx.browserManager.openTab(profile.id, {
+        url: typeof args.url === 'string' && args.url.trim() ? args.url.trim() : undefined,
+        pinned: Boolean(args.pinned),
+        temporary: typeof args.temporary === 'boolean' ? args.temporary : !args.pinned,
+      });
+      return { output: JSON.stringify({ ok: true, tab: opened.tab }), tainted: true, mutatedBrain: false };
+    }
+
+    case 'browser_list_tabs': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const tabs = ctx.browserManager.listTabs(profile.id);
+      const isIsolated = ctx.agent.environment?.mode === 'isolated_desktop';
+      const desktopState = isIsolated && ctx.desktopRuntime ? ctx.desktopRuntime.getDesktopState(ctx.agent) : null;
+      const payload: Record<string, unknown> = { profileId: profile.id, tabs };
+      if (desktopState) {
+        payload.containerStatus = desktopState.status;
+        if (desktopState.status === 'error' || desktopState.status === 'docker_offline') {
+          payload.error = desktopState.lastError ?? `Desktop container status is ${desktopState.status}.`;
+        }
+      }
+      return { output: JSON.stringify(payload), tainted: false, mutatedBrain: false };
+    }
+
+    case 'browser_navigate': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      if (typeof args.tabId === 'string' && args.tabId.trim()) {
+        await ctx.browserManager.switchTab(profile.id, args.tabId.trim());
+      }
+      const res = await ctx.browserManager.navigate(profile.id, String(args.url ?? ''), {
+        agentId: ctx.agent.id,
+        signal: ctx.signal,
+      });
+      return { output: JSON.stringify(res), tainted: true, mutatedBrain: false };
+    }
+
+    case 'browser_snapshot': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.snapshot(profile.id);
+      return { output: JSON.stringify(formatCompactBrowserSnapshot(res)), tainted: true, mutatedBrain: false };
+    }
+
+    case 'browser_click': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const button =
+        args.button === 'right' || args.button === 'middle' ? args.button : 'left';
+      const res = await ctx.browserManager.click(
+        profile.id,
+        {
+          ref: typeof args.ref === 'string' ? args.ref : undefined,
+          selector: typeof args.selector === 'string' ? args.selector : undefined,
+          x: typeof args.x === 'number' ? args.x : undefined,
+          y: typeof args.y === 'number' ? args.y : undefined,
+          button,
+          clickCount: typeof args.clickCount === 'number' ? args.clickCount : undefined,
+        },
+        { agentId: ctx.agent.id, signal: ctx.signal },
+      );
+      return { output: JSON.stringify(res), tainted: true, mutatedBrain: false };
+    }
+
+    case 'browser_hover': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.hoverElement(
+        profile.id,
+        {
+          ref: typeof args.ref === 'string' ? args.ref : undefined,
+          selector: typeof args.selector === 'string' ? args.selector : undefined,
+          x: typeof args.x === 'number' ? args.x : undefined,
+          y: typeof args.y === 'number' ? args.y : undefined,
+        },
+        { agentId: ctx.agent.id, signal: ctx.signal },
+      );
+      return { output: JSON.stringify(res), tainted: true, mutatedBrain: false };
+    }
+
+    case 'browser_drag': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.dragElement(
+        profile.id,
+        {
+          fromRef: typeof args.fromRef === 'string' ? args.fromRef : undefined,
+          fromSelector: typeof args.fromSelector === 'string' ? args.fromSelector : undefined,
+          fromX: typeof args.fromX === 'number' ? args.fromX : undefined,
+          fromY: typeof args.fromY === 'number' ? args.fromY : undefined,
+          toRef: typeof args.toRef === 'string' ? args.toRef : undefined,
+          toSelector: typeof args.toSelector === 'string' ? args.toSelector : undefined,
+          toX: typeof args.toX === 'number' ? args.toX : undefined,
+          toY: typeof args.toY === 'number' ? args.toY : undefined,
+          steps: typeof args.steps === 'number' ? args.steps : undefined,
+        },
+        { agentId: ctx.agent.id, signal: ctx.signal },
+      );
+      return { output: JSON.stringify(res), tainted: true, mutatedBrain: false };
+    }
+
+    case 'browser_type': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.typeText(
+        profile.id,
+        {
+          ref: typeof args.ref === 'string' ? args.ref : undefined,
+          selector: typeof args.selector === 'string' ? args.selector : undefined,
+          text: String(args.text ?? ''),
+          clear: typeof args.clear === 'boolean' ? args.clear : true,
+          submit: Boolean(args.submit),
+        },
+        { agentId: ctx.agent.id, signal: ctx.signal },
+      );
+      return { output: JSON.stringify(res), tainted: true, mutatedBrain: false };
+    }
+
+    case 'browser_fill_fields': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const fields = Array.isArray(args.fields)
+        ? args.fields.map((f) => {
+            const obj = (f ?? {}) as Record<string, unknown>;
+            return {
+              ref: typeof obj.ref === 'string' ? obj.ref : undefined,
+              selector: typeof obj.selector === 'string' ? obj.selector : undefined,
+              value: String(obj.value ?? ''),
+            };
+          })
+        : [];
+      const submitTarget =
+        typeof args.submitRef === 'string' || typeof args.submitSelector === 'string'
+          ? {
+              ref: typeof args.submitRef === 'string' ? args.submitRef : undefined,
+              selector: typeof args.submitSelector === 'string' ? args.submitSelector : undefined,
+            }
+          : undefined;
+      const res = await ctx.browserManager.fillFields(profile.id, fields, {
+        agentId: ctx.agent.id,
+        signal: ctx.signal,
+        submitTarget,
+      });
+      return { output: JSON.stringify(res), tainted: true, mutatedBrain: false };
+    }
+
+    case 'browser_scroll': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const direction =
+        args.direction === 'up' || args.direction === 'down' || args.direction === 'top' || args.direction === 'bottom'
+          ? args.direction
+          : 'down';
+      const res = await ctx.browserManager.scrollPage(
+        profile.id,
+        { direction, deltaY: typeof args.deltaY === 'number' ? args.deltaY : undefined },
+        { agentId: ctx.agent.id, signal: ctx.signal },
+      );
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'browser_select': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.selectOption(
+        profile.id,
+        {
+          ref: typeof args.ref === 'string' ? args.ref : undefined,
+          selector: typeof args.selector === 'string' ? args.selector : undefined,
+          value: String(args.value ?? ''),
+        },
+        { agentId: ctx.agent.id, signal: ctx.signal },
+      );
+      return { output: JSON.stringify(res), tainted: true, mutatedBrain: false };
+    }
+
+    case 'browser_wait': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.waitForCondition(profile.id, {
+        selector: typeof args.selector === 'string' ? args.selector : undefined,
+        text: typeof args.text === 'string' ? args.text : undefined,
+        ms: typeof args.ms === 'number' ? args.ms : undefined,
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'browser_screenshot': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const buf = await ctx.browserManager.captureScreenshot(profile.id);
+      const rawName = typeof args.filename === 'string' && args.filename.trim() ? args.filename.trim() : `browser-${Date.now()}.jpg`;
+      const saved = ctx.workspaces.saveAttachmentFile(ctx.agent.workspacePath, 'shot', rawName, buf);
+      return {
+        output: JSON.stringify({ ok: true, path: saved.workspaceRelPath, bytes: saved.sizeBytes }),
+        tainted: false,
+        mutatedBrain: true,
+      };
+    }
+
+    case 'browser_close_tab': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.closeTab(
+        profile.id,
+        typeof args.tabId === 'string' ? args.tabId : undefined,
+      );
+      return { output: JSON.stringify({ ok: res.closed, tabCount: res.profile?.tabs?.length ?? 0 }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'terminal_exec': {
+      if (!ctx.environmentRuntime) throw new Error('EnvironmentRuntime unavailable');
+      const res = await ctx.environmentRuntime.runCommand(ctx.agent, String(args.command ?? ''), {
+        initiatedBy: 'agent',
+        signal: ctx.signal,
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+      });
+      const compactRes = {
+        ...res,
+        stdout: truncateToolOutputForLlm(res.stdout ?? '', 16_000, 4_000),
+        stderr: truncateToolOutputForLlm(res.stderr ?? '', 8_000, 2_000),
+      };
+      return { output: JSON.stringify(compactRes), tainted: false, mutatedBrain: false };
+    }
+
+    case 'vault_fill_login': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.vaultFill(profile.id, {
+        agentId: ctx.agent.id,
+        handle: String(args.handle ?? ''),
+        usernameSelector:
+          typeof args.usernameSelector === 'string'
+            ? args.usernameSelector
+            : typeof args.usernameRef === 'string'
+              ? `[data-cc-ref="${args.usernameRef}"]`
+              : undefined,
+        passwordSelector:
+          typeof args.passwordSelector === 'string'
+            ? args.passwordSelector
+            : typeof args.passwordRef === 'string'
+              ? `[data-cc-ref="${args.passwordRef}"]`
+              : undefined,
+        totpSelector:
+          typeof args.totpSelector === 'string'
+            ? args.totpSelector
+            : typeof args.totpRef === 'string'
+              ? `[data-cc-ref="${args.totpRef}"]`
+              : undefined,
+        submitSelector:
+          typeof args.submitSelector === 'string'
+            ? args.submitSelector
+            : typeof args.submitRef === 'string'
+              ? `[data-cc-ref="${args.submitRef}"]`
+              : undefined,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'vault_fill_totp': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.vaultFillTotp(profile.id, {
+        agentId: ctx.agent.id,
+        handle: String(args.handle ?? ''),
+        target: {
+          ref: typeof args.ref === 'string' ? args.ref : undefined,
+          selector: typeof args.selector === 'string' ? args.selector : undefined,
+        },
+        submitTarget:
+          typeof args.submitRef === 'string' || typeof args.submitSelector === 'string'
+            ? {
+                ref: typeof args.submitRef === 'string' ? args.submitRef : undefined,
+                selector: typeof args.submitSelector === 'string' ? args.submitSelector : undefined,
+              }
+            : undefined,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'vault_fill_card': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const optTarget = (refKey: string, selKey: string) =>
+        typeof args[refKey] === 'string' || typeof args[selKey] === 'string'
+          ? {
+              ref: typeof args[refKey] === 'string' ? (args[refKey] as string) : undefined,
+              selector: typeof args[selKey] === 'string' ? (args[selKey] as string) : undefined,
+            }
+          : undefined;
+      const res = await ctx.browserManager.vaultFillCard(profile.id, {
+        agentId: ctx.agent.id,
+        handle: String(args.handle ?? ''),
+        cardholderTarget: optTarget('cardholderRef', 'cardholderSelector'),
+        numberTarget: optTarget('numberRef', 'numberSelector'),
+        expMonthTarget: optTarget('expMonthRef', 'expMonthSelector'),
+        expYearTarget: optTarget('expYearRef', 'expYearSelector'),
+        expTarget: optTarget('expRef', 'expSelector'),
+        cvvTarget: optTarget('cvvRef', 'cvvSelector'),
+        zipTarget: optTarget('zipRef', 'zipSelector'),
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'vault_fill_contact': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const optTarget = (refKey: string, selKey: string) =>
+        typeof args[refKey] === 'string' || typeof args[selKey] === 'string'
+          ? {
+              ref: typeof args[refKey] === 'string' ? (args[refKey] as string) : undefined,
+              selector: typeof args[selKey] === 'string' ? (args[selKey] as string) : undefined,
+            }
+          : undefined;
+      const res = await ctx.browserManager.vaultFillContact(profile.id, {
+        agentId: ctx.agent.id,
+        handle: String(args.handle ?? ''),
+        nameTarget: optTarget('nameRef', 'nameSelector'),
+        emailTarget: optTarget('emailRef', 'emailSelector'),
+        phoneTarget: optTarget('phoneRef', 'phoneSelector'),
+        addressTarget: optTarget('addressRef', 'addressSelector'),
+        cityTarget: optTarget('cityRef', 'citySelector'),
+        stateTarget: optTarget('stateRef', 'stateSelector'),
+        postalCodeTarget: optTarget('postalCodeRef', 'postalCodeSelector'),
+        countryTarget: optTarget('countryRef', 'countrySelector'),
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'browser_vault_fill': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.vaultFill(profile.id, {
+        agentId: ctx.agent.id,
+        handle: String(args.handle ?? ''),
+        usernameSelector: typeof args.usernameSelector === 'string' ? args.usernameSelector : undefined,
+        passwordSelector: typeof args.passwordSelector === 'string' ? args.passwordSelector : undefined,
+        totpSelector: typeof args.totpSelector === 'string' ? args.totpSelector : undefined,
+        submitSelector: typeof args.submitSelector === 'string' ? args.submitSelector : undefined,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'browser_request_takeover': {
+      if (!ctx.browserManager) throw new Error('BrowserManager unavailable');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const reason = String(args.reason ?? 'Manual browser intervention requested');
+      const waitForHandBack = args.waitForHandBack !== false;
+      const result = await ctx.browserManager.requestTakeoverAndWait(profile.id, {
+        agentId: ctx.agent.id,
+        channelId: ctx.channelId,
+        reason,
+        waitForHandBack,
+        signal: ctx.signal,
+      });
+      return {
+        output: JSON.stringify({
+          ok: result.ok,
+          takeoverRequested: result.status === 'waiting',
+          status: result.status,
+          profileId: profile.id,
+          reason,
+          snapshot: result.snapshot ? formatCompactBrowserSnapshot(result.snapshot) : null,
+        }),
+        tainted: Boolean(result.snapshot),
+        mutatedBrain: false,
+      };
+    }
+
+    case 'delegate_task': {
+      if (!ctx.onDelegateTask) {
+        throw new Error('delegate_task is unavailable outside an active orchestrator turn');
+      }
+      const res = await ctx.onDelegateTask({
+        toAgentSlug: String(args.toAgentSlug ?? ''),
+        taskGoal: String(args.taskGoal ?? ''),
+        constraints: typeof args.constraints === 'string' ? args.constraints : undefined,
+        artifactPaths: Array.isArray(args.artifactPaths) ? args.artifactPaths.map(String) : undefined,
+      });
+      return { output: res, tainted: false, mutatedBrain: false };
+    }
+
+    case 'table_query': {
+      const slug = typeof args.tableSlug === 'string' ? args.tableSlug.trim() : '';
+      if (!slug) {
+        return {
+          output: JSON.stringify({ tables: ctx.store.listSharedTables() }),
+          tainted: false,
+          mutatedBrain: false,
+        };
+      }
+      const table = ctx.store.getSharedTable(slug);
+      if (!table) {
+        throw new Error(`Shared table not found: ${slug}`);
+      }
+      const rows = ctx.store.listSharedRows(table.id, 100);
+      return {
+        output: JSON.stringify({ table, rows }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'table_upsert_row': {
+      const slug = String(args.tableSlug ?? '').trim();
+      const table = ctx.store.getSharedTable(slug);
+      if (!table) {
+        throw new Error(`Shared table not found: ${slug}`);
+      }
+      const data = args.data && typeof args.data === 'object' && !Array.isArray(args.data)
+        ? (args.data as Record<string, unknown>)
+        : {};
+      const row = ctx.store.upsertSharedRow({
+        tableId: table.id,
+        rowId: typeof args.rowId === 'string' ? args.rowId : undefined,
+        data,
+        createdBy: ctx.agent.slug,
+      });
+      ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
+      return {
+        output: JSON.stringify({ ok: true, table: table.slug, row }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'dashboard_list': {
+      const slug = typeof args.dashboardSlug === 'string' ? args.dashboardSlug.trim() : '';
+      if (!slug) {
+        return {
+          output: JSON.stringify({
+            dashboards: ctx.store.listDashboards().map((d) => ({
+              id: d.id,
+              slug: d.slug,
+              title: d.title,
+              description: d.description,
+              widgetCount: d.widgets.length,
+              widgets: d.widgets.map((w) => ({ id: w.id, type: w.type, title: w.title })),
+              updatedAt: d.updatedAt,
+            })),
+          }),
+          tainted: false,
+          mutatedBrain: false,
+        };
+      }
+      const dashboard = ctx.store.getDashboard(slug);
+      if (!dashboard) {
+        throw new Error(`Dashboard not found: ${slug}`);
+      }
+      const resolvedTables = ctx.store.resolveDashboardTables(dashboard);
+      return {
+        output: JSON.stringify({ dashboard, resolvedTables }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'dashboard_create': {
+      const title = String(args.title ?? '').trim();
+      if (!title) throw new Error('Dashboard title is required');
+      let slug =
+        typeof args.slug === 'string' && args.slug.trim()
+          ? args.slug
+              .trim()
+              .toLowerCase()
+              .replace(/[^a-z0-9-]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 60)
+          : title
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 48);
+      if (!slug) slug = `dashboard-${Date.now().toString(36)}`;
+      if (ctx.store.getDashboard(slug)) {
+        slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
+      }
+      const rawWidgets = Array.isArray(args.widgets) ? args.widgets : [];
+      const widgets: DashboardWidgetInput[] = rawWidgets.map((w) => DashboardWidgetInputSchema.parse(w));
+      const dashboard = ctx.store.createDashboard({
+        slug,
+        title,
+        description: typeof args.description === 'string' ? args.description : '',
+        ownerAgentId: ctx.agent.id,
+        widgets,
+        createdBy: ctx.agent.slug,
+      });
+      ctx.eventBus?.emitEvent({ type: 'dashboard_updated', data: dashboard });
+      return {
+        output: JSON.stringify({ ok: true, dashboard }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'dashboard_upsert_widget': {
+      const slug = String(args.dashboardSlug ?? '').trim();
+      if (!slug) throw new Error('dashboardSlug is required');
+      const parsedWidget = DashboardWidgetInputSchema.parse(args.widget);
+      const res = ctx.store.upsertDashboardWidget(slug, parsedWidget, ctx.agent.slug);
+      if (!res) {
+        throw new Error(`Dashboard not found: ${slug}`);
+      }
+      ctx.eventBus?.emitEvent({ type: 'dashboard_updated', data: res.dashboard });
+      return {
+        output: JSON.stringify({ ok: true, dashboardSlug: res.dashboard.slug, widget: res.widget }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'dashboard_delete_widget': {
+      const slug = String(args.dashboardSlug ?? '').trim();
+      const widgetId = String(args.widgetId ?? '').trim();
+      if (!slug || !widgetId) throw new Error('dashboardSlug and widgetId are required');
+      const updated = ctx.store.deleteDashboardWidget(slug, widgetId);
+      if (!updated) {
+        throw new Error(`Dashboard not found: ${slug}`);
+      }
+      ctx.eventBus?.emitEvent({ type: 'dashboard_updated', data: updated });
+      return {
+        output: JSON.stringify({ ok: true, dashboardSlug: updated.slug, widgetCount: updated.widgets.length }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'ui_get_appearance': {
+      const settings = ctx.store.getGlobalSettings();
+      return {
+        output: JSON.stringify({
+          appearance: settings.appearance,
+          accentPresets: UI_ACCENT_PRESETS,
+          backgroundPresets: UI_BACKGROUND_PRESETS,
+          uploadedBackgrounds: ctx.store.listBackgroundAssets(),
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'ui_update_appearance': {
+      let uploadedAsset: BackgroundAssetRecord | undefined;
+
+      if (args.resetToDefaults === true) {
+        const resetSettings = ctx.store.resetGlobalSettings('appearance');
+        const hasOverrides = Object.keys(args).some((k) => k !== 'resetToDefaults' && args[k] !== undefined);
+        if (!hasOverrides) {
+          ctx.eventBus?.emitEvent({ type: 'settings_updated', data: resetSettings });
+          return {
+            output: JSON.stringify({ ok: true, appearance: resetSettings.appearance }),
+            tainted: false,
+            mutatedBrain: false,
+          };
+        }
+      }
+
+      const patch: Partial<AppearanceSettings> = {};
+
+      if (typeof args.accentPreset === 'string' && args.accentPreset.trim()) {
+        const presetId = args.accentPreset.trim();
+        patch.accentPreset = presetId;
+        const matched = UI_ACCENT_PRESETS.find((p) => p.id === presetId);
+        if (matched) {
+          patch.accentColor = matched.accentColor;
+          patch.surfaceTint = matched.surfaceTint;
+          patch.userBubbleColor = matched.userBubbleColor;
+          patch.agentBubbleColor = matched.agentBubbleColor;
+        }
+      }
+
+      if (typeof args.baseTheme === 'string') patch.baseTheme = args.baseTheme as AppearanceSettings['baseTheme'];
+      if (typeof args.accentColor === 'string') patch.accentColor = args.accentColor;
+      if (typeof args.surfaceTint === 'string') patch.surfaceTint = args.surfaceTint;
+      if (typeof args.userBubbleColor === 'string') patch.userBubbleColor = args.userBubbleColor;
+      if (typeof args.agentBubbleColor === 'string') patch.agentBubbleColor = args.agentBubbleColor;
+      if (typeof args.backgroundSource === 'string') {
+        patch.backgroundSource = args.backgroundSource as AppearanceSettings['backgroundSource'];
+      }
+      if (typeof args.backgroundPresetId === 'string') patch.backgroundPresetId = args.backgroundPresetId;
+      if (args.backgroundImageId === null || typeof args.backgroundImageId === 'string') {
+        patch.backgroundImageId = args.backgroundImageId;
+      }
+      if (typeof args.backgroundHtml === 'string') {
+        patch.backgroundHtml = stripScriptTags(args.backgroundHtml);
+        if (args.backgroundSource === undefined) {
+          patch.backgroundSource = 'html';
+        }
+      }
+      if (typeof args.dimOpacity === 'number') patch.dimOpacity = args.dimOpacity;
+      if (typeof args.blurPx === 'number') patch.blurPx = args.blurPx;
+      if (typeof args.fitMode === 'string') patch.fitMode = args.fitMode as AppearanceSettings['fitMode'];
+      if (typeof args.chatReadabilityShield === 'boolean') patch.chatReadabilityShield = args.chatReadabilityShield;
+      if (typeof args.avatarMotion === 'string') patch.avatarMotion = args.avatarMotion as AppearanceSettings['avatarMotion'];
+      if (typeof args.chatDensity === 'string') patch.chatDensity = args.chatDensity as AppearanceSettings['chatDensity'];
+
+      if (typeof args.workspaceImagePath === 'string' && args.workspaceImagePath.trim()) {
+        if (!ctx.dataDir) {
+          throw new Error('dataDir unavailable for installing background image');
+        }
+        const normalized = args.workspaceImagePath.trim().replace(/\\/g, '/');
+        if (normalized.includes('..') || normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
+          throw new Error(`Invalid workspaceImagePath outside files/: ${args.workspaceImagePath}`);
+        }
+        const sourcePath = ctx.workspaces.resolveSafePath(ctx.agent.workspacePath, `files/${normalized}`);
+        if (!fs.existsSync(sourcePath) || !fs.statSync(sourcePath).isFile()) {
+          throw new Error(`Workspace image file not found: ${normalized}`);
+        }
+        const ext = path.extname(normalized).toLowerCase();
+        const mimeType = BG_EXT_TO_MIME[ext];
+        if (!mimeType) {
+          throw new Error('Only .png, .jpg, .jpeg, and .webp images are supported as backgrounds.');
+        }
+        const stat = fs.statSync(sourcePath);
+        if (stat.size === 0) throw new Error('Background image file is empty.');
+        if (stat.size > MAX_UI_BG_BYTES) {
+          throw new Error('Background image exceeds the 15 MB limit.');
+        }
+        const id = `bg-${crypto.randomUUID().slice(0, 12)}`;
+        const storedExt = ext === '.jpeg' ? '.jpg' : ext;
+        const storedName = `${id}${storedExt}`;
+        const bgDir = path.join(ctx.dataDir, 'backgrounds');
+        fs.mkdirSync(bgDir, { recursive: true });
+        fs.copyFileSync(sourcePath, path.join(bgDir, storedName));
+        uploadedAsset = ctx.store.createBackgroundAsset({
+          id,
+          filename: path.basename(normalized),
+          storedName,
+          mimeType,
+          sizeBytes: stat.size,
+        });
+        patch.backgroundSource = 'image';
+        patch.backgroundImageId = uploadedAsset.id;
+      }
+
+      const validatedPatch = AppearanceSettingsSchema.partial().parse(patch);
+      const updated = ctx.store.patchGlobalSettings({ appearance: validatedPatch });
+      ctx.eventBus?.emitEvent({ type: 'settings_updated', data: updated });
+
+      return {
+        output: JSON.stringify({
+          ok: true,
+          appearance: updated.appearance,
+          ...(uploadedAsset ? { uploadedAsset } : {}),
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'desktop_start_docker': {
+      if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
+      if (
+        normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !==
+        'isolated_desktop'
+      ) {
+        throw new Error(
+          'desktop_start_docker is only available to agents granted an isolated desktop VM (environment.mode = isolated_desktop).',
+        );
+      }
+      const res = await ctx.desktopRuntime.ensureDockerStarted({
+        agentId: ctx.agent.id,
+        waitForReady: args.waitForReady !== false,
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 60_000,
+        signal: ctx.signal,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_screenshot': {
+      if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
+      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+        throw new Error('desktop_screenshot requires environment.mode = isolated_desktop.');
+      }
+      const buf = await ctx.desktopRuntime.desktopScreenshot(ctx.agent);
+      const rawName =
+        typeof args.filename === 'string' && args.filename.trim()
+          ? args.filename.trim()
+          : `desktop-${Date.now()}.png`;
+      const saved = ctx.workspaces.saveAttachmentFile(ctx.agent.workspacePath, 'dshot', rawName, buf);
+      return {
+        output: JSON.stringify({ ok: true, path: saved.workspaceRelPath, bytes: saved.sizeBytes }),
+        tainted: false,
+        mutatedBrain: true,
+      };
+    }
+
+    case 'desktop_open_file': {
+      if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
+      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+        throw new Error('desktop_open_file requires environment.mode = isolated_desktop.');
+      }
+      const res = await ctx.desktopRuntime.desktopOpenFile(ctx.agent, String(args.path ?? ''));
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_exec': {
+      if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
+      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+        throw new Error('desktop_exec requires environment.mode = isolated_desktop.');
+      }
+      const res = await ctx.desktopRuntime.runCommand(ctx.agent, String(args.command ?? ''), {
+        initiatedBy: 'agent',
+        signal: ctx.signal,
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+      });
+      const compactRes = {
+        ...res,
+        stdout: truncateToolOutputForLlm(res.stdout ?? '', 16_000, 4_000),
+        stderr: truncateToolOutputForLlm(res.stderr ?? '', 8_000, 2_000),
+      };
+      return { output: JSON.stringify(compactRes), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_click': {
+      if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
+      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+        throw new Error('desktop_click requires environment.mode = isolated_desktop.');
+      }
+      const res = await ctx.desktopRuntime.desktopClick(
+        ctx.agent,
+        {
+          x: Number(args.x ?? 0),
+          y: Number(args.y ?? 0),
+          button:
+            args.button === 'right' || args.button === 'middle' ? args.button : 'left',
+          clickCount: typeof args.clickCount === 'number' ? args.clickCount : 1,
+        },
+        ctx.signal,
+      );
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_type': {
+      if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
+      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+        throw new Error('desktop_type requires environment.mode = isolated_desktop.');
+      }
+      const res = await ctx.desktopRuntime.desktopType(ctx.agent, String(args.text ?? ''), ctx.signal);
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_hotkey': {
+      if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
+      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+        throw new Error('desktop_hotkey requires environment.mode = isolated_desktop.');
+      }
+      const res = await ctx.desktopRuntime.desktopHotkey(ctx.agent, String(args.keys ?? ''), ctx.signal);
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_request_takeover': {
+      if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
+      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+        throw new Error('desktop_request_takeover requires environment.mode = isolated_desktop.');
+      }
+      const res = await ctx.desktopRuntime.requestTakeoverAndWait(ctx.agent, {
+        channelId: ctx.channelId,
+        reason: String(args.reason ?? 'Manual desktop intervention requested'),
+        waitForHandBack: args.waitForHandBack !== false,
+        signal: ctx.signal,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'agent_list_creation_options': {
+      const existingAgents = ctx.store.listAgents().map((a) => ({
+        id: a.id,
+        slug: a.slug,
+        name: a.name,
+        division: a.division,
+        role: a.role,
+        icon: a.icon,
+        primaryProviderId: a.primaryProviderId,
+        modelOverride: a.modelOverride,
+        reasoningEffort: a.reasoningEffort,
+        environmentMode: a.environment?.mode ?? 'native',
+      }));
+      const liveProviders = ctx.router
+        ? ctx.router.listProvidersWithTelemetry()
+        : [];
+      const providers =
+        liveProviders.length > 0
+          ? liveProviders.map((p) => ({
+              id: p.id,
+              name: p.name,
+              kind: p.kind,
+              family: getProviderFamily(p.kind),
+              enabled: p.enabled,
+              healthStatus: p.healthStatus,
+              defaultModel:
+                typeof p.config?.model === 'string' ? p.config.model : null,
+              models: (p.modelCatalog ?? []).map((m) => ({
+                id: m.id,
+                label: m.label,
+                contextWindow: m.contextWindow,
+                supportsVision: m.supportsVision,
+                supportsTools: m.supportsTools,
+                supportsReasoningEffort: m.supportsReasoningEffort,
+                reasoningLevels: m.reasoningLevels ?? [],
+              })),
+            }))
+          : ctx.store.listProviders().map((p) => ({
+              id: p.id,
+              name: p.name,
+              kind: p.kind,
+              family: getProviderFamily(p.kind),
+              enabled: p.enabled,
+              healthStatus: p.healthStatus,
+              defaultModel:
+                typeof p.config?.model === 'string' ? p.config.model : null,
+              models: [],
+            }));
+      const sharedBrowserProfiles = ctx.browserManager
+        ? ctx.browserManager
+            .listProfiles()
+            .filter((bp) => bp.agentId === null)
+            .map((bp) => ({ id: bp.id, slug: bp.slug, name: bp.name }))
+        : [];
+      return {
+        output: JSON.stringify({
+          existingAgents,
+          providers,
+          icons: [...AGENT_ICON_IDS],
+          effortLevels: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+          sharedBrowserProfiles,
+          environmentModes: ['native', 'isolated_desktop'],
+          sharedFolderMountModes: ['none', 'read-only', 'read-write'],
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_create': {
+      const allProviders = ctx.store.listProviders();
+      const defaultProviderId =
+        ctx.agent.primaryProviderId ??
+        allProviders.find((p) => p.enabled)?.id ??
+        allProviders[0]?.id ??
+        null;
+      const primaryProviderId =
+        args.primaryProviderId === undefined
+          ? defaultProviderId
+          : (args.primaryProviderId as string | null);
+
+      const requestedEffort =
+        typeof args.reasoningEffort === 'string'
+          ? (args.reasoningEffort as ReasoningEffort)
+          : null;
+      if (requestedEffort && primaryProviderId && ctx.router) {
+        const liveProv = ctx.router
+          .listProvidersWithTelemetry()
+          .find((p) => p.id === primaryProviderId);
+        if (liveProv) {
+          const targetModelId =
+            (typeof args.modelOverride === 'string' && args.modelOverride.trim()) ||
+            (typeof liveProv.config?.model === 'string' && liveProv.config.model.trim()) ||
+            '';
+          const catalogEntry = (liveProv.modelCatalog ?? []).find(
+            (m) => m.id.toLowerCase() === targetModelId.toLowerCase(),
+          );
+          if (catalogEntry) {
+            if (!catalogEntry.supportsReasoningEffort) {
+              throw new Error(
+                `Model "${catalogEntry.id}" does not support reasoningEffort.`,
+              );
+            }
+            if (
+              catalogEntry.reasoningLevels &&
+              catalogEntry.reasoningLevels.length > 0 &&
+              !catalogEntry.reasoningLevels.includes(requestedEffort)
+            ) {
+              throw new Error(
+                `Reasoning effort "${requestedEffort}" is not supported by "${catalogEntry.id}". Supported levels: ${catalogEntry.reasoningLevels.join(', ')}.`,
+              );
+            }
+          }
+        }
+      }
+
+      const result = provisionAgent(
+        {
+          ...args,
+          primaryProviderId,
+        },
+        {
+          store: ctx.store,
+          workspaces: ctx.workspaces,
+          browserManager: ctx.browserManager,
+          environmentRuntime: ctx.environmentRuntime,
+          desktopRuntime: ctx.desktopRuntime,
+          eventBus: ctx.eventBus,
+        },
+        { createdByAgentId: ctx.agent.id },
+      );
+
+      return {
+        output: JSON.stringify({
+          ok: true,
+          agent: {
+            id: result.agent.id,
+            slug: result.agent.slug,
+            name: result.agent.name,
+            division: result.agent.division,
+            role: result.agent.role,
+            icon: result.agent.icon,
+            primaryProviderId: result.agent.primaryProviderId,
+            fallbackProviderId: result.agent.fallbackProviderId,
+            modelOverride: result.agent.modelOverride,
+            reasoningEffort: result.agent.reasoningEffort,
+            privacyStrict: result.agent.privacyStrict,
+            environment: result.agent.environment,
+            dmChannelId: result.agent.dmChannelId,
+          },
+          browserProfile: result.browserProfile
+            ? {
+                id: result.browserProfile.id,
+                slug: result.browserProfile.slug,
+                name: result.browserProfile.name,
+              }
+            : null,
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    default:
+      throw new Error(`Unknown built-in tool: ${name}`);
+  }
+}

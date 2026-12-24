@@ -1,0 +1,89 @@
+# cc-desktop-tint2rc-v2
+# Minimal neutral tint2 panel configuration for Command Center isolated desktop
+#-------------------------------------
+# Backgrounds
+# Background 1: Panel
+rounded = 0
+border_width = 1
+border_sides = T
+background_color = #181a1f 100
+border_color = #2d3139 100
+
+# Background 2: Default task
+rounded = 3
+border_width = 0
+background_color = #252830 100
+border_color = #000000 0
+
+# Background 3: Active task
+rounded = 3
+border_width = 1
+border_sides = B
+background_color = #303642 100
+border_color = #5b8af0 100
+
+# Background 4: Urgent task
+rounded = 3
+border_width = 0
+background_color = #b4423e 100
+border_color = #000000 0
+
+#-------------------------------------
+# Panel
+panel_items = LTSC
+panel_size = 100% 34
+panel_margin = 0 0
+panel_padding = 6 2 6
+panel_background_id = 1
+wm_menu = 1
+panel_dock = 0
+panel_position = bottom center horizontal
+panel_layer = top
+panel_monitor = all
+strut_policy = follow_size
+panel_window_name = tint2
+autohide = 0
+font_shadow = 0
+
+#-------------------------------------
+# Taskbar
+taskbar_mode = single_desktop
+taskbar_padding = 4 2 4
+taskbar_background_id = 0
+taskbar_active_background_id = 0
+taskbar_name = 0
+task_icon = 1
+task_text = 1
+task_centered = 0
+task_maximum_size = 200 32
+task_padding = 6 2 6
+task_font = DejaVu Sans 9
+task_font_color = #d8dde6 100
+task_active_font_color = #ffffff 100
+task_background_id = 2
+task_active_background_id = 3
+task_urgent_background_id = 4
+
+#-------------------------------------
+# System tray
+systray_padding = 4 2 4
+systray_background_id = 0
+systray_sort = ascending
+systray_icon_size = 18
+
+#-------------------------------------
+# Launcher (valid installed apps only)
+launcher_padding = 4 2 4
+launcher_background_id = 0
+launcher_icon_size = 20
+launcher_item_app = /usr/share/applications/chromium.desktop
+launcher_item_app = /usr/share/applications/pcmanfm.desktop
+launcher_item_app = /usr/share/applications/xfce4-terminal.desktop
+
+#-------------------------------------
+# Clock
+time1_format = %H:%M
+time1_font = DejaVu Sans 9
+clock_font_color = #d8dde6 100
+clock_padding = 6 0
+clock_background_id = 0

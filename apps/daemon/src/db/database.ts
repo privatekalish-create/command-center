@@ -1,0 +1,3823 @@
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  AgentIconIdSchema,
+  AgentApprovalModeSchema,
+  DashboardWidgetInputSchema,
+  DashboardWidgetSchema,
+  normalizeAgentEnvironmentConfig,
+  type AgentApprovalMode,
+  type AgentIconId,
+  type AgentMcpBindingRecord,
+  type AgentRecord,
+  type DashboardRecord,
+  type DashboardWidget,
+  type DashboardWidgetInput,
+  AgentStatus,
+  ApprovalGrantHint,
+  ApprovalGrantRecord,
+  ApprovalRecord,
+  ApprovalStatus,
+  AuditLogRecord,
+  type BackgroundAssetRecord,
+  BrowserProfileRecord,
+  ChannelRecord,
+  ChannelWithMembers,
+  type GlobalSettings,
+  type GlobalSettingsPatch,
+  GlobalSettingsSchema,
+  type GlobalSettingsSection,
+  HealthStatus,
+  JobRecord,
+  JobStatus,
+  JobTriggerType,
+  McpConnectionStatus,
+  McpDiscoveredTool,
+  McpServerRecord,
+  McpTransport,
+  MemoryItem,
+  MemoryTier,
+  MessageAttachmentKind,
+  MessageAttachmentRecord,
+  type ActivityStepKind,
+  type ActivityStepStatus,
+  type MessageActivityStep,
+  MessageRecord,
+  MessageSenderType,
+  type ProviderKind,
+  type ProviderRecord,
+  type ReasoningEffort,
+  type RiskCategory,
+  RecordedStep,
+  RiskTier,
+  RoutineRecord,
+  SharedRowRecord,
+  SharedTableRecord,
+  TableColumnDef,
+  TeachRecordingRecord,
+  TeachRecordingStatus,
+  TelemetryAnalytics,
+  VaultHandleRecord,
+  VaultKind,
+  WebhookRecord,
+} from '@command-center/shared';
+import { domainMatchesScope, normalizeHost } from '../vault/vaultService.js';
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function genId(prefix: string): string {
+  return `${prefix}-${crypto.randomUUID().slice(0, 12)}`;
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface RawProviderRow {
+  id: string;
+  name: string;
+  kind: string;
+  config_json: string;
+  max_slots: number;
+  enabled: number;
+  health_status: string;
+  health_detail: string | null;
+  last_latency_ms: number | null;
+  last_health_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawAgentRow {
+  id: string;
+  slug: string;
+  name: string;
+  division: string;
+  role: string;
+  icon: string;
+  workspace_path: string;
+  primary_provider_id: string | null;
+  fallback_provider_id: string | null;
+  model_override: string | null;
+  reasoning_effort?: string | null;
+  browser_profile_id?: string | null;
+  privacy_strict: number;
+  approval_mode?: string;
+  status: string;
+  tool_policy_json: string;
+  created_at: string;
+  updated_at: string;
+  dm_channel_id?: string | null;
+}
+
+interface RawChannelRow {
+  id: string;
+  slug: string;
+  name: string;
+  kind: string;
+  agent_id: string | null;
+  coordinator_agent_id: string | null;
+  max_handoff_hops: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawMessageRow {
+  id: string;
+  channel_id: string;
+  job_id: string | null;
+  sender_type: string;
+  sender_agent_id: string | null;
+  provider_id: string | null;
+  model_used: string | null;
+  content_md: string;
+  metadata_json: string;
+  created_at: string;
+}
+
+interface RawJobRow {
+  id: string;
+  channel_id: string;
+  agent_id: string;
+  trigger_type: string;
+  status: string;
+  provider_id: string | null;
+  model_used: string | null;
+  step_count: number;
+  error_text: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+interface RawMemoryRow {
+  id: string;
+  agent_id: string;
+  tier: string;
+  category: string;
+  content: string;
+  pinned: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawAuditRow {
+  id: string;
+  job_id: string | null;
+  agent_id: string | null;
+  action_type: string;
+  tool_name: string | null;
+  account_scope: string | null;
+  input_summary: string | null;
+  output_summary: string | null;
+  decision: string;
+  risk_category?: string | null;
+  risk_reason?: string | null;
+  duration_ms: number | null;
+  created_at: string;
+}
+
+interface RawApprovalRow {
+  id: string;
+  job_id: string;
+  channel_id: string | null;
+  agent_id: string;
+  tool_name: string;
+  risk_tier: string;
+  account_scope: string | null;
+  scope_summary: string;
+  payload_json: string;
+  edited_payload_json: string | null;
+  grant_hint_json?: string | null;
+  risk_category?: string | null;
+  risk_reason?: string | null;
+  status: string;
+  decision_note: string | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+interface RawApprovalGrantRow {
+  id: string;
+  agent_id: string;
+  tool_name: string;
+  vault_handle: string | null;
+  domain_scope: string | null;
+  account_scope: string | null;
+  label: string;
+  expires_at: string | null;
+  use_count: number;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawMcpServerRow {
+  id: string;
+  name: string;
+  transport: string;
+  config_json: string;
+  account_label: string;
+  enabled: number;
+  status: string;
+  last_error: string | null;
+  discovered_tools_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawAgentMcpBindingRow {
+  id: string;
+  agent_id: string;
+  mcp_server_id: string;
+  account_scope: string;
+  allowed_tools_json: string;
+  require_approval_overrides_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawRoutineRow {
+  id: string;
+  name: string;
+  agent_id: string;
+  channel_id: string;
+  cron_expr: string;
+  timezone: string;
+  prompt_md: string;
+  quiet_exit_enabled: number;
+  enabled: number;
+  last_run_at: string | null;
+  last_status: string | null;
+  next_run_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawWebhookRow {
+  id: string;
+  name: string;
+  slug: string;
+  agent_id: string;
+  channel_id: string;
+  secret_hash: string;
+  prompt_template: string;
+  quiet_exit_enabled: number;
+  enabled: number;
+  last_triggered_at: string | null;
+  trigger_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawVaultHandleRow {
+  id: string;
+  handle: string;
+  label: string;
+  kind: string;
+  domain_scope: string | null;
+  username_hint: string | null;
+  allowed_agent_ids_json: string;
+  has_password: number;
+  has_totp: number;
+  has_secret_value: number;
+  meta_json?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawBrowserProfileRow {
+  id: string;
+  name: string;
+  slug: string;
+  agent_id: string | null;
+  user_data_dir: string;
+  headless_default: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawTeachRecordingRow {
+  id: string;
+  agent_id: string;
+  profile_id: string;
+  name: string;
+  status: string;
+  steps_json: string;
+  draft_skill_md: string;
+  saved_skill_filename: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawSharedTableRow {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  columns_json: string;
+  created_at: string;
+  updated_at: string;
+  row_count?: number;
+}
+
+interface RawSharedRowRecord {
+  id: string;
+  table_id: string;
+  data_json: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawDashboardRow {
+  id: string;
+  slug: string;
+  title: string;
+  description: string;
+  owner_agent_id: string | null;
+  widgets_json: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export class CommandCenterStore {
+  public readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.migrate();
+    this.recoverStaleRuns();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS providers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        max_slots INTEGER NOT NULL DEFAULT 2,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        health_status TEXT NOT NULL DEFAULT 'unknown',
+        health_detail TEXT,
+        last_latency_ms INTEGER,
+        last_health_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS agents (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        division TEXT NOT NULL DEFAULT 'Command',
+        role TEXT NOT NULL DEFAULT 'Specialist Agent',
+        icon TEXT NOT NULL DEFAULT 'terminal-dev',
+        workspace_path TEXT NOT NULL,
+        primary_provider_id TEXT REFERENCES providers(id) ON DELETE SET NULL,
+        fallback_provider_id TEXT REFERENCES providers(id) ON DELETE SET NULL,
+        model_override TEXT,
+        privacy_strict INTEGER NOT NULL DEFAULT 0,
+        approval_mode TEXT NOT NULL DEFAULT 'inherit_global',
+        status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'executing', 'awaiting_auth', 'offline')),
+        tool_policy_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS channels (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('dm', 'room')),
+        agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
+        coordinator_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+        max_handoff_hops INTEGER NOT NULL DEFAULT 4,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS channel_members (
+        channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        PRIMARY KEY (channel_id, agent_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        job_id TEXT,
+        sender_type TEXT NOT NULL CHECK (sender_type IN ('user', 'agent', 'system')),
+        sender_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+        provider_id TEXT,
+        model_used TEXT,
+        content_md TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_channel_created ON messages(channel_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        trigger_type TEXT NOT NULL DEFAULT 'chat' CHECK (trigger_type IN ('chat', 'cron', 'webhook', 'handoff')),
+        status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'awaiting_approval', 'completed', 'quiet_exit', 'failed', 'cancelled')),
+        provider_id TEXT,
+        model_used TEXT,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        error_text TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at);
+
+      CREATE TABLE IF NOT EXISTS memory_items (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        tier TEXT NOT NULL DEFAULT 'core' CHECK (tier IN ('core', 'archive')),
+        category TEXT NOT NULL DEFAULT 'fact',
+        content TEXT NOT NULL,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_agent_tier ON memory_items(agent_id, tier, pinned);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+        content,
+        category,
+        agent_id UNINDEXED,
+        item_id UNINDEXED
+      );
+
+      CREATE TRIGGER IF NOT EXISTS memory_items_ai AFTER INSERT ON memory_items BEGIN
+        INSERT INTO memory_fts(content, category, agent_id, item_id)
+        VALUES (new.content, new.category, new.agent_id, new.id);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS memory_items_ad AFTER DELETE ON memory_items BEGIN
+        DELETE FROM memory_fts WHERE item_id = old.id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS memory_items_au AFTER UPDATE ON memory_items BEGIN
+        DELETE FROM memory_fts WHERE item_id = old.id;
+        INSERT INTO memory_fts(content, category, agent_id, item_id)
+        VALUES (new.content, new.category, new.agent_id, new.id);
+      END;
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        job_id TEXT,
+        agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+        action_type TEXT NOT NULL,
+        tool_name TEXT,
+        account_scope TEXT,
+        input_summary TEXT,
+        output_summary TEXT,
+        decision TEXT NOT NULL,
+        risk_category TEXT,
+        risk_reason TEXT,
+        duration_ms INTEGER,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS approvals (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        channel_id TEXT,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        tool_name TEXT NOT NULL,
+        risk_tier TEXT NOT NULL,
+        account_scope TEXT,
+        scope_summary TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        edited_payload_json TEXT,
+        grant_hint_json TEXT,
+        risk_category TEXT,
+        risk_reason TEXT,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'edited_approved', 'denied', 'expired')),
+        decision_note TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_approvals_status_created ON approvals(status, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS approval_grants (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        tool_name TEXT NOT NULL,
+        vault_handle TEXT,
+        domain_scope TEXT,
+        account_scope TEXT,
+        label TEXT NOT NULL DEFAULT '',
+        expires_at TEXT,
+        use_count INTEGER NOT NULL DEFAULT 0,
+        last_used_at TEXT,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_approval_grants_lookup ON approval_grants(agent_id, tool_name, revoked_at);
+
+      CREATE TABLE IF NOT EXISTS message_steps (
+        id TEXT PRIMARY KEY,
+        message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        channel_id TEXT NOT NULL,
+        job_id TEXT,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        label TEXT NOT NULL,
+        tool_name TEXT,
+        source TEXT,
+        target_summary TEXT,
+        summary TEXT,
+        reasoning_text TEXT,
+        input_args_json TEXT,
+        output_text TEXT,
+        decision TEXT,
+        risk_category TEXT,
+        risk_reason TEXT,
+        model_used TEXT,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        duration_ms INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_message_steps_message ON message_steps(message_id, seq);
+
+      CREATE TABLE IF NOT EXISTS mcp_servers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        transport TEXT NOT NULL CHECK (transport IN ('stdio', 'sse', 'streamable_http')),
+        config_json TEXT NOT NULL DEFAULT '{}',
+        account_label TEXT NOT NULL DEFAULT 'default',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'disconnected' CHECK (status IN ('disconnected', 'connecting', 'connected', 'error')),
+        last_error TEXT,
+        discovered_tools_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_mcp_bindings (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        mcp_server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+        account_scope TEXT NOT NULL,
+        allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+        require_approval_overrides_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (agent_id, mcp_server_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS routines (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        cron_expr TEXT NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        prompt_md TEXT NOT NULL,
+        quiet_exit_enabled INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at TEXT,
+        last_status TEXT,
+        next_run_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS webhooks (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        secret_hash TEXT NOT NULL,
+        prompt_template TEXT NOT NULL,
+        quiet_exit_enabled INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_triggered_at TEXT,
+        trigger_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS vault_handles (
+        id TEXT PRIMARY KEY,
+        handle TEXT NOT NULL UNIQUE,
+        label TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'login',
+        domain_scope TEXT,
+        username_hint TEXT,
+        allowed_agent_ids_json TEXT NOT NULL DEFAULT '[]',
+        has_password INTEGER NOT NULL DEFAULT 0,
+        has_totp INTEGER NOT NULL DEFAULT 0,
+        has_secret_value INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS browser_profiles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+        user_data_dir TEXT NOT NULL,
+        headless_default INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS teach_recordings (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        profile_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'recording' CHECK (status IN ('recording', 'drafted', 'saved')),
+        steps_json TEXT NOT NULL DEFAULT '[]',
+        draft_skill_md TEXT NOT NULL DEFAULT '',
+        saved_skill_filename TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS shared_tables (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL UNIQUE,
+        description TEXT NOT NULL DEFAULT '',
+        columns_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS shared_rows (
+        id TEXT PRIMARY KEY,
+        table_id TEXT NOT NULL REFERENCES shared_tables(id) ON DELETE CASCADE,
+        data_json TEXT NOT NULL DEFAULT '{}',
+        created_by TEXT NOT NULL DEFAULT 'user',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_shared_rows_table ON shared_rows(table_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS dashboards (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        owner_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+        widgets_json TEXT NOT NULL DEFAULT '[]',
+        created_by TEXT NOT NULL DEFAULT 'user',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS message_attachments (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+        message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('image', 'file')),
+        filename TEXT NOT NULL,
+        stored_name TEXT NOT NULL,
+        workspace_rel_path TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        text_preview TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_attachments_message ON message_attachments(message_id);
+      CREATE INDEX IF NOT EXISTS idx_attachments_agent_channel ON message_attachments(agent_id, channel_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS global_settings (
+        id TEXT PRIMARY KEY CHECK (id = 'default'),
+        appearance_json TEXT NOT NULL DEFAULT '{}',
+        context_memory_json TEXT NOT NULL DEFAULT '{}',
+        providers_json TEXT NOT NULL DEFAULT '{}',
+        skills_json TEXT NOT NULL DEFAULT '{}',
+        security_json TEXT NOT NULL DEFAULT '{}',
+        notifications_backup_json TEXT NOT NULL DEFAULT '{}',
+        advanced_json TEXT NOT NULL DEFAULT '{}',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS background_assets (
+        id TEXT PRIMARY KEY,
+        filename TEXT NOT NULL,
+        stored_name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `);
+
+    // Idempotent column upgrades for pre-Phase-2 SQLite databases
+    const agentCols = new Set(
+      (this.db.prepare('PRAGMA table_info(agents)').all() as unknown as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!agentCols.has('icon')) {
+      this.db.exec(`ALTER TABLE agents ADD COLUMN icon TEXT NOT NULL DEFAULT 'terminal-dev';`);
+      this.db.exec(`UPDATE agents SET icon = 'strategy-map' WHERE slug = 'coordinator';`);
+      this.db.exec(`UPDATE agents SET icon = 'code-editor' WHERE slug = 'engineer';`);
+      this.db.exec(`UPDATE agents SET icon = 'doc-writer' WHERE slug = 'researcher';`);
+    }
+    if (!agentCols.has('reasoning_effort')) {
+      this.db.exec(`ALTER TABLE agents ADD COLUMN reasoning_effort TEXT;`);
+    }
+    const gsCols = new Set(
+      (this.db.prepare('PRAGMA table_info(global_settings)').all() as unknown as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!gsCols.has('desktop_environments_json')) {
+      this.db.exec(`ALTER TABLE global_settings ADD COLUMN desktop_environments_json TEXT NOT NULL DEFAULT '{}';`);
+    }
+
+    // One-time migration dropping narrow CHECK constraint on providers.kind for Claude/ChatGPT/Grok
+    const provMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_providers_multi_v1') as unknown as { value: string } | undefined;
+    if (!provMig) {
+      const tblSqlRow = this.db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'providers'")
+        .get() as unknown as { sql?: string } | undefined;
+      if (tblSqlRow?.sql && tblSqlRow.sql.includes('CHECK')) {
+        this.db.exec('PRAGMA foreign_keys = OFF;');
+        this.db.exec('BEGIN;');
+        try {
+          this.db.exec(`
+            CREATE TABLE providers_new (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              config_json TEXT NOT NULL DEFAULT '{}',
+              max_slots INTEGER NOT NULL DEFAULT 2,
+              enabled INTEGER NOT NULL DEFAULT 1,
+              health_status TEXT NOT NULL DEFAULT 'unknown',
+              health_detail TEXT,
+              last_latency_ms INTEGER,
+              last_health_at TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            INSERT INTO providers_new SELECT * FROM providers;
+            DROP TABLE providers;
+            ALTER TABLE providers_new RENAME TO providers;
+          `);
+          this.db.exec('COMMIT;');
+        } catch (err) {
+          this.db.exec('ROLLBACK;');
+          this.db.exec('PRAGMA foreign_keys = ON;');
+          throw err;
+        }
+        this.db.exec('PRAGMA foreign_keys = ON;');
+      }
+      this.db
+        .prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_providers_multi_v1', nowIso());
+    }
+
+    const approvalCols = new Set(
+      (this.db.prepare('PRAGMA table_info(approvals)').all() as unknown as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!approvalCols.has('channel_id')) {
+      this.db.exec('ALTER TABLE approvals ADD COLUMN channel_id TEXT;');
+    }
+    if (!approvalCols.has('account_scope')) {
+      this.db.exec('ALTER TABLE approvals ADD COLUMN account_scope TEXT;');
+    }
+    if (!approvalCols.has('decision_note')) {
+      this.db.exec('ALTER TABLE approvals ADD COLUMN decision_note TEXT;');
+    }
+    if (!approvalCols.has('grant_hint_json')) {
+      this.db.exec('ALTER TABLE approvals ADD COLUMN grant_hint_json TEXT;');
+    }
+    if (!approvalCols.has('risk_category')) {
+      this.db.exec('ALTER TABLE approvals ADD COLUMN risk_category TEXT;');
+    }
+    if (!approvalCols.has('risk_reason')) {
+      this.db.exec('ALTER TABLE approvals ADD COLUMN risk_reason TEXT;');
+    }
+
+    const auditCols = new Set(
+      (this.db.prepare('PRAGMA table_info(audit_logs)').all() as unknown as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!auditCols.has('risk_category')) {
+      this.db.exec('ALTER TABLE audit_logs ADD COLUMN risk_category TEXT;');
+    }
+    if (!auditCols.has('risk_reason')) {
+      this.db.exec('ALTER TABLE audit_logs ADD COLUMN risk_reason TEXT;');
+    }
+
+    // Embedded Browser & Live Environment columns (idempotent)
+    if (!agentCols.has('browser_profile_id')) {
+      this.db.exec('ALTER TABLE agents ADD COLUMN browser_profile_id TEXT;');
+    }
+    if (!agentCols.has('approval_mode')) {
+      this.db.exec("ALTER TABLE agents ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'inherit_global';");
+    }
+
+    const vaultCols = new Set(
+      (this.db.prepare('PRAGMA table_info(vault_handles)').all() as unknown as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!vaultCols.has('meta_json')) {
+      this.db.exec("ALTER TABLE vault_handles ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}';");
+    }
+
+    // One-time backfill granting dashboard_* built-in tools to existing agents
+    const dashMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_dashboards_tools_v1') as unknown as { value: string } | undefined;
+    if (!dashMig) {
+      const dashTools = ['dashboard_list', 'dashboard_create', 'dashboard_upsert_widget', 'dashboard_delete_widget'];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of dashTools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_dashboards_tools_v1', now);
+    }
+
+    // One-time migration normalizing any legacy icon IDs on existing databases to neutral IDs
+    const neutralIconsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_neutral_icons_v1') as unknown as { value: string } | undefined;
+    if (!neutralIconsMig) {
+      const rows = this.db.prepare('SELECT id, slug, icon FROM agents').all() as unknown as Array<{
+        id: string;
+        slug: string;
+        icon: string;
+      }>;
+      const updateStmt = this.db.prepare('UPDATE agents SET icon = ? WHERE id = ?');
+      for (const r of rows) {
+        if (!AgentIconIdSchema.safeParse(r.icon).success) {
+          const fallback =
+            r.slug === 'coordinator'
+              ? 'strategy-map'
+              : r.slug === 'engineer'
+                ? 'code-editor'
+                : r.slug === 'researcher'
+                  ? 'doc-writer'
+                  : 'terminal-dev';
+          updateStmt.run(fallback, r.id);
+        }
+      }
+      this.db
+        .prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_neutral_icons_v1', nowIso());
+    }
+
+    // One-time migration upgrading untouched default ACP/API provider configs and removing empty orphan rooms
+    const provUpgradeMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_default_provider_upgrade_v1') as unknown as { value: string } | undefined;
+    if (!provUpgradeMig) {
+      const provRows = this.db
+        .prepare('SELECT id, name, kind, config_json, enabled FROM providers')
+        .all() as unknown as Array<{
+          id: string;
+          name: string;
+          kind: string;
+          config_json: string;
+          enabled: number;
+        }>;
+      for (const p of provRows) {
+        const cfg = safeJsonParse<Record<string, unknown>>(p.config_json, {});
+        let nextName = p.name;
+        let nextCfg = cfg;
+        let changed = false;
+
+        if (p.id === 'local-openai-default' && p.kind === 'openai_compat' && p.name !== 'Local Server (OpenAI-Compat)') {
+          nextName = 'Local Server (OpenAI-Compat)';
+          changed = true;
+        }
+        if (p.id === 'google-acp-default' && p.kind === 'google_acp') {
+          const cmd = String(cfg.command ?? '').trim().toLowerCase();
+          const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+          if (cmd === 'gemini' && args.length === 1 && args[0] === '--acp') {
+            nextName = 'Google Antigravity (ACP)';
+            nextCfg = { ...cfg, command: 'agy', args: ['acp'] };
+            changed = true;
+          }
+        }
+        if (p.id === 'gemini-api-default' && p.kind === 'gemini_api' && !p.enabled && cfg.model === 'gemini-2.5-flash') {
+          nextCfg = { ...cfg, model: 'gemini-helium' };
+          changed = true;
+        }
+        if (changed) {
+          this.db
+            .prepare('UPDATE providers SET name = ?, config_json = ?, updated_at = ? WHERE id = ?')
+            .run(nextName, JSON.stringify(nextCfg), nowIso(), p.id);
+        }
+      }
+      this.db
+        .prepare(
+          `DELETE FROM channels
+           WHERE kind = 'room'
+             AND coordinator_agent_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = channels.id)`,
+        )
+        .run();
+      this.db
+        .prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_default_provider_upgrade_v1', nowIso());
+    }
+
+    // One-time backfill granting expanded browser, vault autofill & terminal_exec tools
+    const envMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_env_browser_v1') as unknown as { value: string } | undefined;
+    if (!envMig) {
+      const browserTools = [
+        'browser_open',
+        'browser_list_tabs',
+        'browser_type',
+        'browser_fill_fields',
+        'browser_scroll',
+        'browser_select',
+        'browser_wait',
+        'browser_screenshot',
+        'browser_close_tab',
+      ];
+      const alwaysTools = [
+        'vault_fill_login',
+        'vault_fill_totp',
+        'vault_fill_card',
+        'vault_fill_contact',
+        'terminal_exec',
+      ];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          const allowBrowser = policy.isolatedBrowser !== false;
+          for (const t of allowBrowser ? [...browserTools, ...alwaysTools] : alwaysTools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_env_browser_v1', now);
+    }
+
+    // One-time backfill granting browser_hover and browser_drag mouse tools to existing browser-enabled agents
+    const mouseMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_browser_mouse_v1') as unknown as { value: string } | undefined;
+    if (!mouseMig) {
+      const mouseTools = ['browser_hover', 'browser_drag'];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (policy.isolatedBrowser === false) continue;
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of mouseTools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_browser_mouse_v1', now);
+    }
+
+    // One-time backfill granting UI appearance tools to existing agents
+    const uiAppearanceMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_ui_appearance_tools_v1') as unknown as { value: string } | undefined;
+    if (!uiAppearanceMig) {
+      const uiTools = ['ui_get_appearance', 'ui_update_appearance'];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of uiTools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_ui_appearance_tools_v1', now);
+    }
+
+    // One-time backfill granting isolated desktop tools to existing agents
+    const desktopToolsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_isolated_desktop_tools_v1') as unknown as { value: string } | undefined;
+    if (!desktopToolsMig) {
+      const desktopTools = [
+        'desktop_screenshot',
+        'desktop_open_file',
+        'desktop_exec',
+        'desktop_click',
+        'desktop_type',
+        'desktop_hotkey',
+        'desktop_request_takeover',
+      ];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of desktopTools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_isolated_desktop_tools_v1', now);
+    }
+
+    // One-time backfill granting agent creation & customization tools to existing agents
+    const agentCreateMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_agent_creation_tools_v1') as unknown as { value: string } | undefined;
+    if (!agentCreateMig) {
+      const creationTools = ['agent_list_creation_options', 'agent_create'];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of creationTools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_agent_creation_tools_v1', now);
+    }
+
+    // One-time backfill adding desktop_start_docker to existing agents' allowedBuiltInTools
+    // (runtime access remains strictly restricted to environment.mode === 'isolated_desktop' agents).
+    const dockerStartMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_desktop_start_docker_v1') as unknown as { value: string } | undefined;
+    if (!dockerStartMig) {
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          if (!list.has('desktop_start_docker')) {
+            list.add('desktop_start_docker');
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_desktop_start_docker_v1', now);
+    }
+  }
+
+  private recoverStaleRuns(): void {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE approvals
+         SET status = 'expired', decision_note = 'Daemon restarted while awaiting authorization', decided_at = ?
+         WHERE status = 'pending'`,
+      )
+      .run(now);
+    this.db
+      .prepare(
+        `UPDATE jobs SET status = 'failed', error_text = 'Daemon restarted mid-run', finished_at = ?
+         WHERE status IN ('running', 'queued', 'awaiting_approval')`,
+      )
+      .run(now);
+    this.db
+      .prepare(`UPDATE agents SET status = 'idle', updated_at = ? WHERE status IN ('executing', 'awaiting_auth')`)
+      .run(now);
+  }
+
+  // -------------------------------------------------------------------------
+  // Providers
+  // -------------------------------------------------------------------------
+
+  private mapProvider(row: RawProviderRow): ProviderRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      kind: row.kind as ProviderKind,
+      config: safeJsonParse<Record<string, unknown>>(row.config_json, {}),
+      maxSlots: row.max_slots,
+      enabled: Boolean(row.enabled),
+      healthStatus: row.health_status as HealthStatus,
+      healthDetail: row.health_detail,
+      lastLatencyMs: row.last_latency_ms,
+      lastHealthAt: row.last_health_at,
+      availableModels: [],
+      activeSlots: 0,
+      queuedRequests: 0,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listProviders(): ProviderRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM providers ORDER BY created_at ASC')
+      .all() as unknown as RawProviderRow[];
+    return rows.map((r) => this.mapProvider(r));
+  }
+
+  getProvider(id: string): ProviderRecord | null {
+    const row = this.db.prepare('SELECT * FROM providers WHERE id = ?').get(id) as unknown as RawProviderRow | undefined;
+    return row ? this.mapProvider(row) : null;
+  }
+
+  createProvider(input: {
+    id?: string;
+    name: string;
+    kind: ProviderKind;
+    config: Record<string, unknown>;
+    maxSlots: number;
+    enabled: boolean;
+  }): ProviderRecord {
+    const id = input.id ?? genId('prov');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO providers (id, name, kind, config_json, max_slots, enabled, health_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'unknown', ?, ?)`,
+      )
+      .run(id, input.name, input.kind, JSON.stringify(input.config), input.maxSlots, input.enabled ? 1 : 0, now, now);
+    return this.getProvider(id)!;
+  }
+
+  updateProvider(
+    id: string,
+    patch: Partial<{ name: string; kind: ProviderKind; config: Record<string, unknown>; maxSlots: number; enabled: boolean }>,
+  ): ProviderRecord | null {
+    const existing = this.getProvider(id);
+    if (!existing) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE providers
+         SET name = ?, kind = ?, config_json = ?, max_slots = ?, enabled = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.kind ?? existing.kind,
+        JSON.stringify(patch.config ?? existing.config),
+        patch.maxSlots ?? existing.maxSlots,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        now,
+        id,
+      );
+    return this.getProvider(id);
+  }
+
+  updateProviderHealth(
+    id: string,
+    status: HealthStatus,
+    latencyMs: number | null,
+    detail: string | null,
+  ): void {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE providers
+         SET health_status = ?, last_latency_ms = ?, health_detail = ?, last_health_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(status, latencyMs, detail, now, now, id);
+  }
+
+  deleteProvider(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM providers WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Agents & Channels
+  // -------------------------------------------------------------------------
+
+  private mapAgent(row: RawAgentRow): AgentRecord {
+    const toolPolicy = safeJsonParse<Record<string, unknown>>(row.tool_policy_json, {});
+    return {
+      id: row.id,
+      slug: row.slug,
+      name: row.name,
+      division: row.division,
+      role: row.role,
+      icon: (AgentIconIdSchema.safeParse(row.icon).success ? row.icon : 'terminal-dev') as AgentIconId,
+      workspacePath: row.workspace_path,
+      primaryProviderId: row.primary_provider_id,
+      fallbackProviderId: row.fallback_provider_id,
+      modelOverride: row.model_override,
+      reasoningEffort: (row.reasoning_effort as ReasoningEffort | null | undefined) ?? null,
+      browserProfileId: row.browser_profile_id ?? null,
+      privacyStrict: Boolean(row.privacy_strict),
+      approvalMode: (AgentApprovalModeSchema.safeParse(row.approval_mode).success
+        ? row.approval_mode
+        : 'inherit_global') as AgentApprovalMode,
+      status: row.status as AgentStatus,
+      toolPolicy,
+      environment: normalizeAgentEnvironmentConfig(toolPolicy.environment),
+      dmChannelId: row.dm_channel_id ?? null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listAgents(): AgentRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT a.*, c.id AS dm_channel_id
+         FROM agents a
+         LEFT JOIN channels c ON c.kind = 'dm' AND c.agent_id = a.id
+         ORDER BY a.division ASC, a.name ASC`,
+      )
+      .all() as unknown as RawAgentRow[];
+    return rows.map((r) => this.mapAgent(r));
+  }
+
+  getAgent(id: string): AgentRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT a.*, c.id AS dm_channel_id
+         FROM agents a
+         LEFT JOIN channels c ON c.kind = 'dm' AND c.agent_id = a.id
+         WHERE a.id = ?`,
+      )
+      .get(id) as unknown as RawAgentRow | undefined;
+    return row ? this.mapAgent(row) : null;
+  }
+
+  getAgentBySlug(slug: string): AgentRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT a.*, c.id AS dm_channel_id
+         FROM agents a
+         LEFT JOIN channels c ON c.kind = 'dm' AND c.agent_id = a.id
+         WHERE a.slug = ?`,
+      )
+      .get(slug) as unknown as RawAgentRow | undefined;
+    return row ? this.mapAgent(row) : null;
+  }
+
+  createAgent(input: {
+    id?: string;
+    slug: string;
+    name: string;
+    division: string;
+    role: string;
+    icon?: AgentIconId;
+    workspacePath: string;
+    primaryProviderId: string | null;
+    fallbackProviderId: string | null;
+    modelOverride: string | null;
+    reasoningEffort?: ReasoningEffort | null;
+    browserProfileId?: string | null;
+    privacyStrict: boolean;
+    approvalMode?: AgentApprovalMode;
+    toolPolicy?: Record<string, unknown>;
+  }): AgentRecord {
+    const id = input.id ?? genId('agent');
+    const channelId = genId('chan');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO agents (
+           id, slug, name, division, role, icon, workspace_path,
+           primary_provider_id, fallback_provider_id, model_override, reasoning_effort,
+           browser_profile_id, privacy_strict, approval_mode, status, tool_policy_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.slug,
+        input.name,
+        input.division,
+        input.role,
+        input.icon ?? 'terminal-dev',
+        input.workspacePath,
+        input.primaryProviderId,
+        input.fallbackProviderId,
+        input.modelOverride,
+        input.reasoningEffort ?? null,
+        input.browserProfileId ?? null,
+        input.privacyStrict ? 1 : 0,
+        input.approvalMode ?? 'inherit_global',
+        JSON.stringify(input.toolPolicy ?? {}),
+        now,
+        now,
+      );
+
+    this.db
+      .prepare(
+        `INSERT INTO channels (id, slug, name, kind, agent_id, created_at, updated_at)
+         VALUES (?, ?, ?, 'dm', ?, ?, ?)`,
+      )
+      .run(channelId, `dm-${input.slug}`, input.name, id, now, now);
+
+    this.db
+      .prepare(`INSERT OR IGNORE INTO channel_members (channel_id, agent_id) VALUES (?, ?)`)
+      .run(channelId, id);
+
+    return this.getAgent(id)!;
+  }
+
+  updateAgent(
+    id: string,
+    patch: Partial<{
+      name: string;
+      division: string;
+      role: string;
+      icon: AgentIconId;
+      primaryProviderId: string | null;
+      fallbackProviderId: string | null;
+      modelOverride: string | null;
+      reasoningEffort: ReasoningEffort | null;
+      browserProfileId: string | null;
+      privacyStrict: boolean;
+      approvalMode: AgentApprovalMode;
+      status: AgentStatus;
+      toolPolicy: Record<string, unknown>;
+    }>,
+  ): AgentRecord | null {
+    const existing = this.getAgent(id);
+    if (!existing) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE agents
+         SET name = ?, division = ?, role = ?, icon = ?, primary_provider_id = ?,
+             fallback_provider_id = ?, model_override = ?, reasoning_effort = ?,
+             browser_profile_id = ?, privacy_strict = ?, approval_mode = ?,
+             status = ?, tool_policy_json = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.division ?? existing.division,
+        patch.role ?? existing.role,
+        patch.icon ?? existing.icon,
+        patch.primaryProviderId !== undefined ? patch.primaryProviderId : existing.primaryProviderId,
+        patch.fallbackProviderId !== undefined ? patch.fallbackProviderId : existing.fallbackProviderId,
+        patch.modelOverride !== undefined ? patch.modelOverride : existing.modelOverride,
+        patch.reasoningEffort !== undefined ? patch.reasoningEffort : existing.reasoningEffort,
+        patch.browserProfileId !== undefined ? patch.browserProfileId : (existing.browserProfileId ?? null),
+        patch.privacyStrict !== undefined ? (patch.privacyStrict ? 1 : 0) : existing.privacyStrict ? 1 : 0,
+        patch.approvalMode ?? existing.approvalMode ?? 'inherit_global',
+        patch.status ?? existing.status,
+        JSON.stringify(patch.toolPolicy ?? existing.toolPolicy),
+        now,
+        id,
+      );
+
+    if (patch.name && existing.dmChannelId) {
+      this.db
+        .prepare(`UPDATE channels SET name = ?, updated_at = ? WHERE id = ?`)
+        .run(patch.name, now, existing.dmChannelId);
+    }
+    return this.getAgent(id);
+  }
+
+  setAgentStatus(id: string, status: AgentStatus): void {
+    this.db.prepare(`UPDATE agents SET status = ?, updated_at = ? WHERE id = ?`).run(status, nowIso(), id);
+  }
+
+  deleteAgent(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM agents WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  private mapChannel(row: RawChannelRow): ChannelRecord {
+    return {
+      id: row.id,
+      slug: row.slug,
+      name: row.name,
+      kind: row.kind as 'dm' | 'room',
+      agentId: row.agent_id,
+      coordinatorAgentId: row.coordinator_agent_id,
+      maxHandoffHops: row.max_handoff_hops,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listChannels(): ChannelRecord[] {
+    const rows = this.db.prepare('SELECT * FROM channels ORDER BY kind ASC, name ASC').all() as unknown as RawChannelRow[];
+    return rows.map((r) => this.mapChannel(r));
+  }
+
+  getChannel(id: string): ChannelRecord | null {
+    const row = this.db.prepare('SELECT * FROM channels WHERE id = ?').get(id) as unknown as RawChannelRow | undefined;
+    return row ? this.mapChannel(row) : null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Messages
+  // -------------------------------------------------------------------------
+
+  private mapMessage(row: RawMessageRow): MessageRecord {
+    return {
+      id: row.id,
+      channelId: row.channel_id,
+      jobId: row.job_id,
+      senderType: row.sender_type as MessageSenderType,
+      senderAgentId: row.sender_agent_id,
+      providerId: row.provider_id,
+      modelUsed: row.model_used,
+      contentMd: row.content_md,
+      metadata: safeJsonParse<Record<string, unknown>>(row.metadata_json, {}),
+      createdAt: row.created_at,
+    };
+  }
+
+  private mapMessageStep(row: Record<string, unknown>): MessageActivityStep {
+    return {
+      id: String(row.id),
+      seq: Number(row.seq),
+      kind: String(row.kind) as ActivityStepKind,
+      status: String(row.status) as ActivityStepStatus,
+      label: String(row.label),
+      toolName: row.tool_name != null ? String(row.tool_name) : null,
+      source: row.source != null ? (String(row.source) as 'builtin' | 'mcp' | 'acp') : null,
+      targetSummary: row.target_summary != null ? String(row.target_summary) : null,
+      summary: row.summary != null ? String(row.summary) : null,
+      reasoningText: row.reasoning_text != null ? String(row.reasoning_text) : null,
+      inputArgs: row.input_args_json ? safeJsonParse<Record<string, unknown>>(String(row.input_args_json), {}) : null,
+      outputText: row.output_text != null ? String(row.output_text) : null,
+      decision: row.decision != null ? String(row.decision) : null,
+      riskCategory: row.risk_category != null ? (String(row.risk_category) as RiskCategory) : null,
+      riskReason: row.risk_reason != null ? String(row.risk_reason) : null,
+      modelUsed: row.model_used != null ? String(row.model_used) : null,
+      inputTokens: row.input_tokens != null ? Number(row.input_tokens) : null,
+      outputTokens: row.output_tokens != null ? Number(row.output_tokens) : null,
+      startedAt: String(row.started_at),
+      finishedAt: row.finished_at != null ? String(row.finished_at) : null,
+      durationMs: row.duration_ms != null ? Number(row.duration_ms) : null,
+    };
+  }
+
+  saveMessageSteps(
+    messageId: string,
+    channelId: string,
+    jobId: string | null,
+    steps: MessageActivityStep[],
+  ): void {
+    if (steps.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT OR REPLACE INTO message_steps (
+         id, message_id, channel_id, job_id, seq, kind, status, label,
+         tool_name, source, target_summary, summary, reasoning_text,
+         input_args_json, output_text, decision, risk_category, risk_reason,
+         model_used, input_tokens, output_tokens, started_at, finished_at, duration_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    steps.forEach((step, idx) => {
+      stmt.run(
+        step.id,
+        messageId,
+        channelId,
+        jobId,
+        step.seq || idx + 1,
+        step.kind,
+        step.status,
+        step.label,
+        step.toolName ?? null,
+        step.source ?? null,
+        step.targetSummary ?? null,
+        step.summary ?? null,
+        step.reasoningText ?? null,
+        step.inputArgs ? JSON.stringify(step.inputArgs) : null,
+        step.outputText ?? null,
+        step.decision ?? null,
+        step.riskCategory ?? null,
+        step.riskReason ?? null,
+        step.modelUsed ?? null,
+        step.inputTokens ?? null,
+        step.outputTokens ?? null,
+        step.startedAt,
+        step.finishedAt ?? null,
+        step.durationMs ?? null,
+      );
+    });
+  }
+
+  listMessageSteps(messageId: string): MessageActivityStep[] {
+    const rows = this.db
+      .prepare('SELECT * FROM message_steps WHERE message_id = ? ORDER BY seq ASC, started_at ASC')
+      .all(messageId) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapMessageStep(r));
+  }
+
+  listMessageStepsByMessageIds(messageIds: string[]): Map<string, MessageActivityStep[]> {
+    const out = new Map<string, MessageActivityStep[]>();
+    if (messageIds.length === 0) return out;
+    const placeholders = messageIds.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM message_steps WHERE message_id IN (${placeholders}) ORDER BY seq ASC, started_at ASC`,
+      )
+      .all(...messageIds) as unknown as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      const msgId = String(r.message_id);
+      const list = out.get(msgId) ?? [];
+      list.push(this.mapMessageStep(r));
+      out.set(msgId, list);
+    }
+    return out;
+  }
+
+  listMessages(channelId: string, limit = 100): MessageRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM messages WHERE channel_id = ? ORDER BY created_at DESC LIMIT ?
+         ) ORDER BY created_at ASC`,
+      )
+      .all(channelId, limit) as unknown as RawMessageRow[];
+    const messages = rows.map((r) => this.mapMessage(r));
+    const stepMap = this.listMessageStepsByMessageIds(messages.map((m) => m.id));
+    for (const msg of messages) {
+      const steps = stepMap.get(msg.id);
+      if (steps && steps.length > 0) {
+        msg.metadata = { ...msg.metadata, activitySteps: steps };
+      }
+    }
+    return messages;
+  }
+
+  createMessage(input: {
+    id?: string;
+    channelId: string;
+    jobId?: string | null;
+    senderType: MessageSenderType;
+    senderAgentId?: string | null;
+    providerId?: string | null;
+    modelUsed?: string | null;
+    contentMd: string;
+    metadata?: Record<string, unknown>;
+  }): MessageRecord {
+    const id = input.id ?? genId('msg');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO messages (
+           id, channel_id, job_id, sender_type, sender_agent_id,
+           provider_id, model_used, content_md, metadata_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.channelId,
+        input.jobId ?? null,
+        input.senderType,
+        input.senderAgentId ?? null,
+        input.providerId ?? null,
+        input.modelUsed ?? null,
+        input.contentMd,
+        JSON.stringify(input.metadata ?? {}),
+        now,
+      );
+    const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as RawMessageRow;
+    return this.mapMessage(row);
+  }
+
+  getMessage(id: string): MessageRecord | null {
+    const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as RawMessageRow | undefined;
+    if (!row) return null;
+    const msg = this.mapMessage(row);
+    const steps = this.listMessageSteps(id);
+    if (steps.length > 0) {
+      msg.metadata = { ...msg.metadata, activitySteps: steps };
+    }
+    return msg;
+  }
+
+  updateMessageMetadata(id: string, metadata: Record<string, unknown>): MessageRecord | null {
+    const existing = this.getMessage(id);
+    if (!existing) return null;
+    this.db
+      .prepare('UPDATE messages SET metadata_json = ? WHERE id = ?')
+      .run(JSON.stringify(metadata), id);
+    return this.getMessage(id);
+  }
+
+  // -------------------------------------------------------------------------
+  // Message Attachments
+  // -------------------------------------------------------------------------
+
+  private mapAttachment(row: Record<string, unknown>): MessageAttachmentRecord {
+    return {
+      id: String(row.id),
+      agentId: String(row.agent_id),
+      channelId: String(row.channel_id),
+      messageId: row.message_id ? String(row.message_id) : null,
+      kind: String(row.kind) as MessageAttachmentKind,
+      filename: String(row.filename),
+      storedName: String(row.stored_name),
+      workspaceRelPath: String(row.workspace_rel_path),
+      mimeType: String(row.mime_type),
+      sizeBytes: Number(row.size_bytes),
+      textPreview: row.text_preview !== null && row.text_preview !== undefined ? String(row.text_preview) : null,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  createAttachment(input: {
+    id?: string;
+    agentId: string;
+    channelId: string;
+    messageId?: string | null;
+    kind: MessageAttachmentKind;
+    filename: string;
+    storedName: string;
+    workspaceRelPath: string;
+    mimeType: string;
+    sizeBytes: number;
+    textPreview?: string | null;
+  }): MessageAttachmentRecord {
+    const id = input.id ?? genId('att');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO message_attachments (
+           id, agent_id, channel_id, message_id, kind, filename,
+           stored_name, workspace_rel_path, mime_type, size_bytes, text_preview, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.agentId,
+        input.channelId,
+        input.messageId ?? null,
+        input.kind,
+        input.filename,
+        input.storedName,
+        input.workspaceRelPath,
+        input.mimeType,
+        input.sizeBytes,
+        input.textPreview ?? null,
+        now,
+      );
+    return this.getAttachment(id)!;
+  }
+
+  getAttachment(id: string): MessageAttachmentRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM message_attachments WHERE id = ?')
+      .get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapAttachment(row) : null;
+  }
+
+  listAttachmentsByIds(ids: string[]): MessageAttachmentRecord[] {
+    if (ids.length === 0) return [];
+    const placeholders = ids.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT * FROM message_attachments WHERE id IN (${placeholders})`)
+      .all(...ids) as unknown as Array<Record<string, unknown>>;
+    const byId = new Map(rows.map((r) => [String(r.id), this.mapAttachment(r)]));
+    return ids.map((id) => byId.get(id)).filter((a): a is MessageAttachmentRecord => Boolean(a));
+  }
+
+  linkAttachmentsToMessage(ids: string[], messageId: string, agentId: string, channelId: string): void {
+    if (ids.length === 0) return;
+    const stmt = this.db.prepare(
+      `UPDATE message_attachments
+       SET message_id = ?
+       WHERE id = ? AND agent_id = ? AND channel_id = ?`,
+    );
+    for (const id of ids) {
+      stmt.run(messageId, id, agentId, channelId);
+    }
+  }
+
+  deleteAttachment(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM message_attachments WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Jobs
+  // -------------------------------------------------------------------------
+
+  private mapJob(row: RawJobRow): JobRecord {
+    return {
+      id: row.id,
+      channelId: row.channel_id,
+      agentId: row.agent_id,
+      triggerType: row.trigger_type as JobTriggerType,
+      status: row.status as JobStatus,
+      providerId: row.provider_id,
+      modelUsed: row.model_used,
+      stepCount: row.step_count,
+      errorText: row.error_text,
+      createdAt: row.created_at,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at,
+    };
+  }
+
+  createJob(input: {
+    id?: string;
+    channelId: string;
+    agentId: string;
+    triggerType?: JobTriggerType;
+    status?: JobStatus;
+    providerId?: string | null;
+    modelUsed?: string | null;
+  }): JobRecord {
+    const id = input.id ?? genId('job');
+    const now = nowIso();
+    const status = input.status ?? 'running';
+    this.db
+      .prepare(
+        `INSERT INTO jobs (id, channel_id, agent_id, trigger_type, status, provider_id, model_used, step_count, created_at, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        id,
+        input.channelId,
+        input.agentId,
+        input.triggerType ?? 'chat',
+        status,
+        input.providerId ?? null,
+        input.modelUsed ?? null,
+        now,
+        status === 'running' ? now : null,
+      );
+    return this.getJob(id)!;
+  }
+
+  getJob(id: string): JobRecord | null {
+    const row = this.db.prepare('SELECT * FROM jobs WHERE id = ?').get(id) as unknown as RawJobRow | undefined;
+    return row ? this.mapJob(row) : null;
+  }
+
+  listJobs(limit = 50): JobRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as unknown as RawJobRow[];
+    return rows.map((r) => this.mapJob(r));
+  }
+
+  updateJob(
+    id: string,
+    patch: Partial<{
+      status: JobStatus;
+      providerId: string | null;
+      modelUsed: string | null;
+      stepCount: number;
+      errorText: string | null;
+      finishedAt: string | null;
+    }>,
+  ): JobRecord | null {
+    const existing = this.getJob(id);
+    if (!existing) return null;
+    const isTerminal =
+      patch.status === 'completed' ||
+      patch.status === 'quiet_exit' ||
+      patch.status === 'failed' ||
+      patch.status === 'cancelled';
+    this.db
+      .prepare(
+        `UPDATE jobs
+         SET status = ?, provider_id = ?, model_used = ?, step_count = ?, error_text = ?, finished_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status ?? existing.status,
+        patch.providerId !== undefined ? patch.providerId : existing.providerId,
+        patch.modelUsed !== undefined ? patch.modelUsed : existing.modelUsed,
+        patch.stepCount ?? existing.stepCount,
+        patch.errorText !== undefined ? patch.errorText : existing.errorText,
+        patch.finishedAt !== undefined ? patch.finishedAt : isTerminal ? nowIso() : existing.finishedAt,
+        id,
+      );
+    return this.getJob(id);
+  }
+
+  countRunningJobs(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM jobs WHERE status IN ('running', 'queued')`)
+      .get() as unknown as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  countPendingApprovals(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM approvals WHERE status = 'pending'`)
+      .get() as unknown as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  // -------------------------------------------------------------------------
+  // Memory Items + FTS5
+  // -------------------------------------------------------------------------
+
+  private mapMemory(row: RawMemoryRow): MemoryItem {
+    return {
+      id: row.id,
+      agentId: row.agent_id,
+      tier: row.tier as MemoryTier,
+      category: row.category,
+      content: row.content,
+      pinned: Boolean(row.pinned),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listMemoryItems(agentId: string): MemoryItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memory_items
+         WHERE agent_id = ?
+         ORDER BY pinned DESC, CASE WHEN tier = 'core' THEN 0 ELSE 1 END ASC, updated_at DESC`,
+      )
+      .all(agentId) as unknown as RawMemoryRow[];
+    return rows.map((r) => this.mapMemory(r));
+  }
+
+  getMemoryItem(itemId: string): MemoryItem | null {
+    const row = this.db
+      .prepare('SELECT * FROM memory_items WHERE id = ?')
+      .get(itemId) as unknown as RawMemoryRow | undefined;
+    return row ? this.mapMemory(row) : null;
+  }
+
+  createMemoryItem(input: {
+    agentId: string;
+    tier: MemoryTier;
+    category: string;
+    content: string;
+    pinned: boolean;
+  }): MemoryItem {
+    const id = genId('mem');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO memory_items (id, agent_id, tier, category, content, pinned, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.agentId, input.tier, input.category, input.content, input.pinned ? 1 : 0, now, now);
+    return this.getMemoryItem(id)!;
+  }
+
+  countMemoryItems(agentId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM memory_items WHERE agent_id = ?')
+      .get(agentId) as unknown as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  enforceMemoryCapForAgent(
+    agentId: string,
+    maxMemories: number,
+    behavior: 'prune_oldest' | 'notify_stop',
+    reserveSlots = 0,
+  ): { allowed: boolean; prunedCount: number; currentCount: number; limit: number } {
+    const limit = Math.max(1, Math.round(maxMemories));
+    const currentCount = this.countMemoryItems(agentId);
+    const excess = currentCount + reserveSlots - limit;
+    if (excess <= 0) {
+      return { allowed: true, prunedCount: 0, currentCount, limit };
+    }
+    if (behavior === 'notify_stop') {
+      return { allowed: false, prunedCount: 0, currentCount, limit };
+    }
+
+    const candidates = this.db
+      .prepare(
+        `SELECT id FROM memory_items
+         WHERE agent_id = ? AND pinned = 0
+         ORDER BY CASE WHEN tier = 'archive' THEN 0 ELSE 1 END ASC, updated_at ASC, created_at ASC
+         LIMIT ?`,
+      )
+      .all(agentId, excess) as unknown as Array<{ id: string }>;
+
+    const delStmt = this.db.prepare('DELETE FROM memory_items WHERE id = ? AND agent_id = ?');
+    for (const c of candidates) {
+      delStmt.run(c.id, agentId);
+    }
+
+    const afterCount = this.countMemoryItems(agentId);
+    return {
+      allowed: afterCount + reserveSlots <= limit,
+      prunedCount: candidates.length,
+      currentCount: afterCount,
+      limit,
+    };
+  }
+
+  createMemoryItemWithCap(input: {
+    agentId: string;
+    tier: MemoryTier;
+    category: string;
+    content: string;
+    pinned: boolean;
+  }): {
+    saved: boolean;
+    item?: MemoryItem;
+    prunedCount: number;
+    capReached: boolean;
+    currentCount: number;
+    limit: number;
+    error?: string;
+  } {
+    const cm = this.getGlobalSettings().contextMemory;
+    const capRes = this.enforceMemoryCapForAgent(
+      input.agentId,
+      cm.maxMemoriesPerAgent,
+      cm.memoryCapBehavior,
+      1,
+    );
+    if (!capRes.allowed) {
+      return {
+        saved: false,
+        prunedCount: capRes.prunedCount,
+        capReached: true,
+        currentCount: capRes.currentCount,
+        limit: capRes.limit,
+        error: `Memory limit reached (${capRes.currentCount}/${capRes.limit}). ${
+          cm.memoryCapBehavior === 'notify_stop'
+            ? 'New memory was not saved.'
+            : 'Remaining memories are pinned and cannot be auto-pruned.'
+        }`,
+      };
+    }
+    const item = this.createMemoryItem(input);
+    return {
+      saved: true,
+      item,
+      prunedCount: capRes.prunedCount,
+      capReached: false,
+      currentCount: capRes.currentCount + 1,
+      limit: capRes.limit,
+    };
+  }
+
+  updateMemoryItem(
+    agentId: string,
+    itemId: string,
+    patch: Partial<{ tier: MemoryTier; category: string; content: string; pinned: boolean }>,
+  ): MemoryItem | null {
+    const existing = this.getMemoryItem(itemId);
+    if (!existing || existing.agentId !== agentId) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE memory_items
+         SET tier = ?, category = ?, content = ?, pinned = ?, updated_at = ?
+         WHERE id = ? AND agent_id = ?`,
+      )
+      .run(
+        patch.tier ?? existing.tier,
+        patch.category ?? existing.category,
+        patch.content ?? existing.content,
+        patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned ? 1 : 0,
+        now,
+        itemId,
+        agentId,
+      );
+    return this.getMemoryItem(itemId);
+  }
+
+  deleteMemoryItem(agentId: string, itemId: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM memory_items WHERE id = ? AND agent_id = ?')
+      .run(itemId, agentId);
+    return info.changes > 0;
+  }
+
+  searchMemory(agentId: string, rawQuery: string, limit = 30): MemoryItem[] {
+    const trimmed = rawQuery.trim();
+    if (!trimmed) return this.listMemoryItems(agentId).slice(0, limit);
+
+    // Tokenize safely for FTS5 MATCH so punctuation/hyphens never throw syntax errors.
+    const tokens = trimmed
+      .split(/\s+/)
+      .map((t) => t.replace(/[^a-zA-Z0-9_-]/g, ''))
+      .filter(Boolean);
+    if (tokens.length === 0) return [];
+
+    const ftsQuery = tokens.map((t) => `"${t}"*`).join(' OR ');
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT m.*
+           FROM memory_fts f
+           JOIN memory_items m ON m.id = f.item_id
+           WHERE memory_fts MATCH ? AND f.agent_id = ?
+           ORDER BY bm25(memory_fts) ASC, m.pinned DESC
+           LIMIT ?`,
+        )
+        .all(ftsQuery, agentId, limit) as unknown as RawMemoryRow[];
+      return rows.map((r) => this.mapMemory(r));
+    } catch {
+      const like = `%${trimmed}%`;
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM memory_items
+           WHERE agent_id = ? AND (content LIKE ? OR category LIKE ?)
+           ORDER BY pinned DESC, updated_at DESC
+           LIMIT ?`,
+        )
+        .all(agentId, like, like, limit) as unknown as RawMemoryRow[];
+      return rows.map((r) => this.mapMemory(r));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Audit Logs
+  // -------------------------------------------------------------------------
+
+  private mapAudit(row: RawAuditRow): AuditLogRecord {
+    return {
+      id: row.id,
+      jobId: row.job_id,
+      agentId: row.agent_id,
+      actionType: row.action_type,
+      toolName: row.tool_name,
+      accountScope: row.account_scope,
+      inputSummary: row.input_summary,
+      outputSummary: row.output_summary,
+      decision: row.decision,
+      riskCategory: (row.risk_category as RiskCategory | null | undefined) ?? null,
+      riskReason: row.risk_reason ?? null,
+      durationMs: row.duration_ms,
+      createdAt: row.created_at,
+    };
+  }
+
+  logAudit(input: {
+    jobId?: string | null;
+    agentId?: string | null;
+    actionType: string;
+    toolName?: string | null;
+    accountScope?: string | null;
+    inputSummary?: string | null;
+    outputSummary?: string | null;
+    decision: string;
+    riskCategory?: RiskCategory | null;
+    riskReason?: string | null;
+    durationMs?: number | null;
+  }): AuditLogRecord {
+    const id = genId('aud');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO audit_logs (
+           id, job_id, agent_id, action_type, tool_name, account_scope,
+           input_summary, output_summary, decision, risk_category, risk_reason, duration_ms, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.jobId ?? null,
+        input.agentId ?? null,
+        input.actionType,
+        input.toolName ?? null,
+        input.accountScope ?? null,
+        input.inputSummary ?? null,
+        input.outputSummary ?? null,
+        input.decision,
+        input.riskCategory ?? null,
+        input.riskReason ?? null,
+        input.durationMs ?? null,
+        now,
+      );
+    const row = this.db.prepare('SELECT * FROM audit_logs WHERE id = ?').get(id) as unknown as RawAuditRow;
+    return this.mapAudit(row);
+  }
+
+  listAuditLogs(options?: { agentId?: string; limit?: number }): AuditLogRecord[] {
+    const limit = Math.min(Math.max(options?.limit ?? 60, 1), 300);
+    if (options?.agentId) {
+      const rows = this.db
+        .prepare('SELECT * FROM audit_logs WHERE agent_id = ? ORDER BY created_at DESC LIMIT ?')
+        .all(options.agentId, limit) as unknown as RawAuditRow[];
+      return rows.map((r) => this.mapAudit(r));
+    }
+    const rows = this.db
+      .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as unknown as RawAuditRow[];
+    return rows.map((r) => this.mapAudit(r));
+  }
+
+  // -------------------------------------------------------------------------
+  // Schema Meta & Cleanup Helpers
+  // -------------------------------------------------------------------------
+
+  hasSchemaMeta(key: string): boolean {
+    const row = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get(key) as unknown as { value: string } | undefined;
+    return Boolean(row);
+  }
+
+  setSchemaMeta(key: string, value: string): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)')
+      .run(key, value);
+  }
+
+  clearBrowserProfileAssignment(profileId: string): void {
+    this.db
+      .prepare('UPDATE agents SET browser_profile_id = NULL, updated_at = ? WHERE browser_profile_id = ?')
+      .run(nowIso(), profileId);
+  }
+
+  deleteEmptyOrphanedRooms(): number {
+    const info = this.db
+      .prepare(
+        `DELETE FROM channels
+         WHERE kind = 'room'
+           AND coordinator_agent_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = channels.id)`,
+      )
+      .run();
+    return Number(info.changes);
+  }
+
+  // -------------------------------------------------------------------------
+  // Unified Global Settings, Background Assets & Online Backup
+  // -------------------------------------------------------------------------
+
+  getGlobalSettings(): GlobalSettings {
+    const row = this.db
+      .prepare(`SELECT * FROM global_settings WHERE id = 'default'`)
+      .get() as unknown as
+      | {
+          appearance_json: string;
+          context_memory_json: string;
+          providers_json: string;
+          skills_json: string;
+          security_json: string;
+          notifications_backup_json: string;
+          desktop_environments_json?: string;
+          advanced_json: string;
+          updated_at: string;
+        }
+      | undefined;
+
+    if (!row) {
+      return GlobalSettingsSchema.parse({ updatedAt: nowIso() });
+    }
+
+    return GlobalSettingsSchema.parse({
+      appearance: safeJsonParse<Record<string, unknown>>(row.appearance_json, {}),
+      contextMemory: safeJsonParse<Record<string, unknown>>(row.context_memory_json, {}),
+      providers: safeJsonParse<Record<string, unknown>>(row.providers_json, {}),
+      skills: safeJsonParse<Record<string, unknown>>(row.skills_json, {}),
+      security: safeJsonParse<Record<string, unknown>>(row.security_json, {}),
+      notificationsBackup: safeJsonParse<Record<string, unknown>>(row.notifications_backup_json, {}),
+      desktopEnvironments: safeJsonParse<Record<string, unknown>>(row.desktop_environments_json, {}),
+      advanced: safeJsonParse<Record<string, unknown>>(row.advanced_json, {}),
+      updatedAt: row.updated_at,
+    });
+  }
+
+  patchGlobalSettings(patch: GlobalSettingsPatch): GlobalSettings {
+    const current = this.getGlobalSettings();
+    const merged = GlobalSettingsSchema.parse({
+      appearance: { ...current.appearance, ...(patch.appearance ?? {}) },
+      contextMemory: {
+        ...current.contextMemory,
+        ...(patch.contextMemory ?? {}),
+        providerDefaults: {
+          cloud: {
+            ...current.contextMemory.providerDefaults.cloud,
+            ...(patch.contextMemory?.providerDefaults?.cloud ?? {}),
+          },
+          local: {
+            ...current.contextMemory.providerDefaults.local,
+            ...(patch.contextMemory?.providerDefaults?.local ?? {}),
+          },
+        },
+      },
+      providers: { ...current.providers, ...(patch.providers ?? {}) },
+      skills: { ...current.skills, ...(patch.skills ?? {}) },
+      security: { ...current.security, ...(patch.security ?? {}) },
+      notificationsBackup: { ...current.notificationsBackup, ...(patch.notificationsBackup ?? {}) },
+      desktopEnvironments: { ...current.desktopEnvironments, ...(patch.desktopEnvironments ?? {}) },
+      advanced: { ...current.advanced, ...(patch.advanced ?? {}) },
+      updatedAt: nowIso(),
+    });
+    this.saveGlobalSettingsRow(merged);
+    return merged;
+  }
+
+  resetGlobalSettings(section?: GlobalSettingsSection): GlobalSettings {
+    const defaults = GlobalSettingsSchema.parse({ updatedAt: nowIso() });
+    if (!section) {
+      this.saveGlobalSettingsRow(defaults);
+      return defaults;
+    }
+    const current = this.getGlobalSettings();
+    const next = GlobalSettingsSchema.parse({
+      ...current,
+      [section]: defaults[section],
+      updatedAt: nowIso(),
+    });
+    this.saveGlobalSettingsRow(next);
+    return next;
+  }
+
+  private saveGlobalSettingsRow(settings: GlobalSettings): void {
+    const updatedAt = settings.updatedAt ?? nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO global_settings (
+           id, appearance_json, context_memory_json, providers_json,
+           skills_json, security_json, notifications_backup_json, desktop_environments_json, advanced_json, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           appearance_json = excluded.appearance_json,
+           context_memory_json = excluded.context_memory_json,
+           providers_json = excluded.providers_json,
+           skills_json = excluded.skills_json,
+           security_json = excluded.security_json,
+           notifications_backup_json = excluded.notifications_backup_json,
+           desktop_environments_json = excluded.desktop_environments_json,
+           advanced_json = excluded.advanced_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        JSON.stringify(settings.appearance),
+        JSON.stringify(settings.contextMemory),
+        JSON.stringify(settings.providers),
+        JSON.stringify(settings.skills),
+        JSON.stringify(settings.security),
+        JSON.stringify(settings.notificationsBackup),
+        JSON.stringify(settings.desktopEnvironments),
+        JSON.stringify(settings.advanced),
+        updatedAt,
+      );
+  }
+
+  private mapBackgroundAsset(row: Record<string, unknown>): BackgroundAssetRecord {
+    return {
+      id: String(row.id),
+      filename: String(row.filename),
+      storedName: String(row.stored_name),
+      mimeType: String(row.mime_type),
+      sizeBytes: Number(row.size_bytes),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  listBackgroundAssets(): BackgroundAssetRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM background_assets ORDER BY created_at DESC')
+      .all() as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapBackgroundAsset(r));
+  }
+
+  getBackgroundAsset(id: string): BackgroundAssetRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM background_assets WHERE id = ?')
+      .get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapBackgroundAsset(row) : null;
+  }
+
+  createBackgroundAsset(input: {
+    id?: string;
+    filename: string;
+    storedName: string;
+    mimeType: string;
+    sizeBytes: number;
+  }): BackgroundAssetRecord {
+    const id = input.id ?? genId('bg');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO background_assets (id, filename, stored_name, mime_type, size_bytes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.filename, input.storedName, input.mimeType, input.sizeBytes, now);
+    return this.getBackgroundAsset(id)!;
+  }
+
+  deleteBackgroundAsset(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM background_assets WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  createOnlineBackup(targetPath: string): void {
+    const escaped = targetPath.replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escaped}';`);
+  }
+
+  // -------------------------------------------------------------------------
+  // Approvals Queue
+  // -------------------------------------------------------------------------
+
+  private mapApproval(row: RawApprovalRow): ApprovalRecord {
+    return {
+      id: row.id,
+      jobId: row.job_id,
+      channelId: row.channel_id ?? null,
+      agentId: row.agent_id,
+      toolName: row.tool_name,
+      riskTier: row.risk_tier as RiskTier,
+      accountScope: row.account_scope ?? null,
+      scopeSummary: row.scope_summary,
+      payload: safeJsonParse<Record<string, unknown>>(row.payload_json, {}),
+      editedPayload: row.edited_payload_json
+        ? safeJsonParse<Record<string, unknown>>(row.edited_payload_json, {})
+        : null,
+      grantHint: row.grant_hint_json
+        ? safeJsonParse<ApprovalGrantHint | null>(row.grant_hint_json, null)
+        : null,
+      riskCategory: (row.risk_category as RiskCategory | null | undefined) ?? null,
+      riskReason: row.risk_reason ?? null,
+      status: row.status as ApprovalStatus,
+      decisionNote: row.decision_note ?? null,
+      createdAt: row.created_at,
+      decidedAt: row.decided_at,
+    };
+  }
+
+  createApproval(input: {
+    jobId: string;
+    channelId: string | null;
+    agentId: string;
+    toolName: string;
+    riskTier: RiskTier;
+    accountScope: string | null;
+    scopeSummary: string;
+    payload: Record<string, unknown>;
+    grantHint?: ApprovalGrantHint | null;
+    riskCategory?: RiskCategory | null;
+    riskReason?: string | null;
+  }): ApprovalRecord {
+    const id = genId('appr');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO approvals (
+           id, job_id, channel_id, agent_id, tool_name, risk_tier,
+           account_scope, scope_summary, payload_json, grant_hint_json,
+           risk_category, risk_reason, status, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(
+        id,
+        input.jobId,
+        input.channelId,
+        input.agentId,
+        input.toolName,
+        input.riskTier,
+        input.accountScope,
+        input.scopeSummary,
+        JSON.stringify(input.payload),
+        input.grantHint ? JSON.stringify(input.grantHint) : null,
+        input.riskCategory ?? null,
+        input.riskReason ?? null,
+        now,
+      );
+    return this.getApproval(id)!;
+  }
+
+  getApproval(id: string): ApprovalRecord | null {
+    const row = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(id) as unknown as RawApprovalRow | undefined;
+    return row ? this.mapApproval(row) : null;
+  }
+
+  listApprovals(options?: { status?: ApprovalStatus; channelId?: string; agentId?: string; limit?: number }): ApprovalRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (options?.status) {
+      clauses.push('status = ?');
+      params.push(options.status);
+    }
+    if (options?.channelId) {
+      clauses.push('channel_id = ?');
+      params.push(options.channelId);
+    }
+    if (options?.agentId) {
+      clauses.push('agent_id = ?');
+      params.push(options.agentId);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.min(Math.max(options?.limit ?? 100, 1), 300);
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM approvals ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params) as unknown as RawApprovalRow[];
+    return rows.map((r) => this.mapApproval(r));
+  }
+
+  resolveApprovalRecord(
+    id: string,
+    patch: {
+      status: Exclude<ApprovalStatus, 'pending'>;
+      editedPayload?: Record<string, unknown> | null;
+      decisionNote?: string | null;
+    },
+  ): ApprovalRecord | null {
+    const now = nowIso();
+    const info = this.db
+      .prepare(
+        `UPDATE approvals
+         SET status = ?, edited_payload_json = ?, decision_note = ?, decided_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(
+        patch.status,
+        patch.editedPayload ? JSON.stringify(patch.editedPayload) : null,
+        patch.decisionNote ?? null,
+        now,
+        id,
+      );
+    if (info.changes === 0) return this.getApproval(id);
+    return this.getApproval(id);
+  }
+
+  // -------------------------------------------------------------------------
+  // Standing Approval Grants (Scoped, Revocable Long-Term Approvals)
+  // -------------------------------------------------------------------------
+
+  private mapApprovalGrant(row: RawApprovalGrantRow): ApprovalGrantRecord {
+    return {
+      id: row.id,
+      agentId: row.agent_id,
+      toolName: row.tool_name,
+      vaultHandle: row.vault_handle,
+      domainScope: row.domain_scope,
+      accountScope: row.account_scope,
+      label: row.label,
+      expiresAt: row.expires_at,
+      useCount: row.use_count,
+      lastUsedAt: row.last_used_at,
+      revokedAt: row.revoked_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listApprovalGrants(options?: { agentId?: string; includeRevoked?: boolean }): ApprovalGrantRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string> = [];
+    if (options?.agentId) {
+      clauses.push('agent_id = ?');
+      params.push(options.agentId);
+    }
+    if (!options?.includeRevoked) {
+      clauses.push('revoked_at IS NULL');
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM approval_grants ${where} ORDER BY created_at DESC`)
+      .all(...params) as unknown as RawApprovalGrantRow[];
+    return rows.map((r) => this.mapApprovalGrant(r));
+  }
+
+  getApprovalGrant(id: string): ApprovalGrantRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM approval_grants WHERE id = ?')
+      .get(id) as unknown as RawApprovalGrantRow | undefined;
+    return row ? this.mapApprovalGrant(row) : null;
+  }
+
+  createApprovalGrant(input: {
+    agentId: string;
+    toolName: string;
+    vaultHandle?: string | null;
+    domainScope?: string | null;
+    accountScope?: string | null;
+    label?: string;
+    expiresAt?: string | null;
+  }): ApprovalGrantRecord {
+    const normHandle = input.vaultHandle
+      ? input.vaultHandle.replace(/^vault:\/\//i, '').trim().toLowerCase() || null
+      : null;
+    const normDomain = input.domainScope ? normalizeHost(input.domainScope) || null : null;
+    const normAccount = input.accountScope?.trim() || null;
+    const label = input.label?.trim() || '';
+    const now = nowIso();
+
+    // Deduplicate active grant with identical scope by refreshing expiry/label
+    const existing = this.db
+      .prepare(
+        `SELECT * FROM approval_grants
+         WHERE agent_id = ?
+           AND tool_name = ?
+           AND COALESCE(vault_handle, '') = COALESCE(?, '')
+           AND COALESCE(domain_scope, '') = COALESCE(?, '')
+           AND COALESCE(account_scope, '') = COALESCE(?, '')
+           AND revoked_at IS NULL
+         LIMIT 1`,
+      )
+      .get(input.agentId, input.toolName, normHandle, normDomain, normAccount) as unknown as
+      | RawApprovalGrantRow
+      | undefined;
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE approval_grants
+           SET expires_at = ?, label = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(input.expiresAt ?? null, label || existing.label, now, existing.id);
+      return this.getApprovalGrant(existing.id)!;
+    }
+
+    const id = genId('grant');
+    this.db
+      .prepare(
+        `INSERT INTO approval_grants (
+           id, agent_id, tool_name, vault_handle, domain_scope, account_scope,
+           label, expires_at, use_count, last_used_at, revoked_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)`,
+      )
+      .run(
+        id,
+        input.agentId,
+        input.toolName,
+        normHandle,
+        normDomain,
+        normAccount,
+        label,
+        input.expiresAt ?? null,
+        now,
+        now,
+      );
+    return this.getApprovalGrant(id)!;
+  }
+
+  findMatchingApprovalGrant(params: {
+    agentId: string;
+    toolName: string;
+    vaultHandle?: string | null;
+    hostname?: string | null;
+    accountScope?: string | null;
+    requireVaultHandle?: boolean;
+    requireDomainScope?: boolean;
+  }): ApprovalGrantRecord | null {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM approval_grants
+         WHERE agent_id = ? AND tool_name = ? AND revoked_at IS NULL
+         ORDER BY created_at DESC`,
+      )
+      .all(params.agentId, params.toolName) as unknown as RawApprovalGrantRow[];
+
+    const nowMs = Date.now();
+    const normHandle = params.vaultHandle
+      ? params.vaultHandle.replace(/^vault:\/\//i, '').trim().toLowerCase() || null
+      : null;
+    const normHostname = params.hostname ? normalizeHost(params.hostname) || '' : '';
+
+    for (const row of rows) {
+      if (row.expires_at) {
+        const expMs = Date.parse(row.expires_at);
+        if (!Number.isFinite(expMs) || expMs <= nowMs) continue;
+      }
+
+      if (params.requireVaultHandle) {
+        if (!row.vault_handle || !normHandle || row.vault_handle !== normHandle) continue;
+      } else if (row.vault_handle && row.vault_handle !== normHandle) {
+        continue;
+      }
+
+      if (params.requireDomainScope) {
+        if (!row.domain_scope || !normHostname) continue;
+        if (!domainMatchesScope(normHostname, row.domain_scope)) continue;
+      } else if (row.domain_scope) {
+        if (!normHostname || !domainMatchesScope(normHostname, row.domain_scope)) continue;
+      }
+
+      if (row.account_scope && row.account_scope !== (params.accountScope ?? null)) {
+        continue;
+      }
+
+      return this.mapApprovalGrant(row);
+    }
+
+    return null;
+  }
+
+  recordApprovalGrantUse(id: string): ApprovalGrantRecord | null {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE approval_grants
+         SET use_count = use_count + 1, last_used_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(now, now, id);
+    return this.getApprovalGrant(id);
+  }
+
+  revokeApprovalGrant(id: string): ApprovalGrantRecord | null {
+    const existing = this.getApprovalGrant(id);
+    if (!existing) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE approval_grants
+         SET revoked_at = ?, updated_at = ?
+         WHERE id = ? AND revoked_at IS NULL`,
+      )
+      .run(now, now, id);
+    return this.getApprovalGrant(id);
+  }
+
+  // -------------------------------------------------------------------------
+  // MCP Servers & Agent Bindings
+  // -------------------------------------------------------------------------
+
+  private mapMcpServer(row: RawMcpServerRow): McpServerRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      transport: row.transport as McpTransport,
+      config: safeJsonParse<Record<string, unknown>>(row.config_json, {}),
+      accountLabel: row.account_label,
+      enabled: Boolean(row.enabled),
+      status: row.status as McpConnectionStatus,
+      lastError: row.last_error,
+      discoveredTools: safeJsonParse<McpDiscoveredTool[]>(row.discovered_tools_json, []),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listMcpServers(): McpServerRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM mcp_servers ORDER BY created_at ASC')
+      .all() as unknown as RawMcpServerRow[];
+    return rows.map((r) => this.mapMcpServer(r));
+  }
+
+  getMcpServer(id: string): McpServerRecord | null {
+    const row = this.db.prepare('SELECT * FROM mcp_servers WHERE id = ?').get(id) as unknown as RawMcpServerRow | undefined;
+    return row ? this.mapMcpServer(row) : null;
+  }
+
+  createMcpServer(input: {
+    id?: string;
+    name: string;
+    transport: McpTransport;
+    config: Record<string, unknown>;
+    accountLabel: string;
+    enabled: boolean;
+  }): McpServerRecord {
+    const id = input.id ?? genId('mcp');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO mcp_servers (
+           id, name, transport, config_json, account_label, enabled, status, discovered_tools_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'disconnected', '[]', ?, ?)`,
+      )
+      .run(id, input.name, input.transport, JSON.stringify(input.config), input.accountLabel, input.enabled ? 1 : 0, now, now);
+    return this.getMcpServer(id)!;
+  }
+
+  updateMcpServer(
+    id: string,
+    patch: Partial<{
+      name: string;
+      transport: McpTransport;
+      config: Record<string, unknown>;
+      accountLabel: string;
+      enabled: boolean;
+    }>,
+  ): McpServerRecord | null {
+    const existing = this.getMcpServer(id);
+    if (!existing) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE mcp_servers
+         SET name = ?, transport = ?, config_json = ?, account_label = ?, enabled = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.transport ?? existing.transport,
+        JSON.stringify(patch.config ?? existing.config),
+        patch.accountLabel ?? existing.accountLabel,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        now,
+        id,
+      );
+    return this.getMcpServer(id);
+  }
+
+  updateMcpServerStatus(
+    id: string,
+    status: McpConnectionStatus,
+    lastError: string | null,
+    discoveredTools?: McpDiscoveredTool[],
+  ): McpServerRecord | null {
+    const existing = this.getMcpServer(id);
+    if (!existing) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE mcp_servers
+         SET status = ?, last_error = ?, discovered_tools_json = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        status,
+        lastError,
+        JSON.stringify(discoveredTools ?? existing.discoveredTools),
+        now,
+        id,
+      );
+    return this.getMcpServer(id);
+  }
+
+  deleteMcpServer(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM mcp_servers WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  private mapAgentMcpBinding(row: RawAgentMcpBindingRow): AgentMcpBindingRecord {
+    return {
+      id: row.id,
+      agentId: row.agent_id,
+      mcpServerId: row.mcp_server_id,
+      accountScope: row.account_scope,
+      allowedTools: safeJsonParse<string[]>(row.allowed_tools_json, []),
+      requireApprovalOverrides: safeJsonParse<Record<string, boolean>>(row.require_approval_overrides_json, {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listAgentMcpBindings(agentId: string): AgentMcpBindingRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM agent_mcp_bindings WHERE agent_id = ? ORDER BY created_at ASC')
+      .all(agentId) as unknown as RawAgentMcpBindingRow[];
+    return rows.map((r) => this.mapAgentMcpBinding(r));
+  }
+
+  getAgentMcpBinding(agentId: string, mcpServerId: string): AgentMcpBindingRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM agent_mcp_bindings WHERE agent_id = ? AND mcp_server_id = ?')
+      .get(agentId, mcpServerId) as unknown as RawAgentMcpBindingRow | undefined;
+    return row ? this.mapAgentMcpBinding(row) : null;
+  }
+
+  upsertAgentMcpBinding(input: {
+    agentId: string;
+    mcpServerId: string;
+    accountScope: string;
+    allowedTools: string[];
+    requireApprovalOverrides: Record<string, boolean>;
+  }): AgentMcpBindingRecord {
+    const existing = this.getAgentMcpBinding(input.agentId, input.mcpServerId);
+    const now = nowIso();
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE agent_mcp_bindings
+           SET account_scope = ?, allowed_tools_json = ?, require_approval_overrides_json = ?, updated_at = ?
+           WHERE agent_id = ? AND mcp_server_id = ?`,
+        )
+        .run(
+          input.accountScope,
+          JSON.stringify(input.allowedTools),
+          JSON.stringify(input.requireApprovalOverrides),
+          now,
+          input.agentId,
+          input.mcpServerId,
+        );
+    } else {
+      const id = genId('bind');
+      this.db
+        .prepare(
+          `INSERT INTO agent_mcp_bindings (
+             id, agent_id, mcp_server_id, account_scope, allowed_tools_json, require_approval_overrides_json, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.agentId,
+          input.mcpServerId,
+          input.accountScope,
+          JSON.stringify(input.allowedTools),
+          JSON.stringify(input.requireApprovalOverrides),
+          now,
+          now,
+        );
+    }
+    return this.getAgentMcpBinding(input.agentId, input.mcpServerId)!;
+  }
+
+  deleteAgentMcpBinding(agentId: string, mcpServerId: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM agent_mcp_bindings WHERE agent_id = ? AND mcp_server_id = ?')
+      .run(agentId, mcpServerId);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Routines (Cron)
+  // -------------------------------------------------------------------------
+
+  private mapRoutine(row: RawRoutineRow): RoutineRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      agentId: row.agent_id,
+      channelId: row.channel_id,
+      cronExpr: row.cron_expr,
+      timezone: row.timezone,
+      promptMd: row.prompt_md,
+      quietExitEnabled: Boolean(row.quiet_exit_enabled),
+      enabled: Boolean(row.enabled),
+      lastRunAt: row.last_run_at,
+      lastStatus: row.last_status,
+      nextRunAt: row.next_run_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listRoutines(): RoutineRecord[] {
+    const rows = this.db.prepare('SELECT * FROM routines ORDER BY created_at ASC').all() as unknown as RawRoutineRow[];
+    return rows.map((r) => this.mapRoutine(r));
+  }
+
+  getRoutine(id: string): RoutineRecord | null {
+    const row = this.db.prepare('SELECT * FROM routines WHERE id = ?').get(id) as unknown as RawRoutineRow | undefined;
+    return row ? this.mapRoutine(row) : null;
+  }
+
+  countEnabledRoutines(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM routines WHERE enabled = 1').get() as unknown as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  createRoutine(input: {
+    name: string;
+    agentId: string;
+    channelId: string;
+    cronExpr: string;
+    timezone: string;
+    promptMd: string;
+    quietExitEnabled: boolean;
+    enabled: boolean;
+    nextRunAt: string | null;
+  }): RoutineRecord {
+    const id = genId('rtn');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO routines (
+           id, name, agent_id, channel_id, cron_expr, timezone, prompt_md,
+           quiet_exit_enabled, enabled, next_run_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.agentId,
+        input.channelId,
+        input.cronExpr,
+        input.timezone,
+        input.promptMd,
+        input.quietExitEnabled ? 1 : 0,
+        input.enabled ? 1 : 0,
+        input.nextRunAt,
+        now,
+        now,
+      );
+    return this.getRoutine(id)!;
+  }
+
+  updateRoutine(
+    id: string,
+    patch: Partial<{
+      name: string;
+      cronExpr: string;
+      timezone: string;
+      promptMd: string;
+      quietExitEnabled: boolean;
+      enabled: boolean;
+      lastRunAt: string | null;
+      lastStatus: string | null;
+      nextRunAt: string | null;
+    }>,
+  ): RoutineRecord | null {
+    const existing = this.getRoutine(id);
+    if (!existing) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE routines
+         SET name = ?, cron_expr = ?, timezone = ?, prompt_md = ?,
+             quiet_exit_enabled = ?, enabled = ?, last_run_at = ?, last_status = ?, next_run_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.cronExpr ?? existing.cronExpr,
+        patch.timezone ?? existing.timezone,
+        patch.promptMd ?? existing.promptMd,
+        patch.quietExitEnabled !== undefined ? (patch.quietExitEnabled ? 1 : 0) : existing.quietExitEnabled ? 1 : 0,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existing.enabled ? 1 : 0,
+        patch.lastRunAt !== undefined ? patch.lastRunAt : existing.lastRunAt,
+        patch.lastStatus !== undefined ? patch.lastStatus : existing.lastStatus,
+        patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt,
+        now,
+        id,
+      );
+    return this.getRoutine(id);
+  }
+
+  deleteRoutine(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM routines WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Local Webhooks
+  // -------------------------------------------------------------------------
+
+  private mapWebhook(row: RawWebhookRow): WebhookRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      slug: row.slug,
+      agentId: row.agent_id,
+      channelId: row.channel_id,
+      promptTemplate: row.prompt_template,
+      quietExitEnabled: Boolean(row.quiet_exit_enabled),
+      enabled: Boolean(row.enabled),
+      lastTriggeredAt: row.last_triggered_at,
+      triggerCount: row.trigger_count,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listWebhooks(): WebhookRecord[] {
+    const rows = this.db.prepare('SELECT * FROM webhooks ORDER BY created_at ASC').all() as unknown as RawWebhookRow[];
+    return rows.map((r) => this.mapWebhook(r));
+  }
+
+  getWebhook(id: string): WebhookRecord | null {
+    const row = this.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(id) as unknown as RawWebhookRow | undefined;
+    return row ? this.mapWebhook(row) : null;
+  }
+
+  getWebhookBySlugWithHash(slug: string): (WebhookRecord & { secretHash: string }) | null {
+    const row = this.db.prepare('SELECT * FROM webhooks WHERE slug = ?').get(slug) as unknown as RawWebhookRow | undefined;
+    return row ? { ...this.mapWebhook(row), secretHash: row.secret_hash } : null;
+  }
+
+  createWebhook(input: {
+    name: string;
+    slug: string;
+    agentId: string;
+    channelId: string;
+    secretHash: string;
+    promptTemplate: string;
+    quietExitEnabled: boolean;
+    enabled: boolean;
+  }): WebhookRecord {
+    const id = genId('whk');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO webhooks (
+           id, name, slug, agent_id, channel_id, secret_hash, prompt_template,
+           quiet_exit_enabled, enabled, trigger_count, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.slug,
+        input.agentId,
+        input.channelId,
+        input.secretHash,
+        input.promptTemplate,
+        input.quietExitEnabled ? 1 : 0,
+        input.enabled ? 1 : 0,
+        now,
+        now,
+      );
+    return this.getWebhook(id)!;
+  }
+
+  updateWebhook(
+    id: string,
+    patch: Partial<{
+      name: string;
+      promptTemplate: string;
+      quietExitEnabled: boolean;
+      enabled: boolean;
+      secretHash: string;
+    }>,
+  ): WebhookRecord | null {
+    const existingRow = this.db.prepare('SELECT * FROM webhooks WHERE id = ?').get(id) as unknown as RawWebhookRow | undefined;
+    if (!existingRow) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE webhooks
+         SET name = ?, prompt_template = ?, quiet_exit_enabled = ?, enabled = ?, secret_hash = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? existingRow.name,
+        patch.promptTemplate ?? existingRow.prompt_template,
+        patch.quietExitEnabled !== undefined ? (patch.quietExitEnabled ? 1 : 0) : existingRow.quiet_exit_enabled,
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : existingRow.enabled,
+        patch.secretHash ?? existingRow.secret_hash,
+        now,
+        id,
+      );
+    return this.getWebhook(id);
+  }
+
+  recordWebhookTrigger(id: string): void {
+    const now = nowIso();
+    this.db
+      .prepare('UPDATE webhooks SET last_triggered_at = ?, trigger_count = trigger_count + 1, updated_at = ? WHERE id = ?')
+      .run(now, now, id);
+  }
+
+  deleteWebhook(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM webhooks WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Vault Handles (Non-secret metadata only; ciphertext lives in vault.enc)
+  // -------------------------------------------------------------------------
+
+  private mapVaultHandle(row: RawVaultHandleRow): VaultHandleRecord {
+    const meta = safeJsonParse<Record<string, unknown>>(row.meta_json, {});
+    return {
+      id: row.id,
+      handle: row.handle,
+      label: row.label,
+      kind: row.kind as VaultKind,
+      domainScope: row.domain_scope,
+      usernameHint: row.username_hint,
+      allowedAgentIds: safeJsonParse<string[]>(row.allowed_agent_ids_json, []),
+      hasPassword: Boolean(row.has_password),
+      hasTotp: Boolean(row.has_totp),
+      hasSecretValue: Boolean(row.has_secret_value),
+      cardBrand: typeof meta.cardBrand === 'string' ? meta.cardBrand : null,
+      cardLast4: typeof meta.cardLast4 === 'string' ? meta.cardLast4 : null,
+      cardExp: typeof meta.cardExp === 'string' ? meta.cardExp : null,
+      contactSummary: typeof meta.contactSummary === 'string' ? meta.contactSummary : null,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listVaultHandles(): VaultHandleRecord[] {
+    const rows = this.db.prepare('SELECT * FROM vault_handles ORDER BY handle ASC').all() as unknown as RawVaultHandleRow[];
+    return rows.map((r) => this.mapVaultHandle(r));
+  }
+
+  upsertVaultHandle(record: VaultHandleRecord): VaultHandleRecord {
+    const metaJson = JSON.stringify({
+      cardBrand: record.cardBrand ?? null,
+      cardLast4: record.cardLast4 ?? null,
+      cardExp: record.cardExp ?? null,
+      contactSummary: record.contactSummary ?? null,
+    });
+    this.db
+      .prepare(
+        `INSERT INTO vault_handles (
+           id, handle, label, kind, domain_scope, username_hint,
+           allowed_agent_ids_json, has_password, has_totp, has_secret_value, meta_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(handle) DO UPDATE SET
+           label = excluded.label,
+           kind = excluded.kind,
+           domain_scope = excluded.domain_scope,
+           username_hint = excluded.username_hint,
+           allowed_agent_ids_json = excluded.allowed_agent_ids_json,
+           has_password = excluded.has_password,
+           has_totp = excluded.has_totp,
+           has_secret_value = excluded.has_secret_value,
+           meta_json = excluded.meta_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.id,
+        record.handle,
+        record.label,
+        record.kind,
+        record.domainScope,
+        record.usernameHint,
+        JSON.stringify(record.allowedAgentIds),
+        record.hasPassword ? 1 : 0,
+        record.hasTotp ? 1 : 0,
+        record.hasSecretValue ? 1 : 0,
+        metaJson,
+        record.createdAt,
+        record.updatedAt,
+      );
+    const row = this.db.prepare('SELECT * FROM vault_handles WHERE handle = ?').get(record.handle) as unknown as RawVaultHandleRow;
+    return this.mapVaultHandle(row);
+  }
+
+  deleteVaultHandle(handle: string): boolean {
+    const info = this.db.prepare('DELETE FROM vault_handles WHERE handle = ?').run(handle);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Browser Profiles
+  // -------------------------------------------------------------------------
+
+  private mapBrowserProfile(row: RawBrowserProfileRow): Omit<BrowserProfileRecord, 'mode' | 'currentUrl' | 'title' | 'takeoverRequested' | 'takeoverReason' | 'lastError'> {
+    return {
+      id: row.id,
+      name: row.name,
+      slug: row.slug,
+      agentId: row.agent_id,
+      userDataDir: row.user_data_dir,
+      headlessDefault: Boolean(row.headless_default),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listBrowserProfiles() {
+    const rows = this.db.prepare('SELECT * FROM browser_profiles ORDER BY created_at ASC').all() as unknown as RawBrowserProfileRow[];
+    return rows.map((r) => this.mapBrowserProfile(r));
+  }
+
+  getBrowserProfile(id: string) {
+    const row = this.db.prepare('SELECT * FROM browser_profiles WHERE id = ?').get(id) as unknown as RawBrowserProfileRow | undefined;
+    return row ? this.mapBrowserProfile(row) : null;
+  }
+
+  getBrowserProfileByAgent(agentId: string) {
+    const row = this.db.prepare('SELECT * FROM browser_profiles WHERE agent_id = ?').get(agentId) as unknown as RawBrowserProfileRow | undefined;
+    return row ? this.mapBrowserProfile(row) : null;
+  }
+
+  getBrowserProfileBySlug(slug: string) {
+    const row = this.db
+      .prepare('SELECT * FROM browser_profiles WHERE slug = ?')
+      .get(slug) as unknown as RawBrowserProfileRow | undefined;
+    return row ? this.mapBrowserProfile(row) : null;
+  }
+
+  createBrowserProfile(input: {
+    id?: string;
+    name: string;
+    slug: string;
+    agentId: string | null;
+    userDataDir: string;
+    headlessDefault: boolean;
+  }) {
+    const id = input.id ?? genId('brw');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO browser_profiles (id, name, slug, agent_id, user_data_dir, headless_default, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.name, input.slug, input.agentId, input.userDataDir, input.headlessDefault ? 1 : 0, now, now);
+    return this.getBrowserProfile(id)!;
+  }
+
+  deleteBrowserProfile(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM browser_profiles WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Multi-Agent Room Channels (Phase 4)
+  // -------------------------------------------------------------------------
+
+  listChannelMemberIds(channelId: string): string[] {
+    const rows = this.db
+      .prepare('SELECT agent_id FROM channel_members WHERE channel_id = ?')
+      .all(channelId) as unknown as Array<{ agent_id: string }>;
+    return rows.map((r) => r.agent_id);
+  }
+
+  listChannelsWithMembers(): ChannelWithMembers[] {
+    return this.listChannels().map((ch) => ({
+      ...ch,
+      memberAgentIds: this.listChannelMemberIds(ch.id),
+    }));
+  }
+
+  getChannelWithMembers(id: string): ChannelWithMembers | null {
+    const ch = this.getChannel(id);
+    if (!ch) return null;
+    return {
+      ...ch,
+      memberAgentIds: this.listChannelMemberIds(ch.id),
+    };
+  }
+
+  createRoomChannel(input: {
+    name: string;
+    slug: string;
+    coordinatorAgentId: string;
+    memberAgentIds: string[];
+    maxHandoffHops: number;
+  }): ChannelWithMembers {
+    const id = genId('room');
+    const now = nowIso();
+    const members = Array.from(new Set([input.coordinatorAgentId, ...input.memberAgentIds]));
+    this.db
+      .prepare(
+        `INSERT INTO channels (id, slug, name, kind, agent_id, coordinator_agent_id, max_handoff_hops, created_at, updated_at)
+         VALUES (?, ?, ?, 'room', NULL, ?, ?, ?, ?)`,
+      )
+      .run(id, input.slug, input.name, input.coordinatorAgentId, input.maxHandoffHops, now, now);
+
+    const insMember = this.db.prepare('INSERT OR IGNORE INTO channel_members (channel_id, agent_id) VALUES (?, ?)');
+    for (const agentId of members) {
+      insMember.run(id, agentId);
+    }
+    return this.getChannelWithMembers(id)!;
+  }
+
+  deleteChannel(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM channels WHERE id = ? AND kind = 'room'").run(id);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Teach a Task Recordings
+  // -------------------------------------------------------------------------
+
+  private mapTeachRecording(row: RawTeachRecordingRow): TeachRecordingRecord {
+    return {
+      id: row.id,
+      agentId: row.agent_id,
+      profileId: row.profile_id,
+      name: row.name,
+      status: row.status as TeachRecordingStatus,
+      steps: safeJsonParse<RecordedStep[]>(row.steps_json, []),
+      draftSkillMd: row.draft_skill_md,
+      savedSkillFilename: row.saved_skill_filename,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listTeachRecordings(): TeachRecordingRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM teach_recordings ORDER BY created_at DESC')
+      .all() as unknown as RawTeachRecordingRow[];
+    return rows.map((r) => this.mapTeachRecording(r));
+  }
+
+  getTeachRecording(id: string): TeachRecordingRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM teach_recordings WHERE id = ?')
+      .get(id) as unknown as RawTeachRecordingRow | undefined;
+    return row ? this.mapTeachRecording(row) : null;
+  }
+
+  createTeachRecording(input: { agentId: string; profileId: string; name: string }): TeachRecordingRecord {
+    const id = genId('tch');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO teach_recordings (id, agent_id, profile_id, name, status, steps_json, draft_skill_md, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'recording', '[]', '', ?, ?)`,
+      )
+      .run(id, input.agentId, input.profileId, input.name, now, now);
+    return this.getTeachRecording(id)!;
+  }
+
+  updateTeachRecording(
+    id: string,
+    patch: Partial<{
+      name: string;
+      status: TeachRecordingStatus;
+      steps: RecordedStep[];
+      draftSkillMd: string;
+      savedSkillFilename: string | null;
+    }>,
+  ): TeachRecordingRecord | null {
+    const existing = this.getTeachRecording(id);
+    if (!existing) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE teach_recordings
+         SET name = ?, status = ?, steps_json = ?, draft_skill_md = ?, saved_skill_filename = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? existing.name,
+        patch.status ?? existing.status,
+        JSON.stringify(patch.steps ?? existing.steps),
+        patch.draftSkillMd ?? existing.draftSkillMd,
+        patch.savedSkillFilename !== undefined ? patch.savedSkillFilename : existing.savedSkillFilename,
+        now,
+        id,
+      );
+    return this.getTeachRecording(id);
+  }
+
+  deleteTeachRecording(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM teach_recordings WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Shared Structured Tables
+  // -------------------------------------------------------------------------
+
+  private mapSharedTable(row: RawSharedTableRow): SharedTableRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      slug: row.slug,
+      description: row.description,
+      columns: safeJsonParse<TableColumnDef[]>(row.columns_json, []),
+      rowCount: Number(row.row_count ?? 0),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listSharedTables(): SharedTableRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT t.*, (SELECT COUNT(*) FROM shared_rows r WHERE r.table_id = t.id) AS row_count
+         FROM shared_tables t
+         ORDER BY t.created_at ASC`,
+      )
+      .all() as unknown as RawSharedTableRow[];
+    return rows.map((r) => this.mapSharedTable(r));
+  }
+
+  getSharedTable(idOrSlug: string): SharedTableRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT t.*, (SELECT COUNT(*) FROM shared_rows r WHERE r.table_id = t.id) AS row_count
+         FROM shared_tables t
+         WHERE t.id = ? OR t.slug = ?`,
+      )
+      .get(idOrSlug, idOrSlug) as unknown as RawSharedTableRow | undefined;
+    return row ? this.mapSharedTable(row) : null;
+  }
+
+  createSharedTable(input: {
+    name: string;
+    slug: string;
+    description: string;
+    columns: TableColumnDef[];
+  }): SharedTableRecord {
+    const id = genId('tbl');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO shared_tables (id, name, slug, description, columns_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.name, input.slug, input.description, JSON.stringify(input.columns), now, now);
+    return this.getSharedTable(id)!;
+  }
+
+  deleteSharedTable(id: string): boolean {
+    const info = this.db.prepare('DELETE FROM shared_tables WHERE id = ?').run(id);
+    return info.changes > 0;
+  }
+
+  private mapSharedRow(row: RawSharedRowRecord): SharedRowRecord {
+    return {
+      id: row.id,
+      tableId: row.table_id,
+      data: safeJsonParse<Record<string, unknown>>(row.data_json, {}),
+      createdBy: row.created_by,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  listSharedRows(tableId: string, limit = 200): SharedRowRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM shared_rows WHERE table_id = ? ORDER BY updated_at DESC LIMIT ?')
+      .all(tableId, limit) as unknown as RawSharedRowRecord[];
+    return rows.map((r) => this.mapSharedRow(r));
+  }
+
+  upsertSharedRow(input: {
+    tableId: string;
+    rowId?: string;
+    data: Record<string, unknown>;
+    createdBy: string;
+  }): SharedRowRecord {
+    const now = nowIso();
+    if (input.rowId) {
+      const existing = this.db
+        .prepare('SELECT * FROM shared_rows WHERE id = ? AND table_id = ?')
+        .get(input.rowId, input.tableId) as unknown as RawSharedRowRecord | undefined;
+      if (existing) {
+        const merged = { ...safeJsonParse<Record<string, unknown>>(existing.data_json, {}), ...input.data };
+        this.db
+          .prepare('UPDATE shared_rows SET data_json = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(merged), now, input.rowId);
+        const row = this.db.prepare('SELECT * FROM shared_rows WHERE id = ?').get(input.rowId) as unknown as RawSharedRowRecord;
+        return this.mapSharedRow(row);
+      }
+    }
+    const id = input.rowId ?? genId('row');
+    this.db
+      .prepare(
+        `INSERT INTO shared_rows (id, table_id, data_json, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.tableId, JSON.stringify(input.data), input.createdBy, now, now);
+    const row = this.db.prepare('SELECT * FROM shared_rows WHERE id = ?').get(id) as unknown as RawSharedRowRecord;
+    return this.mapSharedRow(row);
+  }
+
+  deleteSharedRow(tableId: string, rowId: string): boolean {
+    const info = this.db
+      .prepare('DELETE FROM shared_rows WHERE id = ? AND table_id = ?')
+      .run(rowId, tableId);
+    return info.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Agent-Maintained Dashboards
+  // -------------------------------------------------------------------------
+
+  private mapDashboard(row: RawDashboardRow): DashboardRecord {
+    const rawWidgets = safeJsonParse<unknown[]>(row.widgets_json, []);
+    const widgets: DashboardWidget[] = [];
+    for (const w of Array.isArray(rawWidgets) ? rawWidgets : []) {
+      const parsed = DashboardWidgetSchema.safeParse(w);
+      if (parsed.success) widgets.push(parsed.data);
+    }
+    return {
+      id: row.id,
+      slug: row.slug,
+      title: row.title,
+      description: row.description,
+      ownerAgentId: row.owner_agent_id,
+      widgets,
+      createdBy: row.created_by,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private normalizeWidget(
+    input: DashboardWidgetInput,
+    updatedBy: string,
+    existing?: DashboardWidget,
+  ): DashboardWidget {
+    const parsed = DashboardWidgetInputSchema.parse(input);
+    const id = parsed.id ?? existing?.id ?? `w-${crypto.randomBytes(4).toString('hex')}`;
+    const span = parsed.span ?? existing?.span ?? (parsed.type === 'kpi' ? 3 : 6);
+    return {
+      ...parsed,
+      id,
+      span,
+      updatedBy,
+      updatedAt: nowIso(),
+    } as DashboardWidget;
+  }
+
+  listDashboards(): DashboardRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM dashboards ORDER BY updated_at DESC, title ASC')
+      .all() as unknown as RawDashboardRow[];
+    return rows.map((r) => this.mapDashboard(r));
+  }
+
+  getDashboard(idOrSlug: string): DashboardRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM dashboards WHERE id = ? OR slug = ?')
+      .get(idOrSlug, idOrSlug) as unknown as RawDashboardRow | undefined;
+    return row ? this.mapDashboard(row) : null;
+  }
+
+  createDashboard(input: {
+    id?: string;
+    slug: string;
+    title: string;
+    description?: string;
+    ownerAgentId?: string | null;
+    widgets?: DashboardWidgetInput[];
+    createdBy?: string;
+  }): DashboardRecord {
+    const id = input.id ?? genId('dash');
+    const now = nowIso();
+    const createdBy = input.createdBy ?? 'user';
+    const widgets = (input.widgets ?? []).map((w) => this.normalizeWidget(w, createdBy));
+    this.db
+      .prepare(
+        `INSERT INTO dashboards (id, slug, title, description, owner_agent_id, widgets_json, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.slug,
+        input.title,
+        input.description ?? '',
+        input.ownerAgentId ?? null,
+        JSON.stringify(widgets),
+        createdBy,
+        now,
+        now,
+      );
+    return this.getDashboard(id)!;
+  }
+
+  updateDashboard(
+    idOrSlug: string,
+    patch: {
+      title?: string;
+      description?: string;
+      ownerAgentId?: string | null;
+      widgets?: DashboardWidget[];
+    },
+  ): DashboardRecord | null {
+    const existing = this.getDashboard(idOrSlug);
+    if (!existing) return null;
+    const now = nowIso();
+    const widgets = patch.widgets !== undefined
+      ? patch.widgets.map((w) => DashboardWidgetSchema.parse(w))
+      : existing.widgets;
+    this.db
+      .prepare(
+        `UPDATE dashboards
+         SET title = ?, description = ?, owner_agent_id = ?, widgets_json = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.title ?? existing.title,
+        patch.description ?? existing.description,
+        patch.ownerAgentId !== undefined ? patch.ownerAgentId : existing.ownerAgentId,
+        JSON.stringify(widgets),
+        now,
+        existing.id,
+      );
+    return this.getDashboard(existing.id);
+  }
+
+  upsertDashboardWidget(
+    idOrSlug: string,
+    widgetInput: DashboardWidgetInput,
+    updatedBy: string,
+  ): { dashboard: DashboardRecord; widget: DashboardWidget } | null {
+    const existing = this.getDashboard(idOrSlug);
+    if (!existing) return null;
+
+    const titleLower = widgetInput.title.trim().toLowerCase();
+    const matchIdx = existing.widgets.findIndex((w) =>
+      widgetInput.id ? w.id === widgetInput.id : w.title.trim().toLowerCase() === titleLower,
+    );
+
+    const prev = matchIdx >= 0 ? existing.widgets[matchIdx] : undefined;
+    const normalized = this.normalizeWidget(widgetInput, updatedBy, prev);
+    const nextWidgets = [...existing.widgets];
+    if (matchIdx >= 0) {
+      nextWidgets[matchIdx] = normalized;
+    } else {
+      nextWidgets.push(normalized);
+    }
+
+    const updated = this.updateDashboard(existing.id, { widgets: nextWidgets })!;
+    return { dashboard: updated, widget: normalized };
+  }
+
+  deleteDashboardWidget(idOrSlug: string, widgetId: string): DashboardRecord | null {
+    const existing = this.getDashboard(idOrSlug);
+    if (!existing) return null;
+    const nextWidgets = existing.widgets.filter((w) => w.id !== widgetId);
+    if (nextWidgets.length === existing.widgets.length) return existing;
+    return this.updateDashboard(existing.id, { widgets: nextWidgets });
+  }
+
+  deleteDashboard(idOrSlug: string): boolean {
+    const existing = this.getDashboard(idOrSlug);
+    if (!existing) return false;
+    const info = this.db.prepare('DELETE FROM dashboards WHERE id = ?').run(existing.id);
+    return info.changes > 0;
+  }
+
+  resolveDashboardTables(
+    dashboard: DashboardRecord,
+  ): Record<string, { table: SharedTableRecord; rows: SharedRowRecord[] }> {
+    const resolved: Record<string, { table: SharedTableRecord; rows: SharedRowRecord[] }> = {};
+    for (const widget of dashboard.widgets) {
+      if (
+        (widget.type === 'bar_chart' || widget.type === 'line_chart' || widget.type === 'table') &&
+        widget.tableSlug &&
+        !resolved[widget.tableSlug]
+      ) {
+        const table = this.getSharedTable(widget.tableSlug);
+        if (table) {
+          resolved[widget.tableSlug] = {
+            table,
+            rows: this.listSharedRows(table.id, 200),
+          };
+        }
+      }
+    }
+    return resolved;
+  }
+
+  // -------------------------------------------------------------------------
+  // Telemetry Analytics
+  // -------------------------------------------------------------------------
+
+  getTelemetryAnalytics(): TelemetryAnalytics {
+    const jobsByStatus = (
+      this.db.prepare('SELECT status, COUNT(*) AS count FROM jobs GROUP BY status ORDER BY count DESC').all() as unknown as Array<{
+        status: string;
+        count: number;
+      }>
+    ).map((r) => ({ status: r.status, count: Number(r.count) }));
+
+    const recentJobsRaw = this.db
+      .prepare(
+        `SELECT j.id, a.name AS agent_name, j.status, j.started_at, j.finished_at
+         FROM jobs j
+         LEFT JOIN agents a ON a.id = j.agent_id
+         WHERE j.started_at IS NOT NULL AND j.finished_at IS NOT NULL
+         ORDER BY j.finished_at DESC
+         LIMIT 12`,
+      )
+      .all() as unknown as Array<{ id: string; agent_name: string | null; status: string; started_at: string; finished_at: string }>;
+
+    const recentJobDurations = recentJobsRaw
+      .map((r) => ({
+        jobId: r.id,
+        agentName: r.agent_name ?? 'Agent',
+        status: r.status,
+        durationMs: Math.max(0, new Date(r.finished_at).getTime() - new Date(r.started_at).getTime()),
+      }))
+      .reverse();
+
+    const toolBreakdown = (
+      this.db
+        .prepare(
+          `SELECT tool_name, COUNT(*) AS count
+           FROM audit_logs
+           WHERE tool_name IS NOT NULL
+           GROUP BY tool_name
+           ORDER BY count DESC
+           LIMIT 10`,
+        )
+        .all() as unknown as Array<{ tool_name: string; count: number }>
+    ).map((r) => ({ toolName: r.tool_name, count: Number(r.count) }));
+
+    const auditCountsByDecision = (
+      this.db
+        .prepare('SELECT decision, COUNT(*) AS count FROM audit_logs GROUP BY decision ORDER BY count DESC')
+        .all() as unknown as Array<{ decision: string; count: number }>
+    ).map((r) => ({ decision: r.decision, count: Number(r.count) }));
+
+    const totalMessages = Number(
+      (this.db.prepare('SELECT COUNT(*) AS cnt FROM messages').get() as unknown as { cnt: number }).cnt,
+    );
+    const totalMemories = Number(
+      (this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_items').get() as unknown as { cnt: number }).cnt,
+    );
+    const providers = this.listProviders();
+
+    return {
+      jobsByStatus,
+      recentJobDurations,
+      toolBreakdown,
+      auditCountsByDecision,
+      totalMessages,
+      totalMemories,
+      activeProviders: providers.filter((p) => p.healthStatus === 'healthy' && p.enabled).length,
+      totalProviders: providers.length,
+      generatedAt: nowIso(),
+    };
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

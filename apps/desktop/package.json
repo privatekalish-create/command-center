@@ -1,0 +1,29 @@
+{
+  "name": "@command-center/desktop",
+  "version": "0.14.4",
+  "private": true,
+  "type": "commonjs",
+  "description": "Command Center — Self-hosted multi-agent desktop workspace",
+  "author": "Command Center",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "icon": "node scripts/generateIcon.mjs",
+    "bundle": "node scripts/bundle.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "node scripts/generateIcon.mjs && node scripts/bundle.mjs && electron .",
+    "pack:win": "node scripts/generateIcon.mjs && node scripts/bundle.mjs && node scripts/buildWin.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.66.1"
+  },
+  "devDependencies": {
+    "@command-center/daemon": "*",
+    "@command-center/shared": "*",
+    "@types/node": "^22.13.9",
+    "electron": "45.8.2",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.25.0",
+    "rcedit": "^5.0.2",
+    "typescript": "^5.8.2"
+  }
+}

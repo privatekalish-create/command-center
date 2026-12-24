@@ -1,0 +1,1248 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  APP_VERSION,
+  CHANGELOG,
+  GlobalSettingsSchema,
+  type AgentActivityPhase,
+  type AgentBrainSnapshot,
+  type AgentCompactionStatus,
+  type AgentRecord,
+  type ApprovalRecord,
+  type AuditLogRecord,
+  type BackgroundAssetRecord,
+  type BrowserProfileRecord,
+  type ChangelogEntry,
+  type ChannelWithMembers,
+  type DashboardRecord,
+  type DesktopContainerState,
+  type DesktopImageBuildStatus,
+  type EnvActivityItem,
+  type GlobalSettings,
+  type JobRecord,
+  type MessageActivityStep,
+  type MessageRecord,
+  type NotificationRecord,
+  type ProviderRecord,
+  type ProviderTelemetry,
+  type ResolveApprovalInput,
+  type SseEvent,
+  type TeachRecordingRecord,
+  type TerminalSessionState,
+  type ThemeMode,
+  type ToolActivityEvent,
+} from '@command-center/shared';
+import { Bell, X } from 'lucide-react';
+import { BackgroundLayer } from './components/chrome/BackgroundLayer.js';
+import { TopStatusBar } from './components/chrome/TopStatusBar.js';
+import { RosterRail } from './components/chrome/RosterRail.js';
+import { OperationsConsole } from './components/console/OperationsConsole.js';
+import { DashboardView } from './components/dashboards/DashboardView.js';
+import { IntelDrawer, type IntelTab } from './components/intel/IntelDrawer.js';
+import { AgentModal } from './components/modals/AgentModal.js';
+import { AutomationModal } from './components/modals/AutomationModal.js';
+import { ChangelogModal } from './components/modals/ChangelogModal.js';
+import { ChannelModal } from './components/modals/ChannelModal.js';
+import { DashboardModal } from './components/modals/DashboardModal.js';
+import { GlobalSettingsModal, type SettingsTabId } from './components/modals/GlobalSettingsModal.js';
+import { McpHubModal } from './components/modals/McpHubModal.js';
+import { ProvidersModal } from './components/modals/ProvidersModal.js';
+import { TablesModal } from './components/modals/TablesModal.js';
+import { TelemetryModal } from './components/modals/TelemetryModal.js';
+import { VaultModal } from './components/modals/VaultModal.js';
+import { api, subscribeSettingsWs, subscribeSse } from './lib/api.js';
+import { applyAppearanceSettings } from './lib/themeEngine.js';
+import type { DesktopUpdateState } from './types/desktop.js';
+
+const THEME_ORDER: ThemeMode[] = ['dark', 'light', 'high-contrast'];
+
+export interface LiveTurnActivity {
+  channelId: string;
+  messageId: string;
+  jobId: string;
+  phase: AgentActivityPhase;
+  phaseLabel: string;
+  startedAt: string;
+  modelUsed: string | null;
+  steps: MessageActivityStep[];
+  text: string;
+  reasoning: string;
+}
+
+export function App() {
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem('cc_theme_mode') as string | null;
+      if (saved === 'dark' || saved === 'light' || saved === 'high-contrast') return saved;
+      return 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+
+  const [connected, setConnected] = useState(false);
+  const [providers, setProviders] = useState<ProviderRecord[]>([]);
+  const [providerTelemetry, setProviderTelemetry] = useState<ProviderTelemetry[]>([]);
+  const [agents, setAgents] = useState<AgentRecord[]>([]);
+  const [channels, setChannels] = useState<ChannelWithMembers[]>([]);
+  const [dashboards, setDashboards] = useState<DashboardRecord[]>([]);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [selectedDashboardId, setSelectedDashboardId] = useState<string | null>(null);
+  const [dashboardRefreshTick, setDashboardRefreshTick] = useState(0);
+  const [messagesByChannel, setMessagesByChannel] = useState<Record<string, MessageRecord[]>>({});
+  const [streaming, setStreaming] = useState<LiveTurnActivity | null>(null);
+  const [brain, setBrain] = useState<AgentBrainSnapshot | null>(null);
+  const [browserProfiles, setBrowserProfiles] = useState<BrowserProfileRecord[]>([]);
+  const [desktopStatesByAgent, setDesktopStatesByAgent] = useState<Record<string, DesktopContainerState>>({});
+  const [terminalStatesByAgent, setTerminalStatesByAgent] = useState<Record<string, TerminalSessionState>>({});
+  const [envActivityByAgent, setEnvActivityByAgent] = useState<Record<string, EnvActivityItem[]>>({});
+  const [fileChangeTick, setFileChangeTick] = useState(0);
+  const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<ApprovalRecord[]>([]);
+  const [toolActivitiesByChannel, setToolActivitiesByChannel] = useState<Record<string, ToolActivityEvent[]>>({});
+  const [toasts, setToasts] = useState<NotificationRecord[]>([]);
+  const [teachRecordings, setTeachRecordings] = useState<TeachRecordingRecord[]>([]);
+  const [scheduledRoutines, setScheduledRoutines] = useState(0);
+  const [sending, setSending] = useState(false);
+  const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
+  const [changelogVersion, setChangelogVersion] = useState<string>(APP_VERSION);
+  const [changelogEntries, setChangelogEntries] = useState<ChangelogEntry[]>(CHANGELOG);
+  const [changelogModalOpen, setChangelogModalOpen] = useState(false);
+
+  // Responsive default: keep right drawer collapsed on narrow tablet/mobile widths (<1280px)
+  const [intelOpen, setIntelOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true));
+  const [intelTab, setIntelTab] = useState<IntelTab>('soul');
+  const [rosterMobileOpen, setRosterMobileOpen] = useState(false);
+  const [providersModalOpen, setProvidersModalOpen] = useState(false);
+  const [focusProviderId, setFocusProviderId] = useState<string | null>(null);
+  const [providerAlertByChannel, setProviderAlertByChannel] = useState<
+    Record<string, { code: 'auth_expired' | 'rate_limited'; providerId?: string; message: string }>
+  >({});
+  const [mcpModalOpen, setMcpModalOpen] = useState(false);
+  const [mcpInitialTab, setMcpInitialTab] = useState<'servers' | 'allowlists' | 'grants'>('servers');
+  const [automationModalOpen, setAutomationModalOpen] = useState(false);
+  const [vaultModalOpen, setVaultModalOpen] = useState(false);
+  const [tablesModalOpen, setTablesModalOpen] = useState(false);
+  const [telemetryModalOpen, setTelemetryModalOpen] = useState(false);
+  const [channelModalOpen, setChannelModalOpen] = useState(false);
+  const [dashboardModalOpen, setDashboardModalOpen] = useState(false);
+  const [agentModalOpen, setAgentModalOpen] = useState(false);
+  const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
+
+  const [globalSettings, setGlobalSettings] = useState<GlobalSettings>(() => GlobalSettingsSchema.parse({}));
+  const [settingsBackgrounds, setSettingsBackgrounds] = useState<BackgroundAssetRecord[]>([]);
+  const [compactionStatus, setCompactionStatus] = useState<AgentCompactionStatus[]>([]);
+  const [desktopImageBuild, setDesktopImageBuild] = useState<DesktopImageBuildStatus | null>(null);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabId>('appearance');
+
+  useEffect(() => {
+    const res = applyAppearanceSettings(globalSettings.appearance);
+    setThemeMode(res.effectiveTheme);
+    try {
+      localStorage.setItem('cc_theme_mode', res.effectiveTheme);
+    } catch {
+      // ignore
+    }
+  }, [globalSettings.appearance]);
+
+  // Listen to OS color-scheme changes when baseTheme === 'system'
+  useEffect(() => {
+    if (globalSettings.appearance.baseTheme !== 'system' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const onChange = () => {
+      const res = applyAppearanceSettings(globalSettings.appearance);
+      setThemeMode(res.effectiveTheme);
+    };
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, [globalSettings.appearance]);
+
+  // Keyboard shortcut: Ctrl+, / Cmd+, opens Global Settings
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        setSettingsInitialTab('appearance');
+        setSettingsModalOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const cycleTheme = () => {
+    const nextMode = THEME_ORDER[(THEME_ORDER.indexOf(themeMode) + 1) % THEME_ORDER.length];
+    setThemeMode(nextMode);
+    setGlobalSettings((prev) => ({ ...prev, appearance: { ...prev.appearance, baseTheme: nextMode } }));
+    void api.patchGlobalSettings({ appearance: { baseTheme: nextMode } }).catch(() => {});
+  };
+
+  const refreshProviders = useCallback(async () => {
+    const list = await api.listProviders();
+    setProviders(list);
+    setProviderTelemetry(
+      list.map((p) => ({
+        id: p.id,
+        name: p.name,
+        kind: p.kind,
+        enabled: p.enabled,
+        isLocal: p.kind === 'openai_compat',
+        activeSlots: p.activeSlots,
+        maxSlots: p.maxSlots,
+        queuedRequests: p.queuedRequests,
+        healthStatus: p.healthStatus,
+        healthDetail: p.healthDetail,
+        lastLatencyMs: p.lastLatencyMs,
+        availableModels: p.availableModels,
+        supportsVision: p.supportsVision,
+        supportsTools: p.supportsTools,
+        supportsReasoningEffort: p.supportsReasoningEffort,
+        maxContextTokens: p.maxContextTokens,
+        rateLimitResetAt: p.rateLimitResetAt,
+      })),
+    );
+  }, []);
+
+  const refreshAgents = useCallback(async () => {
+    const list = await api.listAgents();
+    setAgents(list);
+    setSelectedAgentId((prev) => {
+      if (prev && list.some((a) => a.id === prev)) return prev;
+      return list[0]?.id ?? null;
+    });
+  }, []);
+
+  const refreshChannels = useCallback(async () => {
+    setChannels(await api.listChannels());
+  }, []);
+
+  const refreshBrain = useCallback(async (agentId: string) => {
+    const snapshot = await api.getAgentBrain(agentId);
+    setBrain(snapshot);
+  }, []);
+
+  const refreshMessages = useCallback(async (channelId: string) => {
+    const msgs = await api.listMessages(channelId);
+    setMessagesByChannel((prev) => ({ ...prev, [channelId]: msgs }));
+  }, []);
+
+  const refreshRoutinesCount = useCallback(async () => {
+    const list = await api.listRoutines();
+    setScheduledRoutines(list.filter((r) => r.enabled).length);
+  }, []);
+
+  const refreshOps = useCallback(async () => {
+    const [j, a, ap, bp, rt, ch, db, tr, dk] = await Promise.all([
+      api.listJobs(),
+      api.listAudit(),
+      api.listApprovals('pending'),
+      api.listBrowserProfiles(),
+      api.listRoutines(),
+      api.listChannels(),
+      api.listDashboards(),
+      api.listTeachRecordings(),
+      api.listDesktops().catch(() => []),
+    ]);
+    setJobs(j);
+    setAuditLogs(a);
+    setPendingApprovals(ap);
+    setBrowserProfiles(bp);
+    setScheduledRoutines(rt.filter((r) => r.enabled).length);
+    setChannels(ch);
+    setDashboards(db);
+    setTeachRecordings(tr.filter((r) => r.status === 'recording'));
+    setDesktopStatesByAgent(Object.fromEntries(dk.map((d) => [d.agentId, d])));
+  }, []);
+
+  useEffect(() => {
+    void Promise.all([refreshProviders(), refreshAgents(), refreshOps()]);
+    void api
+      .getGlobalSettings()
+      .then((res) => {
+        setGlobalSettings(res.settings);
+        setSettingsBackgrounds(res.backgrounds);
+        setCompactionStatus(res.compactionStatus);
+      })
+      .catch(() => {});
+    void api
+      .getChangelog()
+      .then((res) => {
+        if (res.version) setChangelogVersion(res.version);
+        if (Array.isArray(res.entries) && res.entries.length > 0) setChangelogEntries(res.entries);
+      })
+      .catch(() => {
+        // Keep bundled fallback changelog if offline
+      });
+    return subscribeSettingsWs((next) => {
+      setGlobalSettings(next);
+    });
+  }, [refreshProviders, refreshAgents, refreshOps]);
+
+  useEffect(() => {
+    const bridge = window.commandCenterDesktop;
+    if (!bridge?.getUpdateState) return;
+    let active = true;
+    void bridge.getUpdateState().then((st) => {
+      if (active && st) setUpdateState(st);
+    });
+    const unsub = bridge.onUpdateState?.((st) => {
+      if (active) setUpdateState(st);
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, []);
+
+  const activeRoom = selectedRoomId ? channels.find((c) => c.id === selectedRoomId && c.kind === 'room') ?? null : null;
+  const selectedAgent = activeRoom
+    ? agents.find((a) => a.id === activeRoom.coordinatorAgentId) ?? agents[0] ?? null
+    : agents.find((a) => a.id === selectedAgentId) ?? null;
+  const activeChannelId = activeRoom ? activeRoom.id : selectedAgent?.dmChannelId ?? null;
+
+  useEffect(() => {
+    if (!selectedAgent?.id) {
+      setBrain(null);
+      return;
+    }
+    void refreshBrain(selectedAgent.id);
+    void api.listEnvActivity(selectedAgent.id).then((items) => {
+      setEnvActivityByAgent((prev) => ({ ...prev, [selectedAgent.id]: items }));
+    }).catch(() => {});
+  }, [selectedAgent?.id, refreshBrain]);
+
+  useEffect(() => {
+    if (!activeChannelId) return;
+    void refreshMessages(activeChannelId);
+  }, [activeChannelId, refreshMessages]);
+
+  // Real-time SSE stream
+  useEffect(() => {
+    const handleEvent = (ev: SseEvent) => {
+      switch (ev.type) {
+        case 'telemetry_snapshot':
+          setProviderTelemetry(ev.data.providers);
+          setScheduledRoutines(ev.data.scheduledRoutines);
+          setAgents((prev) =>
+            prev.map((a) => {
+              const found = ev.data.agents.find((s) => s.id === a.id);
+              return found ? { ...a, status: found.status } : a;
+            }),
+          );
+          break;
+
+        case 'agent_status':
+          setAgents((prev) =>
+            prev.map((a) => (a.id === ev.data.agentId ? { ...a, status: ev.data.status } : a)),
+          );
+          break;
+
+        case 'agent_updated':
+          setAgents((prev) => prev.map((a) => (a.id === ev.data.id ? ev.data : a)));
+          break;
+
+        case 'agent_created':
+          setAgents((prev) => (prev.some((a) => a.id === ev.data.id) ? prev : [...prev, ev.data]));
+          void api
+            .listChannels()
+            .then((chs) => setChannels(chs))
+            .catch(() => {});
+          void api
+            .listBrowserProfiles()
+            .then((profs) => setBrowserProfiles(profs))
+            .catch(() => {});
+          break;
+
+        case 'provider_telemetry':
+          setProviderTelemetry((prev) => {
+            const exists = prev.some((p) => p.id === ev.data.id);
+            return exists ? prev.map((p) => (p.id === ev.data.id ? ev.data : p)) : [...prev, ev.data];
+          });
+          setProviders((prev) =>
+            prev.map((p) =>
+              p.id === ev.data.id
+                ? {
+                    ...p,
+                    activeSlots: ev.data.activeSlots,
+                    maxSlots: ev.data.maxSlots,
+                    queuedRequests: ev.data.queuedRequests,
+                    healthStatus: ev.data.healthStatus,
+                    healthDetail: ev.data.healthDetail,
+                    lastLatencyMs: ev.data.lastLatencyMs,
+                    availableModels: ev.data.availableModels,
+                    supportsVision: ev.data.supportsVision,
+                    supportsTools: ev.data.supportsTools,
+                    supportsReasoningEffort: ev.data.supportsReasoningEffort,
+                    maxContextTokens: ev.data.maxContextTokens,
+                    rateLimitResetAt: ev.data.rateLimitResetAt,
+                  }
+                : p,
+            ),
+          );
+          if (ev.data.healthStatus === 'healthy') {
+            setProviderAlertByChannel((prev) => {
+              let changed = false;
+              const next: typeof prev = {};
+              for (const [chId, alert] of Object.entries(prev)) {
+                if (alert.providerId === ev.data.id) {
+                  changed = true;
+                } else {
+                  next[chId] = alert;
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
+          break;
+
+        case 'message_created':
+          setMessagesByChannel((prev) => {
+            const existing = prev[ev.data.channelId] ?? [];
+            if (existing.some((m) => m.id === ev.data.id)) return prev;
+            return { ...prev, [ev.data.channelId]: [...existing, ev.data] };
+          });
+          break;
+
+        case 'message_updated':
+          setMessagesByChannel((prev) => {
+            const existing = prev[ev.data.channelId] ?? [];
+            if (!existing.some((m) => m.id === ev.data.id)) return prev;
+            return {
+              ...prev,
+              [ev.data.channelId]: existing.map((m) => (m.id === ev.data.id ? ev.data : m)),
+            };
+          });
+          break;
+
+        case 'status_change':
+          setStreaming((prev) => {
+            if (!prev || prev.messageId !== ev.data.messageId) {
+              return {
+                channelId: ev.data.channelId,
+                messageId: ev.data.messageId,
+                jobId: ev.data.jobId,
+                phase: ev.data.phase,
+                phaseLabel: ev.data.label,
+                startedAt: ev.data.startedAt,
+                modelUsed: ev.data.modelUsed ?? null,
+                steps: [],
+                text: '',
+                reasoning: '',
+              };
+            }
+            return {
+              ...prev,
+              phase: ev.data.phase,
+              phaseLabel: ev.data.label,
+              modelUsed: ev.data.modelUsed ?? prev.modelUsed,
+              startedAt: prev.startedAt || ev.data.startedAt,
+            };
+          });
+          break;
+
+        case 'thinking_delta':
+          setStreaming((prev) => {
+            const base: LiveTurnActivity =
+              !prev || prev.messageId !== ev.data.messageId
+                ? {
+                    channelId: ev.data.channelId,
+                    messageId: ev.data.messageId,
+                    jobId: ev.data.jobId,
+                    phase: 'thinking',
+                    phaseLabel: 'Thinking',
+                    startedAt: new Date().toISOString(),
+                    modelUsed: null,
+                    steps: [],
+                    text: '',
+                    reasoning: '',
+                  }
+                : prev;
+            const exists = base.steps.some((s) => s.id === ev.data.stepId);
+            const steps = exists
+              ? base.steps.map((s) =>
+                  s.id === ev.data.stepId
+                    ? {
+                        ...s,
+                        reasoningText: `${s.reasoningText ?? ''}${ev.data.delta}`,
+                        summary: ev.data.summary ?? s.summary,
+                      }
+                    : s,
+                )
+              : [
+                  ...base.steps,
+                  {
+                    id: ev.data.stepId,
+                    seq: base.steps.length + 1,
+                    kind: 'reasoning' as const,
+                    status: 'running' as const,
+                    label: 'Reasoning',
+                    summary: ev.data.summary ?? null,
+                    reasoningText: ev.data.delta,
+                    startedAt: new Date().toISOString(),
+                  },
+                ];
+            return { ...base, steps, reasoning: `${base.reasoning}${ev.data.delta}` };
+          });
+          break;
+
+        case 'tool_start':
+          setStreaming((prev) => {
+            const base: LiveTurnActivity =
+              !prev || prev.messageId !== ev.data.messageId
+                ? {
+                    channelId: ev.data.channelId,
+                    messageId: ev.data.messageId,
+                    jobId: ev.data.jobId,
+                    phase: ev.data.step.kind === 'tool' ? 'working' : 'thinking',
+                    phaseLabel: ev.data.step.kind === 'tool' ? `Running ${ev.data.step.label}` : 'Thinking',
+                    startedAt: ev.data.step.startedAt,
+                    modelUsed: ev.data.step.modelUsed ?? null,
+                    steps: [],
+                    text: '',
+                    reasoning: '',
+                  }
+                : prev;
+            const exists = base.steps.some((s) => s.id === ev.data.step.id);
+            const steps = exists
+              ? base.steps.map((s) => (s.id === ev.data.step.id ? ev.data.step : s))
+              : [...base.steps, ev.data.step];
+            return { ...base, steps };
+          });
+          break;
+
+        case 'tool_output':
+          setStreaming((prev) => {
+            if (!prev || prev.messageId !== ev.data.messageId) return prev;
+            return {
+              ...prev,
+              steps: prev.steps.map((s) =>
+                s.id === ev.data.stepId ? { ...s, outputText: ev.data.chunk } : s,
+              ),
+            };
+          });
+          break;
+
+        case 'tool_end':
+          setStreaming((prev) => {
+            if (!prev || prev.messageId !== ev.data.messageId) return prev;
+            const exists = prev.steps.some((s) => s.id === ev.data.step.id);
+            return {
+              ...prev,
+              steps: exists
+                ? prev.steps.map((s) => (s.id === ev.data.step.id ? ev.data.step : s))
+                : [...prev.steps, ev.data.step],
+            };
+          });
+          break;
+
+        case 'approval_wait':
+          setStreaming((prev) => {
+            if (!prev || prev.messageId !== ev.data.messageId) return prev;
+            return {
+              ...prev,
+              phase: 'waiting_approval',
+              phaseLabel: 'Waiting for approval',
+              steps: prev.steps.map((s) =>
+                s.id === ev.data.stepId
+                  ? {
+                      ...s,
+                      status: 'waiting_approval',
+                      summary: ev.data.scopeSummary,
+                      riskCategory: ev.data.riskCategory ?? s.riskCategory,
+                      riskReason: ev.data.riskReason ?? s.riskReason,
+                    }
+                  : s,
+              ),
+            };
+          });
+          break;
+
+        case 'turn_summary':
+          setStreaming((prev) => {
+            if (!prev || prev.messageId !== ev.data.messageId) return prev;
+            if (ev.data.summary.status === 'error') return null;
+            return {
+              ...prev,
+              phase: ev.data.summary.status,
+              steps: ev.data.steps,
+            };
+          });
+          break;
+
+        case 'message_delta':
+          setStreaming((prev) => {
+            if (!prev || prev.messageId !== ev.data.messageId) {
+              return {
+                channelId: ev.data.channelId,
+                messageId: ev.data.messageId,
+                jobId: ev.data.jobId,
+                phase: ev.data.kind === 'text' ? 'writing' : 'thinking',
+                phaseLabel: ev.data.kind === 'text' ? 'Writing' : 'Thinking',
+                startedAt: new Date().toISOString(),
+                modelUsed: null,
+                steps: [],
+                text: ev.data.kind === 'text' ? ev.data.delta : '',
+                reasoning: ev.data.kind === 'reasoning' ? ev.data.delta : '',
+              };
+            }
+            return {
+              ...prev,
+              phase: ev.data.kind === 'text' ? 'writing' : prev.phase,
+              phaseLabel: ev.data.kind === 'text' ? 'Writing' : prev.phaseLabel,
+              text: ev.data.kind === 'text' ? prev.text + ev.data.delta : prev.text,
+              reasoning: ev.data.kind === 'reasoning' ? prev.reasoning + ev.data.delta : prev.reasoning,
+            };
+          });
+          break;
+
+        case 'message_completed':
+          setStreaming((prev) => (prev && prev.messageId === ev.data.id ? null : prev));
+          setMessagesByChannel((prev) => {
+            const existing = prev[ev.data.channelId] ?? [];
+            if (existing.some((m) => m.id === ev.data.id)) {
+              return {
+                ...prev,
+                [ev.data.channelId]: existing.map((m) => (m.id === ev.data.id ? ev.data : m)),
+              };
+            }
+            return { ...prev, [ev.data.channelId]: [...existing, ev.data] };
+          });
+          setToolActivitiesByChannel((prev) => ({ ...prev, [ev.data.channelId]: [] }));
+          if (ev.data.metadata?.mutatedBrain && ev.data.senderAgentId) {
+            void refreshBrain(ev.data.senderAgentId);
+          }
+          break;
+
+        case 'job_updated':
+          setJobs((prev) => {
+            const exists = prev.some((j) => j.id === ev.data.id);
+            const next = exists ? prev.map((j) => (j.id === ev.data.id ? ev.data : j)) : [ev.data, ...prev];
+            return next.slice(0, 50);
+          });
+          if (ev.data.status !== 'running' && ev.data.status !== 'awaiting_approval') {
+            setStreaming((prev) => (prev && prev.jobId === ev.data.id ? null : prev));
+          }
+          break;
+
+        case 'approval_requested':
+          setPendingApprovals((prev) => {
+            if (prev.some((a) => a.id === ev.data.id)) return prev;
+            return [ev.data, ...prev];
+          });
+          break;
+
+        case 'approval_resolved':
+          setPendingApprovals((prev) => prev.filter((a) => a.id !== ev.data.id));
+          break;
+
+        case 'tool_activity':
+          setToolActivitiesByChannel((prev) => {
+            const list = prev[ev.data.channelId] ?? [];
+            const filtered = list.filter((item) => item.callId !== ev.data.callId);
+            return { ...prev, [ev.data.channelId]: [...filtered, ev.data].slice(-8) };
+          });
+          break;
+
+        case 'browser_state':
+          setBrowserProfiles((prev) => {
+            const old = prev.find((p) => p.id === ev.data.id);
+            if (!old?.takeoverRequested && ev.data.takeoverRequested) {
+              if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+                new Notification(`Take Over Needed — ${ev.data.name}`, {
+                  body: ev.data.takeoverReason || 'Manual verification or sign-in required.',
+                });
+              }
+            }
+            const exists = prev.some((p) => p.id === ev.data.id);
+            return exists ? prev.map((p) => (p.id === ev.data.id ? ev.data : p)) : [...prev, ev.data];
+          });
+          break;
+
+        case 'routine_updated':
+          void refreshRoutinesCount();
+          break;
+
+        case 'channel_created':
+          setChannels((prev) => (prev.some((c) => c.id === ev.data.id) ? prev : [...prev, ev.data]));
+          break;
+
+        case 'dashboard_updated':
+          setDashboards((prev) => {
+            const exists = prev.some((d) => d.id === ev.data.id);
+            const next = exists ? prev.map((d) => (d.id === ev.data.id ? ev.data : d)) : [ev.data, ...prev];
+            return next;
+          });
+          setDashboardRefreshTick((n) => n + 1);
+          break;
+
+        case 'dashboard_deleted':
+          setDashboards((prev) => prev.filter((d) => d.id !== ev.data.dashboardId));
+          setSelectedDashboardId((prev) => (prev === ev.data.dashboardId ? null : prev));
+          break;
+
+        case 'table_updated':
+          setDashboardRefreshTick((n) => n + 1);
+          break;
+
+        case 'env_activity':
+          setEnvActivityByAgent((prev) => {
+            const list = prev[ev.data.agentId] ?? [];
+            return { ...prev, [ev.data.agentId]: [ev.data, ...list].slice(0, 150) };
+          });
+          break;
+
+        case 'env_file_changed':
+          setFileChangeTick((n) => n + 1);
+          break;
+
+        case 'terminal_state':
+          setTerminalStatesByAgent((prev) => ({ ...prev, [ev.data.agentId]: ev.data }));
+          break;
+
+        case 'desktop_state':
+          setDesktopStatesByAgent((prev) => ({ ...prev, [ev.data.agentId]: ev.data }));
+          break;
+
+        case 'desktop_image_build':
+          setDesktopImageBuild(ev.data);
+          break;
+
+        case 'desktop_takeover_requested':
+          setSelectedRoomId(null);
+          setSelectedDashboardId(null);
+          setSelectedAgentId(ev.data.agentId);
+          setIntelOpen(true);
+          setIntelTab('desktop');
+          break;
+
+        case 'teach_step_recorded':
+          setTeachRecordings((prev) =>
+            prev.map((r) =>
+              r.id === ev.data.recordingId
+                ? { ...r, steps: [...r.steps, ev.data.step] }
+                : r,
+            ),
+          );
+          break;
+
+        case 'teach_recording_updated':
+          setTeachRecordings((prev) => {
+            if (ev.data.status !== 'recording') {
+              return prev.filter((r) => r.id !== ev.data.id);
+            }
+            const exists = prev.some((r) => r.id === ev.data.id);
+            return exists ? prev.map((r) => (r.id === ev.data.id ? ev.data : r)) : [ev.data, ...prev];
+          });
+          break;
+
+        case 'teach_recording_removed':
+          setTeachRecordings((prev) => prev.filter((r) => r.id !== ev.data.recordingId));
+          break;
+
+        case 'notification':
+          setToasts((prev) => [ev.data, ...prev].slice(0, 4));
+          setTimeout(() => {
+            setToasts((prev) => prev.filter((t) => t.id !== ev.data.id));
+          }, 7000);
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
+            new Notification(ev.data.title, { body: ev.data.body });
+          }
+          break;
+
+        case 'audit_logged':
+          setAuditLogs((prev) => [ev.data, ...prev].slice(0, 80));
+          break;
+
+        case 'settings_updated':
+          setGlobalSettings(ev.data);
+          break;
+
+        case 'error':
+          setStreaming((prev) => (prev && prev.jobId === ev.data.jobId ? null : prev));
+          if (
+            ev.data.channelId &&
+            (ev.data.code === 'auth_expired' || ev.data.code === 'rate_limited')
+          ) {
+            const chId = ev.data.channelId;
+            setProviderAlertByChannel((prev) => ({
+              ...prev,
+              [chId]: {
+                code: ev.data.code as 'auth_expired' | 'rate_limited',
+                providerId: ev.data.providerId,
+                message: ev.data.message,
+              },
+            }));
+          }
+          break;
+
+        case 'mcp_status':
+          break;
+      }
+    };
+
+    return subscribeSse(handleEvent, setConnected);
+  }, [refreshBrain, refreshRoutinesCount]);
+
+  const handleSendMessage = async (content: string, attachmentIds: string[] = []) => {
+    if (!activeChannelId) return;
+    setSending(true);
+    try {
+      await api.sendMessage(activeChannelId, content, attachmentIds);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleCancelJob = (jobId: string) => {
+    void api.cancelJob(jobId);
+  };
+
+  const handleResolveApproval = async (approvalId: string, input: ResolveApprovalInput) => {
+    await api.resolveApproval(approvalId, input);
+    setPendingApprovals((prev) => prev.filter((a) => a.id !== approvalId));
+  };
+
+  const selectedProvider =
+    selectedAgent?.primaryProviderId
+      ? providers.find((p) => p.id === selectedAgent.primaryProviderId) ?? null
+      : null;
+
+  const selectedBrowserProfile = selectedAgent
+    ? (selectedAgent.browserProfileId
+        ? browserProfiles.find((p) => p.id === selectedAgent.browserProfileId) ?? null
+        : null) ??
+      browserProfiles.find((p) => p.agentId === selectedAgent.id) ??
+      null
+    : null;
+
+  const activeTeachRecording = selectedAgent
+    ? teachRecordings.find((r) => r.agentId === selectedAgent.id && r.status === 'recording') ?? null
+    : null;
+
+  const activeMessages = activeChannelId ? messagesByChannel[activeChannelId] ?? [] : [];
+  const activeChannelApprovals = activeChannelId
+    ? pendingApprovals.filter((a) => a.channelId === activeChannelId)
+    : [];
+  const activeToolActivities = activeChannelId ? toolActivitiesByChannel[activeChannelId] ?? [] : [];
+  const activeStream = streaming && streaming.channelId === activeChannelId ? streaming : null;
+  const activeJob = activeChannelId
+    ? jobs.find((j) => j.channelId === activeChannelId && (j.status === 'running' || j.status === 'awaiting_approval')) ?? null
+    : null;
+  const runningJobsCount = jobs.filter((j) => j.status === 'running' || j.status === 'queued' || j.status === 'awaiting_approval').length;
+  const onlineAgentsCount = agents.filter((a) => a.status !== 'offline').length;
+
+  const hasActiveBackground =
+    globalSettings.appearance.backgroundSource === 'preset' ||
+    (globalSettings.appearance.backgroundSource === 'image' && Boolean(globalSettings.appearance.backgroundImageId)) ||
+    (globalSettings.appearance.backgroundSource === 'html' && globalSettings.appearance.backgroundHtml.trim().length > 0);
+
+  return (
+    <>
+      <BackgroundLayer appearance={globalSettings.appearance} />
+      <div className="app-shell">
+      <TopStatusBar
+        connected={connected}
+        onlineAgents={onlineAgentsCount}
+        totalAgents={agents.length}
+        runningJobs={runningJobsCount}
+        pendingApprovals={pendingApprovals.length}
+        scheduledRoutines={scheduledRoutines}
+        providers={providerTelemetry}
+        themeMode={themeMode}
+        onCycleTheme={cycleTheme}
+        onOpenProviders={() => setProvidersModalOpen(true)}
+        onOpenMcpHub={() => setMcpModalOpen(true)}
+        onOpenAutomation={() => setAutomationModalOpen(true)}
+        onOpenVault={() => setVaultModalOpen(true)}
+        onOpenTables={() => setTablesModalOpen(true)}
+        onOpenDashboards={() => {
+          if (dashboards.length > 0) {
+            setSelectedRoomId(null);
+            setSelectedDashboardId(dashboards[0].id);
+          } else {
+            setDashboardModalOpen(true);
+          }
+        }}
+        onOpenTelemetry={() => setTelemetryModalOpen(true)}
+        onOpenApprovals={() => {
+          setIntelTab('ops');
+          setIntelOpen(true);
+        }}
+        onToggleRoster={() => setRosterMobileOpen((v) => !v)}
+        onToggleIntel={() => setIntelOpen((v) => !v)}
+        onStopAll={() => void api.cancelAllJobs()}
+        intelOpen={intelOpen}
+        appVersion={changelogVersion}
+        onOpenChangelog={() => setChangelogModalOpen(true)}
+        updateState={updateState}
+        onInstallUpdate={() => void window.commandCenterDesktop?.installUpdate?.()}
+      />
+
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        <RosterRail
+          agents={agents}
+          channels={channels}
+          dashboards={dashboards}
+          providers={providers}
+          selectedAgentId={activeRoom || selectedDashboardId ? null : selectedAgentId}
+          selectedChannelId={selectedDashboardId ? null : selectedRoomId}
+          selectedDashboardId={selectedDashboardId}
+          onSelectAgent={(id) => {
+            setSelectedDashboardId(null);
+            setSelectedRoomId(null);
+            setSelectedAgentId(id);
+          }}
+          onSelectRoom={(chId) => {
+            setSelectedDashboardId(null);
+            setSelectedRoomId(chId);
+          }}
+          onSelectDashboard={(dashId) => {
+            setSelectedRoomId(null);
+            setSelectedDashboardId(dashId);
+          }}
+          onNewAgent={() => {
+            setEditingAgent(null);
+            setAgentModalOpen(true);
+          }}
+          onNewChannel={() => setChannelModalOpen(true)}
+          onNewDashboard={() => setDashboardModalOpen(true)}
+          onOpenSettings={() => {
+            setSettingsInitialTab('appearance');
+            setSettingsModalOpen(true);
+          }}
+          mobileOpen={rosterMobileOpen}
+          onCloseMobile={() => setRosterMobileOpen(false)}
+        />
+
+        {selectedDashboardId ? (
+          <DashboardView
+            dashboardId={selectedDashboardId}
+            agents={agents}
+            refreshTick={dashboardRefreshTick}
+            onDeleted={() => {
+              setSelectedDashboardId(null);
+            }}
+            onAskAgentToUpdate={async (agentId, prompt) => {
+              const target = agents.find((a) => a.id === agentId);
+              if (!target?.dmChannelId) return;
+              setSelectedDashboardId(null);
+              setSelectedRoomId(null);
+              setSelectedAgentId(target.id);
+              await api.sendMessage(target.dmChannelId, prompt);
+            }}
+          />
+        ) : (
+          <OperationsConsole
+            agent={selectedAgent}
+            agents={agents}
+            activeRoom={activeRoom}
+            activeChannelId={activeChannelId}
+            provider={selectedProvider}
+            providerAlert={activeChannelId ? providerAlertByChannel[activeChannelId] ?? null : null}
+            messages={activeMessages}
+            pendingApprovals={activeChannelApprovals}
+            toolActivities={activeToolActivities}
+            streaming={activeStream}
+            activeJob={activeJob}
+            sending={sending}
+            activeTeachRecording={activeTeachRecording}
+            onSendMessage={handleSendMessage}
+            onCancelJob={handleCancelJob}
+            onResolveApproval={handleResolveApproval}
+            onStartTeach={async () => {
+              if (!selectedAgent || !activeChannelId) return;
+              const rec = await api.startTeachRecording({
+                agentId: selectedAgent.id,
+                channelId: activeChannelId,
+                headless: true,
+              });
+              setTeachRecordings((prev) => [rec, ...prev.filter((r) => r.id !== rec.id)]);
+              setIntelTab('browser');
+              setIntelOpen(true);
+            }}
+            onStopTeach={async (recordingId, name) => {
+              await api.stopTeachRecording(recordingId, {
+                channelId: activeChannelId ?? undefined,
+                postToChat: true,
+                name,
+              });
+              setTeachRecordings((prev) => prev.filter((r) => r.id !== recordingId));
+            }}
+            onCancelTeach={async (recordingId) => {
+              await api.cancelTeachRecording(recordingId);
+              setTeachRecordings((prev) => prev.filter((r) => r.id !== recordingId));
+            }}
+            onTeachSkillSaved={async (aId) => {
+              await refreshBrain(aId);
+              await refreshRoutinesCount();
+            }}
+            onDismissTeachDraft={async (recordingId, chId) => {
+              await api.dismissTeachDraft(recordingId, chId);
+            }}
+            onEditAgent={() => {
+              setEditingAgent(selectedAgent);
+              setAgentModalOpen(true);
+            }}
+            globalDefaultApprovalMode={globalSettings.security.defaultApprovalMode ?? 'manual'}
+            onSetAgentApprovalMode={async (agentId, nextMode) => {
+              const res = await api.setAgentApprovalMode(agentId, nextMode);
+              setAgents((prev) => prev.map((a) => (a.id === res.agent.id ? res.agent : a)));
+            }}
+            verboseMode={Boolean(globalSettings.appearance.verboseActivityMode)}
+            onToggleVerboseMode={() => {
+              const next = !globalSettings.appearance.verboseActivityMode;
+              setGlobalSettings((prev) => ({
+                ...prev,
+                appearance: { ...prev.appearance, verboseActivityMode: next },
+              }));
+              void api
+                .patchGlobalSettings({ appearance: { verboseActivityMode: next } })
+                .then((res) => setGlobalSettings(res.settings))
+                .catch(() => {});
+            }}
+            onOpenProviders={() => {
+              setFocusProviderId(null);
+              setProvidersModalOpen(true);
+            }}
+            onReauthProvider={(provId) => {
+              setFocusProviderId(provId ?? selectedProvider?.id ?? null);
+              setProvidersModalOpen(true);
+            }}
+            onDismissProviderAlert={() => {
+              if (!activeChannelId) return;
+              setProviderAlertByChannel((prev) => {
+                const next = { ...prev };
+                delete next[activeChannelId];
+                return next;
+              });
+            }}
+            onTakeOverInBrowser={(profileId) => {
+              setIntelTab('browser');
+              setIntelOpen(true);
+              void api.takeoverBrowser(profileId, undefined, false).then((p) => {
+                setBrowserProfiles((prev) =>
+                  prev.some((x) => x.id === p.id) ? prev.map((x) => (x.id === p.id ? p : x)) : [...prev, p],
+                );
+              });
+            }}
+            onHandBackBrowser={async (profileId) => {
+              const p = await api.handBackBrowser(profileId);
+              setBrowserProfiles((prev) =>
+                prev.some((x) => x.id === p.id) ? prev.map((x) => (x.id === p.id ? p : x)) : [...prev, p],
+              );
+            }}
+            onJumpToTab={(tab) => {
+              setIntelTab(tab);
+              setIntelOpen(true);
+            }}
+            hasBackground={hasActiveBackground}
+            chatReadabilityShield={globalSettings.appearance.chatReadabilityShield}
+          />
+        )}
+
+        <IntelDrawer
+          open={intelOpen}
+          activeTab={intelTab}
+          onTabChange={setIntelTab}
+          onClose={() => setIntelOpen(false)}
+          agent={selectedAgent}
+          agents={agents}
+          brain={brain}
+          browserProfile={selectedBrowserProfile}
+          browserProfiles={browserProfiles}
+          onBrowserProfileUpdated={(profile) => {
+            setBrowserProfiles((prev) =>
+              prev.some((p) => p.id === profile.id)
+                ? prev.map((p) => (p.id === profile.id ? profile : p))
+                : [...prev, profile],
+            );
+          }}
+          onBrowserProfilesChanged={async () => {
+            await Promise.all([refreshAgents(), refreshOps()]);
+          }}
+          terminalState={selectedAgent ? terminalStatesByAgent[selectedAgent.id] ?? null : null}
+          onTerminalStateChange={(st) => {
+            setTerminalStatesByAgent((prev) => ({ ...prev, [st.agentId]: st }));
+          }}
+          desktopState={selectedAgent ? desktopStatesByAgent[selectedAgent.id] ?? null : null}
+          onDesktopStateUpdated={(st) => {
+            setDesktopStatesByAgent((prev) => ({ ...prev, [st.agentId]: st }));
+          }}
+          onOpenEnvironmentsSettings={() => {
+            setSettingsInitialTab('desktopEnvironments');
+            setSettingsModalOpen(true);
+          }}
+          envActivities={selectedAgent ? envActivityByAgent[selectedAgent.id] ?? [] : []}
+          fileChangeTick={fileChangeTick}
+          jobs={jobs}
+          pendingApprovals={pendingApprovals}
+          auditLogs={auditLogs}
+          onRefreshBrain={refreshBrain}
+          onCancelJob={handleCancelJob}
+          onResolveApproval={handleResolveApproval}
+        />
+      </div>
+
+      {/* Live Toast Notifications */}
+      {toasts.length > 0 && (
+        <div className="fixed bottom-4 right-4 z-50 space-y-2 w-80 max-w-[90vw] pointer-events-none">
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              className="pointer-events-auto border control-radius p-3 shadow-2xl space-y-1"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor:
+                  t.level === 'approval' || t.level === 'error'
+                    ? 'var(--status-danger)'
+                    : t.level === 'warning'
+                      ? 'var(--accent-primary)'
+                      : 'var(--status-success-muted)',
+              }}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <span className="font-mono-tech text-[10px] font-semibold flex items-center gap-1.5" style={{ color: 'var(--accent-primary)' }}>
+                  <Bell className="w-3 h-3" />
+                  {t.title}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+                  className="cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+              <p className="text-[11px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                {t.body}
+              </p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <AgentModal
+        open={agentModalOpen}
+        editingAgent={editingAgent}
+        providers={providers}
+        browserProfiles={browserProfiles}
+        onClose={() => setAgentModalOpen(false)}
+        onSaved={async (agent) => {
+          await refreshAgents();
+          await refreshOps();
+          setSelectedRoomId(null);
+          setSelectedAgentId(agent.id);
+          await refreshBrain(agent.id);
+        }}
+        onDeleted={async () => {
+          await Promise.all([refreshAgents(), refreshOps()]);
+        }}
+      />
+
+      <ChannelModal
+        open={channelModalOpen}
+        agents={agents}
+        onClose={() => setChannelModalOpen(false)}
+        onCreated={(channel) => {
+          void refreshChannels();
+          setSelectedDashboardId(null);
+          setSelectedRoomId(channel.id);
+        }}
+      />
+
+      <DashboardModal
+        open={dashboardModalOpen}
+        agents={agents}
+        onClose={() => setDashboardModalOpen(false)}
+        onCreated={(dashboard) => {
+          setDashboards((prev) => (prev.some((d) => d.id === dashboard.id) ? prev : [dashboard, ...prev]));
+          setSelectedRoomId(null);
+          setSelectedDashboardId(dashboard.id);
+        }}
+      />
+
+      <ProvidersModal
+        open={providersModalOpen}
+        providers={providers}
+        focusProviderId={focusProviderId}
+        onClose={() => {
+          setProvidersModalOpen(false);
+          setFocusProviderId(null);
+        }}
+        onRefresh={refreshProviders}
+      />
+
+      <McpHubModal
+        open={mcpModalOpen}
+        initialTab={mcpInitialTab}
+        agents={agents}
+        selectedAgentId={selectedAgent?.id ?? null}
+        onClose={() => {
+          setMcpModalOpen(false);
+          setMcpInitialTab('servers');
+        }}
+        onAgentsChanged={refreshAgents}
+      />
+
+      <GlobalSettingsModal
+        open={settingsModalOpen}
+        initialTab={settingsInitialTab}
+        settings={globalSettings}
+        backgrounds={settingsBackgrounds}
+        compactionStatus={compactionStatus}
+        agents={agents}
+        providers={providers}
+        desktopImageBuild={desktopImageBuild}
+        onClose={() => setSettingsModalOpen(false)}
+        onSettingsSaved={(next, status) => {
+          setGlobalSettings(next);
+          setCompactionStatus(status);
+        }}
+        onBackgroundsChanged={setSettingsBackgrounds}
+        onOpenProviders={() => setProvidersModalOpen(true)}
+        onOpenVault={() => setVaultModalOpen(true)}
+        onOpenStandingApprovals={() => {
+          setMcpInitialTab('grants');
+          setMcpModalOpen(true);
+        }}
+        onEditAgent={(ag) => {
+          setSettingsModalOpen(false);
+          setEditingAgent(ag);
+          setAgentModalOpen(true);
+        }}
+      />
+
+      <AutomationModal
+        open={automationModalOpen}
+        agents={agents}
+        onClose={() => setAutomationModalOpen(false)}
+        onRoutinesChanged={refreshRoutinesCount}
+      />
+
+      <VaultModal
+        open={vaultModalOpen}
+        agents={agents}
+        onClose={() => setVaultModalOpen(false)}
+      />
+
+      <TablesModal open={tablesModalOpen} onClose={() => setTablesModalOpen(false)} />
+
+      <TelemetryModal open={telemetryModalOpen} onClose={() => setTelemetryModalOpen(false)} />
+
+      <ChangelogModal
+        open={changelogModalOpen}
+        onClose={() => setChangelogModalOpen(false)}
+        version={changelogVersion}
+        entries={changelogEntries}
+        updateState={updateState}
+        onCheckForUpdates={() => void window.commandCenterDesktop?.checkForUpdates?.()}
+        onInstallUpdate={() => void window.commandCenterDesktop?.installUpdate?.()}
+        onToggleAutoUpdate={(enabled) => void window.commandCenterDesktop?.setAutoUpdateOnLaunch?.(enabled)}
+      />
+      </div>
+    </>
+  );
+}

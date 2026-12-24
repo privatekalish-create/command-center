@@ -1,0 +1,8 @@
+#!/bin/sh
+# Lightweight desktop panel & clipboard sync inside Command Center container
+if command -v tint2 >/dev/null 2>&1; then
+  tint2 &
+fi
+if command -v xset >/dev/null 2>&1; then
+  xset s off -dpms 2>/dev/null || true
+fi

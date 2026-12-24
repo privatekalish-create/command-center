@@ -1,0 +1,272 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import cors from '@fastify/cors';
+import fastifyStatic from '@fastify/static';
+import websocket from '@fastify/websocket';
+import Fastify, { type FastifyInstance } from 'fastify';
+import { RoutineScheduler } from './automation/routineScheduler.js';
+import { registerWebhookRoutes } from './automation/webhookRouter.js';
+import { BrowserManager } from './browser/browserManager.js';
+import { TeachRecorder } from './browser/teachRecorder.js';
+import { loadConfig, resolveRepoRoot } from './config/config.js';
+import { CommandCenterStore } from './db/database.js';
+import { seedInitialData } from './db/seed.js';
+import { CompositeEnvironmentRuntime } from './env/compositeEnvironmentRuntime.js';
+import { ContainerDesktopRuntime } from './env/containerDesktopRuntime.js';
+import type { DockerEngineTransport } from './env/dockerClient.js';
+import type { EnvironmentRuntime } from './env/environmentRuntime.js';
+import { LocalEnvironmentRuntime } from './env/localEnvironmentRuntime.js';
+import { McpHub } from './mcp/mcpHub.js';
+import { AcpToolBridge } from './mcp/acpToolBridge.js';
+import { AuthFlowManager } from './providers/authFlowManager.js';
+import { ModelRouter } from './providers/modelRouter.js';
+import { registerApiRoutes } from './routes/api.js';
+import { registerWsRoutes } from './routes/wsRoutes.js';
+import { ContextBuilder } from './runtime/contextBuilder.js';
+import { EventBus } from './runtime/eventBus.js';
+import { AgentOrchestrator } from './runtime/orchestrator.js';
+import { WorkspaceManager } from './runtime/workspaceManager.js';
+import { ApprovalGate } from './safety/approvalGate.js';
+import { ToolRegistry } from './tools/toolRegistry.js';
+import { SecretRedactor } from './vault/secretRedactor.js';
+import { VaultService } from './vault/vaultService.js';
+
+export interface DaemonAppHandle {
+  app: FastifyInstance;
+  store: CommandCenterStore;
+  router: ModelRouter;
+  authFlowManager: AuthFlowManager;
+  orchestrator: AgentOrchestrator;
+  workspaces: WorkspaceManager;
+  mcpHub: McpHub;
+  toolRegistry: ToolRegistry;
+  acpToolBridge: AcpToolBridge;
+  approvalGate: ApprovalGate;
+  vaultService: VaultService;
+  browserManager: BrowserManager;
+  environmentRuntime: EnvironmentRuntime;
+  desktopRuntime: ContainerDesktopRuntime;
+  teachRecorder: TeachRecorder;
+  routineScheduler: RoutineScheduler;
+  url: string;
+  dataDir: string;
+  close: () => Promise<void>;
+}
+
+export interface CreateDaemonOptions {
+  dataDir?: string;
+  webDistDir?: string;
+  host?: string;
+  port?: number;
+  bearerToken?: string;
+  healthCheckIntervalMs?: number;
+  serveWeb?: boolean;
+  logger?: boolean;
+  autoConnectMcp?: boolean;
+  startScheduler?: boolean;
+  dockerTransport?: DockerEngineTransport;
+}
+
+export async function createDaemonApp(options?: CreateDaemonOptions): Promise<DaemonAppHandle> {
+  const config = loadConfig({
+    dataDir: options?.dataDir,
+    host: options?.host,
+    port: options?.port,
+    bearerToken: options?.bearerToken,
+    healthCheckIntervalMs: options?.healthCheckIntervalMs,
+  });
+
+  const store = new CommandCenterStore(config.dbPath);
+  const workspaces = new WorkspaceManager(config.workspacesDir);
+  seedInitialData(store, workspaces);
+
+  const eventBus = new EventBus();
+  const redactor = new SecretRedactor();
+  const vaultService = new VaultService(config.dataDir, store, redactor);
+  const localRuntime = new LocalEnvironmentRuntime(config.dataDir, eventBus, redactor);
+  const desktopRuntime = new ContainerDesktopRuntime(
+    config.dataDir,
+    store,
+    eventBus,
+    redactor,
+    options?.dockerTransport,
+  );
+  const environmentRuntime = new CompositeEnvironmentRuntime(store, localRuntime, desktopRuntime);
+  const browserManager = new BrowserManager(config.dataDir, store, vaultService, eventBus, (item) => {
+    environmentRuntime.recordActivity(item);
+  });
+  browserManager.setDesktopRuntime(desktopRuntime);
+  const initAdv = store.getGlobalSettings().advanced;
+  browserManager.cdpBridge.setQualityLimits({
+    maxQuality: initAdv.screencastQuality,
+    maxFps: initAdv.screencastMaxFps,
+  });
+  store.deleteEmptyOrphanedRooms();
+  const teachRecorder = new TeachRecorder(store, workspaces, browserManager, eventBus);
+  teachRecorder.attachDesktopRuntime(desktopRuntime);
+  const router = new ModelRouter(store, eventBus, config.healthCheckIntervalMs, vaultService);
+  const authFlowManager = new AuthFlowManager(async (providerId) => {
+    await router.checkProviderHealth(providerId);
+    await router.refreshProviderModels(providerId);
+  });
+  const mcpHub = new McpHub(store, eventBus);
+  const approvalGate = new ApprovalGate(store, eventBus);
+  const toolRegistry = new ToolRegistry(
+    store,
+    workspaces,
+    mcpHub,
+    approvalGate,
+    eventBus,
+    browserManager,
+    redactor,
+    environmentRuntime,
+    vaultService,
+    config.dataDir,
+    desktopRuntime,
+    router,
+  );
+  const acpToolBridge = new AcpToolBridge(store, toolRegistry);
+  const contextBuilder = new ContextBuilder(store, workspaces, vaultService);
+  const orchestrator = new AgentOrchestrator(
+    store,
+    router,
+    contextBuilder,
+    eventBus,
+    toolRegistry,
+    approvalGate,
+    redactor,
+    acpToolBridge,
+    workspaces,
+    browserManager,
+    environmentRuntime,
+    desktopRuntime,
+  );
+  const routineScheduler = new RoutineScheduler(store, orchestrator, eventBus);
+
+  const app = Fastify({ logger: options?.logger ?? false, bodyLimit: 32 * 1024 * 1024 });
+  await app.register(cors, { origin: true });
+  await app.register(websocket);
+  acpToolBridge.registerRoutes(app);
+
+  registerApiRoutes(app, {
+    config,
+    store,
+    workspaces,
+    router,
+    authFlowManager,
+    orchestrator,
+    eventBus,
+    approvalGate,
+    mcpHub,
+    vaultService,
+    browserManager,
+    environmentRuntime,
+    desktopRuntime,
+    teachRecorder,
+    routineScheduler,
+  });
+  registerWsRoutes(app, { config, browserManager, store, environmentRuntime, desktopRuntime, eventBus });
+  registerWebhookRoutes(app, { store, orchestrator });
+
+  const webDist = options?.webDistDir ?? path.join(resolveRepoRoot(), 'apps', 'web', 'dist');
+  const shouldServeWeb = options?.serveWeb !== false && fs.existsSync(path.join(webDist, 'index.html'));
+  if (shouldServeWeb) {
+    await app.register(fastifyStatic, {
+      root: webDist,
+      prefix: '/',
+      wildcard: false,
+    });
+    app.setNotFoundHandler(async (req, reply) => {
+      if (req.url.startsWith('/api/') || req.url.startsWith('/hooks/')) {
+        return reply.code(404).send({ error: `Route not found: ${req.method} ${req.url}` });
+      }
+      return reply.sendFile('index.html');
+    });
+  }
+
+  const address = await app.listen({ host: config.host, port: config.port });
+  const addrInfo = app.server.address();
+  const boundPort = typeof addrInfo === 'object' && addrInfo ? addrInfo.port : config.port;
+  acpToolBridge.setLoopbackBaseUrl(`http://127.0.0.1:${boundPort}`);
+  router.startHealthLoop();
+  if (options?.startScheduler !== false) {
+    routineScheduler.start();
+  }
+  if (options?.autoConnectMcp !== false) {
+    void mcpHub.connectAllEnabled();
+  }
+  if (config.healthCheckIntervalMs > 0) {
+    void desktopRuntime.maybeAutoBuildImage().catch(() => {});
+  }
+
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    routineScheduler.stop();
+    approvalGate.dispose();
+    orchestrator.abortAll();
+    teachRecorder.dispose();
+    await desktopRuntime.stopAllDesktops('daemon_shutdown');
+    environmentRuntime.dispose();
+    await browserManager.dispose();
+    await mcpHub.dispose();
+    authFlowManager.dispose();
+    await router.dispose();
+    acpToolBridge.dispose();
+    vaultService.dispose();
+    await app.close();
+    store.close();
+  };
+
+  return {
+    app,
+    store,
+    router,
+    authFlowManager,
+    orchestrator,
+    workspaces,
+    mcpHub,
+    toolRegistry,
+    acpToolBridge,
+    approvalGate,
+    vaultService,
+    browserManager,
+    environmentRuntime,
+    desktopRuntime,
+    teachRecorder,
+    routineScheduler,
+    url: address,
+    dataDir: config.dataDir,
+    close,
+  };
+}
+
+const currentFile =
+  typeof import.meta?.url === 'string' && import.meta.url.startsWith('file:')
+    ? fileURLToPath(import.meta.url)
+    : '';
+const isEntrypoint =
+  !process.versions.electron &&
+  Boolean(currentFile) &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(currentFile);
+
+if (isEntrypoint) {
+  createDaemonApp({ logger: false })
+    .then((handle) => {
+      console.log(`[COMMAND CENTER] Daemon online at ${handle.url}`);
+      console.log(`[COMMAND CENTER] Local data directory: ${handle.dataDir}`);
+      const shutdown = () => {
+        console.log('\n[COMMAND CENTER] Shutting down...');
+        void handle.close().then(() => process.exit(0));
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+    })
+    .catch((err) => {
+      console.error('[COMMAND CENTER] Fatal startup error:', err);
+      process.exit(1);
+    });
+}

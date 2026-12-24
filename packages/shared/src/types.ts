@@ -363,6 +363,7 @@ export type EnvironmentMode = z.infer<typeof EnvironmentModeSchema>;
 
 export const SharedFolderMountModeSchema = z.enum(['none', 'read-only', 'read-write']);
 export type SharedFolderMountMode = z.infer<typeof SharedFolderMountModeSchema>;
+export type WorkspaceMountMode = SharedFolderMountMode;
 
 export const AgentEnvironmentConfigSchema = z.object({
   mode: EnvironmentModeSchema.default('native'),
@@ -385,7 +386,175 @@ export function normalizeAgentEnvironmentConfig(raw: unknown): AgentEnvironmentC
   };
 }
 
-export type DesktopContainerStatus = 'docker_offline' | 'asleep' | 'waking' | 'running' | 'stopping' | 'error';
+export const SandboxTierSchema = z.enum([
+  'tier1_builtin',
+  'tier2_local_oci',
+  'tier3_remote_microvm',
+]);
+export type SandboxTier = z.infer<typeof SandboxTierSchema>;
+
+export const SandboxProviderIdSchema = z.enum([
+  'builtin-native-wasm',
+  'oci-podman',
+  'oci-containerd',
+  'oci-docker',
+  'remote-firecracker',
+  'remote-podman',
+]);
+export type SandboxProviderId = z.infer<typeof SandboxProviderIdSchema>;
+
+export const NetworkPolicyModeSchema = z.enum(['none', 'loopback-only', 'allowlist', 'full']);
+export type NetworkPolicyMode = z.infer<typeof NetworkPolicyModeSchema>;
+
+export const NetworkPolicySchema = z.object({
+  mode: NetworkPolicyModeSchema.default('full'),
+  hosts: z.array(z.string().min(1).max(255)).max(100).default([]),
+});
+export type NetworkPolicy = z.infer<typeof NetworkPolicySchema>;
+
+export const PreferredOciEngineSchema = z.enum([
+  'auto_podman_first',
+  'podman',
+  'containerd',
+  'docker',
+]);
+export type PreferredOciEngine = z.infer<typeof PreferredOciEngineSchema>;
+
+export const RemoteRunnerKindSchema = z.enum(['remote-firecracker', 'remote-podman']);
+export type RemoteRunnerKind = z.infer<typeof RemoteRunnerKindSchema>;
+
+export const RemoteRunnerAuthModeSchema = z.enum(['bearer', 'mtls']);
+export type RemoteRunnerAuthMode = z.infer<typeof RemoteRunnerAuthModeSchema>;
+
+const NETWORK_POLICY_RANK: Record<NetworkPolicyMode, number> = {
+  none: 0,
+  'loopback-only': 1,
+  allowlist: 2,
+  full: 3,
+};
+
+/**
+ * Deterministically clamps a requested NetworkPolicy down to an enterprise ceiling.
+ * Example: requested `full` with ceiling `loopback-only` becomes `{ mode: 'loopback-only', hosts: [] }`.
+ */
+export function clampNetworkPolicy(
+  requested: NetworkPolicy,
+  ceiling: NetworkPolicyMode,
+): NetworkPolicy {
+  if (NETWORK_POLICY_RANK[requested.mode] <= NETWORK_POLICY_RANK[ceiling]) {
+    return requested;
+  }
+  return {
+    mode: ceiling,
+    hosts: ceiling === 'allowlist' ? requested.hosts : [],
+  };
+}
+
+export function networkPolicyExceedsCeiling(
+  mode: NetworkPolicyMode,
+  ceiling: NetworkPolicyMode,
+): boolean {
+  return NETWORK_POLICY_RANK[mode] > NETWORK_POLICY_RANK[ceiling];
+}
+
+/**
+ * Verifies a remote runner URL against enterprise `allowedRemoteEndpoints`.
+ * Empty allowlist accepts any valid http:// or https:// URL; non-empty requires a prefix match.
+ */
+export function isRemoteEndpointAllowed(url: string, allowedPrefixes: string[]): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const normalizedPrefixes = allowedPrefixes.map((p) => p.trim()).filter(Boolean);
+  if (normalizedPrefixes.length === 0) return true;
+  const lowerUrl = trimmed.toLowerCase();
+  return normalizedPrefixes.some((prefix) => lowerUrl.startsWith(prefix.toLowerCase()));
+}
+
+export const SandboxPolicySettingsSchema = z.object({
+  preferredOciEngine: PreferredOciEngineSchema.default('auto_podman_first'),
+  fallbackToTier1: z.boolean().default(true),
+  blockedProviders: z.array(SandboxProviderIdSchema).default([]),
+  forceTier: SandboxTierSchema.nullable().default(null),
+  defaultNetworkPolicy: NetworkPolicyModeSchema.default('loopback-only'),
+  maxNetworkPolicy: NetworkPolicyModeSchema.default('full'),
+  wasmMemoryLimitMb: z.number().int().min(16).max(2048).default(256),
+  wasmTimeoutMs: z.number().int().min(1000).max(300000).default(30000),
+  remoteRunnerKind: RemoteRunnerKindSchema.default('remote-firecracker'),
+  remoteRunnerUrl: z.string().max(500).default(''),
+  remoteRunnerAuthMode: RemoteRunnerAuthModeSchema.default('bearer'),
+  remoteRunnerVaultHandle: z.string().max(120).default(''),
+  remoteRunnerTlsCaPath: z.string().max(500).default(''),
+  remoteRunnerTlsCertPath: z.string().max(500).default(''),
+  remoteRunnerTlsKeyPath: z.string().max(500).default(''),
+  allowedRemoteEndpoints: z.array(z.string().min(1).max(255)).max(50).default([]),
+});
+export type SandboxPolicySettings = z.infer<typeof SandboxPolicySettingsSchema>;
+
+export type SandboxHealthStatus =
+  | 'ready'
+  | 'stopped'
+  | 'not_installed'
+  | 'not_configured'
+  | 'blocked_by_policy'
+  | 'error';
+
+export interface SandboxCapabilities {
+  tier: SandboxTier;
+  providerId: SandboxProviderId;
+  displayName: string;
+  license: string;
+  supportsDesktopVm: boolean;
+  supportsOciImages: boolean;
+  supportsWasmModules: boolean;
+  requiresLocalVm: boolean;
+  supportsNetworkAllowlist: boolean;
+  supportsLiveExecStream: boolean;
+}
+
+export interface SandboxHealth {
+  providerId: SandboxProviderId;
+  tier: SandboxTier;
+  available: boolean;
+  status: SandboxHealthStatus;
+  version: string | null;
+  endpoint: string | null;
+  detail: string | null;
+  canAutoStart: boolean;
+  checkedAt: string;
+  isolationDetails?: string[];
+}
+
+export interface SandboxProviderSummary {
+  capabilities: SandboxCapabilities;
+  health: SandboxHealth;
+}
+
+export interface SandboxRegistrySnapshot {
+  providers: SandboxProviderSummary[];
+  activeTier1ProviderId: SandboxProviderId;
+  activeTier2ProviderId: SandboxProviderId | null;
+  activeTier3ProviderId: SandboxProviderId | null;
+  effectivePolicy: SandboxPolicySettings;
+  enterprisePolicyLocked: boolean;
+  lockedFields: string[];
+  enterprisePolicyPath: string | null;
+}
+
+export type DesktopContainerStatus =
+  | 'engine_offline'
+  | 'docker_offline'
+  | 'asleep'
+  | 'waking'
+  | 'running'
+  | 'stopping'
+  | 'error';
 
 export interface DesktopContainerState {
   agentId: string;
@@ -415,6 +584,8 @@ export interface DesktopContainerState {
 
 export interface DockerHealthStatus {
   available: boolean;
+  engineKind?: SandboxProviderId | null;
+  engineName?: string | null;
   endpoint: string;
   dockerVersion: string | null;
   apiVersion: string | null;
@@ -1843,6 +2014,7 @@ export const DesktopEnvironmentsSettingsSchema = z.object({
   vncMaxFps: z.number().int().min(1).max(30).default(15),
   screenWidth: z.number().int().min(800).max(1920).default(1280),
   screenHeight: z.number().int().min(600).max(1200).default(800),
+  sandboxPolicy: SandboxPolicySettingsSchema.default({}),
 });
 export type DesktopEnvironmentsSettings = z.infer<typeof DesktopEnvironmentsSettingsSchema>;
 
@@ -1896,7 +2068,11 @@ export const GlobalSettingsPatchSchema = z.object({
   skills: SkillsSettingsSchema.partial().optional(),
   security: SecuritySettingsSchema.partial().optional(),
   notificationsBackup: NotificationsBackupSettingsSchema.partial().optional(),
-  desktopEnvironments: DesktopEnvironmentsSettingsSchema.partial().optional(),
+  desktopEnvironments: DesktopEnvironmentsSettingsSchema.partial()
+    .extend({
+      sandboxPolicy: SandboxPolicySettingsSchema.partial().optional(),
+    })
+    .optional(),
   advanced: AdvancedSettingsSchema.partial().optional(),
 });
 export type GlobalSettingsPatch = z.infer<typeof GlobalSettingsPatchSchema>;

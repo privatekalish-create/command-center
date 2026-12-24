@@ -37,7 +37,7 @@ export interface EnvironmentFileContent {
  * A `DockerEnvironmentRuntime` can plug into this exact interface later without rewriting tools or UI.
  */
 export interface EnvironmentRuntime {
-  readonly kind: 'local' | 'docker';
+  readonly kind: 'local' | 'docker' | 'sandbox';
   readonly sharedDir: string;
 
   // Terminal streaming, human takeover & Kill Switch

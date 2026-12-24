@@ -80,6 +80,7 @@ export class ToolRegistry {
     const descriptors: ToolDescriptor[] = [];
 
     const DESKTOP_TOOLS = new Set([
+      'desktop_start_engine',
       'desktop_start_docker',
       'desktop_screenshot',
       'desktop_open_file',

@@ -16,8 +16,14 @@ import {
   type GlobalSettings,
   type GlobalSettingsSection,
   type MemoryCapBehavior,
+  type NetworkPolicyMode,
+  type PreferredOciEngine,
   type ProviderRecord,
   type RemoteAccessSettings,
+  type RemoteRunnerAuthMode,
+  type RemoteRunnerKind,
+  type SandboxProviderSummary,
+  type SandboxRegistrySnapshot,
   type SkillLearningMode,
 } from '@command-center/shared';
 import {
@@ -121,10 +127,10 @@ export function GlobalSettingsModal({
   const [diskUsage, setDiskUsage] = useState<DiskUsageBreakdown | null>(null);
   const [remoteAccess, setRemoteAccess] = useState<RemoteAccessSettings | null>(null);
   const [dockerHealth, setDockerHealth] = useState<DockerHealthStatus | null>(null);
+  const [sandboxSnapshot, setSandboxSnapshot] = useState<SandboxRegistrySnapshot | null>(null);
   const [desktopsList, setDesktopsList] = useState<DesktopContainerState[]>([]);
   const [imageBuild, setImageBuild] = useState<DesktopImageBuildStatus | null>(null);
   const [stoppingDesktops, setStoppingDesktops] = useState(false);
-  const [launchingPrereqs, setLaunchingPrereqs] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [contrastWarning, setContrastWarning] = useState<string | null>(null);
@@ -143,6 +149,7 @@ export function GlobalSettingsModal({
     void api.getDiskUsage().then(setDiskUsage).catch(() => {});
     void api.getRemoteAccess().then(setRemoteAccess).catch(() => {});
     void api.getDockerHealth().then(setDockerHealth).catch(() => {});
+    void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
     void api.listDesktops().then(setDesktopsList).catch(() => {});
     void api.getDesktopImageStatus().then(setImageBuild).catch(() => {});
     let cancelled = false;
@@ -180,6 +187,7 @@ export function GlobalSettingsModal({
           setImageBuild(st);
           if (!st.running) {
             void api.getDockerHealth().then(setDockerHealth).catch(() => {});
+            void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
           }
         })
         .catch(() => {});
@@ -1463,147 +1471,227 @@ export function GlobalSettingsModal({
               </div>
             )}
 
-            {/* ── TAB 7: ISOLATED DESKTOP ENVIRONMENTS ───────────────── */}
-            {activeTab === 'desktopEnvironments' && (
+            {/* ── TAB 7: SANDBOX PROVIDERS & ENVIRONMENTS ─────────────── */}
+            {activeTab === 'desktopEnvironments' && (() => {
+              const providers = sandboxSnapshot?.providers ?? [];
+              const t1 = providers.find((p) => p.capabilities.tier === 'tier1_builtin');
+              const t2List = providers.filter((p) => p.capabilities.tier === 'tier2_local_oci');
+              const t3List = providers.filter((p) => p.capabilities.tier === 'tier3_remote_microvm');
+              const anyTier2Online = Boolean(sandboxSnapshot?.activeTier2ProviderId || dockerHealth?.available);
+              const lockedFields = new Set(sandboxSnapshot?.lockedFields ?? []);
+              const policy = draft.desktopEnvironments.sandboxPolicy ?? {
+                preferredOciEngine: 'auto_podman_first' as PreferredOciEngine,
+                fallbackToTier1: true,
+                blockedProviders: [],
+                forceTier: null,
+                defaultNetworkPolicy: 'loopback-only' as NetworkPolicyMode,
+                maxNetworkPolicy: 'full' as NetworkPolicyMode,
+                wasmMemoryLimitMb: 256,
+                wasmTimeoutMs: 30000,
+                remoteRunnerKind: 'remote-firecracker' as RemoteRunnerKind,
+                remoteRunnerUrl: '',
+                remoteRunnerAuthMode: 'bearer' as RemoteRunnerAuthMode,
+                remoteRunnerVaultHandle: '',
+                remoteRunnerTlsCaPath: '',
+                remoteRunnerTlsCertPath: '',
+                remoteRunnerTlsKeyPath: '',
+                allowedRemoteEndpoints: [],
+              };
+              const updatePolicy = (patch: Partial<typeof policy>) => {
+                updateSection('desktopEnvironments', {
+                  sandboxPolicy: { ...policy, ...patch },
+                });
+              };
+              const statusBadge = (st: SandboxProviderSummary['health']['status']) => {
+                if (st === 'ready') return { label: 'READY', color: 'var(--status-success)', bg: 'var(--status-success-bg)' };
+                if (st === 'blocked_by_policy') return { label: 'BLOCKED BY POLICY', color: 'var(--status-danger)', bg: 'var(--status-danger-bg)' };
+                if (st === 'stopped') return { label: 'STOPPED', color: 'var(--accent-primary)', bg: 'var(--accent-bg)' };
+                if (st === 'error') return { label: 'ERROR', color: 'var(--status-danger)', bg: 'var(--status-danger-bg)' };
+                if (st === 'not_configured') return { label: 'NOT CONFIGURED', color: 'var(--text-muted)', bg: 'var(--bg-input)' };
+                return { label: 'NOT INSTALLED', color: 'var(--text-muted)', bg: 'var(--bg-input)' };
+              };
+              const podmanInstallCmd =
+                dockerHealth?.platform === 'win32'
+                  ? 'winget install -e --id RedHat.Podman'
+                  : 'sudo apt install -y podman';
+
+              return (
               <div className="space-y-4">
-                {/* Docker & WSL2 Health */}
-                <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: dockerHealth?.available ? 'var(--status-success-muted)' : 'var(--border-subtle)' }}>
+                {/* Header & Refresh */}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      PLUGGABLE SANDBOX PROVIDERS (NO DOCKER DESKTOP REQUIRED)
+                    </div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                      Command Center runs safely out of the box on Tier 1. Tier 2 (Podman-first OCI) and Tier 3 (Enterprise remote microVM) are optional.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
+                        void api.getDockerHealth().then(setDockerHealth).catch(() => {});
+                        void api.listDesktops().then(setDesktopsList).catch(() => {});
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      RECHECK
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="build-desktop-image-btn"
+                      disabled={!anyTier2Online || Boolean(imageBuild?.running)}
+                      title={!anyTier2Online ? 'No Tier 2 OCI container engine is online' : 'Build or update the local desktop base image'}
+                      onClick={() => {
+                        void api
+                          .buildDesktopImage()
+                          .then((st) => setImageBuild(st))
+                          .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+                      }}
+                      className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                      style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                    >
+                      {imageBuild?.running ? 'BUILDING...' : 'BUILD / UPDATE DESKTOP IMAGE'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Tier 1: Built-in Zero-Install Sandbox */}
+                <section className="p-3.5 border control-radius space-y-2" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--status-success-muted)' }}>
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-2">
-                      <Monitor className="w-4 h-4" style={{ color: dockerHealth?.available ? 'var(--status-success)' : 'var(--status-danger)' }} />
+                      <Shield className="w-4 h-4" style={{ color: 'var(--status-success)' }} />
                       <div>
-                        <div className="font-mono-tech text-[11px] font-semibold" style={{ color: dockerHealth?.available ? 'var(--status-success)' : 'var(--text-primary)' }}>
-                          {dockerHealth?.available ? `DOCKER ONLINE (v${dockerHealth.dockerVersion ?? '?'})` : 'DOCKER OFFLINE'}
+                        <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--status-success)' }}>
+                          TIER 1 · BUILT-IN SANDBOX (DEFAULT · ZERO-INSTALL)
                         </div>
                         <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                          Endpoint: {dockerHealth?.endpoint ?? '//./pipe/docker_engine'} · Image: {dockerHealth?.imagePresent ? 'READY' : 'NOT BUILT'} · Running: {dockerHealth?.runningDesktops ?? 0}/{draft.desktopEnvironments.maxConcurrentDesktops}
+                          {t1?.capabilities.license ?? 'Apache-2.0 (Wasmtime / WASI) + Native OS Isolation'}
                         </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void api.getDockerHealth().then(setDockerHealth).catch(() => {});
-                          void api.listDesktops().then(setDesktopsList).catch(() => {});
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
-                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        RECHECK
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="build-desktop-image-btn"
-                        disabled={!dockerHealth?.available || Boolean(imageBuild?.running)}
-                        title={!dockerHealth?.available ? 'Start or install Docker Desktop first' : 'Build or update the local desktop base image'}
-                        onClick={() => {
-                          void api
-                            .buildDesktopImage()
-                            .then((st) => setImageBuild(st))
-                            .catch((err) => setError(err instanceof Error ? err.message : String(err)));
-                        }}
-                        className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
-                        style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
-                      >
-                        {imageBuild?.running ? 'BUILDING...' : 'BUILD / UPDATE DESKTOP IMAGE'}
-                      </button>
+                    <span className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold" style={{ backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success)', color: 'var(--status-success)' }}>
+                      {t1 ? statusBadge(t1.health.status).label : 'READY'}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px]" style={{ color: 'var(--text-secondary)' }}>
+                    {t1?.health.detail ?? 'Ready out of the box with zero Docker, WSL2, VM, or paid license required.'}
+                  </div>
+                  {t1?.health.isolationDetails && t1.health.isolationDetails.length > 0 && (
+                    <ul className="text-[10px] font-mono-tech space-y-0.5 pl-3 list-disc" style={{ color: 'var(--text-muted)' }}>
+                      {t1.health.isolationDetails.map((line) => (
+                        <li key={line}>{line}</li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+
+                {/* Tier 2: Local OCI Container Runner (Podman-First) */}
+                <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: anyTier2Online ? 'var(--status-success-muted)' : 'var(--border-subtle)' }}>
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <Monitor className="w-4 h-4" style={{ color: anyTier2Online ? 'var(--status-success)' : 'var(--text-muted)' }} />
+                      <div>
+                        <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          TIER 2 · LOCAL OCI CONTAINER RUNNER (PODMAN-FIRST · OPTIONAL)
+                        </div>
+                        <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                          Active: {dockerHealth?.engineName ? `${dockerHealth.engineName} (${sandboxSnapshot?.activeTier2ProviderId ?? dockerHealth.engineKind})` : sandboxSnapshot?.activeTier2ProviderId ?? 'None'} · Image: {dockerHealth?.imagePresent ? 'READY' : 'NOT BUILT'} · Running: {dockerHealth?.runningDesktops ?? 0}/{draft.desktopEnvironments.maxConcurrentDesktops}
+                        </div>
+                      </div>
                     </div>
+                    {!anyTier2Online && (
+                      <button
+                        type="button"
+                        data-testid="copy-podman-cmd-btn"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(podmanInstallCmd).then(
+                            () => setNotice(`Copied Podman install command: ${podmanInstallCmd}`),
+                            () => setNotice(`Run to install Podman (Apache 2.0): ${podmanInstallCmd}`),
+                          );
+                        }}
+                        className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                      >
+                        COPY PODMAN INSTALL
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {t2List.map((p) => {
+                      const badge = statusBadge(p.health.status);
+                      return (
+                        <div key={p.capabilities.providerId} className="p-2 border space-y-1" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-mono-tech text-[10px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                              {p.capabilities.providerId}
+                            </span>
+                            <span className="px-1.5 py-0.5 border font-mono-tech text-[8.5px]" style={{ backgroundColor: badge.bg, borderColor: badge.color, color: badge.color }}>
+                              {badge.label}
+                            </span>
+                          </div>
+                          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            {p.health.detail ?? p.capabilities.license}
+                          </div>
+                          {p.health.status === 'stopped' && p.health.canAutoStart && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const pid = p.capabilities.providerId as 'oci-podman' | 'oci-containerd' | 'oci-docker';
+                                void api
+                                  .startContainerEngine(pid)
+                                  .then((r) => {
+                                    if (r.started) {
+                                      setNotice(`Starting ${p.capabilities.displayName} — click Recheck once it finishes booting.`);
+                                    } else {
+                                      setError(r.error ?? `Failed to start ${p.capabilities.displayName}.`);
+                                    }
+                                    void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
+                                    void api.getDockerHealth().then(setDockerHealth).catch(() => {});
+                                  })
+                                  .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+                              }}
+                              className="px-2 py-0.5 border font-mono-tech text-[9px] font-semibold cursor-pointer"
+                              style={{ backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success)', color: 'var(--status-success)' }}
+                            >
+                              START ENGINE
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                   {dockerHealth?.platform === 'win32' && (
                     <div className="p-2.5 border text-[10.5px] space-y-2" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}>
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <div className="font-mono-tech text-[10px]" style={{ color: 'var(--accent-primary)' }}>
-                          WINDOWS 11 PREREQUISITES &amp; WSL2 MEMORY CAP (%USERPROFILE%\.wslconfig)
+                          OPTIONAL WSL2 MEMORY CAP (%USERPROFILE%\.wslconfig)
                         </div>
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {!dockerHealth.wslConfigExists && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void api
-                                  .writeRecommendedWslConfig(false)
-                                  .then((r) => {
-                                    setNotice(r.wrote ? `Created ${r.path}` : `${r.path} already exists.`);
-                                    return api.getDockerHealth().then(setDockerHealth);
-                                  })
-                                  .catch((err) => setError(err instanceof Error ? err.message : String(err)));
-                              }}
-                              className="px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
-                              style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
-                            >
-                              WRITE .WSLCONFIG
-                            </button>
-                          )}
-                          {!dockerHealth.available && dockerHealth.dockerDesktopInstalled && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void api
-                                  .startDockerDesktop()
-                                  .then((r) => {
-                                    if (r.started) {
-                                      setNotice('Starting Docker Desktop — click Recheck once it finishes booting (base image will auto-build).');
-                                    } else {
-                                      setError(r.error ?? 'Failed to start Docker Desktop.');
-                                    }
-                                  })
-                                  .catch((err) => setError(err instanceof Error ? err.message : String(err)));
-                              }}
-                              className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
-                              style={{ backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success)', color: 'var(--status-success)' }}
-                            >
-                              START DOCKER DESKTOP
-                            </button>
-                          )}
-                          {!dockerHealth.available && !dockerHealth.dockerDesktopInstalled && (
-                            <>
-                              <button
-                                type="button"
-                                data-testid="install-prerequisites-btn"
-                                disabled={launchingPrereqs}
-                                onClick={() => {
-                                  setLaunchingPrereqs(true);
-                                  setError(null);
-                                  void api
-                                    .launchPrerequisitesSetup()
-                                    .then((r) => {
-                                      if (r.launched) {
-                                        setNotice('Launched elevated Windows setup (WSL2 + Docker Desktop + .wslconfig). Follow the PowerShell window and reboot Windows if prompted.');
-                                      } else {
-                                        setError(r.error ?? 'Failed to launch prerequisites setup.');
-                                      }
-                                    })
-                                    .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-                                    .finally(() => setLaunchingPrereqs(false));
-                                }}
-                                className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-50"
-                                style={{ backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success)', color: 'var(--status-success)' }}
-                              >
-                                {launchingPrereqs ? 'LAUNCHING UAC...' : '1-CLICK INSTALL WSL2 & DOCKER'}
-                              </button>
-                              <button
-                                type="button"
-                                data-testid="copy-prereq-commands-btn"
-                                onClick={() => {
-                                  const cmd = 'wsl --install; winget install -e --id Docker.DockerDesktop';
-                                  void navigator.clipboard?.writeText(cmd).then(
-                                    () => setNotice(`Copied Admin PowerShell command: ${cmd}`),
-                                    () => setNotice(`Run in Admin PowerShell: ${cmd}`),
-                                  );
-                                }}
-                                className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
-                                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                              >
-                                COPY COMMANDS
-                              </button>
-                            </>
-                          )}
-                        </div>
+                        {!dockerHealth.wslConfigExists && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void api
+                                .writeRecommendedWslConfig(false)
+                                .then((r) => {
+                                  setNotice(r.wrote ? `Created ${r.path}` : `${r.path} already exists.`);
+                                  return api.getDockerHealth().then(setDockerHealth);
+                                })
+                                .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+                            }}
+                            className="px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                            style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                          >
+                            WRITE .WSLCONFIG
+                          </button>
+                        )}
                       </div>
                       <div style={{ color: 'var(--text-muted)' }}>
-                        WSL2: {dockerHealth.wslInstalled ? `Installed (v${dockerHealth.wslVersion ?? '2'})` : 'Not installed'} · Docker Desktop: {dockerHealth.dockerDesktopInstalled ? 'Installed' : 'Not installed'} · .wslconfig: {dockerHealth.wslConfigExists ? 'Present' : 'Not yet written'}
+                        WSL2: {dockerHealth.wslInstalled ? `Installed (v${dockerHealth.wslVersion ?? '2'})` : 'Not installed (only needed for Windows Tier 2 containers)'} · .wslconfig: {dockerHealth.wslConfigExists ? 'Present' : 'Not yet written'}
                       </div>
                       <pre data-testid="wslconfig-snippet" className="font-mono-tech text-[10px] overflow-x-auto p-2 border" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}>
                         {dockerHealth.wslConfigSnippet}
@@ -1616,13 +1704,186 @@ export function GlobalSettingsModal({
                       checked={draft.desktopEnvironments.autoBuildImageOnStartup !== false}
                       onChange={(e) => updateSection('desktopEnvironments', { autoBuildImageOnStartup: e.target.checked })}
                     />
-                    <span style={{ color: 'var(--text-secondary)' }}>Auto-build desktop base image on startup when Docker is online</span>
+                    <span style={{ color: 'var(--text-secondary)' }}>Auto-build desktop base image on startup when a Tier 2 OCI engine is online</span>
                   </label>
                   {imageBuild && imageBuild.logs.length > 0 && (
                     <pre className="max-h-36 overflow-y-auto p-2 border font-mono-tech text-[9.5px] whitespace-pre-wrap" style={{ backgroundColor: '#090c11', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}>
                       {imageBuild.logs.slice(-40).join('\n')}
                     </pre>
                   )}
+                </section>
+
+                {/* Tier 3: Remote Linux microVM Runner (Enterprise) */}
+                <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: sandboxSnapshot?.activeTier3ProviderId ? 'var(--status-success-muted)' : 'var(--border-subtle)' }}>
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      TIER 3 · REMOTE LINUX MICROVM RUNNER (ENTERPRISE · OPTIONAL)
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold"
+                        style={
+                          sandboxSnapshot?.activeTier3ProviderId
+                            ? { backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success)', color: 'var(--status-success)' }
+                            : { borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }
+                        }
+                      >
+                        {sandboxSnapshot?.activeTier3ProviderId ? 'READY' : policy.remoteRunnerUrl ? 'CONFIGURED' : 'NOT CONFIGURED'}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="tier3-test-btn"
+                        disabled={!policy.remoteRunnerUrl.trim()}
+                        onClick={() => {
+                          void api
+                            .testTier3Runner()
+                            .then((res) => {
+                              setSandboxSnapshot(res.snapshot);
+                              if (res.health.available) {
+                                setNotice(`Tier 3 runner ready (${res.health.version ?? res.health.providerId}).`);
+                              } else {
+                                setError(res.health.detail ?? `Tier 3 runner status: ${res.health.status}`);
+                              }
+                            })
+                            .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+                        }}
+                        className="px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-40"
+                        style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                      >
+                        TEST CONNECTION
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>RUNNER KIND</span>
+                      <select
+                        disabled={lockedFields.has('remoteRunnerKind')}
+                        value={policy.remoteRunnerKind}
+                        onChange={(e) => updatePolicy({ remoteRunnerKind: e.target.value as RemoteRunnerKind })}
+                        className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                      >
+                        <option value="remote-firecracker">Firecracker microVM</option>
+                        <option value="remote-podman">Remote Podman</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1 lg:col-span-2">
+                      <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>RUNNER URL (HTTPS)</span>
+                      <input
+                        disabled={lockedFields.has('remoteRunnerUrl')}
+                        placeholder="https://sandboxes.corp.internal"
+                        value={policy.remoteRunnerUrl}
+                        onChange={(e) => updatePolicy({ remoteRunnerUrl: e.target.value })}
+                        className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>AUTH MODE</span>
+                      <select
+                        disabled={lockedFields.has('remoteRunnerAuthMode')}
+                        value={policy.remoteRunnerAuthMode}
+                        onChange={(e) => updatePolicy({ remoteRunnerAuthMode: e.target.value as RemoteRunnerAuthMode })}
+                        className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                      >
+                        <option value="bearer">Bearer (Vault Handle)</option>
+                        <option value="mtls">mTLS Certificate</option>
+                      </select>
+                    </label>
+                  </div>
+                  {policy.remoteRunnerAuthMode === 'bearer' && (
+                    <label className="block space-y-1">
+                      <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>VAULT TOKEN HANDLE (HOST-ONLY — NEVER SENT TO SANDBOX)</span>
+                      <input
+                        disabled={lockedFields.has('remoteRunnerVaultHandle')}
+                        placeholder="e.g. corp-firecracker-token"
+                        value={policy.remoteRunnerVaultHandle}
+                        onChange={(e) => updatePolicy({ remoteRunnerVaultHandle: e.target.value })}
+                        className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                      />
+                    </label>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {t3List.map((p) => {
+                      const badge = statusBadge(p.health.status);
+                      return (
+                        <div key={p.capabilities.providerId} className="p-2 border space-y-1" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                              {p.capabilities.displayName}
+                            </span>
+                            <span className="px-1.5 py-0.5 border font-mono-tech text-[8.5px]" style={{ backgroundColor: badge.bg, borderColor: badge.color, color: badge.color }}>
+                              {badge.label}
+                            </span>
+                          </div>
+                          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{p.health.detail}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {sandboxSnapshot?.enterprisePolicyLocked && (
+                    <div className="p-2 border text-[10px] font-mono-tech" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-default)', color: 'var(--text-secondary)' }}>
+                      Enterprise Lock: Forced Tier = {policy.forceTier ?? 'none'} · Max Network = {policy.maxNetworkPolicy} · Allowed Endpoints = {policy.allowedRemoteEndpoints.length > 0 ? policy.allowedRemoteEndpoints.join(', ') : 'any'}
+                    </div>
+                  )}
+                </section>
+
+                {/* Sandbox Policy Controls */}
+                <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-mono-tech text-[10.5px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                      SANDBOX SELECTION POLICY
+                    </span>
+                    {sandboxSnapshot?.enterprisePolicyLocked && (
+                      <span className="px-2 py-0.5 border font-mono-tech text-[9px] font-semibold" style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}>
+                        MANAGED BY ENTERPRISE POLICY
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>PREFERRED OCI ENGINE</span>
+                      <select
+                        disabled={lockedFields.has('preferredOciEngine')}
+                        value={policy.preferredOciEngine}
+                        onChange={(e) => updatePolicy({ preferredOciEngine: e.target.value as PreferredOciEngine })}
+                        className="w-full px-2 py-1.5 border font-mono-tech text-[10.5px] outline-none disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                      >
+                        <option value="auto_podman_first">Auto (Podman First)</option>
+                        <option value="podman">Podman Only</option>
+                        <option value="containerd">containerd / nerdctl</option>
+                        <option value="docker">Docker Engine (Optional)</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>DEFAULT NETWORK POLICY</span>
+                      <select
+                        disabled={lockedFields.has('defaultNetworkPolicy')}
+                        value={policy.defaultNetworkPolicy}
+                        onChange={(e) => updatePolicy({ defaultNetworkPolicy: e.target.value as NetworkPolicyMode })}
+                        className="w-full px-2 py-1.5 border font-mono-tech text-[10.5px] outline-none disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                      >
+                        <option value="none">None (Offline)</option>
+                        <option value="loopback-only">Loopback Only</option>
+                        <option value="allowlist">Allowlist</option>
+                        <option value="full">Full</option>
+                      </select>
+                    </label>
+                    <label className="flex items-center gap-2 text-[11px] cursor-pointer pt-4">
+                      <input
+                        type="checkbox"
+                        disabled={lockedFields.has('fallbackToTier1')}
+                        checked={policy.fallbackToTier1}
+                        onChange={(e) => updatePolicy({ fallbackToTier1: e.target.checked })}
+                      />
+                      <span style={{ color: 'var(--text-secondary)' }}>Fall back to Tier 1 if Tier 2 offline</span>
+                    </label>
+                  </div>
                 </section>
 
                 {/* Global Container Resource & Idle Defaults */}
@@ -1751,13 +2012,15 @@ export function GlobalSettingsModal({
                           ) : (
                             <button
                               type="button"
+                              disabled={!anyTier2Online}
+                              title={!anyTier2Online ? 'No Tier 2 container engine is online' : 'Wake isolated desktop'}
                               onClick={() =>
                                 void api
                                   .wakeDesktop(d.agentId)
                                   .then(() => api.listDesktops().then(setDesktopsList))
                                   .catch((err) => setError(err instanceof Error ? err.message : String(err)))
                               }
-                              className="px-2 py-0.5 border cursor-pointer"
+                              className="px-2 py-0.5 border cursor-pointer disabled:opacity-40"
                               style={{ borderColor: 'var(--status-success)', color: 'var(--status-success)' }}
                             >
                               WAKE
@@ -1769,7 +2032,8 @@ export function GlobalSettingsModal({
                   )}
                 </section>
               </div>
-            )}
+              );
+            })()}
 
             {/* ── TAB 8: ADVANCED ────────────────────────────────────── */}
             {activeTab === 'advanced' && (

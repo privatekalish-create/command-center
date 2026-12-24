@@ -4,6 +4,18 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-24 — Pluggable 3-Tier Sandbox Provider Layer (Docker Desktop No Longer Required)
+### Added
+- **Tier 1 Built-in Sandbox (`tier1BuiltinProvider.ts`, `wasmRunner.ts`, `nativeOsIsolator.ts`):** Zero-install default requiring no Docker, WSL2, or VM. Combines Wasmtime / built-in Node `worker_threads` + `node:wasi` Preview1 execution (capability-scoped `/workspace`, zero sockets, memory/timeout Kill Switch) with native OS isolation (`bubblewrap`, Seatbelt, or secret-scrubbed scoped Windows subprocess).
+- **Tier 2 Podman-First OCI Runner (`ociTransport.ts`, `podmanEngineClient.ts`, `containerdEngineClient.ts`, `tier2OciProvider.ts`):** Replaces Docker Desktop for optional local containers and `isolated_desktop` Linux VMs using rootless **Podman** (Apache 2.0) first, with optional `containerd` (`nerdctl`) and existing Docker Engine compatibility.
+- **Tier 3 Remote Linux microVM Runner (`tier3RemoteProvider.ts`, `mockRemoteSandboxServer.ts`, `docs/REMOTE-SANDBOX-PROTOCOL.md`):** Authenticated HTTPS/NDJSON client (host-only Vault Bearer handle or mTLS) for enterprise Firecracker microVMs or remote Podman, enforcing `allowedRemoteEndpoints`, wire `maxNetworkPolicy` clamping, and zero-leak secret scrubbing.
+- **`SandboxRegistry` & Enterprise Policy Lockdown:** Added `GET /api/sandboxes/providers`, `GET /api/sandboxes/health`, `PATCH /api/sandboxes/policy`, `POST /api/sandboxes/stop-all`, `POST /api/sandboxes/tier3/test`, and `POST /api/environments/engine/start`, with HTTP `403` locks on both `/api/sandboxes/policy` and `/api/settings/global`.
+- **Docs, Tooling & Verification:** Added engine-agnostic `desktop_start_engine` tool (with `desktop_start_docker` alias), `migration_desktop_start_engine_v1`, root `NOTICE` Apache-2.0 attributions, `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `docs/REMOTE-SANDBOX-PROTOCOL.md`, and verification suites `verify:sandbox-tier1`, `verify:sandbox-tier2`, and `verify:sandbox-tier3`.
+
+### Changed
+- **Docker-Agnostic UI & Setup:** Refactored **Global Settings > Environments**, `AgentModal`, `LiveDesktopPanel`, and `setupPrerequisites.ps1` to remove Docker Desktop requirements/prompts, surface all 3 sandbox tiers, add `START ENGINE` / `TEST CONNECTION`, and disable Build/Wake controls when no Tier 2 OCI engine is online.
+- **OCI Transport Reliability:** Increased `OciHttpEngineClient.ping()` timeout to `5s` and added `hasContainerLogs()` proxy delegation on `OciEngineTransport` to eliminate Resource Saver wake flakes and mock transport probe stalls.
+
 ## [0.14.4] - 2026-12-23 — Token Efficiency Optimizations (ACP Cache Fix, Tool Gating & Compact Snapshots)
 ### Changed
 - **Fixed System Prompt Cache Buster (`contextBuilder.ts`):** Changed `Current Time: ${new Date().toISOString()}` to date-only `Current Date: YYYY-MM-DD` so `systemPrompt` stays byte-identical across turns on the same day—restoring warm `GoogleAcpAdapter` pooled session reuse and cloud prefix prompt caching.

@@ -14,9 +14,16 @@ import { CommandCenterStore } from './db/database.js';
 import { seedInitialData } from './db/seed.js';
 import { CompositeEnvironmentRuntime } from './env/compositeEnvironmentRuntime.js';
 import { ContainerDesktopRuntime } from './env/containerDesktopRuntime.js';
-import type { DockerEngineTransport } from './env/dockerClient.js';
+import { ContainerdEngineClient } from './env/containerdEngineClient.js';
+import { RealDockerEngineClient, type DockerEngineTransport } from './env/dockerClient.js';
 import type { EnvironmentRuntime } from './env/environmentRuntime.js';
 import { LocalEnvironmentRuntime } from './env/localEnvironmentRuntime.js';
+import { createOfflineOciTransport, type OciEngineKind, type OciEngineTransport } from './env/ociTransport.js';
+import { PodmanEngineClient } from './env/podmanEngineClient.js';
+import { SandboxRegistry } from './env/sandboxRegistry.js';
+import { Tier1BuiltinProvider } from './env/tier1BuiltinProvider.js';
+import { Tier2OciSelector } from './env/tier2OciProvider.js';
+import { Tier3RemoteProvider } from './env/tier3RemoteProvider.js';
 import { McpHub } from './mcp/mcpHub.js';
 import { AcpToolBridge } from './mcp/acpToolBridge.js';
 import { AuthFlowManager } from './providers/authFlowManager.js';
@@ -47,6 +54,8 @@ export interface DaemonAppHandle {
   browserManager: BrowserManager;
   environmentRuntime: EnvironmentRuntime;
   desktopRuntime: ContainerDesktopRuntime;
+  tier2Selector: Tier2OciSelector;
+  sandboxRegistry: SandboxRegistry;
   teachRecorder: TeachRecorder;
   routineScheduler: RoutineScheduler;
   url: string;
@@ -66,6 +75,7 @@ export interface CreateDaemonOptions {
   autoConnectMcp?: boolean;
   startScheduler?: boolean;
   dockerTransport?: DockerEngineTransport;
+  ociTransports?: Partial<Record<OciEngineKind, OciEngineTransport>>;
 }
 
 export async function createDaemonApp(options?: CreateDaemonOptions): Promise<DaemonAppHandle> {
@@ -84,14 +94,57 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
   const eventBus = new EventBus();
   const redactor = new SecretRedactor();
   const vaultService = new VaultService(config.dataDir, store, redactor);
-  const localRuntime = new LocalEnvironmentRuntime(config.dataDir, eventBus, redactor);
+  const tier1Provider = new Tier1BuiltinProvider(redactor);
+  const localRuntime = new LocalEnvironmentRuntime(config.dataDir, eventBus, redactor, tier1Provider);
+  let sandboxRegistryRef: SandboxRegistry | null = null;
+  const tier2Transports: Record<OciEngineKind, OciEngineTransport> = options?.ociTransports
+    ? {
+        'oci-podman': options.ociTransports['oci-podman'] ?? createOfflineOciTransport('oci-podman', 'Podman'),
+        'oci-containerd':
+          options.ociTransports['oci-containerd'] ??
+          createOfflineOciTransport('oci-containerd', 'containerd (nerdctl)'),
+        'oci-docker':
+          options.ociTransports['oci-docker'] ?? createOfflineOciTransport('oci-docker', 'Docker Engine'),
+      }
+    : options?.dockerTransport
+      ? {
+          'oci-podman': createOfflineOciTransport('oci-podman', 'Podman'),
+          'oci-containerd': createOfflineOciTransport('oci-containerd', 'containerd (nerdctl)'),
+          'oci-docker': options.dockerTransport,
+        }
+      : {
+          'oci-podman': new PodmanEngineClient(),
+          'oci-containerd': new ContainerdEngineClient(),
+          'oci-docker': new RealDockerEngineClient(),
+        };
+  const tier2Selector = new Tier2OciSelector(tier2Transports, () =>
+    sandboxRegistryRef
+      ? sandboxRegistryRef.getEffectivePolicy()
+      : store.getGlobalSettings().desktopEnvironments.sandboxPolicy,
+  );
   const desktopRuntime = new ContainerDesktopRuntime(
     config.dataDir,
     store,
     eventBus,
     redactor,
-    options?.dockerTransport,
+    tier2Selector.createDynamicTransport(),
   );
+  const getSandboxPolicy = () =>
+    sandboxRegistryRef
+      ? sandboxRegistryRef.getEffectivePolicy()
+      : store.getGlobalSettings().desktopEnvironments.sandboxPolicy;
+  const tier3Providers = {
+    'remote-firecracker': new Tier3RemoteProvider('remote-firecracker', getSandboxPolicy, vaultService, redactor),
+    'remote-podman': new Tier3RemoteProvider('remote-podman', getSandboxPolicy, vaultService, redactor),
+  };
+  const sandboxRegistry = new SandboxRegistry(
+    store,
+    tier1Provider,
+    tier2Selector,
+    desktopRuntime,
+    tier3Providers,
+  );
+  sandboxRegistryRef = sandboxRegistry;
   const environmentRuntime = new CompositeEnvironmentRuntime(store, localRuntime, desktopRuntime);
   const browserManager = new BrowserManager(config.dataDir, store, vaultService, eventBus, (item) => {
     environmentRuntime.recordActivity(item);
@@ -163,6 +216,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     browserManager,
     environmentRuntime,
     desktopRuntime,
+    sandboxRegistry,
     teachRecorder,
     routineScheduler,
   });
@@ -208,7 +262,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     approvalGate.dispose();
     orchestrator.abortAll();
     teachRecorder.dispose();
-    await desktopRuntime.stopAllDesktops('daemon_shutdown');
+    await sandboxRegistry.stopAll();
     environmentRuntime.dispose();
     await browserManager.dispose();
     await mcpHub.dispose();
@@ -235,6 +289,8 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     browserManager,
     environmentRuntime,
     desktopRuntime,
+    tier2Selector,
+    sandboxRegistry,
     teachRecorder,
     routineScheduler,
     url: address,

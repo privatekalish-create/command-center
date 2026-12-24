@@ -51,6 +51,7 @@ export const DEFAULT_BUILTIN_TOOLS = [
   'dashboard_delete_widget',
   'ui_get_appearance',
   'ui_update_appearance',
+  'desktop_start_engine',
   'desktop_start_docker',
   'desktop_screenshot',
   'desktop_open_file',
@@ -184,13 +185,13 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
       };
     }
     if (
-      input.rawToolName === 'desktop_start_docker' &&
+      (input.rawToolName === 'desktop_start_engine' || input.rawToolName === 'desktop_start_docker') &&
       normalizeAgentEnvironmentConfig(input.agent.environment ?? input.agent.toolPolicy?.environment).mode !==
         'isolated_desktop'
     ) {
       return {
         action: 'deny',
-        reason: 'desktop_start_docker is restricted to agents granted an isolated desktop VM.',
+        reason: `${input.rawToolName} is restricted to agents granted an isolated desktop VM.`,
       };
     }
   } else if (input.source === 'mcp') {

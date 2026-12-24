@@ -479,6 +479,8 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       }
       return {
         available: false,
+        engineKind: this.transport.engineKind ?? 'oci-docker',
+        engineName: this.transport.displayName ?? 'Container Engine',
         endpoint: this.transport.endpoint,
         dockerVersion: null,
         apiVersion: null,
@@ -495,7 +497,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         wslConfigSnippet: WSL_CONFIG_SNIPPET,
         dockerDesktopInstalled,
         wslConfigExists,
-        error: `Docker Engine is unreachable at ${this.transport.endpoint}.`,
+        error: `Container engine (${this.transport.displayName ?? 'OCI'}) is unreachable at ${this.transport.endpoint}.`,
         checkedAt: new Date().toISOString(),
       };
     }
@@ -516,6 +518,8 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
     return {
       available: true,
+      engineKind: this.transport.engineKind ?? 'oci-docker',
+      engineName: this.transport.displayName ?? 'Container Engine',
       endpoint: this.transport.endpoint,
       dockerVersion: ver?.version ?? null,
       apiVersion: ver?.apiVersion ?? null,
@@ -590,11 +594,22 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     waitForReady?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
+  }) {
+    return this.ensureEngineStarted(opts);
+  }
+
+  async ensureEngineStarted(opts?: {
+    agentId?: string;
+    waitForReady?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
   }): Promise<{
     ok: boolean;
     alreadyRunning: boolean;
     started: boolean;
     ready: boolean;
+    engineKind: string;
+    engineName: string;
     dockerVersion: string | null;
     imagePresent: boolean;
     elapsedMs: number;
@@ -603,6 +618,8 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     const startTs = Date.now();
     const waitForReady = opts?.waitForReady !== false;
     const timeoutMs = Math.min(120_000, Math.max(5_000, opts?.timeoutMs ?? 60_000));
+    const engineKind = this.transport.engineKind ?? 'oci-docker';
+    const engineName = this.transport.displayName ?? 'Container Engine';
 
     if (await this.transport.ping()) {
       const health = await this.getDockerHealth();
@@ -611,26 +628,34 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         alreadyRunning: true,
         started: false,
         ready: true,
+        engineKind: health.engineKind ?? engineKind,
+        engineName: health.engineName ?? engineName,
         dockerVersion: health.dockerVersion,
         imagePresent: health.imagePresent,
         elapsedMs: Date.now() - startTs,
-        message: 'Docker Engine is already running.',
+        message: `${health.engineName ?? engineName} is already running.`,
       };
     }
 
-    const launch = this.transport.startDocker
-      ? await this.transport.startDocker()
-      : this.startDockerDesktop();
+    const launch = this.transport.startEngine
+      ? await this.transport.startEngine()
+      : this.transport.startDocker
+        ? await this.transport.startDocker()
+        : engineKind === 'oci-docker'
+          ? this.startDockerDesktop()
+          : { started: false, error: `${engineName} cannot be started automatically.` };
     if (!launch.started) {
       return {
         ok: false,
         alreadyRunning: false,
         started: false,
         ready: false,
+        engineKind,
+        engineName,
         dockerVersion: null,
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
-        message: launch.error ?? 'Unable to launch Docker Engine.',
+        message: launch.error ?? `Unable to launch ${engineName}.`,
       };
     }
 
@@ -638,7 +663,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       this.recordActivity({
         agentId: opts.agentId,
         category: 'terminal',
-        title: 'Started Docker Engine',
+        title: `Started ${engineName}`,
         detail: waitForReady ? `Waiting up to ${Math.round(timeoutMs / 1000)}s for readiness` : 'Launched in background',
         status: 'ok',
       });
@@ -650,17 +675,19 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         alreadyRunning: false,
         started: true,
         ready: false,
+        engineKind,
+        engineName,
         dockerVersion: null,
         imagePresent: false,
         elapsedMs: Date.now() - startTs,
-        message: 'Launched Docker Engine (not waiting for readiness).',
+        message: `Launched ${engineName} (not waiting for readiness).`,
       };
     }
 
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (opts?.signal?.aborted) {
-        throw new Error('Aborted while waiting for Docker Engine to start.');
+        throw new Error(`Aborted while waiting for ${engineName} to start.`);
       }
       if (await this.transport.ping()) {
         const health = await this.getDockerHealth();
@@ -669,10 +696,12 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
           alreadyRunning: false,
           started: true,
           ready: true,
+          engineKind: health.engineKind ?? engineKind,
+          engineName: health.engineName ?? engineName,
           dockerVersion: health.dockerVersion,
           imagePresent: health.imagePresent,
           elapsedMs: Date.now() - startTs,
-          message: 'Docker Engine started and is ready.',
+          message: `${health.engineName ?? engineName} started and is ready.`,
         };
       }
       await new Promise<void>((resolve) => {
@@ -692,10 +721,12 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       alreadyRunning: false,
       started: true,
       ready: false,
+      engineKind,
+      engineName,
       dockerVersion: null,
       imagePresent: false,
       elapsedMs: Date.now() - startTs,
-      message: `Launched Docker, but Docker Engine did not respond within ${Math.round(timeoutMs / 1000)}s.`,
+      message: `Launched ${engineName}, but it did not respond within ${Math.round(timeoutMs / 1000)}s.`,
     };
   }
 
@@ -786,13 +817,14 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         startedAt: new Date().toISOString(),
         finishedAt: new Date().toISOString(),
         exitCode: 1,
-        error: 'Docker Engine is offline. Install or start Docker Desktop first.',
-        logs: ['[build] Aborted: Docker Engine is offline. Install or start Docker Desktop first.'],
+        error: 'Container engine is offline. Start Podman (recommended) or another configured OCI engine first.',
+        logs: ['[build] Aborted: Container engine is offline. Start Podman (recommended) or another configured OCI engine first.'],
       };
       this.eventBus.emitEvent({ type: 'desktop_image_build', data: this.getImageBuildStatus() });
       return this.getImageBuildStatus();
     }
     const contextDir = resolveDesktopImageDir();
+    const engineLabel = this.transport.displayName ?? 'OCI';
     this.buildAbort = new AbortController();
     this.buildStatus = {
       running: true,
@@ -801,7 +833,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       finishedAt: null,
       exitCode: null,
       error: null,
-      logs: [`[build] Starting docker build -t ${settings.imageName} "${contextDir}"`],
+      logs: [`[build] Starting ${engineLabel} build -t ${settings.imageName} "${contextDir}"`],
     };
     this.eventBus.emitEvent({ type: 'desktop_image_build', data: this.getImageBuildStatus() });
 
@@ -911,8 +943,11 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     cdpPort: number | null,
     timeoutMs = 18_000,
   ): Promise<void> {
-    // Only poll real Docker containers (mock transports do not implement getContainerLogs or Xvnc).
-    if (!this.transport.getContainerLogs) return;
+    // Only poll real OCI containers (mock transports do not implement getContainerLogs or Xvnc).
+    const supportsLogs = this.transport.hasContainerLogs
+      ? this.transport.hasContainerLogs()
+      : Boolean(this.transport.getContainerLogs);
+    if (!supportsLogs) return;
     const deadline = Date.now() + timeoutMs;
 
     // Phase A: Wait for X11 :1 AND Openbox window manager (_NET_SUPPORTING_WM_CHECK).
@@ -1053,14 +1088,12 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     this.lastDockerOnline = online;
     if (!online) {
       m.status = 'docker_offline';
-      const dockerDesktopInstalled =
-        process.platform === 'win32'
-          ? fs.existsSync('C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe')
-          : false;
-      const hint = dockerDesktopInstalled
-        ? 'Docker Desktop appears to be stopped — you can call desktop_start_docker to launch it, or click Start Docker in Global Settings > Environments.'
-        : 'WSL2 and Docker Desktop are not installed yet — open Global Settings > Environments to install them, or switch this agent\'s Environment Mode to Native to use the built-in browser without Docker.';
-      m.lastError = `Docker Engine is offline (${this.transport.endpoint}). ${hint}`;
+      const engineName = this.transport.displayName ?? 'Container Engine';
+      const isInstalled = this.transport.isInstalled ? await this.transport.isInstalled() : false;
+      const hint = isInstalled
+        ? `${engineName} appears to be stopped — call desktop_start_engine to start it, or click Start Engine in Global Settings > Environments.`
+        : 'No local OCI container engine is online yet — install Podman (Apache 2.0, recommended) in Global Settings > Environments, or switch this agent to Tier 1 Built-in Sandbox.';
+      m.lastError = `Container engine (${engineName}) is offline (${this.transport.endpoint}). ${hint}`;
       this.emitState(agent);
       throw new Error(m.lastError);
     }

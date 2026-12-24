@@ -692,9 +692,32 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
     },
   },
   {
+    name: 'desktop_start_engine',
+    description:
+      "Start the configured local OCI container engine (Podman recommended, or compatible OCI engine) on the host so this agent's isolated Linux desktop VM can wake, and optionally wait until it is ready. Only available to agents granted an isolated desktop VM.",
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        waitForReady: {
+          type: 'boolean',
+          description: 'Wait until the container engine responds to ping before returning (default true)',
+        },
+        timeoutMs: {
+          type: 'number',
+          minimum: 5000,
+          maximum: 120000,
+          description: 'Max milliseconds to wait for container engine readiness (default 60000)',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'desktop_start_docker',
     description:
-      "Start Docker Engine / Docker Desktop on the host so this agent's isolated Linux desktop VM can wake, and optionally wait until Docker is ready. Only available to agents granted an isolated desktop VM.",
+      "Alias for desktop_start_engine: start the configured local OCI container engine (Podman / OCI / Docker Engine) so this agent's isolated Linux desktop VM can wake. Only available to agents granted an isolated desktop VM.",
     riskTier: 'WORKSPACE_WRITE',
     tainted: false,
     inputSchema: {
@@ -1692,6 +1715,7 @@ export async function executeBuiltInTool(
       };
     }
 
+    case 'desktop_start_engine':
     case 'desktop_start_docker': {
       if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
       if (
@@ -1699,10 +1723,10 @@ export async function executeBuiltInTool(
         'isolated_desktop'
       ) {
         throw new Error(
-          'desktop_start_docker is only available to agents granted an isolated desktop VM (environment.mode = isolated_desktop).',
+          `${name} is only available to agents granted an isolated desktop VM (environment.mode = isolated_desktop).`,
         );
       }
-      const res = await ctx.desktopRuntime.ensureDockerStarted({
+      const res = await ctx.desktopRuntime.ensureEngineStarted({
         agentId: ctx.agent.id,
         waitForReady: args.waitForReady !== false,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 60_000,

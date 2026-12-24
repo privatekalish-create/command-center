@@ -1,8 +1,10 @@
-﻿# Command Center — Windows 11 Prerequisites Setup (WSL2 + Docker Desktop + .wslconfig)
-# Run elevated (UAC) from Global Settings > Environments -> "1-Click Install WSL2 & Docker".
+﻿# Command Center — Optional Windows 11 Container Engine Setup (Podman + .wslconfig)
+# Optional helper for Tier 2 Local OCI / Isolated Linux Desktop environments.
+# Command Center works out of the box using Tier 1 (Built-in Sandbox) with ZERO container engine installed.
+# No Docker Desktop license or commercial seat is required.
 
 $ErrorActionPreference = 'Continue'
-Write-Host "=== Command Center Environment Setup ===" -ForegroundColor Cyan
+Write-Host "=== Command Center Optional Tier 2 Setup (Podman — Apache 2.0) ===" -ForegroundColor Cyan
 
 # 1. Write tuned %USERPROFILE%\.wslconfig if not already present
 $wslConfigPath = Join-Path $env:USERPROFILE ".wslconfig"
@@ -19,7 +21,7 @@ sparseVhd=true
   Write-Host "[SKIP] $wslConfigPath already exists" -ForegroundColor DarkGray
 }
 
-# 2. Install/enable WSL2 if missing
+# 2. Install/enable WSL2 if missing (used by Podman Machine on Windows)
 $wslNeedsReboot = $false
 $wslStatus = & wsl.exe --status 2>&1
 if ($LASTEXITCODE -ne 0) {
@@ -35,27 +37,26 @@ if ($LASTEXITCODE -ne 0) {
   Write-Host "[SKIP] WSL2 is already installed." -ForegroundColor DarkGray
 }
 
-# 3. Install Docker Desktop via winget if missing
-$dockerExe = "C:\Program Files\Docker\Docker\Docker Desktop.exe"
-if (-not (Test-Path $dockerExe)) {
-  Write-Host "[STEP] Installing Docker Desktop via winget..." -ForegroundColor Yellow
-  & winget.exe install --id Docker.DockerDesktop -e --accept-package-agreements --accept-source-agreements
+# 3. Install Podman CLI (Apache 2.0, open-source, no commercial seat required) via winget if missing
+$podmanCmd = Get-Command podman -ErrorAction SilentlyContinue
+if (-not $podmanCmd) {
+  Write-Host "[STEP] Installing Podman (RedHat.Podman) via winget..." -ForegroundColor Yellow
+  & winget.exe install --id RedHat.Podman -e --accept-package-agreements --accept-source-agreements
   if ($LASTEXITCODE -eq 0) {
-    Write-Host "[OK] Docker Desktop installed." -ForegroundColor Green
+    Write-Host "[OK] Podman installed." -ForegroundColor Green
   } else {
-    Write-Host "[WARN] winget Docker Desktop install exited with code $LASTEXITCODE" -ForegroundColor Red
+    Write-Host "[WARN] winget Podman install exited with code $LASTEXITCODE" -ForegroundColor Red
   }
 } else {
-  Write-Host "[SKIP] Docker Desktop is already installed." -ForegroundColor DarkGray
+  Write-Host "[SKIP] Podman is already installed ($($podmanCmd.Source))." -ForegroundColor DarkGray
 }
 
-# 4. Launch Docker Desktop if installed and reboot not strictly required
-if ((Test-Path $dockerExe) -and -not $wslNeedsReboot) {
-  Write-Host "[STEP] Starting Docker Desktop..." -ForegroundColor Yellow
-  Start-Process -FilePath $dockerExe
-} elseif ($wslNeedsReboot) {
+if ($wslNeedsReboot) {
   Write-Host ""
-  Write-Host "ACTION REQUIRED: Please reboot Windows once to finish enabling WSL2, then open Command Center and Docker Desktop will auto-build the base desktop image." -ForegroundColor Cyan
+  Write-Host "ACTION REQUIRED: Reboot Windows once to finish enabling WSL2, then run 'podman machine init && podman machine start'." -ForegroundColor Cyan
+} else {
+  Write-Host ""
+  Write-Host "Next steps (optional): run 'podman machine init' (first time only) and 'podman machine start' to enable Tier 2 isolated desktops." -ForegroundColor Cyan
 }
 
 Write-Host ""

@@ -1184,6 +1184,32 @@ export class CommandCenterStore {
         .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
         .run('migration_desktop_start_docker_v1', now);
     }
+
+    // One-time backfill adding engine-agnostic desktop_start_engine to existing agents' allowedBuiltInTools
+    const engineStartMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_desktop_start_engine_v1') as unknown as { value: string } | undefined;
+    if (!engineStartMig) {
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          if (!list.has('desktop_start_engine')) {
+            list.add('desktop_start_engine');
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_desktop_start_engine_v1', now);
+    }
   }
 
   private recoverStaleRuns(): void {
@@ -2313,7 +2339,14 @@ export class CommandCenterStore {
       skills: { ...current.skills, ...(patch.skills ?? {}) },
       security: { ...current.security, ...(patch.security ?? {}) },
       notificationsBackup: { ...current.notificationsBackup, ...(patch.notificationsBackup ?? {}) },
-      desktopEnvironments: { ...current.desktopEnvironments, ...(patch.desktopEnvironments ?? {}) },
+      desktopEnvironments: {
+        ...current.desktopEnvironments,
+        ...(patch.desktopEnvironments ?? {}),
+        sandboxPolicy: {
+          ...current.desktopEnvironments.sandboxPolicy,
+          ...(patch.desktopEnvironments?.sandboxPolicy ?? {}),
+        },
+      },
       advanced: { ...current.advanced, ...(patch.advanced ?? {}) },
       updatedAt: nowIso(),
     });

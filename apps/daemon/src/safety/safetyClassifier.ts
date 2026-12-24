@@ -489,6 +489,7 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
       rawToolName === 'dashboard_create' ||
       rawToolName === 'dashboard_upsert_widget' ||
       rawToolName === 'desktop_open_file' ||
+      rawToolName === 'desktop_start_engine' ||
       rawToolName === 'desktop_start_docker' ||
       rawToolName === 'ui_update_appearance')
   ) {

@@ -1,8 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import type { AgentRecord, EnvActivityItem, EnvironmentFileEntry, TerminalSessionState } from '@command-center/shared';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import type {
+  AgentRecord,
+  EnvActivityItem,
+  EnvironmentFileEntry,
+  NetworkPolicy,
+  TerminalSessionState,
+} from '@command-center/shared';
 import { killProcessTree } from '../providers/processUtils.js';
 import type { EventBus } from '../runtime/eventBus.js';
 import { SandboxViolationError } from '../runtime/workspaceManager.js';
@@ -14,6 +20,7 @@ import type {
   ExecCommandResult,
   TerminalStreamEvent,
 } from './environmentRuntime.js';
+import { Tier1BuiltinProvider } from './tier1BuiltinProvider.js';
 
 const MAX_BUFFER_CHARS = 64 * 1024;
 const MAX_ACTIVITY_PER_AGENT = 200;
@@ -120,18 +127,87 @@ export class LocalEnvironmentRuntime implements EnvironmentRuntime {
   public readonly sharedDir: string;
 
   private sessions = new Map<string, TerminalSessionInternal>();
+  private sandboxIds = new Map<string, string>();
   private activityByAgent = new Map<string, EnvActivityItem[]>();
   private watchers = new Map<string, fs.FSWatcher>();
   private sharedWatcher: fs.FSWatcher | null = null;
   private recentChanges = new Map<string, { action: 'created' | 'modified'; at: number }>();
+  public readonly tier1Provider: Tier1BuiltinProvider;
 
   constructor(
     dataDir: string,
     private readonly eventBus: EventBus,
     private readonly redactor?: SecretRedactor,
+    tier1Provider?: Tier1BuiltinProvider,
   ) {
     this.sharedDir = path.join(dataDir, 'shared');
     fs.mkdirSync(this.sharedDir, { recursive: true });
+    this.tier1Provider = tier1Provider ?? new Tier1BuiltinProvider(redactor);
+  }
+
+  private async ensureTier1Sandbox(agent: AgentRecord, networkPolicy?: NetworkPolicy): Promise<string> {
+    const existing = this.sandboxIds.get(agent.id);
+    if (existing) return existing;
+    const handle = await this.tier1Provider.create({
+      agentId: agent.id,
+      agentSlug: agent.slug,
+      workspaceHostDir: this.getWorkspaceFilesDir(agent),
+      workspaceAccess: 'read-write',
+      sharedHostDir: this.sharedDir,
+      sharedAccess: 'read-write',
+      networkPolicy: networkPolicy ?? { mode: 'full', hosts: [] },
+      limits: {
+        cpuCores: 2,
+        memoryMb: 512,
+        pidsLimit: 256,
+        defaultTimeoutMs: 60_000,
+        maxOutputBytes: 128 * 1024,
+      },
+    });
+    this.sandboxIds.set(agent.id, handle.sandboxId);
+    return handle.sandboxId;
+  }
+
+  async runWasmModule(
+    agent: AgentRecord,
+    relWasmPath: string,
+    opts?: {
+      args?: string[];
+      timeoutMs?: number;
+      maxOutputBytes?: number;
+      signal?: AbortSignal;
+      networkPolicy?: NetworkPolicy;
+    },
+  ): Promise<ExecCommandResult & { timedOut: boolean; isolationUsed: string }> {
+    const sandboxId = await this.ensureTier1Sandbox(agent, opts?.networkPolicy);
+    const res = await this.tier1Provider.exec({
+      sandboxId,
+      runtime: 'wasm',
+      command: relWasmPath,
+      wasmPath: relWasmPath,
+      wasmArgs: opts?.args,
+      networkPolicy: opts?.networkPolicy ?? { mode: 'none', hosts: [] },
+      timeoutMs: opts?.timeoutMs,
+      maxOutputBytes: opts?.maxOutputBytes,
+      signal: opts?.signal,
+    });
+    this.recordActivity({
+      agentId: agent.id,
+      category: 'terminal',
+      title: `WASM (${res.isolationUsed}): ${relWasmPath.slice(0, 50)}`,
+      detail: `exit=${res.exitCode ?? 'killed'} (${res.durationMs}ms)`,
+      status: res.killed ? 'warning' : res.exitCode === 0 ? 'ok' : 'error',
+    });
+    return {
+      command: `wasm:${relWasmPath}`,
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      killed: res.killed,
+      timedOut: res.timedOut,
+      durationMs: res.durationMs,
+      isolationUsed: res.isolationUsed,
+    };
   }
 
   private scrub(text: string): string {
@@ -392,104 +468,80 @@ export class LocalEnvironmentRuntime implements EnvironmentRuntime {
     }
 
     const startedAt = Date.now();
-    const isWin = process.platform === 'win32';
-    const exe = isWin ? 'powershell.exe' : '/bin/sh';
-    const args = isWin
-      ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', trimmed]
-      : ['-c', trimmed];
-
     const headerColor = opts.initiatedBy === 'agent' ? '\x1b[32m' : '\x1b[36m';
     this.appendOutput(sess, `${headerColor}[${opts.initiatedBy.toUpperCase()}] $\x1b[0m ${trimmed}\r\n`);
 
     const maxBytes = opts.maxOutputBytes ?? 128 * 1024;
     const timeoutMs = Math.min(Math.max(opts.timeoutMs ?? 60_000, 1_000), 300_000);
-    let stdout = '';
-    let stderr = '';
-    let killed = false;
+    const sandboxId = await this.ensureTier1Sandbox(agent);
+    let spawnedChild: ChildProcessWithoutNullStreams | null = null;
 
-    const child = spawn(exe, args, {
+    const res = await this.tier1Provider.exec({
+      sandboxId,
+      runtime: 'shell',
+      command: trimmed,
       cwd: sess.cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: false,
       env: {
-        ...process.env,
         CC_AGENT_ID: agent.id,
         CC_AGENT_SLUG: agent.slug,
         CC_WORKSPACE_FILES: this.getWorkspaceFilesDir(agent),
         CC_SHARED_DIR: this.sharedDir,
       },
+      networkPolicy: { mode: 'full', hosts: [] },
+      timeoutMs,
+      maxOutputBytes: maxBytes,
+      signal: opts.signal,
+      onChildSpawn: (child) => {
+        spawnedChild = child;
+        sess.runningCommand = trimmed;
+        sess.runningChild = child;
+        this.emitTerminalState(sess);
+      },
+      onStdout: (txt) => {
+        this.appendOutput(sess, txt);
+      },
+      onStderr: (txt) => {
+        this.appendOutput(sess, `\x1b[31m${txt}\x1b[0m`);
+      },
     });
 
-    sess.runningCommand = trimmed;
-    sess.runningChild = child;
-    this.emitTerminalState(sess);
-
-    const onKill = () => {
-      if (!killed) {
-        killed = true;
-        killProcessTree(child);
-      }
-    };
-    opts.signal?.addEventListener('abort', onKill, { once: true });
-    const timer = setTimeout(onKill, timeoutMs);
-    timer.unref?.();
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      const txt = chunk.toString('utf-8');
-      if (stdout.length < maxBytes) stdout += txt.slice(0, maxBytes - stdout.length);
-      this.appendOutput(sess, txt);
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      const txt = chunk.toString('utf-8');
-      if (stderr.length < maxBytes) stderr += txt.slice(0, maxBytes - stderr.length);
-      this.appendOutput(sess, `\x1b[31m${txt}\x1b[0m`);
-    });
-
-    const exitCode = await new Promise<number | null>((resolve) => {
-      child.once('error', (err) => {
-        const msg = err.message;
-        stderr += msg;
-        this.appendOutput(sess, `\x1b[31m${msg}\x1b[0m\r\n`);
-        resolve(1);
-      });
-      child.once('exit', (code) => resolve(code));
-    });
-
-    clearTimeout(timer);
-    opts.signal?.removeEventListener('abort', onKill);
-    if (sess.runningChild === child) {
+    if (spawnedChild && sess.runningChild === spawnedChild) {
       sess.runningChild = null;
       sess.runningCommand = null;
       this.emitTerminalState(sess);
     }
 
-    const durationMs = Date.now() - startedAt;
-    if (killed) {
+    const durationMs = res.durationMs || Date.now() - startedAt;
+    if (res.killed) {
       this.appendOutput(sess, `\x1b[31m[Command terminated after ${durationMs}ms]\x1b[0m\r\n`);
-    } else if (exitCode !== 0) {
-      this.appendOutput(sess, `\x1b[90m[exit ${exitCode ?? 'null'} · ${durationMs}ms]\x1b[0m\r\n`);
+    } else if (res.exitCode !== 0) {
+      this.appendOutput(sess, `\x1b[90m[exit ${res.exitCode ?? 'null'} · ${durationMs}ms]\x1b[0m\r\n`);
     }
 
     this.recordActivity({
       agentId: agent.id,
       category: 'terminal',
-      title: killed ? `Killed: ${trimmed.slice(0, 60)}` : `Ran: ${trimmed.slice(0, 60)}`,
-      detail: `exit=${exitCode ?? 'killed'} (${durationMs}ms)`,
-      status: killed ? 'warning' : exitCode === 0 ? 'ok' : 'error',
+      title: res.killed ? `Killed: ${trimmed.slice(0, 60)}` : `Ran: ${trimmed.slice(0, 60)}`,
+      detail: `exit=${res.exitCode ?? 'killed'} (${durationMs}ms · ${res.isolationUsed})`,
+      status: res.killed ? 'warning' : res.exitCode === 0 ? 'ok' : 'error',
     });
 
     return {
       command: trimmed,
-      exitCode,
-      stdout: this.scrub(stdout),
-      stderr: this.scrub(stderr),
-      killed,
+      exitCode: res.exitCode,
+      stdout: this.scrub(res.stdout),
+      stderr: this.scrub(res.stderr),
+      killed: res.killed,
       durationMs,
     };
   }
 
   killRunningCommand(agentId: string): boolean {
     const sess = this.sessions.get(agentId);
+    const sandboxId = this.sandboxIds.get(agentId);
+    if (sandboxId) {
+      void this.tier1Provider.killExec(sandboxId);
+    }
     if (!sess?.runningChild) return false;
     const child = sess.runningChild;
     sess.runningChild = null;
@@ -512,6 +564,7 @@ export class LocalEnvironmentRuntime implements EnvironmentRuntime {
     for (const agentId of Array.from(this.sessions.keys())) {
       if (this.killRunningCommand(agentId)) count += 1;
     }
+    void this.tier1Provider.stopAll();
     return count;
   }
 

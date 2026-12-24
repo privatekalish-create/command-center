@@ -818,8 +818,8 @@ export function AgentModal({ open, editingAgent, providers, browserProfiles = []
                 className="px-2 py-1 border font-mono-tech text-[10px] outline-none"
                 style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
               >
-                <option value="native">Native (Default — no Docker required)</option>
-                <option value="isolated_desktop">Isolated Desktop (Linux Container via Docker)</option>
+                <option value="native">Built-in Sandbox (Default — zero install, no Docker required)</option>
+                <option value="isolated_desktop">Isolated Desktop (Optional Linux OCI Container — Podman / OCI)</option>
               </select>
             </div>
             {envMode === 'isolated_desktop' && (

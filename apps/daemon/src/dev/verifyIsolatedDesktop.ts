@@ -397,6 +397,7 @@ async function main(): Promise<void> {
     serveWeb: false,
     autoConnectMcp: false,
     startScheduler: false,
+    ociTransports: {},
   });
   try {
     const h = await jsonFetch<DockerHealthStatus>(`${offlineDaemon.url}/api/desktops/health`);
@@ -510,8 +511,8 @@ async function main(): Promise<void> {
     // Wake both and test separate Chromium cookies over CDP bridge!
     const alphaWake = await jsonFetch<{ desktop: DesktopContainerState }>(`${daemon.url}/api/desktops/${alpha.id}/wake`, { method: 'POST', headers: authHdr });
     const betaWake = await jsonFetch<{ desktop: DesktopContainerState }>(`${daemon.url}/api/desktops/${beta.id}/wake`, { method: 'POST', headers: authHdr });
-    assert.equal(alphaWake.status, 200);
-    assert.equal(betaWake.status, 200);
+    assert.equal(alphaWake.status, 200, `alphaWake failed: ${JSON.stringify(alphaWake.data)}`);
+    assert.equal(betaWake.status, 200, `betaWake failed: ${JSON.stringify(betaWake.data)}`);
 
     const alphaProf = daemon.browserManager.resolveProfileForAgent(alpha.id);
     const betaProf = daemon.browserManager.resolveProfileForAgent(beta.id);

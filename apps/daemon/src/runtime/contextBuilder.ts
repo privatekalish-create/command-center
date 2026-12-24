@@ -137,7 +137,7 @@ export class ContextBuilder {
           `- Shared folder mount mode: \`${agent.environment.mountSharedFolder}\`.\n` +
           '- Prefer snapshot-driven `browser_*` tools for web browsing (your container Chromium is bridged to the host Encrypted Vault — secrets are never placed inside the container).\n' +
           '- For non-browser Linux apps (LibreOffice, PDF viewers, desktop scripts), use `desktop_screenshot`, `desktop_open_file`, `desktop_exec`, `desktop_click`, `desktop_type`, `desktop_hotkey`, and `desktop_request_takeover`.\n' +
-          '- If Docker Engine is offline when you need your desktop or browser, call `desktop_start_docker` to start Docker Desktop and wait until it is ready.\n' +
+          '- If the container engine is offline when you need your desktop or browser, call `desktop_start_engine` to start Podman / the configured local OCI engine and wait until it is ready.\n' +
           '</isolated_desktop>',
       );
     }

@@ -9,9 +9,27 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.14.4';
+export const APP_VERSION = '0.15.0';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.0',
+    date: '2026-12-24',
+    title: 'Pluggable 3-Tier Sandbox Provider Layer (Docker Desktop No Longer Required)',
+    changes: {
+      added: [
+        '**Tier 1 Built-in Sandbox (`tier1BuiltinProvider.ts`, `wasmRunner.ts`, `nativeOsIsolator.ts`):** Zero-install default requiring no Docker, WSL2, or VM. Combines Wasmtime / built-in Node `worker_threads` + `node:wasi` Preview1 execution (capability-scoped `/workspace`, zero sockets, memory/timeout Kill Switch) with native OS isolation (`bubblewrap`, Seatbelt, or secret-scrubbed scoped Windows subprocess).',
+        '**Tier 2 Podman-First OCI Runner (`ociTransport.ts`, `podmanEngineClient.ts`, `containerdEngineClient.ts`, `tier2OciProvider.ts`):** Replaces Docker Desktop for optional local containers and `isolated_desktop` Linux VMs using rootless **Podman** (Apache 2.0) first, with optional `containerd` (`nerdctl`) and existing Docker Engine compatibility.',
+        '**Tier 3 Remote Linux microVM Runner (`tier3RemoteProvider.ts`, `mockRemoteSandboxServer.ts`, `docs/REMOTE-SANDBOX-PROTOCOL.md`):** Authenticated HTTPS/NDJSON client (host-only Vault Bearer handle or mTLS) for enterprise Firecracker microVMs or remote Podman, enforcing `allowedRemoteEndpoints`, wire `maxNetworkPolicy` clamping, and zero-leak secret scrubbing.',
+        '**`SandboxRegistry` & Enterprise Policy Lockdown:** Added `GET /api/sandboxes/providers`, `GET /api/sandboxes/health`, `PATCH /api/sandboxes/policy`, `POST /api/sandboxes/stop-all`, `POST /api/sandboxes/tier3/test`, and `POST /api/environments/engine/start`, with HTTP `403` locks on both `/api/sandboxes/policy` and `/api/settings/global`.',
+        'Added engine-agnostic `desktop_start_engine` tool (with `desktop_start_docker` alias), `migration_desktop_start_engine_v1`, root `NOTICE` Apache-2.0 attributions, and verification suites `verify:sandbox-tier1`, `verify:sandbox-tier2`, and `verify:sandbox-tier3`.',
+      ],
+      changed: [
+        'Refactored **Global Settings > Environments**, `AgentModal`, `LiveDesktopPanel`, and `setupPrerequisites.ps1` to be Docker-agnostic (Podman install option, `START ENGINE`, disabled Build/Wake when offline, live Tier 3 config + Test Connection, and Enterprise Lock badge).',
+        'Increased `OciHttpEngineClient.ping()` timeout to `5s` and added `hasContainerLogs()` proxy delegation on `OciEngineTransport` to eliminate Resource Saver wake flakes and mock transport probe stalls.',
+      ],
+    },
+  },
   {
     version: '0.14.4',
     date: '2026-12-23',

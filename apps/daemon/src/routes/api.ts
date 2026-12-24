@@ -26,6 +26,7 @@ import {
   MarkdownContentInputSchema,
   ResolveApprovalInputSchema,
   resolveEffectiveCompactionPolicy,
+  SandboxPolicySettingsSchema,
   SaveTeachSkillInputSchema,
   SendMessageInputSchema,
   SetAgentApprovalModeInputSchema,
@@ -59,6 +60,7 @@ import { persistRemoteAccessConfig, type DaemonConfig } from '../config/config.j
 import type { CommandCenterStore } from '../db/database.js';
 import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
+import { PolicyLockedError, type SandboxRegistry } from '../env/sandboxRegistry.js';
 import type { McpHub } from '../mcp/mcpHub.js';
 import type { AuthFlowManager } from '../providers/authFlowManager.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
@@ -104,6 +106,7 @@ export interface ApiDependencies {
   browserManager: BrowserManager;
   environmentRuntime?: EnvironmentRuntime;
   desktopRuntime?: ContainerDesktopRuntime;
+  sandboxRegistry?: SandboxRegistry;
   teachRecorder: TeachRecorder;
   routineScheduler: RoutineScheduler;
 }
@@ -123,6 +126,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     browserManager,
     environmentRuntime,
     desktopRuntime,
+    sandboxRegistry,
     teachRecorder,
     routineScheduler,
   } = deps;
@@ -1765,18 +1769,31 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     };
   });
 
-  app.patch('/api/settings/global', async (req) => {
+  app.patch('/api/settings/global', async (req, reply) => {
     const patch = GlobalSettingsPatchSchema.parse(req.body);
+    if (patch.desktopEnvironments?.sandboxPolicy && sandboxRegistry) {
+      try {
+        sandboxRegistry.assertPatchAllowed(patch.desktopEnvironments.sandboxPolicy);
+      } catch (err) {
+        if (err instanceof PolicyLockedError) {
+          return reply.code(403).send({ error: err.message, lockedFields: err.lockedFields });
+        }
+        throw err;
+      }
+    }
     const prev = store.getGlobalSettings();
     const settings = store.patchGlobalSettings(patch);
     applySettingsSideEffects(settings);
     if (
       !prev.providers.localModelsPaused &&
       settings.providers.localModelsPaused &&
-      settings.desktopEnvironments.stopDesktopsOnGamingMode &&
-      desktopRuntime
+      settings.desktopEnvironments.stopDesktopsOnGamingMode
     ) {
-      void desktopRuntime.stopAllDesktops('gaming_mode');
+      if (sandboxRegistry) {
+        void sandboxRegistry.stopAll();
+      } else if (desktopRuntime) {
+        void desktopRuntime.stopAllDesktops('gaming_mode');
+      }
     }
     if (patch.contextMemory?.maxMemoriesPerAgent !== undefined || patch.contextMemory?.memoryCapBehavior === 'prune_oldest') {
       if (settings.contextMemory.memoryCapBehavior === 'prune_oldest') {
@@ -1924,6 +1941,81 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         sqliteBytes + uploadsBytes + backgroundsBytes + browserProfilesBytes + desktopHomesBytes + backupsBytes,
     };
     return breakdown;
+  });
+
+  // ── Pluggable Sandbox Provider APIs (Tier 1 / Tier 2 / Tier 3) ────────────
+  app.get('/api/sandboxes/providers', async (_req, reply) => {
+    if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
+    return sandboxRegistry.getSnapshot();
+  });
+
+  app.get('/api/sandboxes/health', async (_req, reply) => {
+    if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
+    const snapshot = await sandboxRegistry.getSnapshot();
+    return {
+      providers: snapshot.providers,
+      activeTier1ProviderId: snapshot.activeTier1ProviderId,
+      activeTier2ProviderId: snapshot.activeTier2ProviderId,
+      activeTier3ProviderId: snapshot.activeTier3ProviderId,
+      enterprisePolicyLocked: snapshot.enterprisePolicyLocked,
+      lockedFields: snapshot.lockedFields,
+    };
+  });
+
+  app.patch('/api/sandboxes/policy', async (req, reply) => {
+    if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
+    const patch = SandboxPolicySettingsSchema.partial().parse(req.body ?? {});
+    try {
+      sandboxRegistry.assertPatchAllowed(patch);
+    } catch (err) {
+      if (err instanceof PolicyLockedError) {
+        return reply.code(403).send({ error: err.message, lockedFields: err.lockedFields });
+      }
+      throw err;
+    }
+    const settings = store.patchGlobalSettings({
+      desktopEnvironments: { sandboxPolicy: patch },
+    });
+    eventBus.emitEvent({ type: 'settings_updated', data: settings });
+    return sandboxRegistry.getSnapshot();
+  });
+
+  app.post('/api/sandboxes/stop-all', async (_req, reply) => {
+    if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
+    const stopped = await sandboxRegistry.stopAll();
+    return { ok: true, stopped };
+  });
+
+  app.post('/api/sandboxes/tier3/test', async (_req, reply) => {
+    if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
+    try {
+      return await sandboxRegistry.testTier3Connection();
+    } catch (err) {
+      if (err instanceof PolicyLockedError) {
+        return reply.code(403).send({ error: err.message, lockedFields: err.lockedFields });
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/environments/engine/start', async (req, reply) => {
+    if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      providerId?: 'oci-podman' | 'oci-containerd' | 'oci-docker';
+    };
+    const requested = body.providerId;
+    if (requested) {
+      const policy = sandboxRegistry.getEffectivePolicy();
+      if (policy.blockedProviders.includes(requested)) {
+        return reply.code(403).send({
+          started: false,
+          providerId: requested,
+          error: `Container engine '${requested}' is blocked by active sandbox policy.`,
+        });
+      }
+    }
+    const res = await sandboxRegistry.startTier2Engine(requested);
+    return res;
   });
 
   // ── On-Demand Isolated Desktop Container APIs ─────────────────────────────

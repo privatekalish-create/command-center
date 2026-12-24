@@ -52,7 +52,7 @@ export function LiveDesktopPanel({
   const prevTakeOverRef = useRef(false);
 
   const isIsolated = agent.environment?.mode === 'isolated_desktop';
-  const status = desktopState?.status ?? 'docker_offline';
+  const status = desktopState?.status ?? 'engine_offline';
   const isTakeOver = desktopState?.controlMode === 'human_takeover';
 
   useEffect(() => {
@@ -289,7 +289,8 @@ export function LiveDesktopPanel({
   };
 
   const statusMeta: Record<string, { label: string; color: string; bg: string }> = {
-    docker_offline: { label: 'Docker Offline', color: 'var(--status-danger)', bg: 'var(--status-danger-bg)' },
+    engine_offline: { label: 'Container Engine Offline', color: 'var(--status-danger)', bg: 'var(--status-danger-bg)' },
+    docker_offline: { label: 'Container Engine Offline', color: 'var(--status-danger)', bg: 'var(--status-danger-bg)' },
     asleep: { label: 'Asleep', color: 'var(--text-muted)', bg: 'var(--bg-elevated)' },
     waking: { label: 'Waking...', color: 'var(--accent-primary)', bg: 'var(--accent-bg)' },
     stopping: { label: 'Stopping...', color: 'var(--accent-primary)', bg: 'var(--accent-bg)' },
@@ -304,10 +305,10 @@ export function LiveDesktopPanel({
     return (
       <div className="p-4 border control-radius space-y-2 text-xs" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}>
         <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
-          NATIVE ENVIRONMENT ACTIVE
+          BUILT-IN SANDBOX (TIER 1) ACTIVE
         </div>
         <p style={{ color: 'var(--text-secondary)' }}>
-          {agent.name} uses the host workspace and embedded Playwright browser. To run an isolated Linux desktop container, edit this agent and switch Environment Mode to <strong>Isolated Desktop (Docker)</strong>.
+          {agent.name} uses the zero-install Tier 1 Built-in Sandbox (Native OS + WebAssembly) and embedded Playwright browser. To run a full isolated Linux desktop container via Podman or another OCI engine, edit this agent and switch Environment Mode to <strong>Isolated Desktop (Optional Linux OCI Container)</strong>.
         </p>
       </div>
     );
@@ -340,7 +341,7 @@ export function LiveDesktopPanel({
         </div>
 
         <div className="flex items-center gap-1 flex-wrap">
-          {status === 'docker_offline' ? (
+          {status === 'engine_offline' || status === 'docker_offline' ? (
             <button
               type="button"
               disabled={busy}
@@ -578,14 +579,14 @@ export function LiveDesktopPanel({
               });
             }}
           />
-        ) : status === 'docker_offline' ? (
+        ) : status === 'engine_offline' || status === 'docker_offline' ? (
           <div className="p-4 max-w-sm text-center space-y-2.5">
             <Monitor className="w-8 h-8 mx-auto opacity-50" style={{ color: 'var(--status-danger)' }} />
             <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-              DOCKER ENGINE OFFLINE
+              NO LOCAL CONTAINER ENGINE ONLINE
             </div>
             <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Start Docker Desktop (Windows 11 WSL2) or the Docker daemon (Linux) to wake this isolated Linux desktop. All native agents continue working normally.
+              Start <strong>Podman</strong> (recommended, Apache 2.0, rootless) or another compatible OCI engine to wake this isolated Linux desktop. All Tier 1 Built-in Sandbox agents continue working normally with zero container engine required.
             </p>
             <div className="flex items-center justify-center gap-2">
               <button

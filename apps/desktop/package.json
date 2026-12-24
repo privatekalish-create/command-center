@@ -1,6 +1,6 @@
 {
   "name": "@command-center/desktop",
-  "version": "0.14.4",
+  "version": "0.15.0",
   "private": true,
   "type": "commonjs",
   "description": "Command Center — Self-hosted multi-agent desktop workspace",

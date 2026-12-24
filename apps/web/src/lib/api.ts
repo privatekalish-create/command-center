@@ -43,6 +43,8 @@ import type {
   MessageActivityStep,
   MessageAttachmentRecord,
   MessageRecord,
+  SandboxPolicySettings,
+  SandboxRegistrySnapshot,
   ModelCatalogEntry,
   ProviderAuthSession,
   ProviderFamilyCatalogItem,
@@ -642,6 +644,29 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ settings }),
     }),
+
+  // Pluggable Sandbox Providers (Tier 1 / Tier 2 / Tier 3)
+  getSandboxProviders: () => apiFetch<SandboxRegistrySnapshot>('/api/sandboxes/providers'),
+  updateSandboxPolicy: (patch: Partial<SandboxPolicySettings>) =>
+    apiFetch<SandboxRegistrySnapshot>('/api/sandboxes/policy', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  stopAllSandboxes: () =>
+    apiFetch<{ ok: boolean; stopped: number }>('/api/sandboxes/stop-all', { method: 'POST' }),
+  testTier3Runner: () =>
+    apiFetch<{ health: SandboxRegistrySnapshot['providers'][number]['health']; snapshot: SandboxRegistrySnapshot }>(
+      '/api/sandboxes/tier3/test',
+      { method: 'POST' },
+    ),
+  startContainerEngine: (providerId?: 'oci-podman' | 'oci-containerd' | 'oci-docker') =>
+    apiFetch<{ started: boolean; providerId: string | null; error?: string }>(
+      '/api/environments/engine/start',
+      {
+        method: 'POST',
+        body: JSON.stringify(providerId ? { providerId } : {}),
+      },
+    ),
 
   // On-Demand Isolated Desktop Containers
   getDockerHealth: () => apiFetch<DockerHealthStatus>('/api/desktops/health'),

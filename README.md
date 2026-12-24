@@ -2,7 +2,7 @@
 
 **Command Center** is a self-hosted, locally run multi-agent workspace for Windows 11 (primary) and Linux. It ships as both a local web app and a packaged Electron desktop application (`.exe`), storing all chats, agent workspaces, memory, tool audit logs, dashboards, and encrypted credentials on your own disk in SQLite with zero telemetry and no external control plane.
 
-> **Version:** `0.14.4` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
+> **Version:** `0.15.0` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
 
 ---
 
@@ -35,10 +35,11 @@ Switch approval strictness per agent directly from the composer footer (with glo
 - **Unrestricted:** Auto-runs mutations without prompts while keeping hard payment / `vault_fill_card` approvals enforced in code.
 - **Kill Switch:** Per-agent **Stop** and global **Stop All** buttons immediately abort active LLM streams, CLI subprocesses, browser actions, and terminal commands.
 
-### Embedded Agent Browser & On-Demand Isolated Desktop VMs
-- **Native Mode (default):** Every new agent receives its own persistent Playwright/Chromium browser profile with a live CDP **Browser** panel (Watch / Take Over / Hand Back), workspace **Files** explorer, streaming **Terminal**, and **Activity** feed.
-- **Isolated Desktop Mode (opt-in per agent):** Uses Docker Desktop / WSL2 (Windows 11) or Docker Engine (Linux) to run an on-demand Linux desktop container (`command-center-desktop:latest`) with XFCE/Openbox, KasmVNC live Watch/Take Over streaming, persistent `/home/agent` storage, GUI/CLI utilities (Chromium, LibreOffice, `xfce4-terminal`, `pcmanfm`, `mousepad`, `evince`, `feh`, `ristretto`, `node`/`npm`, `python3`, `ffmpeg`, network & archive tools), idle auto-sleep, and host-bridged Playwright CDP + Vault autofill.
-- **VM-Only Docker Wake:** Agents granted an `isolated_desktop` environment get `desktop_start_docker` (strictly hidden and blocked for `native` agents) so they can start Docker Desktop / daemon when offline.
+### Pluggable 3-Tier Sandbox Providers (No Docker Desktop Required)
+- **Tier 1 — Built-in Sandbox (Default, Zero-Install):** Works out of the box with zero Docker, WSL2, or VM required. Combines WebAssembly/WASI execution (**Wasmtime** Apache 2.0 when installed, or built-in Node `worker_threads` + `node:wasi` Preview1 worker) with native OS isolation (`bubblewrap` on Linux, Seatbelt on macOS, secret-scrubbed scoped subprocess + process-tree Kill Switch on Windows).
+- **Tier 2 — Local OCI Runner (Podman-First, Optional):** Replaces Docker Desktop for `isolated_desktop` Linux desktop VMs using rootless **Podman** (Apache 2.0) by default, with optional `containerd` (`nerdctl`) or existing Docker Engine detection.
+- **Tier 3 — Remote Linux microVM Runner (Enterprise, Optional):** Connects over authenticated HTTPS/NDJSON (Bearer via host-only Vault handle or mTLS) to a company-hosted **Firecracker** microVM (Apache 2.0) or remote Podman runner, enforcing read-only enterprise policy files (`sandbox-policy.json`). See [docs/REMOTE-SANDBOX-PROTOCOL.md](./docs/REMOTE-SANDBOX-PROTOCOL.md) and [NOTICE](./NOTICE).
+- **VM-Only Engine Wake:** Agents granted an `isolated_desktop` environment get `desktop_start_engine` (with `desktop_start_docker` alias), strictly hidden and blocked for Tier 1 agents.
 
 ### Encrypted Local Vault
 - AES-256-GCM encrypted store (`data/vault.enc`) protected by Windows DPAPI (`CurrentUser`), POSIX `0o600` key file, or an optional `CC_VAULT_PASSPHRASE` environment variable.
@@ -121,7 +122,10 @@ All backend subsystems ship with standalone verification scripts runnable via `n
 | `verify:composer` | Composer `+` menu attachments, multimodal payloads, and Teach a Task flow |
 | `verify:providers` | 5-provider adapter normalization, CLI detection, auth/rate-limit handling, abort |
 | `verify:environment` | Local environment runtime, browser CDP bridge, terminal streaming, files |
-| `verify:desktop-env` | Isolated Docker desktop lifecycle, hardening, Take Over input, `desktop_start_docker` |
+| `verify:desktop-env` | Isolated desktop lifecycle, hardening, Take Over input, `desktop_start_engine` / alias |
+| `verify:sandbox-tier1` | Tier 1 Built-in Sandbox (zero-Docker startup, env scrubbing, WASI sandbox, Kill Switch, policy) |
+| `verify:sandbox-tier2` | Tier 2 Podman-first OCI runner, policy blocking, dynamic switching, `localhost/` image tags |
+| `verify:sandbox-tier3` | Tier 3 Remote Firecracker runner, NDJSON streaming, file sync, zero-leak Vault, enterprise locks |
 | `verify:settings` | Global settings persistence, live hot-reload, backgrounds, and memory cap enforcement |
 | `verify:approval-modes` | `Manual` / `Smart Auto-Approve` / `Unrestricted` and `SafetyClassifier` rules |
 | `verify:activity` | Activity streaming events, SQLite `message_steps`, redaction, and abort handling |
@@ -133,5 +137,7 @@ All backend subsystems ship with standalone verification scripts runnable via `n
 ## Documentation
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — System design, monorepo layout, provider abstraction, token-efficiency pipeline, execution runtimes, and SQLite schema.
-- [SECURITY.md](./SECURITY.md) — Approval modes, `SafetyClassifier`, Encrypted Vault, container isolation, network boundaries, and pre-public hardening checklist.
+- [SECURITY.md](./SECURITY.md) — Approval modes, `SafetyClassifier`, Encrypted Vault, 3-tier sandbox isolation, network boundaries, and pre-public hardening checklist.
+- [docs/REMOTE-SANDBOX-PROTOCOL.md](./docs/REMOTE-SANDBOX-PROTOCOL.md) — Tier 3 HTTPS/NDJSON remote microVM runner protocol & enterprise policy JSON spec.
+- [NOTICE](./NOTICE) — Apache-2.0 attributions for Wasmtime, Podman, and Firecracker.
 - [CHANGELOG.md](./CHANGELOG.md) — Release-by-release changelog.

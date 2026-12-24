@@ -51,6 +51,7 @@ const BUILTIN_RISK_MAP: Record<string, RiskTier> = {
   dashboard_delete_widget: 'DESTRUCTIVE',
   ui_get_appearance: 'READ_ONLY',
   ui_update_appearance: 'WORKSPACE_WRITE',
+  desktop_start_engine: 'WORKSPACE_WRITE',
   desktop_start_docker: 'WORKSPACE_WRITE',
   desktop_screenshot: 'READ_ONLY',
   desktop_open_file: 'WORKSPACE_WRITE',

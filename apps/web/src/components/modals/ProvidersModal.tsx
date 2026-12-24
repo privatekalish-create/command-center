@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
+  ModelCatalogEntry,
   ProviderAuthSession,
   ProviderFamily,
   ProviderFamilyCatalogItem,
@@ -30,7 +31,52 @@ interface ProvidersModalProps {
   onRefresh: () => Promise<void>;
 }
 
-const FAMILY_ORDER: ProviderFamily[] = ['google', 'claude', 'chatgpt', 'grok', 'local'];
+const FAMILY_ORDER: ProviderFamily[] = ['google', 'claude', 'chatgpt', 'grok', 'fireworks', 'local'];
+
+function formatContextShort(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+  return String(tokens);
+}
+
+function getProviderModelOptions(
+  p: ProviderRecord | null | undefined,
+  familyModels: ModelCatalogEntry[],
+): ModelCatalogEntry[] {
+  const out: ModelCatalogEntry[] = [];
+  const seen = new Set<string>();
+  const addEntry = (entry: ModelCatalogEntry) => {
+    const key = entry.id.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(entry);
+  };
+  for (const m of p?.modelCatalog ?? []) addEntry(m);
+  for (const m of familyModels) addEntry(m);
+  for (const rawId of p?.availableModels ?? []) {
+    const id = rawId.trim();
+    if (!id || seen.has(id.toLowerCase())) continue;
+    seen.add(id.toLowerCase());
+    out.push({
+      id,
+      label: id.replace(/^accounts\/[^/]+\/models\//, ''),
+      contextWindow: p?.maxContextTokens ?? 131_072,
+      supportsVision: Boolean(p?.supportsVision),
+      supportsTools: true,
+      supportsReasoningEffort: Boolean(p?.supportsReasoningEffort),
+    });
+  }
+  return out;
+}
+
+function formatModelOptionLabel(m: ModelCatalogEntry): string {
+  const tags = [
+    m.contextWindow ? formatContextShort(m.contextWindow) : null,
+    m.supportsVision ? 'Vision' : null,
+    m.supportsReasoningEffort ? 'Reasoning' : null,
+  ].filter(Boolean);
+  return `${m.label || m.id}${tags.length > 0 ? ` (${tags.join(' · ')})` : ''}`;
+}
 
 function statusBadgeMeta(status: string): { label: string; color: string; bg: string; border: string } {
   switch (status) {
@@ -83,6 +129,7 @@ export function ProvidersModal({
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [refreshingModelsId, setRefreshingModelsId] = useState<string | null>(null);
+  const [savingModelId, setSavingModelId] = useState<string | null>(null);
   const [authModeByFamily, setAuthModeByFamily] = useState<Record<string, 'oauth' | 'api_key'>>({});
   const [apiKeyDraftByFamily, setApiKeyDraftByFamily] = useState<Record<string, string>>({});
   const [activeAuthSession, setActiveAuthSession] = useState<ProviderAuthSession | null>(null);
@@ -97,6 +144,7 @@ export function ProvidersModal({
   const [kind, setKind] = useState<ProviderKind>('openai_compat');
   const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:11434/v1');
   const [model, setModel] = useState('local-model');
+  const [useCustomEditModel, setUseCustomEditModel] = useState(false);
   const [contextWindow, setContextWindow] = useState(32768);
   const [supportsVision, setSupportsVision] = useState(false);
   const [command, setCommand] = useState('');
@@ -271,6 +319,27 @@ export function ProvidersModal({
     }
   };
 
+  const handleQuickDefaultModelChange = async (p: ProviderRecord, nextModelId: string) => {
+    const trimmed = nextModelId.trim();
+    if (!trimmed) return;
+    setSavingModelId(p.id);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.updateProvider(p.id, { config: { model: trimmed } });
+      const shortLabel =
+        p.modelCatalog?.find((m) => m.id.toLowerCase() === trimmed.toLowerCase())?.label ??
+        trimmed.replace(/^accounts\/[^/]+\/models\//, '');
+      setNotice(`Default model updated for ${p.name}: ${shortLabel}.`);
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingModelId(null);
+    }
+  };
+
   const startEdit = (p: ProviderRecord) => {
     setAddingCustom(false);
     setEditingId(p.id);
@@ -280,7 +349,13 @@ export function ProvidersModal({
     setMaxSlots(p.maxSlots);
     setEnabled(p.enabled);
     setBaseUrl(String(p.config.baseUrl ?? 'http://127.0.0.1:8080/v1'));
-    setModel(String(p.config.model ?? ''));
+    const nextModel = String(p.config.model ?? '');
+    setModel(nextModel);
+    const matchingFam = families.find((f) => f.cliKind === p.kind || f.apiKind === p.kind);
+    const options = getProviderModelOptions(p, matchingFam?.defaultModels ?? []);
+    setUseCustomEditModel(
+      Boolean(nextModel && options.length > 0 && !options.some((m) => m.id.toLowerCase() === nextModel.toLowerCase())),
+    );
     setContextWindow(Number(p.config.contextWindow ?? 32768));
     setSupportsVision(Boolean(p.config.supportsVision ?? p.supportsVision));
     setCommand(String(p.config.command ?? ''));
@@ -293,23 +368,36 @@ export function ProvidersModal({
   const handleSaveCustom = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    const isCloudApi =
+      kind === 'gemini_api' ||
+      kind === 'anthropic_api' ||
+      kind === 'openai_api' ||
+      kind === 'xai_api' ||
+      kind === 'fireworks_api';
+    const existingProv = editingId ? providers.find((p) => p.id === editingId) : undefined;
     const config: Record<string, unknown> =
       kind === 'openai_compat'
         ? { baseUrl: baseUrl.trim(), model: model.trim() || 'local-model', contextWindow, supportsVision }
-        : kind === 'google_acp'
+        : isCloudApi
           ? {
-              command: command.trim() || 'gemini',
-              args: argsText.trim().split(/\s+/).filter(Boolean),
-              model: model.trim(),
-              persistentSessions,
-              sessionIdleTtlMs: Math.max(1, sessionIdleMinutes) * 60_000,
-              bridgeTools,
+              ...(existingProv?.config ?? {}),
+              baseUrl: baseUrl.trim() || undefined,
+              model: model.trim() || String(existingProv?.config.model ?? ''),
             }
-          : {
-              command: command.trim() || undefined,
-              args: argsText.trim().split(/\s+/).filter(Boolean),
-              model: model.trim(),
-            };
+          : kind === 'google_acp'
+            ? {
+                command: command.trim() || 'gemini',
+                args: argsText.trim().split(/\s+/).filter(Boolean),
+                model: model.trim(),
+                persistentSessions,
+                sessionIdleTtlMs: Math.max(1, sessionIdleMinutes) * 60_000,
+                bridgeTools,
+              }
+            : {
+                command: command.trim() || undefined,
+                args: argsText.trim().split(/\s+/).filter(Boolean),
+                model: model.trim(),
+              };
 
     try {
       if (editingId) {
@@ -683,6 +771,11 @@ export function ProvidersModal({
                               <span style={{ color: 'var(--status-success)' }}>STORED IN VAULT</span>
                             )}
                           </div>
+                          {!fam.cliKind && fam.installHint && (
+                            <div className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                              {fam.installHint}
+                            </div>
+                          )}
                           <div className="flex gap-1.5">
                             <input
                               type="password"
@@ -794,6 +887,47 @@ export function ProvidersModal({
                                     {p.healthDetail}
                                   </div>
                                 )}
+                                {(() => {
+                                  const modelOptions = getProviderModelOptions(p, fam.defaultModels);
+                                  if (fam.family === 'local' || modelOptions.length === 0) return null;
+                                  const currentModel = typeof p.config.model === 'string' ? p.config.model.trim() : '';
+                                  const isCustomCurrent =
+                                    Boolean(currentModel) &&
+                                    !modelOptions.some((m) => m.id.toLowerCase() === currentModel.toLowerCase());
+                                  return (
+                                    <label className="flex items-center gap-2 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                                      <span
+                                        className="shrink-0 font-mono-tech text-[9px] tracking-wider"
+                                        style={{ color: 'var(--text-muted)' }}
+                                      >
+                                        DEFAULT MODEL
+                                      </span>
+                                      <select
+                                        aria-label={`Default model for ${p.name}`}
+                                        value={currentModel || modelOptions[0]?.id || ''}
+                                        disabled={savingModelId === p.id}
+                                        onChange={(e) => void handleQuickDefaultModelChange(p, e.target.value)}
+                                        className="flex-1 min-w-0 px-1.5 py-0.5 border outline-none font-mono-tech text-[10px] disabled:opacity-50"
+                                        style={{
+                                          backgroundColor: 'var(--bg-panel)',
+                                          borderColor: 'var(--border-subtle)',
+                                          color: 'var(--text-primary)',
+                                        }}
+                                      >
+                                        {isCustomCurrent && (
+                                          <option value={currentModel}>
+                                            {currentModel.replace(/^accounts\/[^/]+\/models\//, '')} (Custom)
+                                          </option>
+                                        )}
+                                        {modelOptions.map((m) => (
+                                          <option key={m.id} value={m.id}>
+                                            {formatModelOptionLabel(m)}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                  );
+                                })()}
                               </div>
                             );
                           })}
@@ -820,6 +954,7 @@ export function ProvidersModal({
                     setName('Custom Local Server');
                     setBaseUrl('http://127.0.0.1:11434/v1');
                     setModel('qwen3:8b');
+                    setUseCustomEditModel(false);
                     setContextWindow(32768);
                     setSupportsVision(false);
                     setMaxSlots(2);
@@ -864,7 +999,19 @@ export function ProvidersModal({
                   </span>
                   <select
                     value={kind}
-                    onChange={(e) => setKind(e.target.value as ProviderKind)}
+                    onChange={(e) => {
+                      const nextKind = e.target.value as ProviderKind;
+                      setKind(nextKind);
+                      setUseCustomEditModel(false);
+                      if (!editingId) {
+                        const fam = families.find((f) => f.cliKind === nextKind || f.apiKind === nextKind);
+                        if (fam) {
+                          if (fam.defaultApiBaseUrl) setBaseUrl(fam.defaultApiBaseUrl);
+                          if (fam.defaultModels[0]?.id) setModel(fam.defaultModels[0].id);
+                          else if (nextKind === 'openai_compat') setModel('local-model');
+                        }
+                      }
+                    }}
                     className="w-full px-2 py-1.5 border outline-none"
                     style={{
                       backgroundColor: 'var(--bg-input)',
@@ -881,6 +1028,7 @@ export function ProvidersModal({
                     <option value="openai_api">OpenAI Responses API</option>
                     <option value="grok_cli">Grok CLI (xAI)</option>
                     <option value="xai_api">xAI API</option>
+                    <option value="fireworks_api">Fireworks AI API</option>
                   </select>
                 </label>
               </div>
@@ -949,57 +1097,226 @@ export function ProvidersModal({
                 </div>
               )}
 
-              {(kind === 'google_acp' || kind === 'claude_cli' || kind === 'codex_cli' || kind === 'grok_cli') && (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <label className="space-y-1">
-                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        CLI COMMAND
-                      </span>
-                      <input
-                        value={command}
-                        onChange={(e) => setCommand(e.target.value)}
-                        className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
-                        style={{
-                          backgroundColor: 'var(--bg-input)',
-                          borderColor: 'var(--border-subtle)',
-                          color: 'var(--text-primary)',
-                        }}
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        DEFAULT MODEL
-                      </span>
-                      <input
-                        value={model}
-                        onChange={(e) => setModel(e.target.value)}
-                        className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
-                        style={{
-                          backgroundColor: 'var(--bg-input)',
-                          borderColor: 'var(--border-subtle)',
-                          color: 'var(--text-primary)',
-                        }}
-                      />
-                    </label>
-                  </div>
-                  <label className="block space-y-1">
-                    <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                      EXTRA ARGS
-                    </span>
-                    <input
-                      value={argsText}
-                      onChange={(e) => setArgsText(e.target.value)}
-                      className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
-                      style={{
-                        backgroundColor: 'var(--bg-input)',
-                        borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-primary)',
-                      }}
-                    />
-                  </label>
-                </div>
-              )}
+              {(kind === 'gemini_api' ||
+                kind === 'anthropic_api' ||
+                kind === 'openai_api' ||
+                kind === 'xai_api' ||
+                kind === 'fireworks_api') &&
+                (() => {
+                  const editingProv = editingId ? providers.find((p) => p.id === editingId) : null;
+                  const matchingFam = families.find((f) => f.apiKind === kind);
+                  const formModelOptions = getProviderModelOptions(
+                    editingProv?.kind === kind ? editingProv : null,
+                    matchingFam?.defaultModels ?? [],
+                  );
+                  const isCustomSelected =
+                    useCustomEditModel ||
+                    (Boolean(model) &&
+                      formModelOptions.length > 0 &&
+                      !formModelOptions.some((m) => m.id.toLowerCase() === model.toLowerCase()));
+                  return (
+                    <div className="space-y-2.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <label className="space-y-1">
+                          <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            {kind === 'fireworks_api'
+                              ? 'BASE URL (e.g. https://api.fireworks.ai/inference/v1)'
+                              : 'BASE URL'}
+                          </span>
+                          <input
+                            value={baseUrl}
+                            onChange={(e) => setBaseUrl(e.target.value)}
+                            className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                            style={{
+                              backgroundColor: 'var(--bg-input)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-primary)',
+                            }}
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            DEFAULT MODEL
+                          </span>
+                          {formModelOptions.length > 0 ? (
+                            <select
+                              aria-label="Default Model"
+                              value={isCustomSelected ? '__custom__' : model || formModelOptions[0]?.id || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === '__custom__') {
+                                  setUseCustomEditModel(true);
+                                } else {
+                                  setUseCustomEditModel(false);
+                                  setModel(val);
+                                }
+                              }}
+                              className="w-full px-2 py-1.5 border outline-none font-mono-tech text-[11px]"
+                              style={{
+                                backgroundColor: 'var(--bg-input)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {formModelOptions.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {formatModelOptionLabel(m)}
+                                </option>
+                              ))}
+                              <option value="__custom__">Custom model ID...</option>
+                            </select>
+                          ) : (
+                            <input
+                              value={model}
+                              onChange={(e) => setModel(e.target.value)}
+                              className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                              style={{
+                                backgroundColor: 'var(--bg-input)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-primary)',
+                              }}
+                            />
+                          )}
+                        </label>
+                      </div>
+                      {formModelOptions.length > 0 && isCustomSelected && (
+                        <label className="block space-y-1">
+                          <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            CUSTOM MODEL ID
+                          </span>
+                          <input
+                            value={model}
+                            onChange={(e) => setModel(e.target.value)}
+                            placeholder={
+                              kind === 'fireworks_api'
+                                ? 'accounts/fireworks/models/deepseek-v4p1-flash'
+                                : 'Enter official model ID...'
+                            }
+                            className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                            style={{
+                              backgroundColor: 'var(--bg-input)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-primary)',
+                            }}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  );
+                })()}
+
+              {(kind === 'google_acp' || kind === 'claude_cli' || kind === 'codex_cli' || kind === 'grok_cli') &&
+                (() => {
+                  const editingProv = editingId ? providers.find((p) => p.id === editingId) : null;
+                  const matchingFam = families.find((f) => f.cliKind === kind);
+                  const formModelOptions = getProviderModelOptions(
+                    editingProv?.kind === kind ? editingProv : null,
+                    matchingFam?.defaultModels ?? [],
+                  );
+                  const isCustomSelected =
+                    useCustomEditModel ||
+                    (Boolean(model) &&
+                      formModelOptions.length > 0 &&
+                      !formModelOptions.some((m) => m.id.toLowerCase() === model.toLowerCase()));
+                  return (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <label className="space-y-1">
+                          <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            CLI COMMAND
+                          </span>
+                          <input
+                            value={command}
+                            onChange={(e) => setCommand(e.target.value)}
+                            className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                            style={{
+                              backgroundColor: 'var(--bg-input)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-primary)',
+                            }}
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            DEFAULT MODEL
+                          </span>
+                          {formModelOptions.length > 0 ? (
+                            <select
+                              aria-label="Default Model"
+                              value={isCustomSelected ? '__custom__' : model || formModelOptions[0]?.id || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === '__custom__') {
+                                  setUseCustomEditModel(true);
+                                } else {
+                                  setUseCustomEditModel(false);
+                                  setModel(val);
+                                }
+                              }}
+                              className="w-full px-2 py-1.5 border outline-none font-mono-tech text-[11px]"
+                              style={{
+                                backgroundColor: 'var(--bg-input)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {formModelOptions.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {formatModelOptionLabel(m)}
+                                </option>
+                              ))}
+                              <option value="__custom__">Custom model ID...</option>
+                            </select>
+                          ) : (
+                            <input
+                              value={model}
+                              onChange={(e) => setModel(e.target.value)}
+                              className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                              style={{
+                                backgroundColor: 'var(--bg-input)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-primary)',
+                              }}
+                            />
+                          )}
+                        </label>
+                      </div>
+                      {formModelOptions.length > 0 && isCustomSelected && (
+                        <label className="block space-y-1">
+                          <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            CUSTOM MODEL ID
+                          </span>
+                          <input
+                            value={model}
+                            onChange={(e) => setModel(e.target.value)}
+                            placeholder="Enter official model ID..."
+                            className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                            style={{
+                              backgroundColor: 'var(--bg-input)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-primary)',
+                            }}
+                          />
+                        </label>
+                      )}
+                      <label className="block space-y-1">
+                        <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                          EXTRA ARGS
+                        </span>
+                        <input
+                          value={argsText}
+                          onChange={(e) => setArgsText(e.target.value)}
+                          className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                      </label>
+                    </div>
+                  );
+                })()}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
                 <label className="space-y-1">

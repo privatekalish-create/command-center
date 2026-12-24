@@ -17,6 +17,8 @@ function getProviderFamilyBadge(kind: ProviderKind): string {
     case 'grok_cli':
     case 'xai_api':
       return 'GROK';
+    case 'fireworks_api':
+      return 'FIREWORKS';
     case 'openai_compat':
     default:
       return 'LOCAL';
@@ -131,10 +133,13 @@ export function RosterRail({
                     const shortProvider = primary ? getProviderFamilyBadge(primary.kind) : 'NONE';
                     const isAuthExpired = primary?.healthStatus === 'auth_expired';
                     const isRateLimited = primary?.healthStatus === 'rate_limited';
-                    const activeModel =
+                    const rawModel =
                       agent.modelOverride ||
                       (typeof primary?.config?.model === 'string' && primary.config.model.trim()) ||
                       '';
+                    const activeModel =
+                      primary?.modelCatalog?.find((m) => m.id.toLowerCase() === rawModel.toLowerCase())?.label ||
+                      rawModel.replace(/^accounts\/[^/]+\/models\//, '');
                     const badgeTitle = primary
                       ? `${primary.name}${activeModel ? ` · ${activeModel}` : ''}${
                           isAuthExpired ? ' (Auth Expired)' : isRateLimited ? ' (Rate Limited)' : ''

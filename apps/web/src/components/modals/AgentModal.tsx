@@ -54,6 +54,7 @@ export function AgentModal({
   const [primaryProviderId, setPrimaryProviderId] = useState<string>('');
   const [fallbackProviderId, setFallbackProviderId] = useState<string>('');
   const [modelOverride, setModelOverride] = useState('');
+  const [modelSearch, setModelSearch] = useState('');
   const [useCustomModel, setUseCustomModel] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<'' | ReasoningEffort>('');
   const [privacyStrict, setPrivacyStrict] = useState(false);
@@ -89,6 +90,7 @@ export function AgentModal({
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setModelSearch('');
     setRefreshingModels(false);
     const currentEditing = editingAgentRef.current;
     const currentProviders = providersRef.current;
@@ -477,6 +479,7 @@ export function AgentModal({
                   const nextId = e.target.value;
                   setPrimaryProviderId(nextId);
                   setModelOverride('');
+                  setModelSearch('');
                   setUseCustomModel(false);
                   setReasoningEffort('');
                 }}
@@ -564,17 +567,46 @@ export function AgentModal({
               typeof selectedProv?.config?.model === 'string' && selectedProv.config.model.trim()
                 ? selectedProv.config.model.trim()
                 : '';
-            const defaultModelLabel = defaultModelId
-              ? `Provider Default (${defaultModelId})`
+            const defaultCatalogEntry = defaultModelId
+              ? catalog.find((m) => m.id.toLowerCase() === defaultModelId.toLowerCase())
+              : undefined;
+            const defaultModelDisplay = defaultCatalogEntry?.label
+              ? defaultCatalogEntry.label
+              : defaultModelId
+                ? defaultModelId.replace(/^accounts\/[^/]+\/models\//, '')
+                : '';
+            const defaultModelLabel = defaultModelDisplay
+              ? `Provider Default (${defaultModelDisplay})`
               : 'Provider Default';
+            const totalModels = catalog.length + extraModels.length;
+            const showModelFilter = totalModels > 10;
+            const query = modelSearch.trim().toLowerCase();
+            const filteredCatalog = query
+              ? catalog.filter((m) => {
+                  if (modelOverride && m.id === modelOverride) return true;
+                  if (m.id.toLowerCase().includes(query)) return true;
+                  if (m.label && m.label.toLowerCase().includes(query)) return true;
+                  if (query.includes('vision') && m.supportsVision) return true;
+                  if (query.includes('reasoning') && m.supportsReasoningEffort) return true;
+                  return false;
+                })
+              : catalog;
+            const filteredExtras = query
+              ? extraModels.filter(
+                  (id) => (modelOverride && id === modelOverride) || id.toLowerCase().includes(query),
+                )
+              : extraModels;
+            const shownModels = filteredCatalog.length + filteredExtras.length;
             const selectValue = useCustomModel ? '__custom__' : modelOverride;
 
             return (
               <div className="space-y-2.5">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <label className="block space-y-1">
+                  <div className="block space-y-1">
                     <span className="flex items-center justify-between gap-2 font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                      <span>MODEL</span>
+                      <span>
+                        MODEL{query && showModelFilter ? ` (${shownModels}/${totalModels})` : ''}
+                      </span>
                       {primaryProviderId && (
                         <button
                           type="button"
@@ -597,6 +629,22 @@ export function AgentModal({
                         </button>
                       )}
                     </span>
+                    {showModelFilter && (
+                      <input
+                        type="search"
+                        aria-label="Filter models"
+                        data-testid="agent-modal-model-filter"
+                        value={modelSearch}
+                        onChange={(e) => setModelSearch(e.target.value)}
+                        placeholder={`Filter ${totalModels} models (e.g. deepseek, qwen, kimi, vision)...`}
+                        className="w-full px-2 py-1 border outline-none font-mono-tech text-[10.5px]"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                        }}
+                      />
+                    )}
                     <select
                       aria-label="Model"
                       value={selectValue}
@@ -628,7 +676,7 @@ export function AgentModal({
                       }}
                     >
                       <option value="">{defaultModelLabel}</option>
-                      {catalog.map((m) => {
+                      {filteredCatalog.map((m) => {
                         const tags = [
                           m.contextWindow ? formatContextWindow(m.contextWindow) : null,
                           m.supportsVision ? 'Vision' : null,
@@ -641,14 +689,14 @@ export function AgentModal({
                           </option>
                         );
                       })}
-                      {extraModels.map((id) => (
+                      {filteredExtras.map((id) => (
                         <option key={id} value={id}>
                           {id}
                         </option>
                       ))}
                       <option value="__custom__">Custom model ID...</option>
                     </select>
-                  </label>
+                  </div>
 
                   {supportsReasoning ? (
                     <label className="block space-y-1">
@@ -703,7 +751,11 @@ export function AgentModal({
                         borderColor: 'var(--border-subtle)',
                         color: 'var(--text-primary)',
                       }}
-                      placeholder="e.g. gemini-helium, claude-sonnet-5-6, gpt-6.2-sol, grok-4.7"
+                      placeholder={
+                        selectedProv?.kind === 'fireworks_api'
+                          ? 'e.g. accounts/fireworks/models/deepseek-v4p1-flash'
+                          : 'e.g. gemini-helium, claude-sonnet-5-6, gpt-6.2-sol, grok-4.7, accounts/fireworks/models/...'
+                      }
                     />
                   </label>
                 )}

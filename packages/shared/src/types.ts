@@ -13,11 +13,12 @@ export const ProviderKindSchema = z.enum([
   'openai_api',
   'grok_cli',
   'xai_api',
+  'fireworks_api',
   'openai_compat',
 ]);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 
-export const ProviderFamilySchema = z.enum(['google', 'claude', 'chatgpt', 'grok', 'local']);
+export const ProviderFamilySchema = z.enum(['google', 'claude', 'chatgpt', 'grok', 'fireworks', 'local']);
 export type ProviderFamily = z.infer<typeof ProviderFamilySchema>;
 
 export const HealthStatusSchema = z.enum([
@@ -181,6 +182,15 @@ export const XaiApiConfigSchema = z.object({
 });
 export type XaiApiConfig = z.infer<typeof XaiApiConfigSchema>;
 
+export const FireworksApiConfigSchema = z.object({
+  model: z.string().min(1).default('accounts/fireworks/models/deepseek-v4p1-flash'),
+  apiKeyEnv: z.string().default('FIREWORKS_API_KEY'),
+  apiKey: z.string().default(''),
+  vaultKeyHandle: z.string().default(''),
+  baseUrl: z.string().default('https://api.fireworks.ai/inference/v1'),
+});
+export type FireworksApiConfig = z.infer<typeof FireworksApiConfigSchema>;
+
 export const ProviderConfigSchema = z.union([
   GoogleAcpConfigSchema,
   OpenAICompatConfigSchema,
@@ -191,6 +201,7 @@ export const ProviderConfigSchema = z.union([
   OpenAIApiConfigSchema,
   GrokCliConfigSchema,
   XaiApiConfigSchema,
+  FireworksApiConfigSchema,
 ]);
 export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
 

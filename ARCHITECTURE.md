@@ -124,6 +124,7 @@ All model providers implement a single normalized `ModelProviderAdapter` contrac
 | Claude (Anthropic) | `claudeCliAdapter.ts` (`claude`) | `anthropicApiAdapter.ts` |
 | ChatGPT (OpenAI) | `codexCliAdapter.ts` (`codex`) | `openaiApiAdapter.ts` |
 | Grok (xAI) | `grokCliAdapter.ts` (`grok`) | `xaiApiAdapter.ts` |
+| Fireworks AI | — | `fireworksApiAdapter.ts` (`api.fireworks.ai/inference/v1`) |
 | Local Servers | — | `openAICompatAdapter.ts` (Ollama, `llama-server`, LM Studio, vLLM) |
 
 Supporting components:

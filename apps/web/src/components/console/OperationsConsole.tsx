@@ -18,6 +18,7 @@ import {
   type MessageAttachmentRecord,
   type MessageRecord,
   type ProviderRecord,
+  type ReasoningEffort,
   type ResolveApprovalInput,
   type TeachDraftCardPayload,
   type TeachRecordingRecord,
@@ -26,6 +27,8 @@ import {
 import {
   AlertTriangle,
   ArrowRight,
+  Check,
+  ChevronDown,
   Download,
   Eye,
   FileText,
@@ -35,6 +38,7 @@ import {
   Lock,
   MessageSquarePlus,
   Minimize2,
+  RefreshCw,
   Send,
   Server,
   Settings2,
@@ -117,6 +121,7 @@ interface OperationsConsoleProps {
   verboseMode?: boolean;
   onToggleVerboseMode?: () => void;
   onOpenProviders: () => void;
+  onRefreshProviders?: () => Promise<void>;
   onReauthProvider?: (providerId?: string) => void;
   onDismissProviderAlert?: () => void;
   onTakeOverInBrowser?: (profileId: string) => void;
@@ -209,6 +214,7 @@ export function OperationsConsole({
   verboseMode = false,
   onToggleVerboseMode,
   onOpenProviders,
+  onRefreshProviders,
   onReauthProvider,
   onDismissProviderAlert,
   onTakeOverInBrowser,
@@ -229,6 +235,11 @@ export function OperationsConsole({
   const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
   const [sessionBusy, setSessionBusy] = useState<'compact' | 'fresh' | 'delete' | null>(null);
   const [sessionToast, setSessionToast] = useState<string | null>(null);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [modelMenuSearch, setModelMenuSearch] = useState('');
+  const [modelMenuBusy, setModelMenuBusy] = useState(false);
+  const [modelMenuRefreshing, setModelMenuRefreshing] = useState(false);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
   const freshMenuRef = useRef<HTMLDivElement>(null);
   const dragCounterRef = useRef(0);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -254,6 +265,8 @@ export function OperationsConsole({
     setPendingItems([]);
     setAttachError(null);
     setFreshMenuOpen(false);
+    setModelMenuOpen(false);
+    setModelMenuSearch('');
     setConfirmDeleteActive(false);
     setCarryOverSummary(false);
     setSessionToast(null);
@@ -281,6 +294,26 @@ export function OperationsConsole({
       document.removeEventListener('keydown', onKey);
     };
   }, [freshMenuOpen]);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setModelMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [modelMenuOpen]);
 
   useEffect(() => {
     if (!isNearBottomRef.current) return;
@@ -466,9 +499,17 @@ export function OperationsConsole({
   };
 
   const providerOnline = provider?.healthStatus === 'healthy';
+  const defaultProviderModelId =
+    typeof provider?.config?.model === 'string' && provider.config.model.trim()
+      ? provider.config.model.trim()
+      : '';
+  const rawModelId = agent.modelOverride || defaultProviderModelId;
+  const matchedCatalogEntry = provider?.modelCatalog?.find(
+    (m) => m.id.toLowerCase() === rawModelId.toLowerCase(),
+  );
   const modelLabel =
-    agent.modelOverride ||
-    (typeof provider?.config?.model === 'string' && provider.config.model.trim()) ||
+    matchedCatalogEntry?.label ||
+    rawModelId.replace(/^accounts\/[^/]+\/models\//, '') ||
     '';
   const reasoningLabel = agent.reasoningEffort
     ? formatReasoningEffortLabel(agent.reasoningEffort)
@@ -476,6 +517,69 @@ export function OperationsConsole({
   const providerSubtitle = provider
     ? [provider.name, modelLabel, reasoningLabel ? `Effort: ${reasoningLabel}` : ''].filter(Boolean).join(' · ')
     : 'No provider assigned';
+
+  const formatCtxShort = (tokens: number): string => {
+    if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
+    if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+    return String(tokens);
+  };
+
+  const handleQuickModelSelect = async (nextModelId: string) => {
+    if (!provider || modelMenuBusy) return;
+    setModelMenuBusy(true);
+    setAttachError(null);
+    try {
+      const targetId = nextModelId || defaultProviderModelId;
+      const entry = provider.modelCatalog?.find((m) => m.id.toLowerCase() === targetId.toLowerCase());
+      let nextEffort: ReasoningEffort | null | undefined = agent.reasoningEffort ?? null;
+      if (entry && !entry.supportsReasoningEffort) {
+        nextEffort = null;
+      } else if (
+        nextEffort &&
+        entry?.reasoningLevels &&
+        entry.reasoningLevels.length > 0 &&
+        !entry.reasoningLevels.includes(nextEffort)
+      ) {
+        nextEffort = null;
+      }
+      await api.updateAgent(agent.id, {
+        modelOverride: nextModelId || null,
+        reasoningEffort: nextEffort,
+      });
+      setModelMenuOpen(false);
+    } catch (err) {
+      setAttachError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setModelMenuBusy(false);
+    }
+  };
+
+  const handleQuickEffortSelect = async (nextEffort: ReasoningEffort | null) => {
+    if (!provider || modelMenuBusy) return;
+    setModelMenuBusy(true);
+    setAttachError(null);
+    try {
+      await api.updateAgent(agent.id, { reasoningEffort: nextEffort });
+    } catch (err) {
+      setAttachError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setModelMenuBusy(false);
+    }
+  };
+
+  const handleQuickModelRefresh = async () => {
+    if (!provider || modelMenuRefreshing) return;
+    setModelMenuRefreshing(true);
+    setAttachError(null);
+    try {
+      await api.refreshProviderModels(provider.id);
+      await onRefreshProviders?.();
+    } catch (err) {
+      setAttachError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setModelMenuRefreshing(false);
+    }
+  };
   const effectiveRecoveryBanner: ProviderAlert | null =
     providerAlert ??
     (provider && (provider.healthStatus === 'auth_expired' || provider.healthStatus === 'rate_limited')
@@ -589,11 +693,251 @@ export function OperationsConsole({
           </div>
           <div className="flex items-center gap-2 mt-0.5 font-mono-tech text-[11px]">
             <span
-              className={`w-1.5 h-1.5 rounded-full ${providerOnline ? 'pip-executing' : 'pip-offline'}`}
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${providerOnline ? 'pip-executing' : 'pip-offline'}`}
             />
-            <span className="truncate" style={{ color: providerOnline ? 'var(--text-secondary)' : 'var(--text-muted)' }}>
-              {activeRoom ? `Coordinator: ${agent.name} · @mention to address directly` : providerSubtitle}
-            </span>
+            {activeRoom || !provider ? (
+              <span className="truncate" style={{ color: providerOnline ? 'var(--text-secondary)' : 'var(--text-muted)' }}>
+                {activeRoom ? `Coordinator: ${agent.name} · @mention to address directly` : providerSubtitle}
+              </span>
+            ) : (
+              <div className="relative min-w-0" ref={modelMenuRef}>
+                <button
+                  type="button"
+                  data-testid="header-model-switcher-btn"
+                  onClick={() => {
+                    setModelMenuOpen((v) => !v);
+                    setModelMenuSearch('');
+                  }}
+                  title={rawModelId ? `${provider.name} · ${rawModelId}` : provider.name}
+                  className="inline-flex items-center gap-1 max-w-full min-w-0 cursor-pointer hover:brightness-125"
+                  style={{ color: providerOnline ? 'var(--text-secondary)' : 'var(--text-muted)' }}
+                >
+                  <span className="truncate">{providerSubtitle}</span>
+                  <ChevronDown className="w-3 h-3 shrink-0 opacity-75" />
+                </button>
+
+                {modelMenuOpen && (() => {
+                  const catalog = provider.modelCatalog ?? [];
+                  const catalogIds = new Set(catalog.map((m) => m.id.toLowerCase()));
+                  const extras = (provider.availableModels ?? []).filter(
+                    (id) => !catalogIds.has(id.toLowerCase()),
+                  );
+                  const totalCount = catalog.length + extras.length;
+                  const q = modelMenuSearch.trim().toLowerCase();
+                  const filteredCatalog = q
+                    ? catalog.filter((m) => {
+                        if (m.id.toLowerCase().includes(q)) return true;
+                        if (m.label?.toLowerCase().includes(q)) return true;
+                        if (q.includes('vision') && m.supportsVision) return true;
+                        if (q.includes('reasoning') && m.supportsReasoningEffort) return true;
+                        return false;
+                      })
+                    : catalog;
+                  const filteredExtras = q
+                    ? extras.filter((id) => id.toLowerCase().includes(q))
+                    : extras;
+                  const defaultEntry = defaultProviderModelId
+                    ? catalog.find((m) => m.id.toLowerCase() === defaultProviderModelId.toLowerCase())
+                    : undefined;
+                  const defaultLabel =
+                    defaultEntry?.label ||
+                    defaultProviderModelId.replace(/^accounts\/[^/]+\/models\//, '') ||
+                    'Default';
+                  const activeSupportsReasoning = Boolean(
+                    matchedCatalogEntry?.supportsReasoningEffort ?? provider.supportsReasoningEffort,
+                  );
+                  const activeLevels: ReasoningEffort[] =
+                    matchedCatalogEntry?.reasoningLevels && matchedCatalogEntry.reasoningLevels.length > 0
+                      ? matchedCatalogEntry.reasoningLevels
+                      : ['low', 'medium', 'high'];
+
+                  return (
+                    <div
+                      data-testid="header-model-switcher-popover"
+                      className="absolute left-0 top-full mt-1.5 w-80 max-w-[90vw] z-50 border panel-radius p-2.5 shadow-2xl space-y-2 text-xs font-sans"
+                      style={{
+                        backgroundColor: 'var(--bg-panel)',
+                        borderColor: 'var(--border-default)',
+                        color: 'var(--text-primary)',
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono-tech text-[10px] font-semibold truncate" style={{ color: 'var(--accent-primary)' }}>
+                          {provider.name}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={modelMenuRefreshing}
+                          onClick={() => void handleQuickModelRefresh()}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 border font-mono-tech text-[9px] cursor-pointer disabled:opacity-50"
+                          style={{
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                            backgroundColor: 'var(--bg-elevated)',
+                          }}
+                        >
+                          <RefreshCw className={`w-2.5 h-2.5 ${modelMenuRefreshing ? 'animate-spin' : ''}`} />
+                          Refresh
+                        </button>
+                      </div>
+
+                      {totalCount > 10 && (
+                        <input
+                          type="search"
+                          value={modelMenuSearch}
+                          onChange={(e) => setModelMenuSearch(e.target.value)}
+                          placeholder={`Filter ${totalCount} models...`}
+                          className="w-full px-2 py-1 border outline-none font-mono-tech text-[10.5px]"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-primary)',
+                          }}
+                          autoFocus
+                        />
+                      )}
+
+                      <div className="max-h-60 overflow-y-auto space-y-0.5 pr-0.5">
+                        <button
+                          type="button"
+                          disabled={modelMenuBusy}
+                          onClick={() => void handleQuickModelSelect('')}
+                          className="w-full flex items-center justify-between gap-2 px-2 py-1.5 border control-radius text-left cursor-pointer hover:brightness-115 disabled:opacity-50"
+                          style={{
+                            backgroundColor: !agent.modelOverride ? 'var(--accent-bg)' : 'transparent',
+                            borderColor: !agent.modelOverride ? 'var(--border-focus)' : 'transparent',
+                          }}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-medium truncate">
+                              Provider Default ({defaultLabel})
+                            </div>
+                          </div>
+                          {!agent.modelOverride && (
+                            <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                          )}
+                        </button>
+
+                        {filteredCatalog.map((m) => {
+                          const isSelected = agent.modelOverride === m.id;
+                          const tags = [
+                            m.contextWindow ? formatCtxShort(m.contextWindow) : null,
+                            m.supportsVision ? 'Vision' : null,
+                            m.supportsReasoningEffort ? 'Reasoning' : null,
+                          ].filter(Boolean);
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              disabled={modelMenuBusy}
+                              onClick={() => void handleQuickModelSelect(m.id)}
+                              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 border control-radius text-left cursor-pointer hover:brightness-115 disabled:opacity-50"
+                              style={{
+                                backgroundColor: isSelected ? 'var(--accent-bg)' : 'transparent',
+                                borderColor: isSelected ? 'var(--border-focus)' : 'transparent',
+                              }}
+                              title={m.id}
+                            >
+                              <div className="min-w-0">
+                                <div className="text-[11px] font-medium truncate">{m.label || m.id}</div>
+                                {tags.length > 0 && (
+                                  <div className="font-mono-tech text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                                    {tags.join(' · ')}
+                                  </div>
+                                )}
+                              </div>
+                              {isSelected && (
+                                <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                              )}
+                            </button>
+                          );
+                        })}
+
+                        {filteredExtras.map((id) => {
+                          const isSelected = agent.modelOverride === id;
+                          return (
+                            <button
+                              key={id}
+                              type="button"
+                              disabled={modelMenuBusy}
+                              onClick={() => void handleQuickModelSelect(id)}
+                              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 border control-radius text-left cursor-pointer hover:brightness-115 disabled:opacity-50"
+                              style={{
+                                backgroundColor: isSelected ? 'var(--accent-bg)' : 'transparent',
+                                borderColor: isSelected ? 'var(--border-focus)' : 'transparent',
+                              }}
+                            >
+                              <span className="text-[11px] font-mono-tech truncate">
+                                {id.replace(/^accounts\/[^/]+\/models\//, '')}
+                              </span>
+                              {isSelected && (
+                                <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {activeSupportsReasoning && (
+                        <div className="pt-2 border-t space-y-1" style={{ borderColor: 'var(--border-subtle)' }}>
+                          <div className="font-mono-tech text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                            REASONING EFFORT
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            <button
+                              type="button"
+                              disabled={modelMenuBusy}
+                              onClick={() => void handleQuickEffortSelect(null)}
+                              className="px-1.5 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                              style={{
+                                backgroundColor: !agent.reasoningEffort ? 'var(--accent-bg)' : 'var(--bg-input)',
+                                borderColor: !agent.reasoningEffort ? 'var(--border-focus)' : 'var(--border-subtle)',
+                                color: !agent.reasoningEffort ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                              }}
+                            >
+                              Default
+                            </button>
+                            {activeLevels.map((lvl) => {
+                              const active = agent.reasoningEffort === lvl;
+                              return (
+                                <button
+                                  key={lvl}
+                                  type="button"
+                                  disabled={modelMenuBusy}
+                                  onClick={() => void handleQuickEffortSelect(lvl)}
+                                  className="px-1.5 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                                  style={{
+                                    backgroundColor: active ? 'var(--accent-bg)' : 'var(--bg-input)',
+                                    borderColor: active ? 'var(--border-focus)' : 'var(--border-subtle)',
+                                    color: active ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                                  }}
+                                >
+                                  {formatReasoningEffortLabel(lvl)}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setModelMenuOpen(false);
+                            onEditAgent();
+                          }}
+                          className="w-full text-left font-mono-tech text-[10px] px-1 py-0.5 cursor-pointer hover:brightness-125"
+                          style={{ color: 'var(--accent-primary)' }}
+                        >
+                          Switch Provider / Full Agent Settings...
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
           </div>
         </div>
 

@@ -1094,6 +1094,7 @@ export function App() {
               setFocusProviderId(null);
               setProvidersModalOpen(true);
             }}
+            onRefreshProviders={refreshProviders}
             onReauthProvider={(provId) => {
               setFocusProviderId(provId ?? selectedProvider?.id ?? null);
               setProvidersModalOpen(true);

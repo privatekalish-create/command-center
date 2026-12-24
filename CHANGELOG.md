@@ -4,6 +4,15 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.5] - 2026-12-24 — Fireworks AI API Provider & Searchable Model Selection
+### Added
+- **Fireworks AI (`fireworks_api`) Provider Adapter & Vault Integration:** Added official Fireworks AI serverless API support (`https://api.fireworks.ai/inference/v1`, `FIREWORKS_API_KEY` stored in AES-256-GCM Vault scoped to `api.fireworks.ai`, scrubbed from native OS sandbox environments) with streaming SSE, reasoning traces (`reasoning_content` + `reasoning_effort`), multimodal vision, tool calling, `401`/`429` error classification, and Kill Switch abort support. One API key unlocks all Fireworks serverless models.
+- **Curated Fireworks Serverless Catalog & Live `/models` Merge:** Added 20 curated serverless models (DeepSeek V4.1 Flash / V4 Pro / V3.2 / V3.1 / R1, Kimi K3.1 Pro / K3 / K2.6, GLM 5.3 / 5.3 Flash, MiniMax M4 / M3.1 Flash, Qwen3 Coder 480B / Qwen3 235B / Qwen3 VL 8B / Qwen 2.5 VL 72B, GPT-OSS 120B, Llama 4 Maverick / Llama 3.3 70B / Llama 3.1 70B) merged ahead of live discovered `/models` entries while filtering out non-chat/image/audio/embedding endpoints.
+- **Inline & Searchable Model Pickers Everywhere:** Added inline **Default Model** dropdowns on configured cloud/CLI cards and Edit/Add forms in **Settings > Providers** (`ProvidersModal.tsx`), an automatic search/filter bar for 10+ model catalogs in **Create / Edit Agent** (`AgentModal.tsx`), and a clickable **Quick Model Switcher** popover (with search, live refresh, and reasoning effort pills) directly on the agent chat header (`OperationsConsole.tsx`).
+
+### Changed
+- **Catalog Preservation & Per-Model Context Windows:** `ModelRouter.rebuildProvider` now preserves live-refreshed model catalogs when updating a provider's default model (same `kind|baseUrl|vaultKeyHandle` signature), and `sessionCompactor.ts` resolves per-model catalog `contextWindow` values when explicit provider overrides are unset.
+
 ## [0.15.4] - 2026-12-24 — Zero-Docker Architecture, Personal vs. Enterprise Setup Profiles & Legacy Cleanup
 ### Added
 - **Personal vs. Enterprise Setup Profiles (`deploymentProfile`):** Added a 2-card setup profile selector globally in **Global Settings > Environments** (with active banner & `Unrestricted` lock in **Vault & Security**) and per agent in **Create / Edit Agent** (`AgentModal.tsx`) plus `agent_create` / `agent_list_creation_options`.

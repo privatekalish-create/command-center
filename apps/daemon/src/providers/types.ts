@@ -125,6 +125,7 @@ export interface ModelProviderAdapter {
   getSlotMetrics(): SlotMetrics;
   refreshModels?(): Promise<ModelCatalogEntry[]>;
   getModelCatalog?(): ModelCatalogEntry[];
+  seedModelCatalog?(models: ModelCatalogEntry[]): void;
   getRuntimeProbe?(): ProviderRuntimeProbe;
   getPooledSessionCount?(): number;
   invalidateAgentSessions?(agentId: string): Promise<number>;

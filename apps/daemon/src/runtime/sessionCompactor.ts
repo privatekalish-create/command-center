@@ -8,6 +8,7 @@ import {
 } from '@command-center/shared';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
+import { findCatalogModel, getProviderFamily } from '../providers/providerCatalog.js';
 import type { EventBus } from './eventBus.js';
 
 const MAX_SUMMARY_CHARS = 3_500;
@@ -100,12 +101,18 @@ export function resolveAgentContextWindow(
 ): { isLocal: boolean; maxContextTokens: number } {
   const provider = agent.primaryProviderId ? store.getProvider(agent.primaryProviderId) : null;
   const isLocal = provider?.kind === 'openai_compat';
+  const activeModelId = (
+    agent.modelOverride ||
+    (typeof provider?.config?.model === 'string' ? provider.config.model : '')
+  ).trim();
+  const catalogCtx =
+    provider && activeModelId
+      ? findCatalogModel(getProviderFamily(provider.kind), activeModelId)?.contextWindow
+      : undefined;
   const cfgCtx =
     typeof provider?.config?.contextWindow === 'number' && provider.config.contextWindow > 0
       ? provider.config.contextWindow
-      : isLocal
-        ? 16_384
-        : 128_000;
+      : catalogCtx ?? (isLocal ? 16_384 : 128_000);
   return { isLocal, maxContextTokens: cfgCtx };
 }
 

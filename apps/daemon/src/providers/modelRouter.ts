@@ -13,6 +13,7 @@ import type { VaultService } from '../vault/vaultService.js';
 import { AnthropicApiAdapter } from './anthropicApiAdapter.js';
 import { ClaudeCliAdapter } from './claudeCliAdapter.js';
 import { CodexCliAdapter } from './codexCliAdapter.js';
+import { FireworksApiAdapter } from './fireworksApiAdapter.js';
 import { GeminiApiAdapter } from './geminiApiAdapter.js';
 import { GoogleAcpAdapter } from './googleAcpAdapter.js';
 import { GrokCliAdapter } from './grokCliAdapter.js';
@@ -34,9 +35,14 @@ export class ModelRouter {
   private adapters = new Map<string, ModelProviderAdapter>();
   private availableModels = new Map<string, string[]>();
   private modelCatalogs = new Map<string, ModelCatalogEntry[]>();
+  private providerSignatures = new Map<string, string>();
   private runtimeProbes = new Map<string, ProviderRuntimeProbe>();
   private rateLimitResetByProvider = new Map<string, string | null>();
   private healthTimer: ReturnType<typeof setInterval> | null = null;
+
+  private computeProviderSignature(record: ProviderRecord): string {
+    return `${record.kind}|${String(record.config.baseUrl ?? '')}|${String(record.config.vaultKeyHandle ?? '')}`;
+  }
 
   constructor(
     private readonly store: CommandCenterStore,
@@ -70,6 +76,8 @@ export class ModelRouter {
         return new GrokCliAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange);
       case 'xai_api':
         return new XaiApiAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange, this.vault);
+      case 'fireworks_api':
+        return new FireworksApiAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange, this.vault);
       case 'openai_compat':
         return new OpenAICompatAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange, this.vault);
     }
@@ -85,6 +93,7 @@ export class ModelRouter {
         this.adapters.delete(id);
         this.availableModels.delete(id);
         this.modelCatalogs.delete(id);
+        this.providerSignatures.delete(id);
         this.runtimeProbes.delete(id);
         this.rateLimitResetByProvider.delete(id);
       }
@@ -98,6 +107,7 @@ export class ModelRouter {
       try {
         const adapter = this.buildAdapter(record);
         this.adapters.set(record.id, adapter);
+        this.providerSignatures.set(record.id, this.computeProviderSignature(record));
         if (adapter.getModelCatalog) {
           this.modelCatalogs.set(record.id, adapter.getModelCatalog());
         }
@@ -115,6 +125,9 @@ export class ModelRouter {
   rebuildProvider(id: string): void {
     const record = this.store.getProvider(id);
     const existing = this.adapters.get(id);
+    const prevSig = this.providerSignatures.get(id);
+    const prevCatalog = this.modelCatalogs.get(id);
+    const prevAvailable = this.availableModels.get(id);
     if (existing) {
       void existing.dispose?.();
       this.adapters.delete(id);
@@ -122,15 +135,32 @@ export class ModelRouter {
     if (!record) {
       this.availableModels.delete(id);
       this.modelCatalogs.delete(id);
+      this.providerSignatures.delete(id);
       this.runtimeProbes.delete(id);
       this.rateLimitResetByProvider.delete(id);
       return;
     }
+    const nextSig = this.computeProviderSignature(record);
     try {
       const adapter = this.buildAdapter(record);
       this.adapters.set(record.id, adapter);
-      if (adapter.getModelCatalog) {
-        this.modelCatalogs.set(record.id, adapter.getModelCatalog());
+      this.providerSignatures.set(record.id, nextSig);
+      const baseCatalog = adapter.getModelCatalog?.() ?? [];
+      if (prevSig && prevSig === nextSig && prevCatalog && prevCatalog.length > baseCatalog.length) {
+        adapter.seedModelCatalog?.(prevCatalog);
+        this.modelCatalogs.set(record.id, prevCatalog);
+        if (prevAvailable && prevAvailable.length > 0) {
+          this.availableModels.set(record.id, prevAvailable);
+        }
+      } else {
+        if (adapter.getModelCatalog) {
+          this.modelCatalogs.set(record.id, baseCatalog);
+        } else {
+          this.modelCatalogs.delete(record.id);
+        }
+        if (prevSig !== nextSig) {
+          this.availableModels.delete(id);
+        }
       }
       this.rateLimitResetByProvider.delete(id);
     } catch (err) {

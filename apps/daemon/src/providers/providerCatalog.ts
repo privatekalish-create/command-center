@@ -222,6 +222,194 @@ export const PROVIDER_FAMILIES: ProviderFamilyMeta[] = [
     ],
   },
   {
+    family: 'fireworks',
+    displayName: 'Fireworks AI',
+    subscriptionLabel: 'Official Fireworks AI Serverless API (fireworks.ai)',
+    cliKind: null,
+    apiKind: 'fireworks_api',
+    cliCommand: null,
+    installHint: 'One API key unlocks all Fireworks serverless models. Generate a key at https://fireworks.ai/account/api-keys and save it in the encrypted Vault.',
+    apiKeyEnv: 'FIREWORKS_API_KEY',
+    defaultApiBaseUrl: 'https://api.fireworks.ai/inference/v1',
+    domainScope: 'api.fireworks.ai',
+    defaultModels: [
+      {
+        id: 'accounts/fireworks/models/deepseek-v4p1-flash',
+        label: 'DeepSeek V4.1 Flash',
+        contextWindow: 256_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/deepseek-v4-pro',
+        label: 'DeepSeek V4 Pro',
+        contextWindow: 256_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/deepseek-v3p2',
+        label: 'DeepSeek V3.2',
+        contextWindow: 163_840,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/deepseek-v3p1',
+        label: 'DeepSeek V3.1',
+        contextWindow: 163_840,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/deepseek-r1',
+        label: 'DeepSeek R1',
+        contextWindow: 163_840,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/kimi-k3p1-pro',
+        label: 'Kimi K3.1 Pro',
+        contextWindow: 256_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/kimi-k3',
+        label: 'Kimi K3',
+        contextWindow: 256_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/kimi-k2p6',
+        label: 'Kimi K2.6',
+        contextWindow: 256_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/glm-5p3',
+        label: 'GLM 5.3',
+        contextWindow: 200_000,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/glm-5p3-flash',
+        label: 'GLM 5.3 Flash',
+        contextWindow: 200_000,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/minimax-m4',
+        label: 'MiniMax M4',
+        contextWindow: 200_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/minimax-m3p1-flash',
+        label: 'MiniMax M3.1 Flash',
+        contextWindow: 200_000,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/qwen3-coder-480b-a35b-instruct',
+        label: 'Qwen3 Coder 480B (Coding)',
+        contextWindow: 262_144,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: false,
+      },
+      {
+        id: 'accounts/fireworks/models/qwen3-235b-a22b',
+        label: 'Qwen3 235B A22B',
+        contextWindow: 131_072,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/qwen3-vl-8b-instruct',
+        label: 'Qwen3 VL 8B (Vision)',
+        contextWindow: 131_072,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: false,
+      },
+      {
+        id: 'accounts/fireworks/models/qwen2-5-vl-72b-instruct',
+        label: 'Qwen 2.5 VL 72B (Vision)',
+        contextWindow: 128_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: false,
+      },
+      {
+        id: 'accounts/fireworks/models/gpt-oss-120b',
+        label: 'GPT-OSS 120B',
+        contextWindow: 131_072,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'accounts/fireworks/models/llama4-maverick-instruct-basic',
+        label: 'Llama 4 Maverick (Vision)',
+        contextWindow: 1_000_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: false,
+      },
+      {
+        id: 'accounts/fireworks/models/llama-v3p3-70b-instruct',
+        label: 'Llama 3.3 70B Instruct',
+        contextWindow: 131_072,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: false,
+      },
+      {
+        id: 'accounts/fireworks/models/llama-v3p1-70b-instruct',
+        label: 'Llama 3.1 70B Instruct',
+        contextWindow: 131_072,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: false,
+      },
+    ],
+  },
+  {
     family: 'local',
     displayName: 'Local Models',
     subscriptionLabel: 'llama-server / Ollama / LM Studio / vLLM (OpenAI-compatible)',
@@ -250,6 +438,8 @@ export function getProviderFamily(kind: ProviderKind): ProviderFamily {
     case 'grok_cli':
     case 'xai_api':
       return 'grok';
+    case 'fireworks_api':
+      return 'fireworks';
     case 'openai_compat':
       return 'local';
   }
@@ -260,7 +450,13 @@ export function getFamilyMeta(family: ProviderFamily): ProviderFamilyMeta {
 }
 
 export function isApiProviderKind(kind: ProviderKind): boolean {
-  return kind === 'gemini_api' || kind === 'anthropic_api' || kind === 'openai_api' || kind === 'xai_api';
+  return (
+    kind === 'gemini_api' ||
+    kind === 'anthropic_api' ||
+    kind === 'openai_api' ||
+    kind === 'xai_api' ||
+    kind === 'fireworks_api'
+  );
 }
 
 export function isCliProviderKind(kind: ProviderKind): boolean {

@@ -15,6 +15,7 @@ import type {
 import { createDaemonApp } from '../index.js';
 import { AnthropicApiAdapter } from '../providers/anthropicApiAdapter.js';
 import { ClaudeCliAdapter } from '../providers/claudeCliAdapter.js';
+import { FireworksApiAdapter } from '../providers/fireworksApiAdapter.js';
 import { buildGeminiThinkingConfig, GeminiApiAdapter } from '../providers/geminiApiAdapter.js';
 import { GoogleAcpAdapter } from '../providers/googleAcpAdapter.js';
 import { GrokCliAdapter } from '../providers/grokCliAdapter.js';
@@ -59,9 +60,12 @@ interface MockControl {
   anthropicStatus: number;
   openaiStatus: number;
   xaiStatus: number;
+  fireworksStatus: number;
   capturedAnthropicBody: Record<string, unknown> | null;
   capturedOpenAIBody: Record<string, unknown> | null;
   capturedXaiBody: Record<string, unknown> | null;
+  capturedFireworksBody: Record<string, unknown> | null;
+  capturedFireworksAuth: string | null;
 }
 
 function startMultiApiMockServer(ctrl: MockControl): Promise<{ url: string; close: () => Promise<void> }> {
@@ -113,6 +117,53 @@ function startMultiApiMockServer(ctrl: MockControl): Promise<{ url: string; clos
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ data: [{ id: 'grok-4' }, { id: 'grok-3-mini' }] }));
+          return;
+        }
+        if (urlPath.startsWith('/fireworks')) {
+          ctrl.capturedFireworksAuth = req.headers.authorization ?? null;
+          if (ctrl.fireworksStatus !== 200) {
+            res.writeHead(ctrl.fireworksStatus, {
+              'Content-Type': 'application/json',
+              ...(ctrl.fireworksStatus === 429 ? { 'Retry-After': '12' } : {}),
+            });
+            res.end(
+              JSON.stringify({
+                error: {
+                  message: ctrl.fireworksStatus === 429 ? 'Rate limit exceeded' : 'Invalid Fireworks API key',
+                },
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              data: [
+                {
+                  id: 'accounts/fireworks/models/deepseek-v4p1-flash',
+                  context_length: 256000,
+                  supports_image_input: false,
+                  supports_tools: true,
+                },
+                {
+                  id: 'accounts/fireworks/models/custom-vl-model',
+                  context_length: 128000,
+                  supports_image_input: true,
+                  supports_tools: true,
+                },
+                {
+                  id: 'accounts/fireworks/models/flux-1-dev',
+                },
+                {
+                  id: 'accounts/fireworks/models/nomic-embed-text-v1.5',
+                },
+                {
+                  id: 'accounts/fireworks/models/some-non-chat-endpoint',
+                  supports_chat: false,
+                },
+              ],
+            }),
+          );
           return;
         }
       }
@@ -170,6 +221,47 @@ function startMultiApiMockServer(ctrl: MockControl): Promise<{ url: string; clos
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'xAI Grok ' } }], model: 'grok-4' })}\n\n`);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'API OK', tool_calls: [{ index: 0, id: 'xt_1', function: { name: 'echo_tool', arguments: '{"a":1}' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 14, completion_tokens: 6 } })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      // Fireworks AI Chat Completions API (OpenAI-compatible SSE)
+      if (req.method === 'POST' && urlPath.startsWith('/fireworks') && urlPath.endsWith('/chat/completions')) {
+        ctrl.capturedFireworksBody = body;
+        ctrl.capturedFireworksAuth = req.headers.authorization ?? null;
+        if (ctrl.fireworksStatus !== 200) {
+          res.writeHead(ctrl.fireworksStatus, {
+            'Content-Type': 'application/json',
+            ...(ctrl.fireworksStatus === 429 ? { 'Retry-After': '12' } : {}),
+          });
+          res.end(
+            JSON.stringify({
+              error: {
+                message: ctrl.fireworksStatus === 429 ? 'Rate limit exceeded' : 'Invalid Fireworks API key',
+              },
+            }),
+          );
+          return;
+        }
+        const promptText = JSON.stringify(body?.messages ?? '');
+        if (promptText.includes('__HANG__')) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'start ' } }] })}\n\n`);
+          const timer = setInterval(() => {
+            if (res.writableEnded || res.destroyed) {
+              clearInterval(timer);
+              return;
+            }
+            res.write(': keepalive\n\n');
+          }, 50);
+          req.on('close', () => clearInterval(timer));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'thinking step' } }], model: 'accounts/fireworks/models/deepseek-v4p1-flash' })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Fireworks ' } }], model: 'accounts/fireworks/models/deepseek-v4p1-flash' })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'API OK', tool_calls: [{ index: 0, id: 'fw_1', function: { name: 'echo_tool', arguments: '{"fw":1}' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 18, completion_tokens: 7 } })}\n\n`);
         res.write('data: [DONE]\n\n');
         res.end();
         return;
@@ -291,9 +383,12 @@ async function main(): Promise<void> {
     anthropicStatus: 200,
     openaiStatus: 200,
     xaiStatus: 200,
+    fireworksStatus: 200,
     capturedAnthropicBody: null,
     capturedOpenAIBody: null,
     capturedXaiBody: null,
+    capturedFireworksBody: null,
+    capturedFireworksAuth: null,
   };
   const apiMock = await startMultiApiMockServer(ctrl);
   const localMock = await startMockOpenAIServer({ port: 0, delayMs: 10 });
@@ -555,10 +650,10 @@ async function main(): Promise<void> {
     const { data: catalogData } = await jsonFetch<{ families: ProviderFamilyCatalogItem[] }>(
       `${daemon.url}/api/providers/catalog`,
     );
-    assert.equal(catalogData.families.length, 5);
+    assert.equal(catalogData.families.length, 6);
     assert.deepEqual(
       catalogData.families.map((f) => f.family).sort(),
-      ['chatgpt', 'claude', 'google', 'grok', 'local'],
+      ['chatgpt', 'claude', 'fireworks', 'google', 'grok', 'local'],
     );
 
     // Run turns through each mock CLI via a test agent
@@ -1003,7 +1098,181 @@ async function main(): Promise<void> {
     }
 
     pass('7. Complete reasoning effort matrix & forwarding', 'all 4 cloud families + Gemini/Anthropic/OpenAI/xAI/ClaudeCLI/GrokCLI + PATCH verified');
-    console.log('\nALL 7/7 MULTI-PROVIDER VERIFICATION CHECKS PASSED');
+
+    // ── Check 8: Fireworks AI API key (Vault storage, filtering, streaming, vision, tools, errors & abort)
+    const fakeFireworksKey = 'fw_verify_secret_998877';
+    const createFw = await jsonFetch<{ provider: ProviderRecord }>(`${daemon.url}/api/providers`, {
+      method: 'POST',
+      body: JSON.stringify({
+        id: 'fireworks-api-test',
+        name: 'Fireworks AI Test',
+        kind: 'fireworks_api',
+        config: {
+          baseUrl: `${apiMock.url}/fireworks/inference/v1`,
+          model: 'accounts/fireworks/models/deepseek-v4p1-flash',
+        },
+        maxSlots: 2,
+        enabled: true,
+      }),
+    });
+    assert.equal(createFw.status, 201);
+    assert.equal(createFw.data.provider.healthStatus, 'not_configured', 'Missing Fireworks key should report not_configured');
+
+    const saveKeyRes = await jsonFetch<{ provider: ProviderRecord }>(
+      `${daemon.url}/api/providers/fireworks-api-test/api-key`,
+      { method: 'POST', body: JSON.stringify({ apiKey: fakeFireworksKey }) },
+    );
+    assert.equal(saveKeyRes.status, 200);
+    assert.ok(saveKeyRes.data.provider.config.vaultKeyHandle, 'Fireworks API key must be stored in Vault');
+    assert.ok(!saveKeyRes.data.provider.config.apiKey, 'Fireworks plaintext key must never be returned');
+    assert.equal(saveKeyRes.data.provider.healthStatus, 'healthy');
+    assert.equal(ctrl.capturedFireworksAuth, `Bearer ${fakeFireworksKey}`);
+
+    const vaultEntry = daemon.vaultService.getSafeMetadata(String(saveKeyRes.data.provider.config.vaultKeyHandle));
+    assert.equal(vaultEntry?.domainScope, 'api.fireworks.ai');
+
+    const fwDbText = fs.readFileSync(path.join(tempDir, 'command-center.db')).toString('latin1');
+    assert.ok(!fwDbText.includes(fakeFireworksKey), 'Fireworks API key must never appear plaintext in SQLite');
+
+    const refreshRes = await jsonFetch<{ models: Array<{ id: string; label: string; supportsVision: boolean; contextWindow: number }> }>(
+      `${daemon.url}/api/providers/fireworks-api-test/refresh-models`,
+      { method: 'POST' },
+    );
+    assert.equal(refreshRes.status, 200);
+    const ids = refreshRes.data.models.map((m) => m.id);
+    assert.ok(ids.includes('accounts/fireworks/models/deepseek-v4p1-flash'));
+    assert.ok(ids.includes('accounts/fireworks/models/kimi-k3p1-pro'));
+    assert.ok(ids.includes('accounts/fireworks/models/qwen3-coder-480b-a35b-instruct'));
+    assert.ok(ids.includes('accounts/fireworks/models/llama4-maverick-instruct-basic'));
+    assert.ok(ids.includes('accounts/fireworks/models/custom-vl-model'));
+    assert.ok(!ids.some((id) => /flux|embed|some-non-chat-endpoint/i.test(id)), 'Non-chat models (flux/embed/supports_chat=false) must be filtered out');
+    const customIdx = ids.indexOf('accounts/fireworks/models/custom-vl-model');
+    assert.ok(customIdx > ids.indexOf('accounts/fireworks/models/deepseek-v4p1-flash'), 'Curated models must stay ahead of extra discovered models');
+    assert.ok(customIdx > ids.indexOf('accounts/fireworks/models/llama4-maverick-instruct-basic'), 'All curated models must precede extra discovered models');
+    const customVl = refreshRes.data.models[customIdx]!;
+    assert.equal(customVl.label, 'custom-vl-model');
+    assert.equal(customVl.supportsVision, true);
+    assert.equal(customVl.contextWindow, 128000);
+
+    // Updating default model via PATCH must preserve vaultKeyHandle AND live-refreshed catalog
+    const patchDefault = await jsonFetch<{ provider: ProviderRecord }>(
+      `${daemon.url}/api/providers/fireworks-api-test`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ config: { model: 'accounts/fireworks/models/kimi-k3p1-pro' } }),
+      },
+    );
+    assert.equal(patchDefault.status, 200);
+    assert.equal(patchDefault.data.provider.config.model, 'accounts/fireworks/models/kimi-k3p1-pro');
+    assert.equal(patchDefault.data.provider.config.vaultKeyHandle, saveKeyRes.data.provider.config.vaultKeyHandle);
+    assert.ok(
+      (patchDefault.data.provider.modelCatalog ?? []).some((m) => m.id === 'accounts/fireworks/models/custom-vl-model'),
+      'PATCH default model must preserve live-refreshed Fireworks catalog entries',
+    );
+
+    // Per-agent Fireworks model switching + accurate context window resolution
+    const prevAgent = {
+      primaryProviderId: agent.primaryProviderId,
+      modelOverride: agent.modelOverride,
+      reasoningEffort: agent.reasoningEffort,
+    };
+    const switchCoder = await jsonFetch<{ agent: AgentRecord }>(`${daemon.url}/api/agents/${agent.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        primaryProviderId: 'fireworks-api-test',
+        modelOverride: 'accounts/fireworks/models/qwen3-coder-480b-a35b-instruct',
+        reasoningEffort: null,
+      }),
+    });
+    assert.equal(switchCoder.status, 200);
+    assert.equal(switchCoder.data.agent.modelOverride, 'accounts/fireworks/models/qwen3-coder-480b-a35b-instruct');
+    const coderSessions = await jsonFetch<{ contextUsage: { maxContextTokens: number } }>(
+      `${daemon.url}/api/agents/${agent.id}/sessions`,
+    );
+    assert.equal(coderSessions.status, 200);
+    assert.equal(coderSessions.data.contextUsage.maxContextTokens, 262_144, 'Qwen3 Coder context window must resolve from catalog');
+
+    const switchKimi = await jsonFetch<{ agent: AgentRecord }>(`${daemon.url}/api/agents/${agent.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        modelOverride: 'accounts/fireworks/models/kimi-k3p1-pro',
+        reasoningEffort: 'high',
+      }),
+    });
+    assert.equal(switchKimi.status, 200);
+    assert.equal(switchKimi.data.agent.modelOverride, 'accounts/fireworks/models/kimi-k3p1-pro');
+    assert.equal(switchKimi.data.agent.reasoningEffort, 'high');
+
+    await jsonFetch(`${daemon.url}/api/agents/${agent.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(prevAgent),
+    });
+
+    const fwAdapter = new FireworksApiAdapter(
+      'fireworks-api-test',
+      'Fireworks AI Test',
+      saveKeyRes.data.provider.config,
+      2,
+      undefined,
+      daemon.vaultService,
+    );
+    const fwEvents = await collectEvents(
+      fwAdapter.executeTurn({
+        runId: 'j-fw',
+        agentId: 'a1',
+        channelId: 'c1',
+        workspaceDir: tempDir,
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'Check image', images: [imgAttachment] }],
+        tools,
+        reasoningEffort: 'xhigh',
+        signal: new AbortController().signal,
+        onToolAuthorization: noopAuth,
+      }),
+    );
+    assert.equal(fwEvents.filter((e) => e.type === 'reasoning_delta').map((e) => e.text).join(''), 'thinking step');
+    assert.equal(fwEvents.filter((e) => e.type === 'text_delta').map((e) => e.text).join(''), 'Fireworks API OK');
+    assert.ok(fwEvents.some((e) => e.type === 'tool_call_requested' && e.name === 'echo_tool'));
+    assert.ok(fwEvents.some((e) => e.type === 'usage' && e.inputTokens === 18 && e.outputTokens === 7));
+    assert.ok(JSON.stringify(ctrl.capturedFireworksBody).includes('image_url'));
+    assert.ok(JSON.stringify(ctrl.capturedFireworksBody).includes('"reasoning_effort":"high"'), 'xhigh must clamp to high for Fireworks');
+
+    // Error classification: 401 -> auth_expired, 429 -> rate_limited
+    ctrl.fireworksStatus = 401;
+    const fw401 = await jsonFetch<{ telemetry: { healthStatus: string } }>(
+      `${daemon.url}/api/providers/fireworks-api-test/health`,
+      { method: 'POST' },
+    );
+    assert.equal(fw401.data.telemetry.healthStatus, 'auth_expired');
+    ctrl.fireworksStatus = 429;
+    const fw429 = await jsonFetch<{ telemetry: { healthStatus: string } }>(
+      `${daemon.url}/api/providers/fireworks-api-test/health`,
+      { method: 'POST' },
+    );
+    assert.equal(fw429.data.telemetry.healthStatus, 'rate_limited');
+    ctrl.fireworksStatus = 200;
+
+    // Abort / kill-switch cancellation
+    const fwAbort = new AbortController();
+    const fwAbortTimer = setTimeout(() => fwAbort.abort(), 120);
+    const fwHangEvents = await collectEvents(
+      fwAdapter.executeTurn({
+        runId: 'j-fw-abort',
+        agentId: 'a1',
+        channelId: 'c1',
+        workspaceDir: tempDir,
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: '__HANG__' }],
+        tools: [],
+        signal: fwAbort.signal,
+        onToolAuthorization: noopAuth,
+      }),
+    );
+    clearTimeout(fwAbortTimer);
+    assert.ok(fwHangEvents.some((e) => e.type === 'completed' && e.finishReason === 'cancelled'));
+
+    pass('8. Fireworks AI API adapter & Vault integration', 'Vault scope, /models filtering, reasoning/vision/tools/usage, 401/429 & abort OK');
+    console.log('\nALL 8/8 MULTI-PROVIDER VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await apiMock.close();

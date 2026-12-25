@@ -19,6 +19,7 @@ import { GoogleAcpAdapter } from './googleAcpAdapter.js';
 import { GrokCliAdapter } from './grokCliAdapter.js';
 import { OpenAIApiAdapter } from './openaiApiAdapter.js';
 import { OpenAICompatAdapter } from './openAICompatAdapter.js';
+import { OpenRouterApiAdapter } from './openRouterApiAdapter.js';
 import { probeCliRuntime } from './processUtils.js';
 import { getProviderFamily, PROVIDER_FAMILIES } from './providerCatalog.js';
 import type { ModelProviderAdapter } from './types.js';
@@ -78,6 +79,8 @@ export class ModelRouter {
         return new XaiApiAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange, this.vault);
       case 'fireworks_api':
         return new FireworksApiAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange, this.vault);
+      case 'openrouter_api':
+        return new OpenRouterApiAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange, this.vault);
       case 'openai_compat':
         return new OpenAICompatAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange, this.vault);
     }

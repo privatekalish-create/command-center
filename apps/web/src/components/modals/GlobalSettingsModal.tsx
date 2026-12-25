@@ -1188,7 +1188,7 @@ export function GlobalSettingsModal({
                   className="px-3.5 py-2 border control-radius font-mono-tech text-[10.5px] font-semibold cursor-pointer"
                   style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
                 >
-                  OPEN FULL PROVIDER SETUP (GOOGLE / CLAUDE / CHATGPT / GROK / FIREWORKS / LOCAL)
+                  OPEN FULL PROVIDER SETUP (GOOGLE / CLAUDE / CHATGPT / GROK / FIREWORKS / OPENROUTER / LOCAL)
                 </button>
               </div>
             )}

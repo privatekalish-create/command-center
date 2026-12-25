@@ -19,6 +19,8 @@ function getProviderFamilyBadge(kind: ProviderKind): string {
       return 'GROK';
     case 'fireworks_api':
       return 'FIREWORKS';
+    case 'openrouter_api':
+      return 'OPENROUTER';
     case 'openai_compat':
     default:
       return 'LOCAL';

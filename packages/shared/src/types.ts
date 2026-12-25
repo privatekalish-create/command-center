@@ -14,11 +14,20 @@ export const ProviderKindSchema = z.enum([
   'grok_cli',
   'xai_api',
   'fireworks_api',
+  'openrouter_api',
   'openai_compat',
 ]);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
 
-export const ProviderFamilySchema = z.enum(['google', 'claude', 'chatgpt', 'grok', 'fireworks', 'local']);
+export const ProviderFamilySchema = z.enum([
+  'google',
+  'claude',
+  'chatgpt',
+  'grok',
+  'fireworks',
+  'openrouter',
+  'local',
+]);
 export type ProviderFamily = z.infer<typeof ProviderFamilySchema>;
 
 export const HealthStatusSchema = z.enum([
@@ -191,6 +200,15 @@ export const FireworksApiConfigSchema = z.object({
 });
 export type FireworksApiConfig = z.infer<typeof FireworksApiConfigSchema>;
 
+export const OpenRouterApiConfigSchema = z.object({
+  model: z.string().min(1).default('openrouter/auto'),
+  apiKeyEnv: z.string().default('OPENROUTER_API_KEY'),
+  apiKey: z.string().default(''),
+  vaultKeyHandle: z.string().default(''),
+  baseUrl: z.string().default('https://openrouter.ai/api/v1'),
+});
+export type OpenRouterApiConfig = z.infer<typeof OpenRouterApiConfigSchema>;
+
 export const ProviderConfigSchema = z.union([
   GoogleAcpConfigSchema,
   OpenAICompatConfigSchema,
@@ -202,6 +220,7 @@ export const ProviderConfigSchema = z.union([
   GrokCliConfigSchema,
   XaiApiConfigSchema,
   FireworksApiConfigSchema,
+  OpenRouterApiConfigSchema,
 ]);
 export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
 

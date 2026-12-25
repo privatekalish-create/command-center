@@ -410,6 +410,134 @@ export const PROVIDER_FAMILIES: ProviderFamilyMeta[] = [
     ],
   },
   {
+    family: 'openrouter',
+    displayName: 'OpenRouter',
+    subscriptionLabel: 'Official OpenRouter Unified API (openrouter.ai)',
+    cliKind: null,
+    apiKind: 'openrouter_api',
+    cliCommand: null,
+    installHint: 'One API key unlocks 200+ models across Anthropic, OpenAI, Google, DeepSeek, Meta, and more. Generate a key at https://openrouter.ai/keys and save it in the encrypted Vault.',
+    apiKeyEnv: 'OPENROUTER_API_KEY',
+    defaultApiBaseUrl: 'https://openrouter.ai/api/v1',
+    domainScope: 'openrouter.ai',
+    defaultModels: [
+      {
+        id: 'openrouter/auto',
+        label: 'OpenRouter Auto (Best Router)',
+        contextWindow: 200_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'openrouter/auto-code',
+        label: 'OpenRouter Auto Code',
+        contextWindow: 200_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'openrouter/free',
+        label: 'OpenRouter Free Router',
+        contextWindow: 128_000,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: false,
+      },
+      {
+        id: 'anthropic/claude-opus-5.5',
+        label: 'Claude Opus 5.5 (via OpenRouter)',
+        contextWindow: 200_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high', 'xhigh'],
+      },
+      {
+        id: 'anthropic/claude-sonnet-5.5',
+        label: 'Claude Sonnet 5.5 (via OpenRouter)',
+        contextWindow: 200_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high', 'xhigh'],
+      },
+      {
+        id: 'openai/gpt-6-astra',
+        label: 'GPT-6 Astra (via OpenRouter)',
+        contextWindow: 400_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high', 'xhigh'],
+      },
+      {
+        id: 'openai/gpt-4o',
+        label: 'GPT-4o (via OpenRouter)',
+        contextWindow: 128_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: false,
+      },
+      {
+        id: 'openai/gpt-oss-120b',
+        label: 'GPT-OSS 120B (via OpenRouter)',
+        contextWindow: 131_072,
+        supportsVision: false,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'google/gemini-3.8-flash',
+        label: 'Gemini 3.8 Flash (via OpenRouter)',
+        contextWindow: 1_000_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['minimal', 'low', 'medium', 'high'],
+      },
+      {
+        id: 'deepseek/deepseek-v4.1-flash',
+        label: 'DeepSeek V4.1 Flash (via OpenRouter)',
+        contextWindow: 256_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'deepseek/deepseek-v4-pro',
+        label: 'DeepSeek V4 Pro (via OpenRouter)',
+        contextWindow: 256_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high'],
+      },
+      {
+        id: 'x-ai/grok-4',
+        label: 'Grok 4 (via OpenRouter)',
+        contextWindow: 256_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: true,
+        reasoningLevels: ['low', 'medium', 'high', 'xhigh'],
+      },
+      {
+        id: 'google/gemma-4-31b-it:free',
+        label: 'Gemma 4 31B Free (via OpenRouter)',
+        contextWindow: 128_000,
+        supportsVision: true,
+        supportsTools: true,
+        supportsReasoningEffort: false,
+      },
+    ],
+  },
+  {
     family: 'local',
     displayName: 'Local Models',
     subscriptionLabel: 'llama-server / Ollama / LM Studio / vLLM (OpenAI-compatible)',
@@ -440,6 +568,8 @@ export function getProviderFamily(kind: ProviderKind): ProviderFamily {
       return 'grok';
     case 'fireworks_api':
       return 'fireworks';
+    case 'openrouter_api':
+      return 'openrouter';
     case 'openai_compat':
       return 'local';
   }
@@ -455,7 +585,8 @@ export function isApiProviderKind(kind: ProviderKind): boolean {
     kind === 'anthropic_api' ||
     kind === 'openai_api' ||
     kind === 'xai_api' ||
-    kind === 'fireworks_api'
+    kind === 'fireworks_api' ||
+    kind === 'openrouter_api'
   );
 }
 

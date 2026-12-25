@@ -31,7 +31,7 @@ interface ProvidersModalProps {
   onRefresh: () => Promise<void>;
 }
 
-const FAMILY_ORDER: ProviderFamily[] = ['google', 'claude', 'chatgpt', 'grok', 'fireworks', 'local'];
+const FAMILY_ORDER: ProviderFamily[] = ['google', 'claude', 'chatgpt', 'grok', 'fireworks', 'openrouter', 'local'];
 
 function formatContextShort(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
@@ -373,7 +373,8 @@ export function ProvidersModal({
       kind === 'anthropic_api' ||
       kind === 'openai_api' ||
       kind === 'xai_api' ||
-      kind === 'fireworks_api';
+      kind === 'fireworks_api' ||
+      kind === 'openrouter_api';
     const existingProv = editingId ? providers.find((p) => p.id === editingId) : undefined;
     const config: Record<string, unknown> =
       kind === 'openai_compat'
@@ -1029,6 +1030,7 @@ export function ProvidersModal({
                     <option value="grok_cli">Grok CLI (xAI)</option>
                     <option value="xai_api">xAI API</option>
                     <option value="fireworks_api">Fireworks AI API</option>
+                    <option value="openrouter_api">OpenRouter API</option>
                   </select>
                 </label>
               </div>
@@ -1101,7 +1103,8 @@ export function ProvidersModal({
                 kind === 'anthropic_api' ||
                 kind === 'openai_api' ||
                 kind === 'xai_api' ||
-                kind === 'fireworks_api') &&
+                kind === 'fireworks_api' ||
+                kind === 'openrouter_api') &&
                 (() => {
                   const editingProv = editingId ? providers.find((p) => p.id === editingId) : null;
                   const matchingFam = families.find((f) => f.apiKind === kind);
@@ -1121,7 +1124,9 @@ export function ProvidersModal({
                           <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
                             {kind === 'fireworks_api'
                               ? 'BASE URL (e.g. https://api.fireworks.ai/inference/v1)'
-                              : 'BASE URL'}
+                              : kind === 'openrouter_api'
+                                ? 'BASE URL (e.g. https://openrouter.ai/api/v1)'
+                                : 'BASE URL'}
                           </span>
                           <input
                             value={baseUrl}
@@ -1190,7 +1195,9 @@ export function ProvidersModal({
                             placeholder={
                               kind === 'fireworks_api'
                                 ? 'accounts/fireworks/models/deepseek-v4p1-flash'
-                                : 'Enter official model ID...'
+                                : kind === 'openrouter_api'
+                                  ? 'openrouter/auto or anthropic/claude-sonnet-5.5'
+                                  : 'Enter official model ID...'
                             }
                             className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
                             style={{

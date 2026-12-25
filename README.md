@@ -2,13 +2,13 @@
 
 **Command Center** is a self-hosted, locally run multi-agent workspace for Windows 11 (primary) and Linux. It ships as both a local web app and a packaged Electron desktop application (`.exe`), storing all chats, agent workspaces, memory, tool audit logs, dashboards, and encrypted credentials on your own disk in SQLite with zero telemetry and no external control plane.
 
-> **Version:** `0.15.5` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
+> **Version:** `0.15.6` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
 
 ---
 
 ## Key Features
 
-### Unified 6-Provider Model Layer (Official Paths Only)
+### Unified 7-Provider Model Layer (Official Paths Only)
 Every agent can be pinned to its own provider, model, reasoning effort level, and optional fallback model. No cookie scraping or unofficial session hacks are used.
 
 - **Google:** Official Antigravity ACP CLI (`agy`) or Gemini API key (`GEMINI_API_KEY`).
@@ -16,6 +16,7 @@ Every agent can be pinned to its own provider, model, reasoning effort level, an
 - **ChatGPT (OpenAI):** Official OpenAI Codex CLI (`codex`) or OpenAI API key (`OPENAI_API_KEY`).
 - **Grok (xAI):** Official Grok CLI (`grok`, OAuth / device-code) or xAI API key (`XAI_API_KEY`).
 - **Fireworks AI:** Official Fireworks AI Serverless API key (`FIREWORKS_API_KEY`, `https://api.fireworks.ai/inference/v1`) with live `/models` discovery, reasoning, vision, and tool calling.
+- **OpenRouter:** Official OpenRouter Unified API key (`OPENROUTER_API_KEY`, `https://openrouter.ai/api/v1`) with `/key` validation, live `/models` discovery (200+ models across Anthropic, OpenAI, Google, DeepSeek, Meta, and more), unified reasoning, vision, and tool calling.
 - **Local Models:** OpenAI-compatible servers (`llama-server` / `llama.cpp`, Ollama, LM Studio, vLLM) with concurrency slot limits, health checks, and a **Gaming Mode / Pause Local Models** toggle.
 
 ### Persistent Multi-Agent Team

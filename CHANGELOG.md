@@ -4,6 +4,12 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.6] - 2026-12-25 — OpenRouter Unified API Provider Compatibility
+### Added
+- **OpenRouter (`openrouter_api`) Provider Adapter & Vault Integration:** Added official OpenRouter unified API support (`https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY` stored in AES-256-GCM Vault scoped to `openrouter.ai`, scrubbed from native OS sandbox environments) with `GET /api/v1/key` auth validation, unified `reasoning: { effort }` requests, `delta.reasoning` / `delta.reasoning_content` streaming, multimodal vision, tool calling, `401`/`429` error classification, and Kill Switch abort support. One API key unlocks 200+ models.
+- **Curated OpenRouter Catalog & Rich `/models` Discovery:** Added 13 curated models (`openrouter/auto`, `openrouter/auto-code`, `openrouter/free`, Claude Opus/Sonnet 5.5, GPT-6 Astra, GPT-4o, GPT-OSS 120B, Gemini 3.8 Flash, DeepSeek V4.1 Flash / V4 Pro, Grok 4, Gemma 4 31B Free) merged ahead of live `/models` discovery with `architecture.input_modalities` / `output_modalities`, `supported_parameters`, and `context_length` parsing (filtering out image-only and embedding endpoints).
+- **UI & Verification Coverage:** Wired OpenRouter across **Settings > Providers** (`ProvidersModal.tsx`), **Create / Edit Agent** (`AgentModal.tsx`), `RosterRail.tsx` (`OPENROUTER` badge), **Quick Model Switcher**, `GlobalSettingsModal.tsx`, `README.md`, `ARCHITECTURE.md`, and **Check 9** in `verify:providers` (**9/9** passed).
+
 ## [0.15.5] - 2026-12-24 — Fireworks AI API Provider & Searchable Model Selection
 ### Added
 - **Fireworks AI (`fireworks_api`) Provider Adapter & Vault Integration:** Added official Fireworks AI serverless API support (`https://api.fireworks.ai/inference/v1`, `FIREWORKS_API_KEY` stored in AES-256-GCM Vault scoped to `api.fireworks.ai`, scrubbed from native OS sandbox environments) with streaming SSE, reasoning traces (`reasoning_content` + `reasoning_effort`), multimodal vision, tool calling, `401`/`429` error classification, and Kill Switch abort support. One API key unlocks all Fireworks serverless models.

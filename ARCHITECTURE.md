@@ -125,6 +125,7 @@ All model providers implement a single normalized `ModelProviderAdapter` contrac
 | ChatGPT (OpenAI) | `codexCliAdapter.ts` (`codex`) | `openaiApiAdapter.ts` |
 | Grok (xAI) | `grokCliAdapter.ts` (`grok`) | `xaiApiAdapter.ts` |
 | Fireworks AI | — | `fireworksApiAdapter.ts` (`api.fireworks.ai/inference/v1`) |
+| OpenRouter | — | `openRouterApiAdapter.ts` (`openrouter.ai/api/v1`) |
 | Local Servers | — | `openAICompatAdapter.ts` (Ollama, `llama-server`, LM Studio, vLLM) |
 
 Supporting components:

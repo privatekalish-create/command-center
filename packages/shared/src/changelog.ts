@@ -9,9 +9,21 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.5';
+export const APP_VERSION = '0.15.6';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.6',
+    date: '2026-12-25',
+    title: 'OpenRouter Unified API Provider Compatibility',
+    changes: {
+      added: [
+        '**OpenRouter (`openrouter_api`) Provider Adapter & Vault Integration:** Added official OpenRouter unified API support (`https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY` stored in AES-256-GCM Vault scoped to `openrouter.ai`, scrubbed from native OS sandbox environments) with `GET /api/v1/key` auth validation, unified `reasoning: { effort }` requests, `delta.reasoning` / `delta.reasoning_content` streaming, multimodal vision, tool calling, `401`/`429` error classification, and Kill Switch abort support. One API key unlocks 200+ models.',
+        '**Curated OpenRouter Catalog & Rich `/models` Discovery:** Added 13 curated models (`openrouter/auto`, `openrouter/auto-code`, `openrouter/free`, Claude Opus/Sonnet 5.5, GPT-6 Astra, GPT-4o, GPT-OSS 120B, Gemini 3.8 Flash, DeepSeek V4.1 Flash / V4 Pro, Grok 4, Gemma 4 31B Free) merged ahead of live `/models` discovery with `architecture.input_modalities` / `output_modalities`, `supported_parameters`, and `context_length` parsing (filtering out image-only and embedding endpoints).',
+        '**UI & Verification Coverage:** Wired OpenRouter across **Settings > Providers** (`ProvidersModal.tsx`), **Create / Edit Agent** (`AgentModal.tsx`), `RosterRail.tsx` (`OPENROUTER` badge), **Quick Model Switcher**, `GlobalSettingsModal.tsx`, `README.md`, `ARCHITECTURE.md`, and **Check 9** in `verify:providers` (**9/9** passed).',
+      ],
+    },
+  },
   {
     version: '0.15.5',
     date: '2026-12-24',

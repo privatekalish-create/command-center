@@ -20,6 +20,7 @@ import { buildGeminiThinkingConfig, GeminiApiAdapter } from '../providers/gemini
 import { GoogleAcpAdapter } from '../providers/googleAcpAdapter.js';
 import { GrokCliAdapter } from '../providers/grokCliAdapter.js';
 import { OpenAIApiAdapter } from '../providers/openaiApiAdapter.js';
+import { OpenRouterApiAdapter } from '../providers/openRouterApiAdapter.js';
 import { XaiApiAdapter } from '../providers/xaiApiAdapter.js';
 import type { TurnEvent } from '../providers/types.js';
 import { startMockOpenAIServer } from './mockOpenAIServer.js';
@@ -61,11 +62,16 @@ interface MockControl {
   openaiStatus: number;
   xaiStatus: number;
   fireworksStatus: number;
+  openRouterStatus: number;
   capturedAnthropicBody: Record<string, unknown> | null;
   capturedOpenAIBody: Record<string, unknown> | null;
   capturedXaiBody: Record<string, unknown> | null;
   capturedFireworksBody: Record<string, unknown> | null;
   capturedFireworksAuth: string | null;
+  capturedOpenRouterBody: Record<string, unknown> | null;
+  capturedOpenRouterAuth: string | null;
+  capturedOpenRouterTitle: string | null;
+  openRouterKeyHits: number;
 }
 
 function startMultiApiMockServer(ctrl: MockControl): Promise<{ url: string; close: () => Promise<void> }> {
@@ -226,6 +232,65 @@ function startMultiApiMockServer(ctrl: MockControl): Promise<{ url: string; clos
         return;
       }
 
+      // OpenRouter key verification endpoint (validates key unlike public /models)
+      if (req.method === 'GET' && urlPath === '/openrouter/api/v1/key') {
+        ctrl.openRouterKeyHits += 1;
+        ctrl.capturedOpenRouterAuth = req.headers.authorization ?? null;
+        ctrl.capturedOpenRouterTitle = typeof req.headers['x-title'] === 'string' ? req.headers['x-title'] : null;
+        if (ctrl.openRouterStatus !== 200) {
+          res.writeHead(ctrl.openRouterStatus, {
+            'Content-Type': 'application/json',
+            ...(ctrl.openRouterStatus === 429 ? { 'Retry-After': '10' } : {}),
+          });
+          res.end(
+            JSON.stringify({
+              error: {
+                message: ctrl.openRouterStatus === 429 ? 'Rate limit exceeded' : 'Invalid OpenRouter API key',
+              },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: { label: 'verify-key', limit: null } }));
+        return;
+      }
+
+      // OpenRouter public models list endpoint
+      if (req.method === 'GET' && urlPath === '/openrouter/api/v1/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: 'openrouter/auto',
+                name: 'Auto Router',
+                context_length: 200000,
+                architecture: { modality: 'text+image->text', input_modalities: ['text', 'image'], output_modalities: ['text'] },
+                supported_parameters: ['tools', 'reasoning'],
+              },
+              {
+                id: 'mistralai/mistral-large-vision',
+                name: 'Mistral Large Vision',
+                context_length: 131072,
+                architecture: { modality: 'text+image->text', input_modalities: ['text', 'image'], output_modalities: ['text'] },
+                supported_parameters: ['tools', 'reasoning'],
+              },
+              {
+                id: 'black-forest-labs/flux-pro',
+                name: 'Flux Pro',
+                architecture: { modality: 'text->image', input_modalities: ['text'], output_modalities: ['image'] },
+              },
+              {
+                id: 'openai/text-embedding-3-large',
+                name: 'Text Embedding 3 Large',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
       // Fireworks AI Chat Completions API (OpenAI-compatible SSE)
       if (req.method === 'POST' && urlPath.startsWith('/fireworks') && urlPath.endsWith('/chat/completions')) {
         ctrl.capturedFireworksBody = body;
@@ -262,6 +327,48 @@ function startMultiApiMockServer(ctrl: MockControl): Promise<{ url: string; clos
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'thinking step' } }], model: 'accounts/fireworks/models/deepseek-v4p1-flash' })}\n\n`);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Fireworks ' } }], model: 'accounts/fireworks/models/deepseek-v4p1-flash' })}\n\n`);
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'API OK', tool_calls: [{ index: 0, id: 'fw_1', function: { name: 'echo_tool', arguments: '{"fw":1}' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 18, completion_tokens: 7 } })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      // OpenRouter Chat Completions API (OpenAI-compatible SSE)
+      if (req.method === 'POST' && urlPath === '/openrouter/api/v1/chat/completions') {
+        ctrl.capturedOpenRouterBody = body;
+        ctrl.capturedOpenRouterAuth = req.headers.authorization ?? null;
+        ctrl.capturedOpenRouterTitle = typeof req.headers['x-title'] === 'string' ? req.headers['x-title'] : null;
+        if (ctrl.openRouterStatus !== 200) {
+          res.writeHead(ctrl.openRouterStatus, {
+            'Content-Type': 'application/json',
+            ...(ctrl.openRouterStatus === 429 ? { 'Retry-After': '10' } : {}),
+          });
+          res.end(
+            JSON.stringify({
+              error: {
+                message: ctrl.openRouterStatus === 429 ? 'Rate limit exceeded' : 'Invalid OpenRouter API key',
+              },
+            }),
+          );
+          return;
+        }
+        const promptText = JSON.stringify(body?.messages ?? '');
+        if (promptText.includes('__HANG__')) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'start ' } }] })}\n\n`);
+          const timer = setInterval(() => {
+            if (res.writableEnded || res.destroyed) {
+              clearInterval(timer);
+              return;
+            }
+            res.write(': keepalive\n\n');
+          }, 50);
+          req.on('close', () => clearInterval(timer));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning: 'or-thinking' } }], model: 'openrouter/auto' })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'OpenRouter ' } }], model: 'openrouter/auto' })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'API OK', tool_calls: [{ index: 0, id: 'or_1', function: { name: 'echo_tool', arguments: '{"or":1}' } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 22, completion_tokens: 9 } })}\n\n`);
         res.write('data: [DONE]\n\n');
         res.end();
         return;
@@ -384,11 +491,16 @@ async function main(): Promise<void> {
     openaiStatus: 200,
     xaiStatus: 200,
     fireworksStatus: 200,
+    openRouterStatus: 200,
     capturedAnthropicBody: null,
     capturedOpenAIBody: null,
     capturedXaiBody: null,
     capturedFireworksBody: null,
     capturedFireworksAuth: null,
+    capturedOpenRouterBody: null,
+    capturedOpenRouterAuth: null,
+    capturedOpenRouterTitle: null,
+    openRouterKeyHits: 0,
   };
   const apiMock = await startMultiApiMockServer(ctrl);
   const localMock = await startMockOpenAIServer({ port: 0, delayMs: 10 });
@@ -650,10 +762,10 @@ async function main(): Promise<void> {
     const { data: catalogData } = await jsonFetch<{ families: ProviderFamilyCatalogItem[] }>(
       `${daemon.url}/api/providers/catalog`,
     );
-    assert.equal(catalogData.families.length, 6);
+    assert.equal(catalogData.families.length, 7);
     assert.deepEqual(
       catalogData.families.map((f) => f.family).sort(),
-      ['chatgpt', 'claude', 'fireworks', 'google', 'grok', 'local'],
+      ['chatgpt', 'claude', 'fireworks', 'google', 'grok', 'local', 'openrouter'],
     );
 
     // Run turns through each mock CLI via a test agent
@@ -1272,7 +1384,172 @@ async function main(): Promise<void> {
     assert.ok(fwHangEvents.some((e) => e.type === 'completed' && e.finishReason === 'cancelled'));
 
     pass('8. Fireworks AI API adapter & Vault integration', 'Vault scope, /models filtering, reasoning/vision/tools/usage, 401/429 & abort OK');
-    console.log('\nALL 8/8 MULTI-PROVIDER VERIFICATION CHECKS PASSED');
+
+    // ── Check 9: OpenRouter API adapter & Vault integration ──────────────────
+    const fakeOpenRouterKey = 'sk-or-v1-verify-secret-445566';
+    const createOr = await jsonFetch<{ provider: ProviderRecord }>(`${daemon.url}/api/providers`, {
+      method: 'POST',
+      body: JSON.stringify({
+        id: 'openrouter-api-test',
+        name: 'OpenRouter Test',
+        kind: 'openrouter_api',
+        config: {
+          baseUrl: `${apiMock.url}/openrouter/api/v1`,
+          model: 'openrouter/auto',
+        },
+        maxSlots: 2,
+        enabled: true,
+      }),
+    });
+    assert.equal(createOr.status, 201);
+    assert.equal(createOr.data.provider.healthStatus, 'not_configured', 'Missing OpenRouter key should report not_configured');
+
+    const saveOrKeyRes = await jsonFetch<{ provider: ProviderRecord }>(
+      `${daemon.url}/api/providers/openrouter-api-test/api-key`,
+      { method: 'POST', body: JSON.stringify({ apiKey: fakeOpenRouterKey }) },
+    );
+    assert.equal(saveOrKeyRes.status, 200);
+    assert.ok(saveOrKeyRes.data.provider.config.vaultKeyHandle, 'OpenRouter API key must be stored in Vault');
+    assert.ok(!saveOrKeyRes.data.provider.config.apiKey, 'OpenRouter plaintext key must never be returned');
+    assert.equal(saveOrKeyRes.data.provider.healthStatus, 'healthy');
+    assert.ok(ctrl.openRouterKeyHits >= 1, 'OpenRouter health check must validate key via GET /key');
+    assert.equal(ctrl.capturedOpenRouterAuth, `Bearer ${fakeOpenRouterKey}`);
+    assert.equal(ctrl.capturedOpenRouterTitle, 'Command Center');
+
+    const orVaultEntry = daemon.vaultService.getSafeMetadata(String(saveOrKeyRes.data.provider.config.vaultKeyHandle));
+    assert.equal(orVaultEntry?.domainScope, 'openrouter.ai');
+
+    const orDbText = fs.readFileSync(path.join(tempDir, 'command-center.db')).toString('latin1');
+    assert.ok(!orDbText.includes(fakeOpenRouterKey), 'OpenRouter API key must never appear plaintext in SQLite');
+
+    const orRefreshRes = await jsonFetch<{
+      models: Array<{
+        id: string;
+        label: string;
+        supportsVision: boolean;
+        supportsReasoningEffort: boolean;
+        contextWindow: number;
+      }>;
+    }>(`${daemon.url}/api/providers/openrouter-api-test/refresh-models`, { method: 'POST' });
+    assert.equal(orRefreshRes.status, 200);
+    const orIds = orRefreshRes.data.models.map((m) => m.id);
+    assert.ok(orIds.includes('openrouter/auto'));
+    assert.ok(orIds.includes('google/gemini-3.8-flash'));
+    assert.ok(orIds.includes('mistralai/mistral-large-vision'));
+    assert.ok(!orIds.some((id) => /flux-pro|text-embedding/i.test(id)), 'Image-only & embedding models must be filtered out');
+    const mistralIdx = orIds.indexOf('mistralai/mistral-large-vision');
+    assert.ok(mistralIdx > orIds.indexOf('openrouter/auto'), 'Curated OpenRouter models must precede discovered extras');
+    const mistralModel = orRefreshRes.data.models[mistralIdx]!;
+    assert.equal(mistralModel.supportsVision, true);
+    assert.equal(mistralModel.supportsReasoningEffort, true);
+    assert.equal(mistralModel.contextWindow, 131072);
+
+    // Updating default model via PATCH must preserve vaultKeyHandle AND live-refreshed catalog
+    const patchOrDefault = await jsonFetch<{ provider: ProviderRecord }>(
+      `${daemon.url}/api/providers/openrouter-api-test`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ config: { model: 'anthropic/claude-sonnet-5.5' } }),
+      },
+    );
+    assert.equal(patchOrDefault.status, 200);
+    assert.equal(patchOrDefault.data.provider.config.model, 'anthropic/claude-sonnet-5.5');
+    assert.equal(patchOrDefault.data.provider.config.vaultKeyHandle, saveOrKeyRes.data.provider.config.vaultKeyHandle);
+    assert.ok(
+      (patchOrDefault.data.provider.modelCatalog ?? []).some((m) => m.id === 'mistralai/mistral-large-vision'),
+      'PATCH default model must preserve live-refreshed OpenRouter catalog entries',
+    );
+
+    // Per-agent OpenRouter model switching + accurate context window resolution
+    const prevAgentOr = {
+      primaryProviderId: agent.primaryProviderId,
+      modelOverride: agent.modelOverride,
+      reasoningEffort: agent.reasoningEffort,
+    };
+    const switchGeminiOr = await jsonFetch<{ agent: AgentRecord }>(`${daemon.url}/api/agents/${agent.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        primaryProviderId: 'openrouter-api-test',
+        modelOverride: 'google/gemini-3.8-flash',
+        reasoningEffort: 'high',
+      }),
+    });
+    assert.equal(switchGeminiOr.status, 200);
+    const geminiSessions = await jsonFetch<{ contextUsage: { maxContextTokens: number } }>(
+      `${daemon.url}/api/agents/${agent.id}/sessions`,
+    );
+    assert.equal(geminiSessions.status, 200);
+    assert.equal(geminiSessions.data.contextUsage.maxContextTokens, 1_000_000, 'Gemini 3.8 Flash context window must resolve from catalog');
+    await jsonFetch(`${daemon.url}/api/agents/${agent.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(prevAgentOr),
+    });
+
+    const orAdapter = new OpenRouterApiAdapter(
+      'openrouter-api-test',
+      'OpenRouter Test',
+      saveOrKeyRes.data.provider.config,
+      2,
+      undefined,
+      daemon.vaultService,
+    );
+    const orEvents = await collectEvents(
+      orAdapter.executeTurn({
+        runId: 'j-or',
+        agentId: 'a1',
+        channelId: 'c1',
+        workspaceDir: tempDir,
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'Check image', images: [imgAttachment] }],
+        tools,
+        reasoningEffort: 'max',
+        signal: new AbortController().signal,
+        onToolAuthorization: noopAuth,
+      }),
+    );
+    assert.equal(orEvents.filter((e) => e.type === 'reasoning_delta').map((e) => e.text).join(''), 'or-thinking');
+    assert.equal(orEvents.filter((e) => e.type === 'text_delta').map((e) => e.text).join(''), 'OpenRouter API OK');
+    assert.ok(orEvents.some((e) => e.type === 'tool_call_requested' && e.name === 'echo_tool'));
+    assert.ok(orEvents.some((e) => e.type === 'usage' && e.inputTokens === 22 && e.outputTokens === 9));
+    assert.ok(JSON.stringify(ctrl.capturedOpenRouterBody).includes('image_url'));
+    assert.deepEqual(ctrl.capturedOpenRouterBody?.reasoning, { effort: 'xhigh' }, 'max must clamp to xhigh in OpenRouter reasoning object');
+
+    // Error classification via GET /key: 401 -> auth_expired, 429 -> rate_limited
+    ctrl.openRouterStatus = 401;
+    const or401 = await jsonFetch<{ telemetry: { healthStatus: string } }>(
+      `${daemon.url}/api/providers/openrouter-api-test/health`,
+      { method: 'POST' },
+    );
+    assert.equal(or401.data.telemetry.healthStatus, 'auth_expired');
+    ctrl.openRouterStatus = 429;
+    const or429 = await jsonFetch<{ telemetry: { healthStatus: string } }>(
+      `${daemon.url}/api/providers/openrouter-api-test/health`,
+      { method: 'POST' },
+    );
+    assert.equal(or429.data.telemetry.healthStatus, 'rate_limited');
+    ctrl.openRouterStatus = 200;
+
+    // Abort / kill-switch cancellation
+    const orAbort = new AbortController();
+    const orAbortTimer = setTimeout(() => orAbort.abort(), 120);
+    const orHangEvents = await collectEvents(
+      orAdapter.executeTurn({
+        runId: 'j-or-abort',
+        agentId: 'a1',
+        channelId: 'c1',
+        workspaceDir: tempDir,
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: '__HANG__' }],
+        tools: [],
+        signal: orAbort.signal,
+        onToolAuthorization: noopAuth,
+      }),
+    );
+    clearTimeout(orAbortTimer);
+    assert.ok(orHangEvents.some((e) => e.type === 'completed' && e.finishReason === 'cancelled'));
+
+    pass('9. OpenRouter API adapter & Vault integration', '/key check, Vault scope, /models filtering, reasoning object, 401/429 & abort OK');
+    console.log('\nALL 9/9 MULTI-PROVIDER VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await apiMock.close();

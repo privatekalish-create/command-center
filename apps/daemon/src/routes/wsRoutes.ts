@@ -6,6 +6,7 @@ import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js'
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
 import type { EventBus } from '../runtime/eventBus.js';
 import type { DispatchKeyInput, DispatchMouseInput, MinimalWebSocket } from '../browser/cdpBridge.js';
+import { isRequestAuthorized } from './remoteAuth.js';
 
 export interface WsRoutesDependencies {
   config: DaemonConfig;
@@ -27,22 +28,14 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
       close(code?: number, reason?: string): void;
     };
 
-    if (config.remoteAccess.enabled && config.remoteAccess.bearerToken) {
-      const authHeader = req.headers.authorization;
-      const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const queryToken =
-        typeof (req.query as Record<string, unknown>)?.token === 'string'
-          ? ((req.query as Record<string, unknown>).token as string)
-          : '';
-      if ((bearer || queryToken) !== config.remoteAccess.bearerToken) {
-        try {
-          ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
-          ws.close(4401, 'Unauthorized');
-        } catch {
-          // ignore
-        }
-        return;
+    if (!isRequestAuthorized(config, req)) {
+      try {
+        ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
+        ws.close(4401, 'Unauthorized');
+      } catch {
+        // ignore
       }
+      return;
     }
 
     let closed = false;
@@ -85,22 +78,14 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
     };
 
     // Enforce optional LAN/Tailscale bearer token guard
-    if (config.remoteAccess.enabled && config.remoteAccess.bearerToken) {
-      const authHeader = req.headers.authorization;
-      const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const queryToken =
-        typeof (req.query as Record<string, unknown>)?.token === 'string'
-          ? ((req.query as Record<string, unknown>).token as string)
-          : '';
-      if ((bearer || queryToken) !== config.remoteAccess.bearerToken) {
-        try {
-          ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
-          ws.close(4401, 'Unauthorized');
-        } catch {
-          // ignore
-        }
-        return;
+    if (!isRequestAuthorized(config, req)) {
+      try {
+        ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
+        ws.close(4401, 'Unauthorized');
+      } catch {
+        // ignore
       }
+      return;
     }
 
     const { profileId } = req.params as { profileId: string };
@@ -266,22 +251,14 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
       close(code?: number, reason?: string): void;
     };
 
-    if (config.remoteAccess.enabled && config.remoteAccess.bearerToken) {
-      const authHeader = req.headers.authorization;
-      const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const queryToken =
-        typeof (req.query as Record<string, unknown>)?.token === 'string'
-          ? ((req.query as Record<string, unknown>).token as string)
-          : '';
-      if ((bearer || queryToken) !== config.remoteAccess.bearerToken) {
-        try {
-          ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
-          ws.close(4401, 'Unauthorized');
-        } catch {
-          // ignore
-        }
-        return;
+    if (!isRequestAuthorized(config, req)) {
+      try {
+        ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
+        ws.close(4401, 'Unauthorized');
+      } catch {
+        // ignore
       }
+      return;
     }
 
     const { agentId } = req.params as { agentId: string };
@@ -361,22 +338,14 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
       close(code?: number, reason?: string): void;
     };
 
-    if (config.remoteAccess.enabled && config.remoteAccess.bearerToken) {
-      const authHeader = req.headers.authorization;
-      const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const queryToken =
-        typeof (req.query as Record<string, unknown>)?.token === 'string'
-          ? ((req.query as Record<string, unknown>).token as string)
-          : '';
-      if ((bearer || queryToken) !== config.remoteAccess.bearerToken) {
-        try {
-          ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
-          ws.close(4401, 'Unauthorized');
-        } catch {
-          // ignore
-        }
-        return;
+    if (!isRequestAuthorized(config, req)) {
+      try {
+        ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
+        ws.close(4401, 'Unauthorized');
+      } catch {
+        // ignore
       }
+      return;
     }
 
     const { agentId } = req.params as { agentId: string };
@@ -460,21 +429,13 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
       close(code?: number, reason?: string): void;
     };
 
-    if (config.remoteAccess.enabled && config.remoteAccess.bearerToken) {
-      const authHeader = req.headers.authorization;
-      const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      const queryToken =
-        typeof (req.query as Record<string, unknown>)?.token === 'string'
-          ? ((req.query as Record<string, unknown>).token as string)
-          : '';
-      if ((bearer || queryToken) !== config.remoteAccess.bearerToken) {
-        try {
-          clientWs.close(4401, 'Unauthorized');
-        } catch {
-          // ignore
-        }
-        return;
+    if (!isRequestAuthorized(config, req)) {
+      try {
+        clientWs.close(4401, 'Unauthorized');
+      } catch {
+        // ignore
       }
+      return;
     }
 
     const { agentId } = req.params as { agentId: string };

@@ -53,7 +53,7 @@ import { SessionHistoryModal } from './components/modals/SessionHistoryModal.js'
 import { TablesModal } from './components/modals/TablesModal.js';
 import { TelemetryModal } from './components/modals/TelemetryModal.js';
 import { VaultModal } from './components/modals/VaultModal.js';
-import { api, subscribeSettingsWs, subscribeSse } from './lib/api.js';
+import { api, clearAuthToken, getAuthToken, setAuthToken, subscribeSettingsWs, subscribeSse } from './lib/api.js';
 import { applyAppearanceSettings } from './lib/themeEngine.js';
 import type { DesktopUpdateState } from './types/desktop.js';
 
@@ -84,6 +84,11 @@ export function App() {
   });
 
   const [connected, setConnected] = useState(false);
+  const [authState, setAuthState] = useState<'checking' | 'ready' | 'login_required'>('checking');
+  const [authEpoch, setAuthEpoch] = useState(0);
+  const [loginToken, setLoginToken] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
   const [providers, setProviders] = useState<ProviderRecord[]>([]);
   const [providerTelemetry, setProviderTelemetry] = useState<ProviderTelemetry[]>([]);
   const [agents, setAgents] = useState<AgentRecord[]>([]);
@@ -285,6 +290,71 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    const onAuthRequired = () => {
+      if (!cancelled) setAuthState('login_required');
+    };
+    window.addEventListener('cc:auth-required', onAuthRequired);
+
+    const bootstrapAuth = async () => {
+      const hashMatch = window.location.hash.match(/cc_token=([^&]+)/);
+      if (hashMatch) {
+        const tokenFromHash = decodeURIComponent(hashMatch[1]).trim();
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        if (tokenFromHash) {
+          try {
+            await api.loginWithToken(tokenFromHash);
+            setAuthToken(tokenFromHash);
+            if (!cancelled) {
+              setAuthState('ready');
+              setAuthEpoch((n) => n + 1);
+            }
+            return;
+          } catch (err) {
+            if (!cancelled) {
+              setLoginError(err instanceof Error ? err.message : 'Invalid sign-in token.');
+              setAuthState('login_required');
+            }
+            return;
+          }
+        }
+      }
+
+      try {
+        const st = await api.getAuthStatus();
+        if (cancelled) return;
+        if (!st.remoteAuthEnabled || st.authenticated) {
+          setAuthState('ready');
+          return;
+        }
+        const saved = getAuthToken();
+        if (saved) {
+          try {
+            await api.loginWithToken(saved);
+            if (!cancelled) {
+              setAuthState('ready');
+              setAuthEpoch((n) => n + 1);
+            }
+            return;
+          } catch {
+            clearAuthToken();
+          }
+        }
+        setAuthState('login_required');
+      } catch {
+        if (!cancelled) setAuthState('ready');
+      }
+    };
+
+    void bootstrapAuth();
+    return () => {
+      cancelled = true;
+      window.removeEventListener('cc:auth-required', onAuthRequired);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authState !== 'ready') return;
     void Promise.all([refreshProviders(), refreshAgents(), refreshOps()]);
     void api
       .getGlobalSettings()
@@ -306,7 +376,7 @@ export function App() {
     return subscribeSettingsWs((next) => {
       setGlobalSettings(next);
     });
-  }, [refreshProviders, refreshAgents, refreshOps]);
+  }, [authState, authEpoch, refreshProviders, refreshAgents, refreshOps]);
 
   useEffect(() => {
     const bridge = window.commandCenterDesktop;
@@ -349,6 +419,7 @@ export function App() {
 
   // Real-time SSE stream
   useEffect(() => {
+    if (authState !== 'ready') return;
     const handleEvent = (ev: SseEvent) => {
       switch (ev.type) {
         case 'telemetry_snapshot':
@@ -832,7 +903,7 @@ export function App() {
     };
 
     return subscribeSse(handleEvent, setConnected);
-  }, [refreshBrain, refreshRoutinesCount, refreshAgentSessions, refreshMessages]);
+  }, [authState, authEpoch, refreshBrain, refreshRoutinesCount, refreshAgentSessions, refreshMessages]);
 
   const handleSendMessage = async (content: string, attachmentIds: string[] = []) => {
     if (!activeChannelId) return;
@@ -886,6 +957,106 @@ export function App() {
     globalSettings.appearance.backgroundSource === 'preset' ||
     (globalSettings.appearance.backgroundSource === 'image' && Boolean(globalSettings.appearance.backgroundImageId)) ||
     (globalSettings.appearance.backgroundSource === 'html' && globalSettings.appearance.backgroundHtml.trim().length > 0);
+
+  const handleBrowserLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = loginToken.trim();
+    if (!trimmed) {
+      setLoginError('Enter your Command Center bearer token.');
+      return;
+    }
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      await api.loginWithToken(trimmed);
+      setAuthToken(trimmed);
+      setLoginToken('');
+      setAuthState('ready');
+      setAuthEpoch((n) => n + 1);
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'Invalid Command Center bearer token.');
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  if (authState === 'checking') {
+    return (
+      <div
+        className="min-h-screen flex items-center justify-center font-mono-tech text-xs tracking-[0.16em]"
+        style={{ backgroundColor: 'var(--bg-app, #0b0d11)', color: 'var(--text-muted, #94a3b8)' }}
+      >
+        VERIFYING SESSION...
+      </div>
+    );
+  }
+
+  if (authState === 'login_required') {
+    return (
+      <div
+        className="min-h-screen flex items-center justify-center p-4"
+        style={{ backgroundColor: 'var(--bg-app, #0b0d11)', color: 'var(--text-primary, #f1f5f9)' }}
+      >
+        <form
+          onSubmit={(e) => void handleBrowserLogin(e)}
+          className="w-full max-w-md border panel-radius p-6 space-y-4"
+          style={{ backgroundColor: 'var(--bg-surface, #11151d)', borderColor: 'var(--border-default, #2a3140)' }}
+        >
+          <div className="space-y-1">
+            <h1
+              className="font-mono-tech text-xs font-semibold tracking-[0.18em]"
+              style={{ color: 'var(--accent-primary, #60a5fa)' }}
+            >
+              COMMAND CENTER // BROWSER SIGN-IN
+            </h1>
+            <p className="text-xs" style={{ color: 'var(--text-secondary, #cbd5e1)' }}>
+              Remote / Tailscale Bearer Auth is enabled. Paste your bearer token to start a secure browser session cookie.
+            </p>
+          </div>
+          {loginError && (
+            <div
+              className="p-2 border text-xs"
+              style={{
+                backgroundColor: 'var(--status-danger-bg, rgba(239,68,68,0.12))',
+                borderColor: 'var(--status-danger, #ef4444)',
+                color: 'var(--status-danger-text, #fca5a5)',
+              }}
+            >
+              {loginError}
+            </div>
+          )}
+          <input
+            type="password"
+            autoFocus
+            value={loginToken}
+            onChange={(e) => setLoginToken(e.target.value)}
+            placeholder="cc_..."
+            className="w-full px-3 py-2 border font-mono-tech text-xs outline-none"
+            style={{
+              backgroundColor: 'var(--bg-input, #0b0d11)',
+              borderColor: 'var(--border-subtle, #2a3140)',
+              color: 'var(--text-primary, #f1f5f9)',
+            }}
+          />
+          <button
+            type="submit"
+            disabled={loginBusy}
+            className="w-full py-2 border control-radius font-mono-tech text-xs font-semibold tracking-wider cursor-pointer disabled:opacity-50"
+            style={{
+              backgroundColor: 'var(--accent-bg-strong, rgba(96,165,250,0.2))',
+              borderColor: 'var(--accent-primary, #60a5fa)',
+              color: 'var(--accent-primary, #60a5fa)',
+            }}
+          >
+            {loginBusy ? 'SIGNING IN...' : 'SIGN IN'}
+          </button>
+          <p className="text-[11px]" style={{ color: 'var(--text-muted, #94a3b8)' }}>
+            Find or rotate this token on the host desktop app under <strong>Global Settings &gt; Vault &amp; Security</strong> or <strong>Telemetry</strong>.
+          </p>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <>

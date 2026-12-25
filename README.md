@@ -2,7 +2,7 @@
 
 **Command Center** is a self-hosted, locally run multi-agent workspace for Windows 11 (primary) and Linux. It ships as both a local web app and a packaged Electron desktop application (`.exe`), storing all chats, agent workspaces, memory, tool audit logs, dashboards, and encrypted credentials on your own disk in SQLite with zero telemetry and no external control plane.
 
-> **Version:** `0.15.9` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
+> **Version:** `0.15.10` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
 
 ---
 

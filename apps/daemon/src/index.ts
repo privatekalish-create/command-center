@@ -9,7 +9,9 @@ import { RoutineScheduler } from './automation/routineScheduler.js';
 import { registerWebhookRoutes } from './automation/webhookRouter.js';
 import { BrowserManager } from './browser/browserManager.js';
 import { TeachRecorder } from './browser/teachRecorder.js';
-import { loadConfig, resolveRepoRoot } from './config/config.js';
+import { loadConfig, resolveRepoRoot, type DaemonConfig } from './config/config.js';
+export { loadConfig } from './config/config.js';
+export { SESSION_COOKIE_NAME, deriveSessionCookieValue } from './routes/remoteAuth.js';
 import { ComposioService } from './connectors/composioService.js';
 import { CommandCenterStore } from './db/database.js';
 import { seedInitialData } from './db/seed.js';
@@ -41,6 +43,7 @@ import { VaultService } from './vault/vaultService.js';
 
 export interface DaemonAppHandle {
   app: FastifyInstance;
+  config: DaemonConfig;
   store: CommandCenterStore;
   router: ModelRouter;
   authFlowManager: AuthFlowManager;
@@ -272,6 +275,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
 
   return {
     app,
+    config,
     store,
     router,
     authFlowManager,

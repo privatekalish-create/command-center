@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { MessageAttachmentRecord } from '@command-center/shared';
 import { Download, FileText, X } from 'lucide-react';
+import { getAuthToken } from '../../lib/api.js';
 
 interface AttachmentPreviewModalProps {
   attachment: MessageAttachmentRecord | null;
@@ -35,7 +36,11 @@ export function AttachmentPreviewModal({ attachment, onClose }: AttachmentPrevie
       setTextContent(attachment.textPreview);
       setLoading(false);
       setLoading(true);
-      void fetch(`/api/attachments/${encodeURIComponent(attachment.id)}/content`)
+      const token = getAuthToken();
+      void fetch(`/api/attachments/${encodeURIComponent(attachment.id)}/content`, {
+        credentials: 'same-origin',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      })
         .then((res) => (res.ok ? res.text() : attachment.textPreview))
         .then((txt) => setTextContent(txt ?? attachment.textPreview))
         .catch(() => setTextContent(attachment.textPreview))

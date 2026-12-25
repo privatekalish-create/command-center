@@ -33,6 +33,7 @@ import {
   Brain,
   Building2,
   Check,
+  Copy,
   Database,
   Download,
   HardDrive,
@@ -51,7 +52,7 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { api } from '../../lib/api.js';
+import { api, clearAuthToken, setAuthToken } from '../../lib/api.js';
 import { ACCENT_PRESETS, BACKGROUND_PRESETS, applyAppearanceSettings } from '../../lib/themeEngine.js';
 
 export type SettingsTabId = GlobalSettingsSection;
@@ -132,6 +133,8 @@ export function GlobalSettingsModal({
   const [backingUp, setBackingUp] = useState(false);
   const [diskUsage, setDiskUsage] = useState<DiskUsageBreakdown | null>(null);
   const [remoteAccess, setRemoteAccess] = useState<RemoteAccessSettings | null>(null);
+  const [remoteBusy, setRemoteBusy] = useState(false);
+  const [remoteGeneratedToken, setRemoteGeneratedToken] = useState<string | null>(null);
   const [engineHealth, setEngineHealth] = useState<ContainerEngineHealthStatus | null>(null);
   const [sandboxSnapshot, setSandboxSnapshot] = useState<SandboxRegistrySnapshot | null>(null);
   const [desktopsList, setDesktopsList] = useState<DesktopContainerState[]>([]);
@@ -154,6 +157,7 @@ export function GlobalSettingsModal({
     setDirty(false);
     setError(null);
     setNotice(null);
+    setRemoteGeneratedToken(null);
     void api.getDiskUsage().then(setDiskUsage).catch(() => {});
     void api.getRemoteAccess().then(setRemoteAccess).catch(() => {});
     void api.getContainerEngineHealth().then(setEngineHealth).catch(() => {});
@@ -258,6 +262,7 @@ export function GlobalSettingsModal({
     setSaving(true);
     setError(null);
     setNotice(null);
+    setRemoteGeneratedToken(null);
     try {
       const res = await api.patchGlobalSettings({
         appearance: draft.appearance,
@@ -284,6 +289,7 @@ export function GlobalSettingsModal({
     setSaving(true);
     setError(null);
     setNotice(null);
+    setRemoteGeneratedToken(null);
     try {
       const res = await api.resetGlobalSettings(activeTab);
       setDraft(res.settings);
@@ -1401,14 +1407,111 @@ export function GlobalSettingsModal({
                 </label>
 
                 {remoteAccess && (
-                  <div className="p-3 border control-radius space-y-1" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
-                    <div className="flex items-center gap-1.5 font-mono-tech text-[10.5px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
-                      <Lock className="w-3.5 h-3.5" />
-                      NETWORK BIND STATUS
+                  <div className="p-3 border control-radius space-y-2" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 font-mono-tech text-[10.5px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                        <Lock className="w-3.5 h-3.5" />
+                        NETWORK BIND &amp; REMOTE / TAILSCALE AUTH
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={remoteBusy}
+                          onClick={() => {
+                            setRemoteBusy(true);
+                            setError(null);
+                            void api
+                              .updateRemoteAccess({ enabled: !remoteAccess.enabled, rotateToken: false })
+                              .then((res) => {
+                                setRemoteAccess(res.settings);
+                                if (res.generatedToken) {
+                                  setAuthToken(res.generatedToken);
+                                  setRemoteGeneratedToken(res.generatedToken);
+                                } else if (!res.settings.enabled) {
+                                  clearAuthToken();
+                                  setRemoteGeneratedToken(null);
+                                }
+                                setNotice(
+                                  res.settings.enabled
+                                    ? 'Remote / Tailscale Bearer Auth enabled (this window stays signed in automatically).'
+                                    : 'Remote / Tailscale Bearer Auth disabled.',
+                                );
+                              })
+                              .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                              .finally(() => setRemoteBusy(false));
+                          }}
+                          className="px-2.5 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                          style={{
+                            borderColor: remoteAccess.enabled ? 'var(--status-success)' : 'var(--border-subtle)',
+                            color: remoteAccess.enabled ? 'var(--status-success)' : 'var(--text-secondary)',
+                          }}
+                        >
+                          {remoteAccess.enabled ? 'DISABLE AUTH' : 'ENABLE AUTH'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={remoteBusy}
+                          onClick={() => {
+                            setRemoteBusy(true);
+                            setError(null);
+                            void api
+                              .updateRemoteAccess({ enabled: true, rotateToken: true })
+                              .then((res) => {
+                                setRemoteAccess(res.settings);
+                                if (res.generatedToken) {
+                                  setAuthToken(res.generatedToken);
+                                  setRemoteGeneratedToken(res.generatedToken);
+                                }
+                                setNotice('Bearer token rotated. Other browsers must sign in again with the new token.');
+                              })
+                              .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                              .finally(() => setRemoteBusy(false));
+                          }}
+                          className="px-2.5 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                          style={{
+                            borderColor: 'var(--accent-primary)',
+                            color: 'var(--accent-primary)',
+                          }}
+                        >
+                          ROTATE TOKEN
+                        </button>
+                      </div>
                     </div>
                     <div className="font-mono-tech text-[10.5px]" style={{ color: 'var(--text-secondary)' }}>
                       Bound to <strong>{remoteAccess.host}:{remoteAccess.port}</strong> · Remote Bearer Auth: {remoteAccess.enabled ? 'ENABLED' : 'OFF (local loopback)'}
                     </div>
+                    {remoteGeneratedToken && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-1.5 font-mono-tech text-[10px]">
+                          <code
+                            className="flex-1 p-1.5 border truncate"
+                            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--accent-primary)', color: 'var(--status-success)' }}
+                          >
+                            {remoteGeneratedToken}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => void navigator.clipboard?.writeText(remoteGeneratedToken)}
+                            className="p-1.5 border cursor-pointer"
+                            style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                            title="Copy bearer token"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void navigator.clipboard?.writeText(`${window.location.origin}/#cc_token=${remoteGeneratedToken}`)}
+                            className="px-2 py-1 border font-mono-tech text-[9.5px] cursor-pointer whitespace-nowrap"
+                            style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                          >
+                            COPY SIGN-IN LINK
+                          </button>
+                        </div>
+                        <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                          Remote browsers can open <code>&lt;your-tailscale-url&gt;/#cc_token=&lt;token&gt;</code> or paste the token on the browser login screen.
+                        </div>
+                      </div>
+                    )}
                     <div className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
                       Tailscale hint: <code>{remoteAccess.tailscaleHint}</code>
                     </div>

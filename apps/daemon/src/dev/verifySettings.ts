@@ -594,7 +594,113 @@ async function main(): Promise<void> {
 
     pass('8. Agent creation & customization tools', 'list options + Approval SETTINGS_CHANGE gate + all customizations persisted + SSE broadcast + invalid effort rejected + denied blocked');
 
-    console.log('\nALL 8/8 GLOBAL SETTINGS VERIFICATION CHECKS PASSED');
+    // 9. Remote / Tailscale Auth HttpOnly session cookie, login, rotation & attachment access
+    const enableRes = await fetch(`${daemon.url}/api/settings/remote-access`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, rotateToken: true }),
+    });
+    assert.equal(enableRes.status, 200);
+    const enableData = (await enableRes.json()) as {
+      settings: { enabled: boolean; hasToken: boolean };
+      generatedToken: string | null;
+    };
+    assert.equal(enableData.settings.enabled, true);
+    assert.ok(enableData.generatedToken && enableData.generatedToken.startsWith('cc_'));
+    const cookie1 = (enableRes.headers.get('set-cookie') ?? '').split(';')[0];
+    assert.ok(cookie1.startsWith('cc_session='), `Expected cc_session Set-Cookie, got: ${cookie1}`);
+
+    // Unauthenticated requests MUST return 401
+    const unauthAgents = await fetch(`${daemon.url}/api/agents`);
+    assert.equal(unauthAgents.status, 401);
+    const unauthAttach = await fetch(`${daemon.url}/api/attachments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agentId: engFresh.id,
+        channelId: engFresh.dmChannelId ?? 'verify-ch',
+        filename: 'test.png',
+        mimeType: 'image/png',
+        dataBase64: TINY_PNG_B64,
+      }),
+    });
+    assert.equal(unauthAttach.status, 401);
+    const unauthStatus = await jsonFetch<{ remoteAuthEnabled: boolean; authenticated: boolean }>(
+      `${daemon.url}/api/auth/status`,
+    );
+    assert.equal(unauthStatus.status, 200);
+    assert.equal(unauthStatus.data.remoteAuthEnabled, true);
+    assert.equal(unauthStatus.data.authenticated, false);
+
+    // Cookie-authenticated requests (no Authorization header) MUST succeed
+    const cookieStatus = await jsonFetch<{ remoteAuthEnabled: boolean; authenticated: boolean }>(
+      `${daemon.url}/api/auth/status`,
+      { headers: { Cookie: cookie1 } },
+    );
+    assert.equal(cookieStatus.status, 200);
+    assert.equal(cookieStatus.data.authenticated, true);
+    const cookieAgents = await fetch(`${daemon.url}/api/agents`, { headers: { Cookie: cookie1 } });
+    assert.equal(cookieAgents.status, 200);
+    const cookieAttach = await fetch(`${daemon.url}/api/attachments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie1 },
+      body: JSON.stringify({
+        agentId: engFresh.id,
+        channelId: engFresh.dmChannelId ?? 'verify-ch',
+        filename: 'cookie-paste.png',
+        mimeType: 'image/png',
+        dataBase64: TINY_PNG_B64,
+      }),
+    });
+    assert.equal(cookieAttach.status, 201, `Expected 201 uploading attachment with session cookie, got ${cookieAttach.status}`);
+    const uploadedData = (await cookieAttach.json()) as { attachment: { id: string } };
+    const cookieContent = await fetch(`${daemon.url}/api/attachments/${uploadedData.attachment.id}/content`, {
+      headers: { Cookie: cookie1 },
+    });
+    assert.equal(cookieContent.status, 200);
+
+    // Login endpoint rejects wrong token and accepts valid token
+    const badLogin = await fetch(`${daemon.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'cc_wrong_token' }),
+    });
+    assert.equal(badLogin.status, 401);
+    const okLogin = await fetch(`${daemon.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: enableData.generatedToken }),
+    });
+    assert.equal(okLogin.status, 200);
+    assert.ok((okLogin.headers.get('set-cookie') ?? '').includes('HttpOnly'));
+
+    // Rotating token immediately invalidates old cc_session cookie
+    const rotateRes = await fetch(`${daemon.url}/api/settings/remote-access`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie1 },
+      body: JSON.stringify({ enabled: true, rotateToken: true }),
+    });
+    assert.equal(rotateRes.status, 200);
+    const cookie2 = (rotateRes.headers.get('set-cookie') ?? '').split(';')[0];
+    assert.ok(cookie2.startsWith('cc_session=') && cookie2 !== cookie1);
+    const oldCookieCheck = await fetch(`${daemon.url}/api/agents`, { headers: { Cookie: cookie1 } });
+    assert.equal(oldCookieCheck.status, 401, 'Rotated token must invalidate old cc_session cookie');
+    const newCookieCheck = await fetch(`${daemon.url}/api/agents`, { headers: { Cookie: cookie2 } });
+    assert.equal(newCookieCheck.status, 200);
+
+    // Disable remote auth and confirm unauthenticated requests work again
+    const disableRes = await fetch(`${daemon.url}/api/settings/remote-access`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie2 },
+      body: JSON.stringify({ enabled: false, rotateToken: false }),
+    });
+    assert.equal(disableRes.status, 200);
+    const afterDisable = await fetch(`${daemon.url}/api/agents`);
+    assert.equal(afterDisable.status, 200);
+
+    pass('9. Remote / Tailscale Auth session cookie', '401 unauth, HttpOnly cookie works on API+attachments, rotation invalidates old cookie, disable restores open loopback');
+
+    console.log('\nALL 9/9 GLOBAL SETTINGS VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await mockLlm.close();

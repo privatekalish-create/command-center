@@ -64,6 +64,13 @@ import type { BrowserManager } from '../browser/browserManager.js';
 import type { TeachRecorder } from '../browser/teachRecorder.js';
 import { persistRemoteAccessConfig, type DaemonConfig } from '../config/config.js';
 import { COMPOSIO_VAULT_HANDLE, type ComposioService } from '../connectors/composioService.js';
+import {
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  isRequestAuthorized,
+  isSecureRequest,
+  safeEqual,
+} from './remoteAuth.js';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
@@ -154,19 +161,21 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     routineScheduler,
   } = deps;
 
-  // Optional bearer token guard for LAN/Tailscale remote access mode
+  // Optional bearer token / HttpOnly session cookie guard for LAN/Tailscale remote access mode
   app.addHook('onRequest', async (req: FastifyRequest, reply: FastifyReply) => {
     if (!config.remoteAccess.enabled || !config.remoteAccess.bearerToken) return;
     const urlPath = req.url.split('?')[0];
-    if ((!urlPath.startsWith('/api/') && !urlPath.startsWith('/ws/')) || urlPath === '/api/health') return;
+    if (
+      (!urlPath.startsWith('/api/') && !urlPath.startsWith('/ws/')) ||
+      urlPath === '/api/health' ||
+      urlPath === '/api/auth/status' ||
+      urlPath === '/api/auth/login' ||
+      urlPath === '/api/auth/logout'
+    ) {
+      return;
+    }
 
-    const authHeader = req.headers.authorization;
-    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const queryToken = typeof (req.query as Record<string, unknown>)?.token === 'string'
-      ? ((req.query as Record<string, unknown>).token as string)
-      : '';
-    const supplied = bearer || queryToken;
-    if (supplied !== config.remoteAccess.bearerToken) {
+    if (!isRequestAuthorized(config, req)) {
       return reply.code(401).send({ error: 'Unauthorized: valid Command Center bearer token required' });
     }
   });
@@ -194,6 +203,29 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     remoteAuthEnabled: config.remoteAccess.enabled,
     timestamp: new Date().toISOString(),
   }));
+
+  app.get('/api/auth/status', async (req) => ({
+    remoteAuthEnabled: config.remoteAccess.enabled,
+    authenticated: isRequestAuthorized(config, req),
+  }));
+
+  app.post('/api/auth/login', async (req, reply) => {
+    if (!config.remoteAccess.enabled || !config.remoteAccess.bearerToken) {
+      return { ok: true, remoteAuthEnabled: false, authenticated: true };
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { token?: string };
+    const supplied = typeof body.token === 'string' ? body.token.trim() : '';
+    if (!safeEqual(supplied, config.remoteAccess.bearerToken)) {
+      return reply.code(401).send({ error: 'Invalid Command Center bearer token.' });
+    }
+    reply.header('Set-Cookie', buildSessionCookieHeader(config.remoteAccess.bearerToken, isSecureRequest(req)));
+    return { ok: true, remoteAuthEnabled: true, authenticated: true };
+  });
+
+  app.post('/api/auth/logout', async (_req, reply) => {
+    reply.header('Set-Cookie', buildClearSessionCookieHeader());
+    return { ok: true };
+  });
 
   app.get('/api/changelog', async () => ({
     version: APP_VERSION,
@@ -1892,7 +1924,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { settings };
   });
 
-  app.post('/api/settings/remote-access', async (req) => {
+  app.post('/api/settings/remote-access', async (req, reply) => {
     const input = UpdateRemoteAccessInputSchema.parse(req.body);
     let bearerToken = config.remoteAccess.bearerToken;
     let newToken: string | null = null;
@@ -1901,6 +1933,11 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       newToken = bearerToken;
     }
     persistRemoteAccessConfig(config, { enabled: input.enabled, bearerToken });
+    if (config.remoteAccess.enabled && config.remoteAccess.bearerToken) {
+      reply.header('Set-Cookie', buildSessionCookieHeader(config.remoteAccess.bearerToken, isSecureRequest(req)));
+    } else {
+      reply.header('Set-Cookie', buildClearSessionCookieHeader());
+    }
     const settings: RemoteAccessSettings = {
       host: config.host,
       port: config.port,

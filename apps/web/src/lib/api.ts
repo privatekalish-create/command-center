@@ -99,11 +99,29 @@ import type {
   WebhookRecord,
 } from '@command-center/shared';
 
-function getAuthToken(): string {
+export function getAuthToken(): string {
   try {
     return localStorage.getItem('cc_auth_token') ?? '';
   } catch {
     return '';
+  }
+}
+
+export function setAuthToken(token: string): void {
+  try {
+    if (token.trim()) {
+      localStorage.setItem('cc_auth_token', token.trim());
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function clearAuthToken(): void {
+  try {
+    localStorage.removeItem('cc_auth_token');
+  } catch {
+    // ignore storage failures
   }
 }
 
@@ -132,7 +150,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetch(url, { ...init, headers, credentials: 'same-origin' });
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
     try {
@@ -141,12 +159,23 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore
     }
+    if (res.status === 401 && url !== '/api/auth/login') {
+      window.dispatchEvent(new CustomEvent('cc:auth-required'));
+    }
     throw new Error(message);
   }
   return (await res.json()) as T;
 }
 
 export const api = {
+  getAuthStatus: () =>
+    apiFetch<{ remoteAuthEnabled: boolean; authenticated: boolean }>('/api/auth/status'),
+  loginWithToken: (token: string) =>
+    apiFetch<{ ok: boolean; remoteAuthEnabled: boolean; authenticated: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
+  logoutSession: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   getTelemetry: () => apiFetch<TelemetrySnapshot>('/api/telemetry'),
   getChangelog: () => apiFetch<{ version: string; entries: ChangelogEntry[] }>('/api/changelog'),
 

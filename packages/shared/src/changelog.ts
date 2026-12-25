@@ -9,9 +9,23 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.9';
+export const APP_VERSION = '0.15.10';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.10',
+    date: '2026-12-25',
+    title: 'Remote / Tailscale Browser Sign-In & Zero-Lockout Desktop Auto-Auth',
+    changes: {
+      added: [
+        '**Browser Sign-In Screen & Remote Auth Controls (`App.tsx`, `api.ts`, `AttachmentPreviewModal.tsx`, `TelemetryModal.tsx`, `GlobalSettingsModal.tsx`, `verifySettings.ts`):** Added a clean **Browser Sign-In** screen with `#cc_token=` magic-link exchange (`COPY SIGN-IN LINK`), **Enable / Disable / Rotate** controls in **Global Settings > Vault & Security** as well as **Telemetry**, `credentials: \'same-origin\'` on previews/fetches, and **Check 9** in `verify:settings` (**9/9** passed).',
+      ],
+      fixed: [
+        '**Fixed Remote / Tailscale Bearer Auth Lockout (`remoteAuth.ts`, `api.ts`, `wsRoutes.ts`):** Added HMAC-SHA256 `HttpOnly` `cc_session` cookie authentication accepted across all HTTP APIs, attachment/image endpoints, SSE, and all 5 WebSocket routes (rotating the bearer token automatically invalidates all prior cookies), plus `/api/auth/status`, `/api/auth/login`, `/api/auth/logout`, and automatic cookie issuance on `POST /api/settings/remote-access`.',
+        '**Electron Host Auto-Auth (`apps/desktop/src/main.ts`, `apps/daemon/src/index.ts`):** Syncs the `HttpOnly` `cc_session` cookie on the host desktop window before loading the UI so the local desktop app stays authenticated automatically across restarts even when Remote / Tailscale Auth is enabled.',
+      ],
+    },
+  },
   {
     version: '0.15.9',
     date: '2026-12-25',

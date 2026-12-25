@@ -11,7 +11,13 @@ import {
   nativeTheme,
   shell,
 } from 'electron';
-import { createDaemonApp, type DaemonAppHandle } from '@command-center/daemon';
+import {
+  SESSION_COOKIE_NAME,
+  createDaemonApp,
+  deriveSessionCookieValue,
+  loadConfig,
+  type DaemonAppHandle,
+} from '@command-center/daemon';
 import { createDesktopUpdater } from './updater';
 import type { DesktopUpdateState, LocalAutoUpdaterCore } from './updaterCore';
 
@@ -167,6 +173,28 @@ function handleUpdateStateChange(state: DesktopUpdateState): void {
   }
 }
 
+async function syncDesktopAuthCookie(win: BrowserWindow): Promise<void> {
+  try {
+    const remoteAccess =
+      daemonHandle?.config.remoteAccess ?? loadConfig({ dataDir: activeDataDir }).remoteAccess;
+    if (remoteAccess.enabled && remoteAccess.bearerToken) {
+      await win.webContents.session.cookies.set({
+        url: activeUrl,
+        name: SESSION_COOKIE_NAME,
+        value: deriveSessionCookieValue(remoteAccess.bearerToken),
+        path: '/',
+        httpOnly: true,
+        sameSite: 'lax',
+        expirationDate: Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60,
+      });
+    } else {
+      await win.webContents.session.cookies.remove(activeUrl, SESSION_COOKIE_NAME).catch(() => {});
+    }
+  } catch {
+    // ignore cookie sync error — renderer falls back to sign-in prompt if needed
+  }
+}
+
 function createWindow(): void {
   const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png';
   const iconPath = path.join(getAssetsDir(), iconFile);
@@ -228,7 +256,9 @@ function createWindow(): void {
     mainWindow = null;
   });
 
-  void mainWindow.loadURL(activeUrl);
+  void syncDesktopAuthCookie(mainWindow).finally(() => {
+    void mainWindow?.loadURL(activeUrl);
+  });
 }
 
 function createTray(): void {

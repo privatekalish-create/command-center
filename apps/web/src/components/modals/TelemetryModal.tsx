@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { RemoteAccessSettings, TelemetryAnalytics } from '@command-center/shared';
 import { BarChart3, Copy, RefreshCw, Shield, X } from 'lucide-react';
-import { api } from '../../lib/api.js';
+import { api, clearAuthToken, setAuthToken } from '../../lib/api.js';
 
 interface TelemetryModalProps {
   open: boolean;
@@ -33,7 +33,13 @@ export function TelemetryModal({ open, onClose }: TelemetryModalProps) {
     try {
       const res = await api.updateRemoteAccess({ enabled, rotateToken });
       setRemote(res.settings);
-      if (res.generatedToken) setGeneratedToken(res.generatedToken);
+      if (res.generatedToken) {
+        setAuthToken(res.generatedToken);
+        setGeneratedToken(res.generatedToken);
+      } else if (!res.settings.enabled) {
+        clearAuthToken();
+        setGeneratedToken(null);
+      }
     } finally {
       setBusy(false);
     }
@@ -195,13 +201,27 @@ export function TelemetryModal({ open, onClose }: TelemetryModalProps) {
               </div>
 
               {generatedToken && (
-                <div className="flex items-center gap-2 font-mono-tech text-[10.5px]">
-                  <code className="flex-1 p-1.5 bg-black/50 border truncate" style={{ borderColor: 'var(--accent-primary)', color: 'var(--status-success)' }}>
-                    {generatedToken}
-                  </code>
-                  <button type="button" onClick={() => void navigator.clipboard?.writeText(generatedToken)} className="px-2 py-1 border cursor-pointer" style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}>
-                    <Copy className="w-3.5 h-3.5" />
-                  </button>
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2 font-mono-tech text-[10.5px]">
+                    <code className="flex-1 p-1.5 bg-black/50 border truncate" style={{ borderColor: 'var(--accent-primary)', color: 'var(--status-success)' }}>
+                      {generatedToken}
+                    </code>
+                    <button type="button" onClick={() => void navigator.clipboard?.writeText(generatedToken)} className="px-2 py-1 border cursor-pointer" style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }} title="Copy bearer token">
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(`${window.location.origin}/#cc_token=${generatedToken}`)}
+                      className="px-2 py-1 border font-mono-tech text-[9.5px] cursor-pointer whitespace-nowrap"
+                      style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                      title="Copy one-time browser sign-in link (replace origin with your Tailscale HTTPS URL)"
+                    >
+                      COPY SIGN-IN LINK
+                    </button>
+                  </div>
+                  <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    Remote browsers can open <code>&lt;your-tailscale-url&gt;/#cc_token=&lt;token&gt;</code> or paste the token on the browser login screen.
+                  </div>
                 </div>
               )}
 

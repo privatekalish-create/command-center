@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   AgentComposioPolicySchema,
   type AgentComposioPolicy,
@@ -60,6 +61,7 @@ export class ComposioService {
   private cachedAccounts: ComposioConnectedAccountRecord[] = [];
   private activeAuthSession: ComposioBrowserAuthSession | null = null;
   private authPollBaseUrl: string | null = null;
+  private authSessionVerifier: string | null = null;
   private authPollTimer: ReturnType<typeof setInterval> | null = null;
   private authPollInFlight = false;
 
@@ -95,6 +97,14 @@ export class ComposioService {
     return (this.getSettings().baseUrl || 'https://backend.composio.dev/api/v3').replace(/\/+$/, '');
   }
 
+  private getV31BaseUrl(): string {
+    const base = this.getBaseUrl();
+    if (base.endsWith('/api/v3')) {
+      return `${base.slice(0, -'/api/v3'.length)}/api/v3.1`;
+    }
+    return base;
+  }
+
   private scrub(text: string): string {
     return this.redactor.redact(text);
   }
@@ -103,12 +113,98 @@ export class ComposioService {
     return this.resolveApiKey().startsWith('uak_') ? 'x-user-api-key' : 'x-api-key';
   }
 
-  private buildHeaders(apiKey: string, includeJson = false): Record<string, string> {
-    const headerName = apiKey.startsWith('uak_') ? 'x-user-api-key' : 'x-api-key';
+  getVaultExtraHeaders(): Record<string, string> {
+    if (!this.resolveApiKey().startsWith('uak_')) return {};
+    const settings = this.getSettings();
     return {
-      [headerName]: apiKey,
+      ...(settings.orgId?.trim() ? { 'x-org-id': settings.orgId.trim() } : {}),
+      ...(settings.projectId?.trim() ? { 'x-project-id': settings.projectId.trim() } : {}),
+    };
+  }
+
+  private buildHeaders(apiKey: string, includeJson = false): Record<string, string> {
+    const isUserKey = apiKey.startsWith('uak_');
+    const settings = this.getSettings();
+    return {
+      [isUserKey ? 'x-user-api-key' : 'x-api-key']: apiKey,
+      ...(isUserKey && settings.orgId?.trim() ? { 'x-org-id': settings.orgId.trim() } : {}),
+      ...(isUserKey && settings.projectId?.trim() ? { 'x-project-id': settings.projectId.trim() } : {}),
       ...(includeJson ? { 'Content-Type': 'application/json' } : {}),
     };
+  }
+
+  private async resolveUserKeyScope(apiKey: string): Promise<{
+    orgId: string;
+    projectId: string;
+    email: string | null;
+  }> {
+    let orgId = '';
+    let projectId = '';
+    let email: string | null = null;
+    const v31 = this.getV31BaseUrl();
+    const primary = this.getBaseUrl();
+    const candidateBases = v31 !== primary ? [v31, primary] : [primary];
+
+    try {
+      for (let i = 0; i < candidateBases.length; i++) {
+        const res = await fetch(`${candidateBases[i]}/auth/session/info`, {
+          method: 'GET',
+          headers: { 'x-user-api-key': apiKey },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (res.status === 404 && i < candidateBases.length - 1) continue;
+        if (!res.ok) break;
+        const info = (await res.json()) as Record<string, unknown>;
+        const project =
+          info.project && typeof info.project === 'object'
+            ? (info.project as Record<string, unknown>)
+            : null;
+        const org =
+          project?.org && typeof project.org === 'object'
+            ? (project.org as Record<string, unknown>)
+            : null;
+        const member =
+          info.org_member && typeof info.org_member === 'object'
+            ? (info.org_member as Record<string, unknown>)
+            : null;
+        orgId = String(org?.id ?? project?.org_id ?? '').trim();
+        projectId = String(project?.nano_id ?? project?.id ?? '').trim();
+        if (typeof member?.email === 'string' && member.email.trim()) {
+          email = member.email.trim();
+        }
+        break;
+      }
+
+      if (!orgId) {
+        const orgRes = await fetch(`${v31}/org/list?limit=1`, {
+          method: 'GET',
+          headers: { 'x-user-api-key': apiKey },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (orgRes.ok) {
+          const orgBody = (await orgRes.json()) as Record<string, unknown>;
+          const orgs = Array.isArray(orgBody.organizations) ? orgBody.organizations : [];
+          const first = orgs[0] as Record<string, unknown> | undefined;
+          if (first && typeof first.id === 'string') orgId = first.id.trim();
+        }
+      }
+
+      if (orgId && !projectId) {
+        const projRes = await fetch(`${v31}/org/consumer/project/resolve`, {
+          method: 'POST',
+          headers: { 'x-user-api-key': apiKey, 'x-org-id': orgId },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (projRes.ok) {
+          const projBody = (await projRes.json()) as Record<string, unknown>;
+          projectId = String(projBody.project_nano_id ?? projBody.project_id ?? '').trim();
+        }
+      }
+    } catch {
+      // Best-effort lookup — never break custom/mock backends
+    }
+
+    return { orgId, projectId, email };
   }
 
   private clearAuthPoll(): void {
@@ -117,6 +213,7 @@ export class ComposioService {
       this.authPollTimer = null;
     }
     this.authPollBaseUrl = null;
+    this.authSessionVerifier = null;
     this.authPollInFlight = false;
   }
 
@@ -157,13 +254,16 @@ export class ComposioService {
     pollIntervalMs?: number;
   }): Promise<ComposioBrowserAuthSession> {
     this.clearAuthPoll();
-    const scope: 'project' | 'user' = opts?.scope === 'user' ? 'user' : 'project';
+    const scope: 'project' | 'user' = opts?.scope === 'project' ? 'project' : 'user';
     const primaryBase = this.getBaseUrl();
-    const candidateBases = primaryBase.endsWith('/api/v3')
-      ? [primaryBase, `${primaryBase.slice(0, -'/api/v3'.length)}/api/v3.1`]
-      : [primaryBase];
+    const v31Base = this.getV31BaseUrl();
+    const candidateBases = v31Base !== primaryBase ? [v31Base, primaryBase] : [primaryBase];
 
-    let usedBase = primaryBase;
+    // Official Composio CLI login binds each session to an RFC 7636 S256 PKCE verifier.
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+
+    let usedBase = v31Base;
     let payload: Record<string, unknown> | null = null;
     let lastError: Error | null = null;
 
@@ -172,7 +272,12 @@ export class ComposioService {
       const res = await fetch(`${base}/cli/create-session`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scope, source: 'Command Center' }),
+        body: JSON.stringify({
+          scope,
+          source: 'Command Center',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+        }),
         signal: AbortSignal.timeout(15_000),
       });
       if (res.status === 404 && i < candidateBases.length - 1) {
@@ -203,6 +308,7 @@ export class ComposioService {
       typeof rawExpires === 'string' && !Number.isNaN(Date.parse(rawExpires))
         ? rawExpires
         : new Date(Date.now() + 10 * 60_000).toISOString();
+    // Official Composio dashboard URL passes the session UUID (`id`) as `?cliKey=`, not the 6-char confirmation code.
     const verificationUrl =
       typeof payload.verification_url === 'string' && payload.verification_url.trim()
         ? payload.verification_url.trim()
@@ -210,7 +316,7 @@ export class ComposioService {
           ? payload.verificationUrl.trim()
           : typeof payload.url === 'string' && payload.url.trim()
             ? payload.url.trim()
-            : `https://dashboard.composio.dev/?cliKey=${encodeURIComponent(code)}`;
+            : `https://dashboard.composio.dev/?cliKey=${encodeURIComponent(id)}`;
 
     this.activeAuthSession = {
       id,
@@ -224,6 +330,7 @@ export class ComposioService {
       createdAt: new Date().toISOString(),
     };
     this.authPollBaseUrl = usedBase;
+    this.authSessionVerifier = verifier;
     const intervalMs = Math.max(50, opts?.pollIntervalMs ?? 2_000);
     this.authPollTimer = setInterval(() => {
       void this.pollBrowserAuthOnce();
@@ -253,13 +360,30 @@ export class ComposioService {
     try {
       const res = await fetch(`${pollBase}/cli/get-session?id=${encodeURIComponent(current.id)}`, {
         method: 'GET',
+        headers: this.authSessionVerifier
+          ? { 'x-cli-session-secret': this.authSessionVerifier }
+          : undefined,
         signal: AbortSignal.timeout(8_000),
       });
       if (!this.activeAuthSession || this.activeAuthSession.id !== current.id || this.activeAuthSession.status !== 'pending') {
         return;
       }
       if (!res.ok) {
-        if (res.status === 404 || res.status === 410) {
+        if (res.status === 401) {
+          this.activeAuthSession = {
+            ...current,
+            status: 'failed',
+            error: 'Composio rejected the browser login session proof. Start a new login.',
+          };
+          this.clearAuthPoll();
+        } else if (res.status === 409) {
+          this.activeAuthSession = {
+            ...current,
+            status: 'failed',
+            error: 'This login session was already used or conflicted with another account. Start a new login.',
+          };
+          this.clearAuthPoll();
+        } else if (res.status === 404 || res.status === 410) {
           this.activeAuthSession = {
             ...current,
             status: 'expired',
@@ -411,6 +535,8 @@ export class ComposioService {
       vaultKeyHandle: settings.vaultKeyHandle || null,
       baseUrl: this.getBaseUrl(),
       userId: settings.userId || 'command-center-owner',
+      orgId: settings.orgId || null,
+      projectId: settings.projectId || null,
       enabledToolkits: settings.enabledToolkits,
       defaultAgentAccess: settings.defaultAgentAccess,
       healthStatus: effectiveHealth,
@@ -443,10 +569,19 @@ export class ComposioService {
       COMPOSIO_DOMAIN_SCOPE,
       trimmed,
     );
+    let orgId = '';
+    let projectId = '';
+    if (trimmed.startsWith('uak_')) {
+      const resolved = await this.resolveUserKeyScope(trimmed);
+      orgId = resolved.orgId;
+      projectId = resolved.projectId;
+    }
     const current = this.getSettings();
     const next = this.store.patchGlobalSettings({
       composio: {
         ...current,
+        orgId,
+        projectId,
         vaultKeyHandle: COMPOSIO_VAULT_HANDLE,
         enabled: true,
       },
@@ -495,6 +630,8 @@ export class ComposioService {
     const updated = this.store.patchGlobalSettings({
       composio: {
         ...current,
+        orgId: '',
+        projectId: '',
         vaultKeyHandle: '',
         enabled: false,
       },
@@ -514,6 +651,20 @@ export class ComposioService {
     }
 
     try {
+      const currentSettings = this.getSettings();
+      if (apiKey.startsWith('uak_') && (!currentSettings.orgId?.trim() || !currentSettings.projectId?.trim())) {
+        const resolved = await this.resolveUserKeyScope(apiKey);
+        if (resolved.orgId || resolved.projectId) {
+          const updated = this.store.patchGlobalSettings({
+            composio: {
+              ...currentSettings,
+              ...(resolved.orgId ? { orgId: resolved.orgId } : {}),
+              ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
+            },
+          });
+          this.eventBus.emitEvent({ type: 'settings_updated', data: updated });
+        }
+      }
       await this.requestJson('/toolkits?limit=1', { timeoutMs: 5_000 });
       this.lastLatencyMs = Date.now() - startedAt;
       this.healthStatus = 'healthy';

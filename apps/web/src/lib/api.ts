@@ -809,7 +809,7 @@ export const api = {
     apiFetch<{ status: ComposioStatusSnapshot }>(
       `/api/connectors/composio/status${refresh ? '?refresh=true' : ''}`,
     ).then((r) => r.status),
-  startComposioBrowserAuth: (scope: 'project' | 'user' = 'project') =>
+  startComposioBrowserAuth: (scope: 'project' | 'user' = 'user') =>
     apiFetch<{ session: ComposioBrowserAuthSession }>('/api/connectors/composio/auth/start', {
       method: 'POST',
       body: JSON.stringify({ scope }),

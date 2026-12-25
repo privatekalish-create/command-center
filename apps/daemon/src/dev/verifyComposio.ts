@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -36,6 +37,8 @@ function pass(name: string, detail?: string): void {
 interface MockComposioControl {
   httpStatus: number;
   lastApiKey: string | null;
+  lastOrgId: string | null;
+  lastProjectId: string | null;
   authConfigCreated: boolean;
   authConfigCreateBody: Record<string, unknown> | null;
   lastLinkBody: Record<string, unknown> | null;
@@ -44,6 +47,7 @@ interface MockComposioControl {
   deletedAccountId: string | null;
   cliPollCount: number;
   cliAuthKey: string;
+  cliCodeChallenge: string | null;
 }
 
 function startMockComposioServer(ctrl: MockComposioControl): Promise<{ url: string; close: () => Promise<void> }> {
@@ -82,9 +86,19 @@ function startMockComposioServer(ctrl: MockComposioControl): Promise<{ url: stri
           : typeof req.headers['x-user-api-key'] === 'string'
             ? req.headers['x-user-api-key']
             : null;
+      ctrl.lastOrgId = typeof req.headers['x-org-id'] === 'string' ? req.headers['x-org-id'] : null;
+      ctrl.lastProjectId = typeof req.headers['x-project-id'] === 'string' ? req.headers['x-project-id'] : null;
 
-      // CLI Browser Login endpoints (unauthenticated)
-      if (req.method === 'POST' && p === '/api/v3/cli/create-session') {
+      // CLI Browser Login endpoints (v3.1 + PKCE S256, unauthenticated)
+      if (req.method === 'POST' && (p === '/api/v3.1/cli/create-session' || p === '/api/v3/cli/create-session')) {
+        const challenge = typeof body?.code_challenge === 'string' ? body.code_challenge : '';
+        const method = typeof body?.code_challenge_method === 'string' ? body.code_challenge_method : '';
+        if (!challenge || method !== 'S256') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Missing PKCE S256 code_challenge' }));
+          return;
+        }
+        ctrl.cliCodeChallenge = challenge;
         res.writeHead(201, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -92,32 +106,58 @@ function startMockComposioServer(ctrl: MockComposioControl): Promise<{ url: stri
             code: 'CMP789',
             expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
             status: 'pending',
-            scope: (body?.scope as string | undefined) ?? 'project',
+            scope: (body?.scope as string | undefined) ?? 'user',
+            code_challenge_method: 'S256',
           }),
         );
         return;
       }
-      if (req.method === 'GET' && p === '/api/v3/cli/get-session') {
+      if (req.method === 'GET' && (p === '/api/v3.1/cli/get-session' || p === '/api/v3/cli/get-session')) {
         const sid = fullUrl.searchParams.get('id');
         if (sid !== 'cli_sess_1') {
           res.writeHead(404);
           res.end(JSON.stringify({ error: 'Session not found' }));
           return;
         }
+        const verifier = typeof req.headers['x-cli-session-secret'] === 'string' ? req.headers['x-cli-session-secret'] : '';
+        const computed = verifier ? crypto.createHash('sha256').update(verifier).digest('base64url') : '';
+        if (!ctrl.cliCodeChallenge || computed !== ctrl.cliCodeChallenge) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { slug: 'CLI_SessionProofInvalid', message: 'Invalid session proof' } }));
+          return;
+        }
         ctrl.cliPollCount += 1;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         if (ctrl.cliPollCount < 2) {
-          res.end(JSON.stringify({ id: 'cli_sess_1', status: 'pending' }));
+          res.end(JSON.stringify({ id: 'cli_sess_1', code: 'CMP789', status: 'pending', api_key: null }));
         } else {
           res.end(
             JSON.stringify({
               id: 'cli_sess_1',
+              code: 'CMP789',
               status: 'linked',
               api_key: ctrl.cliAuthKey,
-              account: { email: 'owner@example.com' },
+              account: { id: 'usr_1', email: 'owner@example.com', name: 'Owner' },
             }),
           );
         }
+        return;
+      }
+
+      // Auth session info (resolves org/project scope for uak_ user keys)
+      if (req.method === 'GET' && (p === '/api/v3.1/auth/session/info' || p === '/api/v3/auth/session/info')) {
+        if (req.headers['x-user-api-key'] !== ctrl.cliAuthKey) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            project: { nano_id: 'pr_mock_01', org: { id: 'org_mock_01', name: 'Mock Org' } },
+            org_member: { id: 'usr_1', email: 'owner@example.com', name: 'Owner' },
+          }),
+        );
         return;
       }
 
@@ -309,6 +349,8 @@ async function main(): Promise<void> {
   const ctrl: MockComposioControl = {
     httpStatus: 200,
     lastApiKey: null,
+    lastOrgId: null,
+    lastProjectId: null,
     authConfigCreated: false,
     authConfigCreateBody: null,
     lastLinkBody: null,
@@ -316,7 +358,8 @@ async function main(): Promise<void> {
     lastExecuteBody: null,
     deletedAccountId: null,
     cliPollCount: 0,
-    cliAuthKey: 'ak_browser_login_secret_991122',
+    cliAuthKey: 'uak_browser_login_secret_991122',
+    cliCodeChallenge: null,
   };
   const mockComposio = await startMockComposioServer(ctrl);
   const daemon = await createDaemonApp({
@@ -583,7 +626,7 @@ async function main(): Promise<void> {
     assert.ok(!finalDbText.includes(fakeKey), 'Composio API key must remain absent from SQLite after MCP sync');
     pass('7. Hosted MCP Session sync', 'Vault header injection configured with zero plaintext in SQLite');
 
-    // ── Check 8: 1-Click Browser Login session flow + zero secret leak ───────
+    // ── Check 8: 1-Click Browser Login (PKCE S256 + cliKey=id + UAK scope) ───
     const disc = await jsonFetch<{ status: ComposioStatusSnapshot }>(
       `${daemon.url}/api/connectors/composio/disconnect`,
       { method: 'POST' },
@@ -591,11 +634,12 @@ async function main(): Promise<void> {
     assert.equal(disc.data.status.configured, false);
 
     ctrl.cliPollCount = 0;
-    const started = await daemon.composioService.startBrowserAuth({ scope: 'project', pollIntervalMs: 60 });
+    const started = await daemon.composioService.startBrowserAuth({ scope: 'user', pollIntervalMs: 60 });
     assert.equal(started.id, 'cli_sess_1');
     assert.equal(started.code, 'CMP789');
     assert.equal(started.status, 'pending');
-    assert.ok(started.verificationUrl.includes('CMP789'));
+    assert.ok(started.verificationUrl.includes('cliKey=cli_sess_1'), 'verificationUrl must use session id as cliKey');
+    assert.ok(!started.verificationUrl.includes('CMP789'), 'verificationUrl must NOT pass 6-char code as cliKey');
 
     // Poll until linked
     let authStatus: { session: ComposioBrowserAuthSession | null; status: ComposioStatusSnapshot } | null = null;
@@ -605,10 +649,9 @@ async function main(): Promise<void> {
         `${daemon.url}/api/connectors/composio/auth/status`,
       );
       assert.equal(res.status, 200);
-      assert.ok(
-        !JSON.stringify(res.data).includes(ctrl.cliAuthKey),
-        'auth/status must NEVER leak raw provisioned API key',
-      );
+      const rawStatusJson = JSON.stringify(res.data);
+      assert.ok(!rawStatusJson.includes(ctrl.cliAuthKey), 'auth/status must NEVER leak raw provisioned API key');
+      assert.ok(!rawStatusJson.includes('verifier') && !rawStatusJson.includes('x-cli-session-secret'), 'auth/status must NEVER leak PKCE verifier');
       if (res.data.session?.status === 'linked') {
         authStatus = res.data;
         break;
@@ -620,7 +663,25 @@ async function main(): Promise<void> {
     assert.equal(authStatus.status.configured, true);
     assert.equal(authStatus.status.hasVaultApiKey, true);
     assert.equal(authStatus.status.healthStatus, 'healthy');
+    assert.equal(authStatus.status.orgId, 'org_mock_01');
+    assert.equal(authStatus.status.projectId, 'pr_mock_01');
     assert.equal(ctrl.lastApiKey, ctrl.cliAuthKey);
+    assert.equal(ctrl.lastOrgId, 'org_mock_01');
+    assert.equal(ctrl.lastProjectId, 'pr_mock_01');
+
+    // Hosted MCP session sync with uak_ key must include x-user-api-key + org/project headers
+    const uakSessionRes = await jsonFetch<{ session: ComposioSessionResult }>(
+      `${daemon.url}/api/connectors/composio/session`,
+      { method: 'POST', body: JSON.stringify({ toolkits: ['gmail'], registerMcpServer: true }) },
+    );
+    assert.equal(uakSessionRes.status, 200);
+    const mcpAfterUak = await jsonFetch<{ servers: McpServerRecord[] }>(`${daemon.url}/api/mcp/servers`);
+    const uakMcp = mcpAfterUak.data.servers.find((s) => s.id === uakSessionRes.data.session.mcpServerId)!;
+    assert.equal(uakMcp.config.vaultHeaderName, 'x-user-api-key');
+    assert.deepEqual(uakMcp.config.headers, {
+      'x-org-id': 'org_mock_01',
+      'x-project-id': 'pr_mock_01',
+    });
 
     const postAuthDbText = fs.readFileSync(path.join(tempDir, 'command-center.db')).toString('latin1');
     assert.ok(!postAuthDbText.includes(ctrl.cliAuthKey), 'Provisioned browser-login API key must never appear plaintext in SQLite');
@@ -629,17 +690,18 @@ async function main(): Promise<void> {
     ctrl.cliPollCount = -100;
     const cancelStart = await jsonFetch<{ session: ComposioBrowserAuthSession }>(
       `${daemon.url}/api/connectors/composio/auth/start`,
-      { method: 'POST', body: JSON.stringify({ scope: 'project' }) },
+      { method: 'POST', body: JSON.stringify({ scope: 'user' }) },
     );
     assert.equal(cancelStart.status, 200);
     assert.equal(cancelStart.data.session.status, 'pending');
+    assert.ok(cancelStart.data.session.verificationUrl.includes('cliKey=cli_sess_1'));
     const cancelled = await jsonFetch<{ session: ComposioBrowserAuthSession }>(
       `${daemon.url}/api/connectors/composio/auth/cancel`,
       { method: 'POST' },
     );
     assert.equal(cancelled.status, 200);
     assert.equal(cancelled.data.session.status, 'cancelled');
-    pass('8. 1-Click Browser Login flow', 'paired, saved to Vault, zero leaked key in status/SQLite, cancel clean');
+    pass('8. 1-Click Browser Login flow (PKCE S256 + UAK)', 'cliKey=id, PKCE verified, org/project resolved, zero leaked secret, cancel clean');
 
     console.log('\nALL 8/8 COMPOSIO CONNECTOR VERIFICATION CHECKS PASSED');
   } finally {

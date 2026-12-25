@@ -9,9 +9,21 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.8';
+export const APP_VERSION = '0.15.9';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.9',
+    date: '2026-12-25',
+    title: 'Composio Browser Login PKCE & User Key Scoping Fix',
+    changes: {
+      fixed: [
+        '**Fixed Composio Browser Login URL & PKCE S256 Protocol (`composioService.ts`):** Fixed `verificationUrl` to pass the session UUID (`id`) in `https://dashboard.composio.dev/?cliKey=<id>` instead of the 6-character confirmation code, added RFC 7636 S256 PKCE (`code_challenge` / `code_challenge_method: "S256"` on `POST /api/v3.1/cli/create-session` and private `x-cli-session-secret` verifier header on `GET /api/v3.1/cli/get-session`), and switched default login scope to `\'user\'` (matching the official Composio CLI).',
+        '**Automatic User API Key (`uak_`) Org/Project Resolution (`types.ts`, `composioService.ts`, `api.ts`):** Added `orgId` and `projectId` fields to `ComposioSettings`, auto-resolved via `GET /api/v3.1/auth/session/info` (with `/org/list` + `/org/consumer/project/resolve` fallback) when saving or testing a `uak_` key, and forwarded `x-org-id` / `x-project-id` headers on REST calls and Hosted MCP Session sync.',
+        '**UI & Verification (`McpHubModal.tsx`, `verifyComposio.ts`):** Clarified the 6-character code label as **CONFIRMATION CODE** and expanded `verify:composio` Check 8 to verify PKCE S256, `cliKey=<id>`, `x-user-api-key` + `x-org-id` / `x-project-id`, and zero secret leakage (**8/8** passed).',
+      ],
+    },
+  },
   {
     version: '0.15.8',
     date: '2026-12-25',

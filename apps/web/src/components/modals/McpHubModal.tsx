@@ -382,9 +382,9 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
     setNotice(null);
     setComposioCodeCopied(false);
     try {
-      const session = await api.startComposioBrowserAuth('project');
+      const session = await api.startComposioBrowserAuth('user');
       setComposioAuthSession(session);
-      setNotice(`Browser login started. Approve code ${session.code} in Composio.`);
+      setNotice(`Browser login started. Confirm code ${session.code} matches in Composio.`);
       window.open(session.verificationUrl, '_blank', 'noopener,noreferrer');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -781,10 +781,10 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <div className="space-y-0.5">
                             <div className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
-                              WAITING FOR BROWSER APPROVAL...
+                              WAITING FOR BROWSER APPROVAL — CONFIRMATION CODE
                             </div>
                             <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                              Approve the pairing code below in your browser. Your key will be saved straight into the encrypted Vault automatically.
+                              Confirm that this code matches the Composio page in your browser, then approve sign-in. Your key will be saved straight into the encrypted Vault automatically.
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5">

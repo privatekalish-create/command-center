@@ -2120,6 +2120,8 @@ export const ComposioSettingsSchema = z.object({
   enabled: z.boolean().default(false),
   baseUrl: z.string().default('https://backend.composio.dev/api/v3'),
   userId: z.string().default('command-center-owner'),
+  orgId: z.string().default(''),
+  projectId: z.string().default(''),
   vaultKeyHandle: z.string().default(''),
   enabledToolkits: z.array(z.string()).default([]),
   defaultAgentAccess: ComposioDefaultAgentAccessSchema.default('all_enabled_toolkits'),
@@ -2182,6 +2184,8 @@ export interface ComposioStatusSnapshot {
   vaultKeyHandle: string | null;
   baseUrl: string;
   userId: string;
+  orgId?: string | null;
+  projectId?: string | null;
   enabledToolkits: string[];
   defaultAgentAccess: ComposioDefaultAgentAccess;
   healthStatus: HealthStatus;

@@ -2536,7 +2536,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       scope?: 'project' | 'user';
     };
-    const scope = body.scope === 'user' ? 'user' : 'project';
+    const scope = body.scope === 'project' ? 'project' : 'user';
     try {
       const session = await composioService.startBrowserAuth({ scope });
       return { session };
@@ -2684,11 +2684,13 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       });
       if (body.registerMcpServer) {
         const settings = composioService.getSettings();
+        const extraHeaders = composioService.getVaultExtraHeaders();
         const mcpConfig = {
           url: session.mcpUrl,
           vaultHeaderName: composioService.getVaultHeaderName(),
           vaultKeyHandle: settings.vaultKeyHandle || COMPOSIO_VAULT_HANDLE,
           sessionId: session.sessionId,
+          ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
         };
         const existing = store.listMcpServers().find((s) => s.name === 'Composio Session');
         if (existing) {

@@ -4,6 +4,12 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.9] - 2026-12-25 — Composio Browser Login PKCE & User Key Scoping Fix
+### Fixed
+- **Fixed Composio Browser Login URL & PKCE S256 Protocol (`composioService.ts`):** Fixed `verificationUrl` to pass the session UUID (`id`) in `https://dashboard.composio.dev/?cliKey=<id>` instead of the 6-character confirmation code, added RFC 7636 S256 PKCE (`code_challenge` / `code_challenge_method: "S256"` on `POST /api/v3.1/cli/create-session` and private `x-cli-session-secret` verifier header on `GET /api/v3.1/cli/get-session`), and switched default login scope to `'user'` (matching the official Composio CLI).
+- **Automatic User API Key (`uak_`) Org/Project Resolution (`types.ts`, `composioService.ts`, `api.ts`):** Added `orgId` and `projectId` fields to `ComposioSettings`, auto-resolved via `GET /api/v3.1/auth/session/info` (with `/org/list` + `/org/consumer/project/resolve` fallback) when saving or testing a `uak_` key, and forwarded `x-org-id` / `x-project-id` headers on REST calls and Hosted MCP Session sync.
+- **UI & Verification (`McpHubModal.tsx`, `verifyComposio.ts`):** Clarified the 6-character code label as **CONFIRMATION CODE** and expanded `verify:composio` Check 8 to verify PKCE S256, `cliKey=<id>`, `x-user-api-key` + `x-org-id` / `x-project-id`, and zero secret leakage (**8/8** passed).
+
 ## [0.15.8] - 2026-12-25 — Composio 1-Click Browser Login
 ### Added
 - **1-Click Browser Login for Native Composio Connector (`composioService.ts` + 3 `/api/connectors/composio/auth/*` routes):** Official CLI browser-login session pairing (`POST /api/v3/cli/create-session` + background polling on `GET /api/v3/cli/get-session` with `/api/v3.1` 404 fallback), saving the provisioned API key straight into the AES-256-GCM Vault (`connector-composio`) with zero raw key exposure in status endpoints, logs, or SQLite.

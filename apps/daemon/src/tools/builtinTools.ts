@@ -22,6 +22,7 @@ import {
 } from '@command-center/shared';
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { BrowserSnapshotResult } from '../browser/snapshotEngine.js';
+import type { ComposioService } from '../connectors/composioService.js';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
@@ -937,6 +938,70 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'composio_list_toolkits',
+    description:
+      'List the Composio app toolkits allowed for this agent and show which accounts are currently connected (active vs not connected).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        search: { type: 'string', description: 'Optional keyword search (e.g. gmail, github, slack, notion)' },
+        limit: { type: 'number', description: 'Maximum toolkits to return (default 30)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'composio_search_tools',
+    description:
+      'Search Composio executable tools within this agent\'s allowed toolkits. Returns toolSlug, toolkitSlug, description, inferredRiskTier, and inputSchema.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toolkitSlug: { type: 'string', description: 'Optional toolkit slug filter (e.g. gmail, github, slack)' },
+        query: { type: 'string', description: 'Optional keyword search (e.g. send email, list issues)' },
+        limit: { type: 'number', description: 'Maximum tools to return (default 15)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'composio_get_connect_link',
+    description:
+      'Create an official Composio hosted OAuth Connect Link for an allowed toolkit so the operator can authorize that app account.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toolkitSlug: { type: 'string', description: 'Composio toolkit slug (e.g. gmail, github, slack, notion)' },
+      },
+      required: ['toolkitSlug'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'composio_execute_tool',
+    description:
+      'Execute a Composio tool via the native connector (use composio_search_tools first to discover toolSlug and inputSchema). All outputs are fenced as untrusted external data.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toolSlug: { type: 'string', description: 'Exact Composio tool slug (e.g. GMAIL_FETCH_EMAILS, GITHUB_CREATE_ISSUE)' },
+        toolkitSlug: { type: 'string', description: 'Optional toolkit slug hint (e.g. gmail, github)' },
+        arguments: { type: 'object', description: 'Tool input arguments matching the tool inputSchema' },
+        connectedAccountId: { type: 'string', description: 'Optional specific connected account ID' },
+      },
+      required: ['toolSlug'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function formatCompactBrowserSnapshot(snap: BrowserSnapshotResult): {
@@ -989,6 +1054,7 @@ export interface BuiltInExecutionContext {
   vaultService?: VaultService;
   redactor?: SecretRedactor;
   router?: ModelRouter;
+  composioService?: ComposioService;
 }
 
 export function getBuiltInToolMeta(name: string): BuiltInToolMetadata | null {
@@ -2163,6 +2229,145 @@ export async function executeBuiltInTool(
       return {
         output: JSON.stringify({ reports, openCount: ctx.store.countOpenFeedbackReports() }),
         tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'composio_list_toolkits': {
+      if (!ctx.composioService || !ctx.composioService.isAvailableForAgent(ctx.agent)) {
+        throw new Error('Composio connector is disabled or not configured for this agent.');
+      }
+      const scope = ctx.composioService.resolveAgentScope(ctx.agent);
+      const search = typeof args.search === 'string' ? args.search : undefined;
+      const limit = typeof args.limit === 'number' ? args.limit : 30;
+      const [toolkits, accounts] = await Promise.all([
+        ctx.composioService.listToolkits({ search, limit: Math.min(100, Math.max(1, limit)) }),
+        ctx.composioService.listConnectedAccounts().catch(() => []),
+      ]);
+      const allowedSet = new Set(scope.allowedToolkits);
+      const filteredToolkits =
+        allowedSet.size > 0 ? toolkits.filter((t) => allowedSet.has(t.slug)) : toolkits;
+      const activeByToolkit = new Map<string, string[]>();
+      for (const acc of accounts) {
+        if (acc.status.toUpperCase() === 'ACTIVE') {
+          const list = activeByToolkit.get(acc.toolkitSlug) ?? [];
+          list.push(acc.id);
+          activeByToolkit.set(acc.toolkitSlug, list);
+        }
+      }
+      return {
+        output: JSON.stringify({
+          allowedToolkits: scope.allowedToolkits,
+          toolkits: filteredToolkits.map((t) => ({
+            ...t,
+            connected: activeByToolkit.has(t.slug),
+            connectedAccountIds: activeByToolkit.get(t.slug) ?? [],
+          })),
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'composio_search_tools': {
+      if (!ctx.composioService || !ctx.composioService.isAvailableForAgent(ctx.agent)) {
+        throw new Error('Composio connector is disabled or not configured for this agent.');
+      }
+      const scope = ctx.composioService.resolveAgentScope(ctx.agent);
+      const toolkitSlug = typeof args.toolkitSlug === 'string' && args.toolkitSlug.trim()
+        ? args.toolkitSlug.trim().toLowerCase()
+        : undefined;
+      if (toolkitSlug && scope.allowedToolkits.length > 0 && !scope.allowedToolkits.includes(toolkitSlug)) {
+        throw new Error(
+          `Toolkit "${toolkitSlug}" is not in ${ctx.agent.name}'s allowed Composio toolkits.`,
+        );
+      }
+      const query = typeof args.query === 'string' ? args.query : undefined;
+      const limit = typeof args.limit === 'number' ? Math.min(50, Math.max(1, args.limit)) : 15;
+      const rawTools = await ctx.composioService.searchTools({ toolkitSlug, query, limit });
+      const allowedTkSet = new Set(scope.allowedToolkits);
+      const allowedToolSet = new Set(scope.allowedTools);
+      const tools = rawTools.filter((t) => {
+        if (allowedTkSet.size > 0 && !allowedTkSet.has(t.toolkitSlug)) return false;
+        if (allowedToolSet.size > 0 && !allowedToolSet.has(t.slug.toLowerCase())) return false;
+        return true;
+      });
+      return {
+        output: JSON.stringify({
+          tools: tools.map((t) => ({
+            toolSlug: t.slug,
+            toolkitSlug: t.toolkitSlug,
+            description: t.description,
+            inferredRiskTier: t.inferredRiskTier,
+            inputSchema: t.inputSchema,
+          })),
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'composio_get_connect_link': {
+      if (!ctx.composioService || !ctx.composioService.isAvailableForAgent(ctx.agent)) {
+        throw new Error('Composio connector is disabled or not configured for this agent.');
+      }
+      const toolkitSlug = String(args.toolkitSlug ?? '').trim().toLowerCase();
+      if (!toolkitSlug) throw new Error('toolkitSlug is required.');
+      const access = ctx.composioService.checkAgentToolAccess(ctx.agent, '', toolkitSlug);
+      if (!access.allowed) {
+        throw new Error(access.reason ?? `Toolkit "${toolkitSlug}" is not allowed for this agent.`);
+      }
+      const link = await ctx.composioService.initiateConnection(toolkitSlug);
+      return {
+        output: JSON.stringify({
+          ok: true,
+          toolkitSlug: link.toolkitSlug,
+          authConfigId: link.authConfigId,
+          connectedAccountId: link.connectedAccountId,
+          redirectUrl: link.redirectUrl,
+          note: 'Share this link with the operator so they can complete OAuth authorization.',
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'composio_execute_tool': {
+      if (!ctx.composioService) {
+        throw new Error('Composio connector is not available.');
+      }
+      const toolSlug = String(args.toolSlug ?? '').trim();
+      if (!toolSlug) throw new Error('toolSlug is required.');
+      const toolkitHint = typeof args.toolkitSlug === 'string' ? args.toolkitSlug : undefined;
+      const access = ctx.composioService.checkAgentToolAccess(ctx.agent, toolSlug, toolkitHint);
+      if (!access.allowed) {
+        throw new Error(access.reason ?? `Composio tool "${toolSlug}" is not allowed for this agent.`);
+      }
+      const toolArgs =
+        args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments)
+          ? (args.arguments as Record<string, unknown>)
+          : {};
+      const connectedAccountId =
+        typeof args.connectedAccountId === 'string' ? args.connectedAccountId : undefined;
+      const res = await ctx.composioService.executeTool({
+        toolSlug,
+        arguments: toolArgs,
+        connectedAccountId,
+        signal: ctx.signal,
+      });
+      if (!res.ok) {
+        throw new Error(res.error || `Composio tool "${toolSlug}" failed.`);
+      }
+      return {
+        output: truncateToolOutputForLlm(
+          JSON.stringify({
+            ok: true,
+            toolSlug,
+            toolkitSlug: access.toolkitSlug,
+            data: res.data,
+          }),
+        ),
+        tainted: true,
         mutatedBrain: false,
       };
     }

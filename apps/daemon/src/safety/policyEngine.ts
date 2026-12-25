@@ -63,6 +63,10 @@ export const DEFAULT_BUILTIN_TOOLS = [
   'agent_create',
   'feedback_submit_report',
   'feedback_list_reports',
+  'composio_list_toolkits',
+  'composio_search_tools',
+  'composio_get_connect_link',
+  'composio_execute_tool',
 ];
 
 export const STANDING_GRANT_FORBIDDEN_TIERS: ReadonlySet<RiskTier> = new Set<RiskTier>([

@@ -1,0 +1,654 @@
+import {
+  AgentComposioPolicySchema,
+  type AgentComposioPolicy,
+  type AgentRecord,
+  type ComposioConnectedAccountRecord,
+  type ComposioConnectLinkResult,
+  type ComposioSessionResult,
+  type ComposioSettings,
+  type ComposioStatusSnapshot,
+  type ComposioToolkitRecord,
+  type ComposioToolRecord,
+  type HealthStatus,
+} from '@command-center/shared';
+import type { CommandCenterStore } from '../db/database.js';
+import { classifyProviderHttpError } from '../providers/providerCatalog.js';
+import type { EventBus } from '../runtime/eventBus.js';
+import { classifyToolRisk } from '../safety/riskClassifier.js';
+import type { SecretRedactor } from '../vault/secretRedactor.js';
+import type { VaultService } from '../vault/vaultService.js';
+
+export const COMPOSIO_VAULT_HANDLE = 'connector-composio';
+export const COMPOSIO_DOMAIN_SCOPE = 'backend.composio.dev';
+
+function normalizeSlugList(items: string[] | undefined): string[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const clean = String(raw ?? '').trim().toLowerCase();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function extractArray(body: unknown): Record<string, unknown>[] {
+  if (Array.isArray(body)) {
+    return body.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'));
+  }
+  if (body && typeof body === 'object') {
+    const rec = body as Record<string, unknown>;
+    for (const key of ['items', 'data', 'results', 'toolkits', 'tools']) {
+      if (Array.isArray(rec[key])) {
+        return (rec[key] as unknown[]).filter(
+          (item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'),
+        );
+      }
+    }
+  }
+  return [];
+}
+
+export class ComposioService {
+  private healthStatus: HealthStatus = 'not_configured';
+  private healthDetail: string | null = null;
+  private lastLatencyMs: number | null = null;
+  private cachedTools = new Map<string, ComposioToolRecord>();
+  private cachedAccounts: ComposioConnectedAccountRecord[] = [];
+
+  constructor(
+    private readonly store: CommandCenterStore,
+    private readonly vault: VaultService,
+    private readonly redactor: SecretRedactor,
+    private readonly eventBus: EventBus,
+  ) {}
+
+  getSettings(): ComposioSettings {
+    return this.store.getGlobalSettings().composio;
+  }
+
+  private resolveApiKey(): string {
+    const settings = this.getSettings();
+    if (settings.vaultKeyHandle) {
+      const secret = this.vault.resolveInternalSecret(settings.vaultKeyHandle);
+      if (secret) return secret;
+    }
+    const fallbackHandle = this.vault.hasEntry(COMPOSIO_VAULT_HANDLE) ? COMPOSIO_VAULT_HANDLE : '';
+    if (fallbackHandle) {
+      const secret = this.vault.resolveInternalSecret(fallbackHandle);
+      if (secret) return secret;
+    }
+    if (process.env.COMPOSIO_API_KEY?.trim()) {
+      return process.env.COMPOSIO_API_KEY.trim();
+    }
+    return '';
+  }
+
+  private getBaseUrl(): string {
+    return (this.getSettings().baseUrl || 'https://backend.composio.dev/api/v3').replace(/\/+$/, '');
+  }
+
+  private scrub(text: string): string {
+    return this.redactor.redact(text);
+  }
+
+  private buildHeaders(apiKey: string, includeJson = false): Record<string, string> {
+    return {
+      'x-api-key': apiKey,
+      ...(includeJson ? { 'Content-Type': 'application/json' } : {}),
+    };
+  }
+
+  private async requestJson<T = unknown>(
+    apiPath: string,
+    opts?: {
+      method?: 'GET' | 'POST' | 'DELETE';
+      body?: Record<string, unknown>;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    },
+  ): Promise<T> {
+    const apiKey = this.resolveApiKey();
+    if (!apiKey) {
+      throw new Error('Composio API key is not configured. Add it in Connectors & MCP Hub > Composio.');
+    }
+
+    const url = `${this.getBaseUrl()}${apiPath}`;
+    const method = opts?.method ?? 'GET';
+    const timeoutSignal = AbortSignal.timeout(opts?.timeoutMs ?? 20_000);
+    const signal = opts?.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal;
+
+    const res = await fetch(url, {
+      method,
+      headers: this.buildHeaders(apiKey, method === 'POST'),
+      body: opts?.body ? JSON.stringify(opts.body) : undefined,
+      signal,
+    });
+
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      const classified = classifyProviderHttpError(res.status, this.scrub(bodyText), res.headers.get('retry-after'));
+      const err = new Error(classified.message) as Error & { statusCode?: number; code?: string };
+      err.statusCode = res.status;
+      err.code = classified.code;
+      throw err;
+    }
+
+    if (res.status === 204) {
+      return {} as T;
+    }
+    const text = await res.text();
+    if (!text.trim()) return {} as T;
+    return JSON.parse(text) as T;
+  }
+
+  getCachedStatus(): ComposioStatusSnapshot {
+    const settings = this.getSettings();
+    const hasVaultApiKey = Boolean(settings.vaultKeyHandle && this.vault.hasEntry(settings.vaultKeyHandle));
+    const configured = Boolean(this.resolveApiKey());
+    const effectiveHealth: HealthStatus = !configured ? 'not_configured' : this.healthStatus;
+    return {
+      enabled: settings.enabled,
+      configured,
+      hasVaultApiKey,
+      vaultKeyHandle: settings.vaultKeyHandle || null,
+      baseUrl: this.getBaseUrl(),
+      userId: settings.userId || 'command-center-owner',
+      enabledToolkits: settings.enabledToolkits,
+      defaultAgentAccess: settings.defaultAgentAccess,
+      healthStatus: effectiveHealth,
+      healthDetail: !configured ? 'No Composio API key configured.' : this.healthDetail,
+      lastLatencyMs: this.lastLatencyMs,
+      connectedAccounts: this.cachedAccounts,
+      connectedAccountCount: this.cachedAccounts.filter((a) => a.status.toUpperCase() === 'ACTIVE').length,
+    };
+  }
+
+  async getStatus(opts?: { refreshAccounts?: boolean }): Promise<ComposioStatusSnapshot> {
+    if (opts?.refreshAccounts && this.resolveApiKey()) {
+      try {
+        await this.listConnectedAccounts();
+      } catch {
+        // leave cached accounts
+      }
+    }
+    return this.getCachedStatus();
+  }
+
+  async saveApiKey(apiKey: string): Promise<ComposioStatusSnapshot> {
+    const trimmed = apiKey.trim();
+    if (!trimmed) {
+      throw new Error('Composio API key cannot be empty.');
+    }
+    this.vault.upsertProviderApiKey(
+      COMPOSIO_VAULT_HANDLE,
+      'Composio API Key',
+      COMPOSIO_DOMAIN_SCOPE,
+      trimmed,
+    );
+    const current = this.getSettings();
+    const next = this.store.patchGlobalSettings({
+      composio: {
+        ...current,
+        vaultKeyHandle: COMPOSIO_VAULT_HANDLE,
+        enabled: true,
+      },
+    });
+    this.eventBus.emitEvent({ type: 'settings_updated', data: next });
+    return this.testConnection();
+  }
+
+  updateConfig(patch: Partial<ComposioSettings>): ComposioStatusSnapshot {
+    const current = this.getSettings();
+    const nextComposio: Partial<ComposioSettings> = {
+      ...current,
+      ...(patch.enabled !== undefined ? { enabled: Boolean(patch.enabled) } : {}),
+      ...(patch.baseUrl !== undefined && patch.baseUrl.trim()
+        ? { baseUrl: patch.baseUrl.trim().replace(/\/+$/, '') }
+        : {}),
+      ...(patch.userId !== undefined && patch.userId.trim()
+        ? { userId: patch.userId.trim() }
+        : {}),
+      ...(patch.enabledToolkits !== undefined
+        ? { enabledToolkits: normalizeSlugList(patch.enabledToolkits) }
+        : {}),
+      ...(patch.defaultAgentAccess !== undefined
+        ? { defaultAgentAccess: patch.defaultAgentAccess }
+        : {}),
+      // Always preserve vaultKeyHandle through config updates
+      vaultKeyHandle: current.vaultKeyHandle,
+    };
+    const updated = this.store.patchGlobalSettings({ composio: nextComposio });
+    this.eventBus.emitEvent({ type: 'settings_updated', data: updated });
+    return this.getCachedStatus();
+  }
+
+  disconnect(): ComposioStatusSnapshot {
+    const current = this.getSettings();
+    const handle = current.vaultKeyHandle || COMPOSIO_VAULT_HANDLE;
+    if (this.vault.hasEntry(handle)) {
+      this.vault.deleteEntry(handle);
+    }
+    this.healthStatus = 'not_configured';
+    this.healthDetail = 'Disconnected by user.';
+    this.lastLatencyMs = null;
+    this.cachedAccounts = [];
+    this.cachedTools.clear();
+    const updated = this.store.patchGlobalSettings({
+      composio: {
+        ...current,
+        vaultKeyHandle: '',
+        enabled: false,
+      },
+    });
+    this.eventBus.emitEvent({ type: 'settings_updated', data: updated });
+    return this.getCachedStatus();
+  }
+
+  async testConnection(): Promise<ComposioStatusSnapshot> {
+    const startedAt = Date.now();
+    const apiKey = this.resolveApiKey();
+    if (!apiKey) {
+      this.healthStatus = 'not_configured';
+      this.healthDetail = 'No Composio API key configured.';
+      this.lastLatencyMs = null;
+      return this.getCachedStatus();
+    }
+
+    try {
+      await this.requestJson('/toolkits?limit=1', { timeoutMs: 5_000 });
+      this.lastLatencyMs = Date.now() - startedAt;
+      this.healthStatus = 'healthy';
+      try {
+        await this.listConnectedAccounts();
+      } catch {
+        // best-effort account list refresh
+      }
+      const activeCount = this.cachedAccounts.filter((a) => a.status.toUpperCase() === 'ACTIVE').length;
+      this.healthDetail = `Connected (${activeCount} active account${activeCount === 1 ? '' : 's'})`;
+    } catch (err) {
+      this.lastLatencyMs = Date.now() - startedAt;
+      const code = (err as { code?: string }).code;
+      this.healthStatus =
+        code === 'auth_expired' ? 'auth_expired' : code === 'rate_limited' ? 'rate_limited' : 'offline';
+      this.healthDetail = this.scrub(err instanceof Error ? err.message : String(err)).slice(0, 300);
+    }
+    return this.getCachedStatus();
+  }
+
+  async listToolkits(opts?: {
+    search?: string;
+    category?: string;
+    limit?: number;
+  }): Promise<ComposioToolkitRecord[]> {
+    const qs = new URLSearchParams();
+    if (opts?.search?.trim()) qs.set('search', opts.search.trim());
+    if (opts?.category?.trim()) qs.set('category', opts.category.trim());
+    qs.set('limit', String(Math.max(1, Math.min(200, opts?.limit ?? 50))));
+    const body = await this.requestJson(`/toolkits?${qs.toString()}`);
+    return extractArray(body)
+      .map((item): ComposioToolkitRecord | null => {
+        const slug = String(item.slug ?? item.key ?? '').trim().toLowerCase();
+        if (!slug) return null;
+        const meta = item.meta && typeof item.meta === 'object' ? (item.meta as Record<string, unknown>) : null;
+        const rawCats = Array.isArray(item.categories)
+          ? item.categories
+          : Array.isArray(meta?.categories)
+            ? (meta.categories as unknown[])
+            : [];
+        const categories = rawCats
+          .map((c) => (typeof c === 'string' ? c : (c as { name?: string; slug?: string })?.name ?? (c as { slug?: string })?.slug ?? ''))
+          .filter(Boolean);
+        const rawSchemes = Array.isArray(item.auth_schemes)
+          ? item.auth_schemes
+          : Array.isArray(item.authSchemes)
+            ? item.authSchemes
+            : [];
+        const authSchemes = rawSchemes.map(String).filter(Boolean);
+        return {
+          slug,
+          name: String(item.name ?? slug),
+          description: String(item.description ?? meta?.description ?? '').slice(0, 260),
+          logo: typeof item.logo === 'string' ? item.logo : typeof meta?.logo === 'string' ? meta.logo : null,
+          categories,
+          authSchemes,
+          noAuth: Boolean(item.no_auth ?? item.noAuth ?? false),
+        };
+      })
+      .filter((t): t is ComposioToolkitRecord => t !== null);
+  }
+
+  async listConnectedAccounts(opts?: {
+    userId?: string;
+    toolkitSlug?: string;
+  }): Promise<ComposioConnectedAccountRecord[]> {
+    const settings = this.getSettings();
+    const userId = opts?.userId?.trim() || settings.userId || 'command-center-owner';
+    const qs = new URLSearchParams();
+    qs.set('user_ids', userId);
+    if (opts?.toolkitSlug?.trim()) {
+      qs.set('toolkit_slugs', opts.toolkitSlug.trim().toLowerCase());
+    }
+    const body = await this.requestJson(`/connected_accounts?${qs.toString()}`);
+    const parsed = extractArray(body)
+      .map((item): ComposioConnectedAccountRecord | null => {
+        const id = String(item.id ?? item.nanoid ?? '').trim();
+        if (!id) return null;
+        const tk = item.toolkit && typeof item.toolkit === 'object' ? (item.toolkit as Record<string, unknown>) : null;
+        const ac =
+          item.auth_config && typeof item.auth_config === 'object'
+            ? (item.auth_config as Record<string, unknown>)
+            : null;
+        const toolkitSlug = String(tk?.slug ?? item.toolkit_slug ?? item.appName ?? '').trim().toLowerCase();
+        return {
+          id,
+          toolkitSlug,
+          status: String(item.status ?? 'UNKNOWN').toUpperCase(),
+          authConfigId: typeof ac?.id === 'string' ? ac.id : typeof item.auth_config_id === 'string' ? item.auth_config_id : null,
+          createdAt: typeof item.created_at === 'string' ? item.created_at : typeof item.createdAt === 'string' ? item.createdAt : null,
+          updatedAt: typeof item.updated_at === 'string' ? item.updated_at : typeof item.updatedAt === 'string' ? item.updatedAt : null,
+        };
+      })
+      .filter((a): a is ComposioConnectedAccountRecord => a !== null);
+
+    if (!opts?.toolkitSlug) {
+      this.cachedAccounts = parsed;
+    }
+    return parsed;
+  }
+
+  async initiateConnection(
+    toolkitSlug: string,
+    opts?: { callbackUrl?: string; authConfigId?: string; userId?: string },
+  ): Promise<ComposioConnectLinkResult> {
+    const slug = toolkitSlug.trim().toLowerCase();
+    if (!slug) throw new Error('toolkitSlug is required.');
+    const userId = opts?.userId?.trim() || this.getSettings().userId || 'command-center-owner';
+
+    let authConfigId = opts?.authConfigId?.trim() || '';
+    if (!authConfigId) {
+      const existingBody = await this.requestJson(`/auth_configs?toolkit_slug=${encodeURIComponent(slug)}`);
+      const existingItems = extractArray(existingBody);
+      const activeCfg = existingItems.find((item) => {
+        const status = String(item.status ?? 'ENABLED').toUpperCase();
+        return status !== 'DISABLED' && status !== 'DELETED';
+      });
+      if (activeCfg && typeof activeCfg.id === 'string' && activeCfg.id.trim()) {
+        authConfigId = activeCfg.id.trim();
+      }
+    }
+
+    if (!authConfigId) {
+      const createdCfg = await this.requestJson<Record<string, unknown>>('/auth_configs', {
+        method: 'POST',
+        body: {
+          toolkit: { slug },
+          auth_config: {
+            type: 'use_composio_managed_auth',
+            name: `${slug} (Command Center)`,
+          },
+        },
+      });
+      const nested =
+        createdCfg.auth_config && typeof createdCfg.auth_config === 'object'
+          ? (createdCfg.auth_config as Record<string, unknown>)
+          : null;
+      authConfigId = String(nested?.id ?? createdCfg.id ?? '').trim();
+      if (!authConfigId) {
+        throw new Error(`Failed to create Composio auth config for toolkit "${slug}".`);
+      }
+    }
+
+    const linkBody = await this.requestJson<Record<string, unknown>>('/connected_accounts/link', {
+      method: 'POST',
+      body: {
+        auth_config_id: authConfigId,
+        user_id: userId,
+        ...(opts?.callbackUrl?.trim() ? { callback_url: opts.callbackUrl.trim() } : {}),
+      },
+    });
+    const redirectUrl = String(linkBody.redirect_url ?? linkBody.redirectUrl ?? linkBody.url ?? '').trim();
+    if (!redirectUrl) {
+      throw new Error(`Composio did not return a redirect URL for toolkit "${slug}".`);
+    }
+    const connectedAccountId =
+      typeof linkBody.connected_account_id === 'string'
+        ? linkBody.connected_account_id
+        : typeof linkBody.id === 'string'
+          ? linkBody.id
+          : null;
+
+    // Auto-add toolkit to enabledToolkits when initiating a connection
+    const current = this.getSettings();
+    if (!current.enabledToolkits.includes(slug)) {
+      this.updateConfig({ enabledToolkits: [...current.enabledToolkits, slug] });
+    }
+
+    return {
+      toolkitSlug: slug,
+      authConfigId,
+      connectedAccountId,
+      redirectUrl,
+    };
+  }
+
+  async deleteConnectedAccount(connectedAccountId: string): Promise<void> {
+    const id = connectedAccountId.trim();
+    if (!id) throw new Error('connectedAccountId is required.');
+    await this.requestJson(`/connected_accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    this.cachedAccounts = this.cachedAccounts.filter((a) => a.id !== id);
+  }
+
+  async searchTools(opts: {
+    toolkitSlug?: string;
+    query?: string;
+    limit?: number;
+  }): Promise<ComposioToolRecord[]> {
+    const qs = new URLSearchParams();
+    if (opts.toolkitSlug?.trim()) qs.set('toolkit_slug', opts.toolkitSlug.trim().toLowerCase());
+    if (opts.query?.trim()) qs.set('search', opts.query.trim());
+    qs.set('toolkit_versions', 'latest');
+    qs.set('limit', String(Math.max(1, Math.min(50, opts.limit ?? 20))));
+    const body = await this.requestJson(`/tools?${qs.toString()}`);
+
+    const parsed = extractArray(body)
+      .map((item): ComposioToolRecord | null => {
+        const slug = String(item.slug ?? item.tool_slug ?? item.name ?? '').trim();
+        if (!slug) return null;
+        const tk = item.toolkit && typeof item.toolkit === 'object' ? (item.toolkit as Record<string, unknown>) : null;
+        const toolkitSlug = String(
+          tk?.slug ?? item.toolkit_slug ?? opts.toolkitSlug ?? slug.split('_')[0] ?? '',
+        )
+          .trim()
+          .toLowerCase();
+        const description = String(item.description ?? '').trim();
+        const rawSchema =
+          (item.input_parameters as Record<string, unknown> | undefined) ??
+          (item.input_schema as Record<string, unknown> | undefined) ??
+          (item.parameters as Record<string, unknown> | undefined) ?? { type: 'object', properties: {} };
+        const record: ComposioToolRecord = {
+          slug,
+          toolkitSlug,
+          name: String(item.name ?? slug),
+          description,
+          inputSchema: rawSchema,
+          inferredRiskTier: classifyToolRisk(slug, description),
+        };
+        this.cachedTools.set(slug.toLowerCase(), record);
+        return record;
+      })
+      .filter((t): t is ComposioToolRecord => t !== null);
+    return parsed;
+  }
+
+  async executeTool(params: {
+    toolSlug: string;
+    arguments: Record<string, unknown>;
+    connectedAccountId?: string;
+    userId?: string;
+    signal?: AbortSignal;
+  }): Promise<{ ok: boolean; data: unknown; error?: string }> {
+    const slug = params.toolSlug.trim();
+    if (!slug) throw new Error('toolSlug is required.');
+    const userId = params.userId?.trim() || this.getSettings().userId || 'command-center-owner';
+
+    try {
+      const result = await this.requestJson<Record<string, unknown>>(
+        `/tools/execute/${encodeURIComponent(slug)}`,
+        {
+          method: 'POST',
+          body: {
+            user_id: userId,
+            arguments: params.arguments ?? {},
+            ...(params.connectedAccountId?.trim()
+              ? { connected_account_id: params.connectedAccountId.trim() }
+              : {}),
+            version: 'latest',
+          },
+          signal: params.signal,
+          timeoutMs: 60_000,
+        },
+      );
+      const ok = result.successful !== false && !result.error;
+      return {
+        ok,
+        data: result.data !== undefined ? result.data : result,
+        ...(result.error ? { error: this.scrub(String(result.error)) } : {}),
+      };
+    } catch (err) {
+      if (params.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return { ok: false, data: null, error: 'Cancelled by Kill Switch abort signal.' };
+      }
+      return {
+        ok: false,
+        data: null,
+        error: this.scrub(err instanceof Error ? err.message : String(err)),
+      };
+    }
+  }
+
+  async createToolRouterSession(opts?: {
+    toolkits?: string[];
+    userId?: string;
+  }): Promise<ComposioSessionResult> {
+    const settings = this.getSettings();
+    const userId = opts?.userId?.trim() || settings.userId || 'command-center-owner';
+    const enabled = normalizeSlugList(opts?.toolkits ?? settings.enabledToolkits);
+    const body = await this.requestJson<Record<string, unknown>>('/tool_router/session', {
+      method: 'POST',
+      body: {
+        user_id: userId,
+        ...(enabled.length > 0 ? { toolkits: { enabled } } : {}),
+        manage_connections: { enabled: true },
+      },
+    });
+    const mcp = body.mcp && typeof body.mcp === 'object' ? (body.mcp as Record<string, unknown>) : null;
+    const sessionId = String(body.session_id ?? body.id ?? '').trim();
+    const mcpUrl = String(mcp?.url ?? body.mcp_url ?? '').trim();
+    if (!sessionId || !mcpUrl) {
+      throw new Error('Composio did not return a valid session_id and MCP URL.');
+    }
+    const tools = Array.isArray(body.tool_router_tools)
+      ? body.tool_router_tools.map(String)
+      : [];
+    return { sessionId, mcpUrl, tools };
+  }
+
+  resolveAgentPolicy(agent: AgentRecord): AgentComposioPolicy {
+    const raw = agent.toolPolicy?.composio;
+    const parsed = AgentComposioPolicySchema.safeParse(raw ?? {});
+    if (parsed.success) return parsed.data;
+    return { mode: 'inherit', allowedToolkits: [], allowedTools: [] };
+  }
+
+  resolveAgentScope(agent: AgentRecord): {
+    available: boolean;
+    mode: 'inherit' | 'enabled' | 'disabled';
+    allowedToolkits: string[];
+    allowedTools: string[];
+  } {
+    const settings = this.getSettings();
+    const policy = this.resolveAgentPolicy(agent);
+    const globalReady = Boolean(settings.enabled && this.resolveApiKey());
+    if (!globalReady || policy.mode === 'disabled') {
+      return {
+        available: false,
+        mode: policy.mode,
+        allowedToolkits: [],
+        allowedTools: [],
+      };
+    }
+    if (policy.mode === 'inherit' && settings.defaultAgentAccess === 'per_agent_opt_in') {
+      return {
+        available: false,
+        mode: policy.mode,
+        allowedToolkits: [],
+        allowedTools: [],
+      };
+    }
+    const allowedToolkits = normalizeSlugList(policy.allowedToolkits);
+    const effectiveToolkits =
+      allowedToolkits.length > 0 ? allowedToolkits : normalizeSlugList(settings.enabledToolkits);
+    const allowedTools = (policy.allowedTools ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean);
+    return {
+      available: true,
+      mode: policy.mode,
+      allowedToolkits: effectiveToolkits,
+      allowedTools,
+    };
+  }
+
+  isAvailableForAgent(agent: AgentRecord): boolean {
+    return this.resolveAgentScope(agent).available;
+  }
+
+  getCachedToolMeta(toolSlug: string): ComposioToolRecord | undefined {
+    return this.cachedTools.get(toolSlug.trim().toLowerCase());
+  }
+
+  inferToolkitSlug(toolSlug: string, toolkitHint?: string): string {
+    if (toolkitHint?.trim()) return toolkitHint.trim().toLowerCase();
+    const cached = this.getCachedToolMeta(toolSlug);
+    if (cached?.toolkitSlug) return cached.toolkitSlug.toLowerCase();
+    const idx = toolSlug.indexOf('_');
+    if (idx > 0) return toolSlug.slice(0, idx).toLowerCase();
+    return toolSlug.trim().toLowerCase();
+  }
+
+  checkAgentToolAccess(
+    agent: AgentRecord,
+    toolSlug: string,
+    toolkitHint?: string,
+  ): { allowed: boolean; toolkitSlug: string; reason?: string } {
+    const toolkitSlug = this.inferToolkitSlug(toolSlug, toolkitHint);
+    const scope = this.resolveAgentScope(agent);
+    if (!scope.available) {
+      return {
+        allowed: false,
+        toolkitSlug,
+        reason: `Composio connector is disabled or not configured for ${agent.name}.`,
+      };
+    }
+    if (scope.allowedToolkits.length > 0 && !scope.allowedToolkits.includes(toolkitSlug)) {
+      return {
+        allowed: false,
+        toolkitSlug,
+        reason: `Toolkit "${toolkitSlug}" is not in ${agent.name}'s allowed Composio toolkits (${scope.allowedToolkits.join(', ')}).`,
+      };
+    }
+    if (
+      toolSlug.trim() &&
+      scope.allowedTools.length > 0 &&
+      !scope.allowedTools.includes(toolSlug.trim().toLowerCase())
+    ) {
+      return {
+        allowed: false,
+        toolkitSlug,
+        reason: `Tool "${toolSlug}" is not in ${agent.name}'s allowed Composio tools.`,
+      };
+    }
+    return { allowed: true, toolkitSlug };
+  }
+}

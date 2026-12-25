@@ -134,6 +134,7 @@ Supporting components:
 - **`authFlowManager.ts`:** Coordinates official CLI OAuth / device-code flows and refreshes model catalogs after sign-in.
 - **`GoogleAcpAdapter` Warm Session Pooling:** Reuses warm ACP sessions when the system prompt prefix is unchanged, reducing startup latency and maximizing prompt cache reuse.
 - **`acpToolBridge.ts`:** Exposes Command Center's policy-gated tools to ACP subprocesses over a local authenticated bridge so all tool calls flow through the same approval and audit pipeline.
+- **`composioService.ts`:** Native Composio v3 connector storing `COMPOSIO_API_KEY` in the encrypted Vault (`connector-composio`), supporting Composio-managed OAuth Connect Links, per-agent toolkit/tool allowlists, 4 token-efficient native tools with dynamic `SafetyClassifier` risk tiers, untrusted output fencing, and optional Vault-authenticated Hosted MCP Session sync (`mcpHub.ts`).
 
 ---
 

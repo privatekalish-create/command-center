@@ -126,7 +126,7 @@ export function App() {
     Record<string, { code: 'auth_expired' | 'rate_limited'; providerId?: string; message: string }>
   >({});
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
-  const [mcpInitialTab, setMcpInitialTab] = useState<'servers' | 'allowlists' | 'grants'>('servers');
+  const [mcpInitialTab, setMcpInitialTab] = useState<'composio' | 'servers' | 'allowlists' | 'grants'>('servers');
   const [automationModalOpen, setAutomationModalOpen] = useState(false);
   const [vaultModalOpen, setVaultModalOpen] = useState(false);
   const [tablesModalOpen, setTablesModalOpen] = useState(false);
@@ -1293,6 +1293,10 @@ export function App() {
         }}
         onBackgroundsChanged={setSettingsBackgrounds}
         onOpenProviders={() => setProvidersModalOpen(true)}
+        onOpenComposio={() => {
+          setMcpInitialTab('composio');
+          setMcpModalOpen(true);
+        }}
         onOpenVault={() => setVaultModalOpen(true)}
         onOpenStandingApprovals={() => {
           setMcpInitialTab('grants');

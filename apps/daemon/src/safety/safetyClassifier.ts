@@ -71,6 +71,9 @@ const ALWAYS_SAFE_READ_ONLY_TOOLS = new Set<string>([
   'desktop_request_takeover',
   'agent_list_creation_options',
   'feedback_list_reports',
+  'composio_list_toolkits',
+  'composio_search_tools',
+  'composio_get_connect_link',
 ]);
 
 const VAULT_PAYMENT_TOOLS = new Set<string>([
@@ -370,6 +373,14 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
       safeToAutoApprove: true,
       riskCategory: 'MANUAL_APPROVAL',
       riskReason: 'Read-only MCP tool call.',
+      neverPermanentBypass: false,
+    };
+  }
+  if (source === 'builtin' && rawToolName === 'composio_execute_tool' && riskTier === 'READ_ONLY') {
+    return {
+      safeToAutoApprove: true,
+      riskCategory: 'MANUAL_APPROVAL',
+      riskReason: 'Read-only Composio connector call.',
       neverPermanentBypass: false,
     };
   }

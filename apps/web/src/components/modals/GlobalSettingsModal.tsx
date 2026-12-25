@@ -9,6 +9,7 @@ import {
   type BackgroundSource,
   type BaseTheme,
   type ChatDensity,
+  type ComposioStatusSnapshot,
   type ContainerEngineHealthStatus,
   type DeploymentProfile,
   type DesktopContainerState,
@@ -68,6 +69,7 @@ interface GlobalSettingsModalProps {
   onSettingsSaved: (settings: GlobalSettings, compactionStatus: AgentCompactionStatus[]) => void;
   onBackgroundsChanged: (backgrounds: BackgroundAssetRecord[]) => void;
   onOpenProviders: () => void;
+  onOpenComposio?: () => void;
   onOpenVault: () => void;
   onOpenStandingApprovals: () => void;
   onEditAgent: (agent: AgentRecord) => void;
@@ -117,6 +119,7 @@ export function GlobalSettingsModal({
   onSettingsSaved,
   onBackgroundsChanged,
   onOpenProviders,
+  onOpenComposio,
   onOpenVault,
   onOpenStandingApprovals,
   onEditAgent,
@@ -135,6 +138,7 @@ export function GlobalSettingsModal({
   const [imageBuild, setImageBuild] = useState<DesktopImageBuildStatus | null>(null);
   const [stoppingDesktops, setStoppingDesktops] = useState(false);
   const [installingPodman, setInstallingPodman] = useState(false);
+  const [composioStatus, setComposioStatus] = useState<ComposioStatusSnapshot | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [contrastWarning, setContrastWarning] = useState<string | null>(null);
@@ -156,6 +160,7 @@ export function GlobalSettingsModal({
     void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
     void api.listDesktops().then(setDesktopsList).catch(() => {});
     void api.getDesktopImageStatus().then(setImageBuild).catch(() => {});
+    void api.getComposioStatus(false).then(setComposioStatus).catch(() => setComposioStatus(null));
     let cancelled = false;
     void api
       .getGlobalSettings()
@@ -1190,6 +1195,36 @@ export function GlobalSettingsModal({
                 >
                   OPEN FULL PROVIDER SETUP (GOOGLE / CLAUDE / CHATGPT / GROK / FIREWORKS / OPENROUTER / LOCAL)
                 </button>
+
+                <div
+                  className="p-3.5 border control-radius flex items-center justify-between gap-3 flex-wrap"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div>
+                    <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                      NATIVE COMPOSIO CONNECTOR
+                    </div>
+                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {composioStatus?.configured
+                        ? `${composioStatus.enabled ? 'Enabled' : 'Disabled'} · ${composioStatus.connectedAccountCount} active account(s) · ${composioStatus.enabledToolkits.length} enabled toolkit(s)`
+                        : 'Not configured — connect Gmail, GitHub, Slack, Notion, and 250+ apps via OAuth.'}
+                    </div>
+                  </div>
+                  {onOpenComposio && (
+                    <button
+                      type="button"
+                      onClick={() => { handleClose(); onOpenComposio(); }}
+                      className="px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--accent-bg)',
+                        borderColor: 'var(--border-default)',
+                        color: 'var(--accent-primary)',
+                      }}
+                    >
+                      CONFIGURE COMPOSIO
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 

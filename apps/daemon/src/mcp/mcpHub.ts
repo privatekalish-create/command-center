@@ -7,6 +7,7 @@ import type { CommandCenterStore } from '../db/database.js';
 import { resolveSpawnTarget } from '../providers/processUtils.js';
 import type { EventBus } from '../runtime/eventBus.js';
 import { classifyToolRisk } from '../safety/riskClassifier.js';
+import type { VaultService } from '../vault/vaultService.js';
 
 interface ActiveMcpConnection {
   client: Client;
@@ -35,6 +36,7 @@ export class McpHub {
   constructor(
     private readonly store: CommandCenterStore,
     private readonly eventBus: EventBus,
+    private readonly vaultService?: VaultService,
   ) {}
 
   private emitStatus(record: McpServerRecord | null): void {
@@ -127,14 +129,27 @@ export class McpHub {
       } else {
         const url = String(server.config.url ?? '').trim();
         if (!url) throw new Error('streamable_http MCP server requires config.url');
-        const headers =
+        const headers: Record<string, string> =
           server.config.headers && typeof server.config.headers === 'object' && !Array.isArray(server.config.headers)
             ? Object.fromEntries(
                 Object.entries(server.config.headers as Record<string, unknown>).map(([k, v]) => [k, String(v)]),
               )
-            : undefined;
+            : {};
+        if (
+          this.vaultService &&
+          typeof server.config.vaultKeyHandle === 'string' &&
+          server.config.vaultKeyHandle.trim() &&
+          typeof server.config.vaultHeaderName === 'string' &&
+          server.config.vaultHeaderName.trim()
+        ) {
+          const secret = this.vaultService.resolveInternalSecret(server.config.vaultKeyHandle.trim());
+          if (secret) {
+            headers[server.config.vaultHeaderName.trim()] = secret;
+          }
+        }
+        const hasHeaders = Object.keys(headers).length > 0;
         transport = new StreamableHTTPClientTransport(new URL(url), {
-          requestInit: headers ? { headers } : undefined,
+          requestInit: hasHeaders ? { headers } : undefined,
         });
       }
 

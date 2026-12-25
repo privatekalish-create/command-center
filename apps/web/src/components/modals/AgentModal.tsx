@@ -6,6 +6,7 @@ import {
   type AgentRecord,
   type AgentStatus,
   type BrowserProfileRecord,
+  type ComposioStatusSnapshot,
   type ContainerEngineHealthStatus,
   type DeploymentProfile,
   type EnvironmentMode,
@@ -76,6 +77,9 @@ export function AgentModal({
   const [installingPodman, setInstallingPodman] = useState(false);
   const [podmanNotice, setPodmanNotice] = useState<string | null>(null);
   const [browserProfileId, setBrowserProfileId] = useState<string>('');
+  const [composioStatus, setComposioStatus] = useState<ComposioStatusSnapshot | null>(null);
+  const [composioMode, setComposioMode] = useState<'inherit' | 'enabled' | 'disabled'>('inherit');
+  const [composioToolkits, setComposioToolkits] = useState<string[]>([]);
   const [soulMd, setSoulMd] = useState('');
   const [saving, setSaving] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
@@ -128,6 +132,13 @@ export function AgentModal({
       setEnvMemoryMb(env?.memoryLimitMb != null ? String(env.memoryLimitMb) : '');
       setEnvCpuCores(env?.cpuCores != null ? String(env.cpuCores) : '');
       setBrowserProfileId(currentEditing.browserProfileId ?? '');
+      const comp = currentEditing.toolPolicy?.composio as
+        | { mode?: string; allowedToolkits?: string[] }
+        | undefined;
+      setComposioMode(
+        comp?.mode === 'enabled' ? 'enabled' : comp?.mode === 'disabled' ? 'disabled' : 'inherit',
+      );
+      setComposioToolkits(Array.isArray(comp?.allowedToolkits) ? comp.allowedToolkits : []);
       setSoulMd('');
     } else {
       setName('');
@@ -155,8 +166,14 @@ export function AgentModal({
       setEnvMemoryMb('');
       setEnvCpuCores('');
       setBrowserProfileId('');
+      setComposioMode('inherit');
+      setComposioToolkits([]);
       setSoulMd('');
     }
+    void api
+      .getComposioStatus(false)
+      .then(setComposioStatus)
+      .catch(() => setComposioStatus(null));
     void api
       .getSandboxProviders()
       .then((snap) => {
@@ -224,6 +241,11 @@ export function AgentModal({
           toolPolicy: {
             ...(editingAgent.toolPolicy ?? {}),
             autoApproveBenignBrowserClicks,
+            composio: {
+              ...((editingAgent.toolPolicy?.composio as Record<string, unknown> | undefined) ?? {}),
+              mode: composioMode,
+              allowedToolkits: composioToolkits,
+            },
             contextCompaction:
               compactMode === 'custom'
                 ? {
@@ -797,6 +819,63 @@ export function AgentModal({
               </div>
             </div>
           </label>
+
+          {composioStatus?.configured && (
+            <div
+              className="p-2.5 border control-radius space-y-2"
+              style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+                  COMPOSIO ACCESS
+                </span>
+                <select
+                  aria-label="Composio Access Mode"
+                  value={composioMode}
+                  onChange={(e) => setComposioMode(e.target.value as 'inherit' | 'enabled' | 'disabled')}
+                  className="px-2 py-1 border text-[10.5px] outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-input)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <option value="inherit">Inherit Global ({composioStatus.defaultAgentAccess === 'per_agent_opt_in' ? 'Off' : 'On'})</option>
+                  <option value="enabled">Enabled</option>
+                  <option value="disabled">Disabled</option>
+                </select>
+              </div>
+              {composioMode !== 'disabled' && composioStatus.enabledToolkits.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {composioStatus.enabledToolkits.map((slug) => {
+                    const checked = composioToolkits.includes(slug);
+                    return (
+                      <label
+                        key={slug}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                        style={{
+                          backgroundColor: checked ? 'var(--accent-bg)' : 'var(--bg-input)',
+                          borderColor: checked ? 'var(--border-focus)' : 'var(--border-subtle)',
+                          color: checked ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setComposioToolkits((prev) =>
+                              prev.includes(slug) ? prev.filter((s) => s !== slug) : [...prev, slug],
+                            )
+                          }
+                        />
+                        {slug}
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {browserProfiles.some((p) => p.agentId === null) && (
             <label className="block space-y-1">

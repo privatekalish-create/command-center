@@ -2110,10 +2110,92 @@ export const DesktopEnvironmentsSettingsSchema = z.object({
 });
 export type DesktopEnvironmentsSettings = z.infer<typeof DesktopEnvironmentsSettingsSchema>;
 
+export const ComposioDefaultAgentAccessSchema = z.enum([
+  'all_enabled_toolkits',
+  'per_agent_opt_in',
+]);
+export type ComposioDefaultAgentAccess = z.infer<typeof ComposioDefaultAgentAccessSchema>;
+
+export const ComposioSettingsSchema = z.object({
+  enabled: z.boolean().default(false),
+  baseUrl: z.string().default('https://backend.composio.dev/api/v3'),
+  userId: z.string().default('command-center-owner'),
+  vaultKeyHandle: z.string().default(''),
+  enabledToolkits: z.array(z.string()).default([]),
+  defaultAgentAccess: ComposioDefaultAgentAccessSchema.default('all_enabled_toolkits'),
+});
+export type ComposioSettings = z.infer<typeof ComposioSettingsSchema>;
+
+export const AgentComposioPolicySchema = z.object({
+  mode: z.enum(['inherit', 'enabled', 'disabled']).default('inherit'),
+  allowedToolkits: z.array(z.string()).default([]),
+  allowedTools: z.array(z.string()).default([]),
+});
+export type AgentComposioPolicy = z.infer<typeof AgentComposioPolicySchema>;
+
+export interface ComposioToolkitRecord {
+  slug: string;
+  name: string;
+  description: string;
+  logo: string | null;
+  categories: string[];
+  authSchemes: string[];
+  noAuth: boolean;
+}
+
+export interface ComposioConnectedAccountRecord {
+  id: string;
+  toolkitSlug: string;
+  status: string;
+  authConfigId: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface ComposioToolRecord {
+  slug: string;
+  toolkitSlug: string;
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  inferredRiskTier: RiskTier;
+}
+
+export interface ComposioConnectLinkResult {
+  toolkitSlug: string;
+  authConfigId: string;
+  connectedAccountId: string | null;
+  redirectUrl: string;
+}
+
+export interface ComposioSessionResult {
+  sessionId: string;
+  mcpUrl: string;
+  tools: string[];
+  mcpServerId?: string;
+}
+
+export interface ComposioStatusSnapshot {
+  enabled: boolean;
+  configured: boolean;
+  hasVaultApiKey: boolean;
+  vaultKeyHandle: string | null;
+  baseUrl: string;
+  userId: string;
+  enabledToolkits: string[];
+  defaultAgentAccess: ComposioDefaultAgentAccess;
+  healthStatus: HealthStatus;
+  healthDetail: string | null;
+  lastLatencyMs: number | null;
+  connectedAccounts: ComposioConnectedAccountRecord[];
+  connectedAccountCount: number;
+}
+
 export const GlobalSettingsSchema = z.object({
   appearance: AppearanceSettingsSchema.default({}),
   contextMemory: ContextMemorySettingsSchema.default({}),
   providers: ProvidersGlobalSettingsSchema.default({}),
+  composio: ComposioSettingsSchema.default({}),
   skills: SkillsSettingsSchema.default({}),
   security: SecuritySettingsSchema.default({}),
   notificationsBackup: NotificationsBackupSettingsSchema.default({}),
@@ -2127,6 +2209,7 @@ export const GlobalSettingsSectionSchema = z.enum([
   'appearance',
   'contextMemory',
   'providers',
+  'composio',
   'skills',
   'security',
   'notificationsBackup',
@@ -2157,6 +2240,7 @@ export const GlobalSettingsPatchSchema = z.object({
     })
     .optional(),
   providers: ProvidersGlobalSettingsSchema.partial().optional(),
+  composio: ComposioSettingsSchema.partial().optional(),
   skills: SkillsSettingsSchema.partial().optional(),
   security: SecuritySettingsSchema.partial().optional(),
   notificationsBackup: NotificationsBackupSettingsSchema.partial().optional(),

@@ -9,9 +9,21 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.6';
+export const APP_VERSION = '0.15.7';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.7',
+    date: '2026-12-25',
+    title: 'Native Composio Connector (API v3 & OAuth Connect Links)',
+    changes: {
+      added: [
+        '**Native Composio Connector (`composioService.ts` + 11 `/api/connectors/composio/*` routes):** Official Composio v3 REST integration (`https://backend.composio.dev/api/v3`) using a single Vault-encrypted `COMPOSIO_API_KEY` (`connector-composio`, scoped to `backend.composio.dev`, scrubbed from native OS sandboxes), auto-creating Composio-managed OAuth auth configs (`use_composio_managed_auth`) and hosted Connect Links, with sanitized connected account management and optional Hosted MCP Session sync (`mcpHub.ts` Vault header injection — zero plaintext keys in SQLite).',
+        '**4 Token-Efficient Native Agent Tools & Dynamic Safety Gating:** Added `composio_list_toolkits`, `composio_search_tools`, `composio_get_connect_link`, and `composio_execute_tool` (hidden when disabled for zero prompt overhead), with per-agent toolkit/tool allowlists, dynamic per-tool risk classification (`READ_ONLY`, `EXTERNAL_SIDE_EFFECT`, `DESTRUCTIVE`, `FINANCIAL`), Approval / Payment Approval Cards, `<untrusted_data>` output fencing, Audit Logs, and Kill Switch abort.',
+        '**Composio UI & Verification:** Added a dedicated **COMPOSIO** tab inside **Connectors & MCP Hub** (`McpHubModal.tsx`), per-agent Composio access controls in **Agent Allowlists** and **Create / Edit Agent** (`AgentModal.tsx`), a quick status card in **Global Settings > Providers & Local**, and `verify:composio` (**7/7** passed).',
+      ],
+    },
+  },
   {
     version: '0.15.6',
     date: '2026-12-25',

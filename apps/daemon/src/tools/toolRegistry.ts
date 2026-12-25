@@ -8,6 +8,7 @@ import {
   type ToolActivityEvent,
 } from '@command-center/shared';
 import type { BrowserManager } from '../browser/browserManager.js';
+import type { ComposioService } from '../connectors/composioService.js';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
@@ -62,6 +63,7 @@ export class ToolRegistry {
     private readonly desktopRuntime?: ContainerDesktopRuntime,
     private readonly router?: ModelRouter,
     private readonly sandboxRegistry?: SandboxRegistry,
+    private readonly composioService?: ComposioService,
   ) {}
 
   private scrub(text: string): string {
@@ -98,10 +100,18 @@ export class ToolRegistry {
       'vault_fill_card',
       'vault_fill_contact',
     ]);
+    const COMPOSIO_TOOLS = new Set([
+      'composio_list_toolkits',
+      'composio_search_tools',
+      'composio_get_connect_link',
+      'composio_execute_tool',
+    ]);
+    const composioAvailable = Boolean(this.composioService?.isAvailableForAgent(agent));
 
     for (const meta of BUILTIN_TOOL_CATALOG) {
       if (!policy.allowedBuiltInTools.includes(meta.name)) continue;
       if (DESKTOP_TOOLS.has(meta.name) && !isIsolatedDesktop) continue;
+      if (COMPOSIO_TOOLS.has(meta.name) && !composioAvailable) continue;
       if (meta.name === 'delegate_task' && ctx?.channelKind === 'dm') continue;
       if (meta.name === 'report_quiet_exit' && ctx?.quietExitEnabled === false) continue;
       if (VAULT_FILL_TOOLS.has(meta.name) && !hasVaultHandles) continue;
@@ -272,8 +282,93 @@ export class ToolRegistry {
         rawToolName === 'vault_fill_totp' ||
         rawToolName === 'vault_fill_card' ||
         rawToolName === 'vault_fill_contact');
-    const accountScope: string | null =
-      source === 'mcp'
+    const isComposioExec = source === 'builtin' && rawToolName === 'composio_execute_tool';
+    let composioToolSlug = '';
+    let composioToolkitSlug = '';
+    if (isComposioExec) {
+      composioToolSlug = typeof args.toolSlug === 'string' ? args.toolSlug.trim() : '';
+      const toolkitHint = typeof args.toolkitSlug === 'string' ? args.toolkitSlug.trim() : undefined;
+      if (!this.composioService) {
+        const reason = 'Composio connector is not available on this server.';
+        const durationMs = Date.now() - startedAt;
+        this.emitActivity({
+          jobId,
+          channelId,
+          agentId: agent.id,
+          callId,
+          toolName: qualifiedName,
+          source,
+          accountScope: null,
+          riskTier,
+          phase: 'denied',
+          summary: reason,
+          durationMs,
+        });
+        const deniedOutcome: ToolExecutionOutcome = {
+          output: JSON.stringify({ error: 'POLICY_DENIED', reason }),
+          tainted: false,
+          decision: 'denied',
+          riskTier,
+          accountScope: null,
+          source,
+          executedArgs: args,
+          mutatedBrain: false,
+          durationMs,
+        };
+        activityCallbacks?.onEnd?.({ ...deniedOutcome, callId, toolName: qualifiedName, rawOutputRedacted: this.scrub(reason) });
+        return deniedOutcome;
+      }
+      const access = this.composioService.checkAgentToolAccess(agent, composioToolSlug, toolkitHint);
+      composioToolkitSlug = access.toolkitSlug;
+      if (!access.allowed) {
+        const reason = access.reason ?? `Composio tool "${composioToolSlug}" is denied for ${agent.name}.`;
+        const durationMs = Date.now() - startedAt;
+        const scope = `composio:${composioToolkitSlug}:${this.composioService.getSettings().userId}`;
+        this.emitActivity({
+          jobId,
+          channelId,
+          agentId: agent.id,
+          callId,
+          toolName: qualifiedName,
+          source,
+          accountScope: scope,
+          riskTier,
+          phase: 'denied',
+          summary: reason,
+          durationMs,
+        });
+        const audit = this.store.logAudit({
+          jobId,
+          agentId: agent.id,
+          actionType: 'tool_call_denied',
+          toolName: qualifiedName,
+          accountScope: scope,
+          inputSummary: this.scrub(JSON.stringify(args).slice(0, 400)),
+          outputSummary: reason,
+          decision: 'denied',
+          durationMs,
+        });
+        this.eventBus.emitEvent({ type: 'audit_logged', data: audit });
+        const deniedOutcome: ToolExecutionOutcome = {
+          output: JSON.stringify({ error: 'POLICY_DENIED', reason }),
+          tainted: false,
+          decision: 'denied',
+          riskTier,
+          accountScope: scope,
+          source,
+          executedArgs: args,
+          mutatedBrain: false,
+          durationMs,
+        };
+        activityCallbacks?.onEnd?.({ ...deniedOutcome, callId, toolName: qualifiedName, rawOutputRedacted: this.scrub(reason) });
+        return deniedOutcome;
+      }
+      const cachedMeta = this.composioService.getCachedToolMeta(composioToolSlug);
+      riskTier = classifyToolRisk(composioToolSlug, cachedMeta?.description ?? '');
+    }
+    const accountScope: string | null = isComposioExec && this.composioService
+      ? `composio:${composioToolkitSlug}:${this.composioService.getSettings().userId}`
+      : source === 'mcp'
         ? mcpServer?.accountLabel ?? null
         : isVaultTool && typeof args.handle === 'string' && args.handle.trim()
           ? `vault://${args.handle.replace(/^vault:\/\//i, '').trim().toLowerCase()}`
@@ -432,6 +527,8 @@ export class ToolRegistry {
             cardExp: meta?.cardExp ?? null,
           };
           scopeSummary = `PAYMENT APPROVAL: ${approvalPayload.cardBrand} •••• ${approvalPayload.cardLast4} on ${approvalPayload.merchant} (${approvalPayload.total})`;
+        } else if (isComposioExec && riskTier === 'FINANCIAL') {
+          scopeSummary = `PAYMENT / FINANCIAL APPROVAL: Composio ${composioToolSlug} (${composioToolkitSlug}) on ${accountScope ?? 'composio'}`;
         }
 
         const effectiveDomain =
@@ -599,6 +696,7 @@ export class ToolRegistry {
           vaultService: this.vaultService,
           redactor: this.redactor,
           router: this.router,
+          composioService: this.composioService,
         });
         rawOutput = res.output;
         isTainted = res.tainted;

@@ -10,6 +10,7 @@ import { registerWebhookRoutes } from './automation/webhookRouter.js';
 import { BrowserManager } from './browser/browserManager.js';
 import { TeachRecorder } from './browser/teachRecorder.js';
 import { loadConfig, resolveRepoRoot } from './config/config.js';
+import { ComposioService } from './connectors/composioService.js';
 import { CommandCenterStore } from './db/database.js';
 import { seedInitialData } from './db/seed.js';
 import { CompositeEnvironmentRuntime } from './env/compositeEnvironmentRuntime.js';
@@ -46,6 +47,7 @@ export interface DaemonAppHandle {
   orchestrator: AgentOrchestrator;
   workspaces: WorkspaceManager;
   mcpHub: McpHub;
+  composioService: ComposioService;
   toolRegistry: ToolRegistry;
   acpToolBridge: AcpToolBridge;
   approvalGate: ApprovalGate;
@@ -152,7 +154,8 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     await router.checkProviderHealth(providerId);
     await router.refreshProviderModels(providerId);
   });
-  const mcpHub = new McpHub(store, eventBus);
+  const mcpHub = new McpHub(store, eventBus, vaultService);
+  const composioService = new ComposioService(store, vaultService, redactor, eventBus);
   const approvalGate = new ApprovalGate(store, eventBus);
   const toolRegistry = new ToolRegistry(
     store,
@@ -168,9 +171,10 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     desktopRuntime,
     router,
     sandboxRegistry,
+    composioService,
   );
   const acpToolBridge = new AcpToolBridge(store, toolRegistry);
-  const contextBuilder = new ContextBuilder(store, workspaces, vaultService);
+  const contextBuilder = new ContextBuilder(store, workspaces, vaultService, composioService);
   const orchestrator = new AgentOrchestrator(
     store,
     router,
@@ -202,6 +206,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     eventBus,
     approvalGate,
     mcpHub,
+    composioService,
     vaultService,
     browserManager,
     environmentRuntime,
@@ -272,6 +277,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     orchestrator,
     workspaces,
     mcpHub,
+    composioService,
     toolRegistry,
     acpToolBridge,
     approvalGate,

@@ -63,6 +63,10 @@ const BUILTIN_RISK_MAP: Record<string, RiskTier> = {
   agent_create: 'SETTINGS_CHANGE',
   feedback_list_reports: 'READ_ONLY',
   feedback_submit_report: 'WORKSPACE_WRITE',
+  composio_list_toolkits: 'READ_ONLY',
+  composio_search_tools: 'READ_ONLY',
+  composio_get_connect_link: 'READ_ONLY',
+  composio_execute_tool: 'EXTERNAL_SIDE_EFFECT',
 };
 
 const FINANCIAL_RE = /\b(pay|payment|charge|transfer|wire|refund|checkout|purchase|buy|invoice_pay|funds|bank|card|billing|stripe|wallet|crypto|withdraw)\b/i;

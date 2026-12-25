@@ -1,6 +1,6 @@
 {
   "name": "command-center",
-  "version": "0.15.6",
+  "version": "0.15.7",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -28,6 +28,7 @@
     "verify:dashboards": "tsx apps/daemon/src/dev/verifyDashboards.ts",
     "verify:composer": "tsx apps/daemon/src/dev/verifyComposer.ts",
     "verify:providers": "tsx apps/daemon/src/dev/verifyProviders.ts",
+    "verify:composio": "tsx apps/daemon/src/dev/verifyComposio.ts",
     "verify:environment": "tsx apps/daemon/src/dev/verifyEnvironment.ts",
     "verify:desktop-env": "tsx apps/daemon/src/dev/verifyIsolatedDesktop.ts",
     "verify:sandbox-tier1": "tsx apps/daemon/src/dev/verifySandboxTier1.ts",

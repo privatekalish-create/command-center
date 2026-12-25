@@ -63,6 +63,7 @@ import { generateWebhookSecret, hashWebhookSecret } from '../automation/webhookR
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { TeachRecorder } from '../browser/teachRecorder.js';
 import { persistRemoteAccessConfig, type DaemonConfig } from '../config/config.js';
+import { COMPOSIO_VAULT_HANDLE, type ComposioService } from '../connectors/composioService.js';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
@@ -122,6 +123,7 @@ export interface ApiDependencies {
   eventBus: EventBus;
   approvalGate: ApprovalGate;
   mcpHub: McpHub;
+  composioService?: ComposioService;
   vaultService: VaultService;
   browserManager: BrowserManager;
   environmentRuntime?: EnvironmentRuntime;
@@ -142,6 +144,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     eventBus,
     approvalGate,
     mcpHub,
+    composioService,
     vaultService,
     browserManager,
     environmentRuntime,
@@ -2514,6 +2517,173 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         error: err instanceof Error ? err.message : String(err),
         ...(prefilledIssueUrl ? { prefilledIssueUrl } : {}),
       });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Native Composio Connector (Official v3 REST API + Vault-Encrypted Key)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/connectors/composio/status', async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const q = (req.query ?? {}) as { refresh?: string };
+    const status = await composioService.getStatus({ refreshAccounts: q.refresh === 'true' || q.refresh === '1' });
+    return { status };
+  });
+
+  app.post('/api/connectors/composio/api-key', async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { apiKey?: string };
+    const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+    if (!apiKey) return reply.code(400).send({ error: 'apiKey is required' });
+    try {
+      const status = await composioService.saveApiKey(apiKey);
+      return { status };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/connectors/composio/config', async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const status = composioService.updateConfig({
+      ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+      ...(typeof body.baseUrl === 'string' ? { baseUrl: body.baseUrl } : {}),
+      ...(typeof body.userId === 'string' ? { userId: body.userId } : {}),
+      ...(Array.isArray(body.enabledToolkits) ? { enabledToolkits: body.enabledToolkits.map(String) } : {}),
+      ...(body.defaultAgentAccess === 'all_enabled_toolkits' || body.defaultAgentAccess === 'per_agent_opt_in'
+        ? { defaultAgentAccess: body.defaultAgentAccess }
+        : {}),
+    });
+    return { status };
+  });
+
+  app.post('/api/connectors/composio/test', async (_req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const status = await composioService.testConnection();
+    return { status };
+  });
+
+  app.post('/api/connectors/composio/disconnect', async (_req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const status = composioService.disconnect();
+    return { status };
+  });
+
+  app.get('/api/connectors/composio/toolkits', async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const q = (req.query ?? {}) as { search?: string; category?: string; limit?: string };
+    try {
+      const toolkits = await composioService.listToolkits({
+        search: q.search,
+        category: q.category,
+        limit: q.limit ? Number(q.limit) : undefined,
+      });
+      return { toolkits };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/connectors/composio/accounts', async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const q = (req.query ?? {}) as { toolkitSlug?: string };
+    try {
+      const accounts = await composioService.listConnectedAccounts({ toolkitSlug: q.toolkitSlug });
+      return { accounts };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/connectors/composio/accounts/connect', async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      toolkitSlug?: string;
+      authConfigId?: string;
+      callbackUrl?: string;
+    };
+    const toolkitSlug = typeof body.toolkitSlug === 'string' ? body.toolkitSlug.trim() : '';
+    if (!toolkitSlug) return reply.code(400).send({ error: 'toolkitSlug is required' });
+    try {
+      const link = await composioService.initiateConnection(toolkitSlug, {
+        authConfigId: body.authConfigId,
+        callbackUrl: body.callbackUrl,
+      });
+      return { link, status: composioService.getCachedStatus() };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/connectors/composio/accounts/:id', async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const { id } = req.params as { id: string };
+    try {
+      await composioService.deleteConnectedAccount(id);
+      return { ok: true, status: composioService.getCachedStatus() };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/connectors/composio/tools', async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const q = (req.query ?? {}) as { toolkitSlug?: string; query?: string; limit?: string };
+    try {
+      const tools = await composioService.searchTools({
+        toolkitSlug: q.toolkitSlug,
+        query: q.query,
+        limit: q.limit ? Number(q.limit) : undefined,
+      });
+      return { tools };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/connectors/composio/session', async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      toolkits?: string[];
+      registerMcpServer?: boolean;
+    };
+    try {
+      const session = await composioService.createToolRouterSession({
+        toolkits: Array.isArray(body.toolkits) ? body.toolkits.map(String) : undefined,
+      });
+      if (body.registerMcpServer) {
+        const settings = composioService.getSettings();
+        const mcpConfig = {
+          url: session.mcpUrl,
+          vaultHeaderName: 'x-api-key',
+          vaultKeyHandle: settings.vaultKeyHandle || COMPOSIO_VAULT_HANDLE,
+          sessionId: session.sessionId,
+        };
+        const existing = store.listMcpServers().find((s) => s.name === 'Composio Session');
+        if (existing) {
+          store.updateMcpServer(existing.id, {
+            transport: 'streamable_http',
+            config: mcpConfig,
+            accountLabel: `composio:${settings.userId}`,
+            enabled: true,
+          });
+          session.mcpServerId = existing.id;
+        } else {
+          const created = store.createMcpServer({
+            name: 'Composio Session',
+            transport: 'streamable_http',
+            config: mcpConfig,
+            accountLabel: `composio:${settings.userId}`,
+            enabled: true,
+          });
+          session.mcpServerId = created.id;
+        }
+      }
+      return { session };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 }

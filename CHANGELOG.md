@@ -4,6 +4,12 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.7] - 2026-12-25 — Native Composio Connector (API v3 & OAuth Connect Links)
+### Added
+- **Native Composio Connector (`composioService.ts` + 11 `/api/connectors/composio/*` routes):** Official Composio v3 REST integration (`https://backend.composio.dev/api/v3`) using a single Vault-encrypted `COMPOSIO_API_KEY` (`connector-composio`, scoped to `backend.composio.dev`, scrubbed from native OS sandboxes), auto-creating Composio-managed OAuth auth configs (`use_composio_managed_auth`) and hosted Connect Links, with sanitized connected account management and optional Hosted MCP Session sync (`mcpHub.ts` Vault header injection — zero plaintext keys in SQLite).
+- **4 Token-Efficient Native Agent Tools & Dynamic Safety Gating:** Added `composio_list_toolkits`, `composio_search_tools`, `composio_get_connect_link`, and `composio_execute_tool` (hidden when disabled for zero prompt overhead), with per-agent toolkit/tool allowlists, dynamic per-tool risk classification (`READ_ONLY`, `EXTERNAL_SIDE_EFFECT`, `DESTRUCTIVE`, `FINANCIAL`), Approval / Payment Approval Cards, `<untrusted_data>` output fencing, Audit Logs, and Kill Switch abort.
+- **Composio UI & Verification:** Added a dedicated **COMPOSIO** tab inside **Connectors & MCP Hub** (`McpHubModal.tsx`), per-agent Composio access controls in **Agent Allowlists** and **Create / Edit Agent** (`AgentModal.tsx`), a quick status card in **Global Settings > Providers & Local**, and `verify:composio` (**7/7** passed).
+
 ## [0.15.6] - 2026-12-25 — OpenRouter Unified API Provider Compatibility
 ### Added
 - **OpenRouter (`openrouter_api`) Provider Adapter & Vault Integration:** Added official OpenRouter unified API support (`https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY` stored in AES-256-GCM Vault scoped to `openrouter.ai`, scrubbed from native OS sandbox environments) with `GET /api/v1/key` auth validation, unified `reasoning: { effort }` requests, `delta.reasoning` / `delta.reasoning_content` streaming, multimodal vision, tool calling, `401`/`429` error classification, and Kill Switch abort support. One API key unlocks 200+ models.

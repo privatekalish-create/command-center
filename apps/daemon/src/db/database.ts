@@ -745,6 +745,7 @@ export class CommandCenterStore {
         appearance_json TEXT NOT NULL DEFAULT '{}',
         context_memory_json TEXT NOT NULL DEFAULT '{}',
         providers_json TEXT NOT NULL DEFAULT '{}',
+        composio_json TEXT NOT NULL DEFAULT '{}',
         skills_json TEXT NOT NULL DEFAULT '{}',
         security_json TEXT NOT NULL DEFAULT '{}',
         notifications_backup_json TEXT NOT NULL DEFAULT '{}',
@@ -805,6 +806,9 @@ export class CommandCenterStore {
     );
     if (!gsCols.has('desktop_environments_json')) {
       this.db.exec(`ALTER TABLE global_settings ADD COLUMN desktop_environments_json TEXT NOT NULL DEFAULT '{}';`);
+    }
+    if (!gsCols.has('composio_json')) {
+      this.db.exec(`ALTER TABLE global_settings ADD COLUMN composio_json TEXT NOT NULL DEFAULT '{}';`);
     }
 
     // One-time migration dropping narrow CHECK constraint on providers.kind for Claude/ChatGPT/Grok
@@ -2767,6 +2771,7 @@ export class CommandCenterStore {
           appearance_json: string;
           context_memory_json: string;
           providers_json: string;
+          composio_json?: string;
           skills_json: string;
           security_json: string;
           notifications_backup_json: string;
@@ -2784,6 +2789,7 @@ export class CommandCenterStore {
       appearance: safeJsonParse<Record<string, unknown>>(row.appearance_json, {}),
       contextMemory: safeJsonParse<Record<string, unknown>>(row.context_memory_json, {}),
       providers: safeJsonParse<Record<string, unknown>>(row.providers_json, {}),
+      composio: safeJsonParse<Record<string, unknown>>(row.composio_json, {}),
       skills: safeJsonParse<Record<string, unknown>>(row.skills_json, {}),
       security: safeJsonParse<Record<string, unknown>>(row.security_json, {}),
       notificationsBackup: safeJsonParse<Record<string, unknown>>(row.notifications_backup_json, {}),
@@ -2812,6 +2818,7 @@ export class CommandCenterStore {
         },
       },
       providers: { ...current.providers, ...(patch.providers ?? {}) },
+      composio: { ...current.composio, ...(patch.composio ?? {}) },
       skills: { ...current.skills, ...(patch.skills ?? {}) },
       security: { ...current.security, ...(patch.security ?? {}) },
       notificationsBackup: { ...current.notificationsBackup, ...(patch.notificationsBackup ?? {}) },
@@ -2851,13 +2858,14 @@ export class CommandCenterStore {
     this.db
       .prepare(
         `INSERT INTO global_settings (
-           id, appearance_json, context_memory_json, providers_json,
+           id, appearance_json, context_memory_json, providers_json, composio_json,
            skills_json, security_json, notifications_backup_json, desktop_environments_json, advanced_json, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            appearance_json = excluded.appearance_json,
            context_memory_json = excluded.context_memory_json,
            providers_json = excluded.providers_json,
+           composio_json = excluded.composio_json,
            skills_json = excluded.skills_json,
            security_json = excluded.security_json,
            notifications_backup_json = excluded.notifications_backup_json,
@@ -2869,6 +2877,7 @@ export class CommandCenterStore {
         JSON.stringify(settings.appearance),
         JSON.stringify(settings.contextMemory),
         JSON.stringify(settings.providers),
+        JSON.stringify(settings.composio),
         JSON.stringify(settings.skills),
         JSON.stringify(settings.security),
         JSON.stringify(settings.notificationsBackup),

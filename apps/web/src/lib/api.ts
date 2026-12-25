@@ -12,6 +12,13 @@ import type {
   BuiltInToolMetadata,
   ChangelogEntry,
   ChannelWithMembers,
+  ComposioConnectedAccountRecord,
+  ComposioConnectLinkResult,
+  ComposioSessionResult,
+  ComposioSettings,
+  ComposioStatusSnapshot,
+  ComposioToolkitRecord,
+  ComposioToolRecord,
   CreateAgentInput,
   CreateApprovalGrantInput,
   CreateBrowserProfileInput,
@@ -795,6 +802,72 @@ export const api = {
       '/api/providers/install-agy',
       { method: 'POST' },
     ),
+
+  // Native Composio Connector
+  getComposioStatus: (refresh = false) =>
+    apiFetch<{ status: ComposioStatusSnapshot }>(
+      `/api/connectors/composio/status${refresh ? '?refresh=true' : ''}`,
+    ).then((r) => r.status),
+  saveComposioApiKey: (apiKey: string) =>
+    apiFetch<{ status: ComposioStatusSnapshot }>('/api/connectors/composio/api-key', {
+      method: 'POST',
+      body: JSON.stringify({ apiKey }),
+    }).then((r) => r.status),
+  updateComposioConfig: (patch: Partial<ComposioSettings>) =>
+    apiFetch<{ status: ComposioStatusSnapshot }>('/api/connectors/composio/config', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.status),
+  testComposioConnection: () =>
+    apiFetch<{ status: ComposioStatusSnapshot }>('/api/connectors/composio/test', {
+      method: 'POST',
+    }).then((r) => r.status),
+  disconnectComposio: () =>
+    apiFetch<{ status: ComposioStatusSnapshot }>('/api/connectors/composio/disconnect', {
+      method: 'POST',
+    }).then((r) => r.status),
+  listComposioToolkits: (opts?: { search?: string; category?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.search) qs.set('search', opts.search);
+    if (opts?.category) qs.set('category', opts.category);
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    const q = qs.toString();
+    return apiFetch<{ toolkits: ComposioToolkitRecord[] }>(
+      `/api/connectors/composio/toolkits${q ? `?${q}` : ''}`,
+    ).then((r) => r.toolkits);
+  },
+  listComposioAccounts: (toolkitSlug?: string) =>
+    apiFetch<{ accounts: ComposioConnectedAccountRecord[] }>(
+      `/api/connectors/composio/accounts${toolkitSlug ? `?toolkitSlug=${encodeURIComponent(toolkitSlug)}` : ''}`,
+    ).then((r) => r.accounts),
+  connectComposioToolkit: (input: { toolkitSlug: string; authConfigId?: string; callbackUrl?: string }) =>
+    apiFetch<{ link: ComposioConnectLinkResult; status: ComposioStatusSnapshot }>(
+      '/api/connectors/composio/accounts/connect',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    ),
+  deleteComposioAccount: (id: string) =>
+    apiFetch<{ ok: boolean; status: ComposioStatusSnapshot }>(
+      `/api/connectors/composio/accounts/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  searchComposioTools: (opts?: { toolkitSlug?: string; query?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.toolkitSlug) qs.set('toolkitSlug', opts.toolkitSlug);
+    if (opts?.query) qs.set('query', opts.query);
+    if (opts?.limit) qs.set('limit', String(opts.limit));
+    const q = qs.toString();
+    return apiFetch<{ tools: ComposioToolRecord[] }>(
+      `/api/connectors/composio/tools${q ? `?${q}` : ''}`,
+    ).then((r) => r.tools);
+  },
+  createComposioSession: (input?: { toolkits?: string[]; registerMcpServer?: boolean }) =>
+    apiFetch<{ session: ComposioSessionResult }>('/api/connectors/composio/session', {
+      method: 'POST',
+      body: JSON.stringify(input ?? {}),
+    }).then((r) => r.session),
 };
 
 export function subscribeSettingsWs(onSettings: (settings: GlobalSettings) => void): () => void {

@@ -9,9 +9,21 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.7';
+export const APP_VERSION = '0.15.8';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.8',
+    date: '2026-12-25',
+    title: 'Composio 1-Click Browser Login',
+    changes: {
+      added: [
+        '**1-Click Browser Login for Native Composio Connector (`composioService.ts` + 3 `/api/connectors/composio/auth/*` routes):** Official CLI browser-login session pairing (`POST /api/v3/cli/create-session` + background polling on `GET /api/v3/cli/get-session` with `/api/v3.1` 404 fallback), saving the provisioned API key straight into the AES-256-GCM Vault (`connector-composio`) with zero raw key exposure in status endpoints, logs, or SQLite.',
+        '**Project & User Key Header Support:** Automatic `x-api-key` vs. `x-user-api-key` (`uak_`) header selection for REST requests and Hosted MCP Session sync, plus clean timer disposal on cancel, disconnect, and daemon shutdown.',
+        '**UI & Verification:** 2-tab auth mode switcher (`BROWSER LOGIN (1-CLICK)` / `API KEY (VAULT)`) with 6-character pairing code, copy button, live 1.5s status polling, `CANCEL`, and `I\'VE SIGNED IN — REFRESH ACCOUNTS` in `McpHubModal.tsx`, verified by **Check 8** in `verify:composio` (**8/8** passed).',
+      ],
+    },
+  },
   {
     version: '0.15.7',
     date: '2026-12-25',

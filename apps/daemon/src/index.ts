@@ -260,6 +260,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     await sandboxRegistry.stopAll();
     environmentRuntime.dispose();
     await browserManager.dispose();
+    composioService.dispose();
     await mcpHub.dispose();
     authFlowManager.dispose();
     await router.dispose();

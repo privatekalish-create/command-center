@@ -2191,6 +2191,18 @@ export interface ComposioStatusSnapshot {
   connectedAccountCount: number;
 }
 
+export interface ComposioBrowserAuthSession {
+  id: string;
+  code: string;
+  verificationUrl: string;
+  scope: 'project' | 'user';
+  status: 'pending' | 'linked' | 'expired' | 'failed' | 'cancelled';
+  accountEmail: string | null;
+  error: string | null;
+  expiresAt: string;
+  createdAt: string;
+}
+
 export const GlobalSettingsSchema = z.object({
   appearance: AppearanceSettingsSchema.default({}),
   contextMemory: ContextMemorySettingsSchema.default({}),

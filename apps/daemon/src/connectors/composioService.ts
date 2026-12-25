@@ -2,6 +2,7 @@ import {
   AgentComposioPolicySchema,
   type AgentComposioPolicy,
   type AgentRecord,
+  type ComposioBrowserAuthSession,
   type ComposioConnectedAccountRecord,
   type ComposioConnectLinkResult,
   type ComposioSessionResult,
@@ -57,6 +58,10 @@ export class ComposioService {
   private lastLatencyMs: number | null = null;
   private cachedTools = new Map<string, ComposioToolRecord>();
   private cachedAccounts: ComposioConnectedAccountRecord[] = [];
+  private activeAuthSession: ComposioBrowserAuthSession | null = null;
+  private authPollBaseUrl: string | null = null;
+  private authPollTimer: ReturnType<typeof setInterval> | null = null;
+  private authPollInFlight = false;
 
   constructor(
     private readonly store: CommandCenterStore,
@@ -94,11 +99,261 @@ export class ComposioService {
     return this.redactor.redact(text);
   }
 
+  getVaultHeaderName(): 'x-api-key' | 'x-user-api-key' {
+    return this.resolveApiKey().startsWith('uak_') ? 'x-user-api-key' : 'x-api-key';
+  }
+
   private buildHeaders(apiKey: string, includeJson = false): Record<string, string> {
+    const headerName = apiKey.startsWith('uak_') ? 'x-user-api-key' : 'x-api-key';
     return {
-      'x-api-key': apiKey,
+      [headerName]: apiKey,
       ...(includeJson ? { 'Content-Type': 'application/json' } : {}),
     };
+  }
+
+  private clearAuthPoll(): void {
+    if (this.authPollTimer) {
+      clearInterval(this.authPollTimer);
+      this.authPollTimer = null;
+    }
+    this.authPollBaseUrl = null;
+    this.authPollInFlight = false;
+  }
+
+  dispose(): void {
+    this.clearAuthPoll();
+  }
+
+  getBrowserAuthSession(): ComposioBrowserAuthSession | null {
+    if (
+      this.activeAuthSession &&
+      this.activeAuthSession.status === 'pending' &&
+      Date.now() > Date.parse(this.activeAuthSession.expiresAt)
+    ) {
+      this.activeAuthSession = {
+        ...this.activeAuthSession,
+        status: 'expired',
+        error: 'Browser login session expired. Start a new login to try again.',
+      };
+      this.clearAuthPoll();
+    }
+    return this.activeAuthSession ? { ...this.activeAuthSession } : null;
+  }
+
+  cancelBrowserAuth(): ComposioBrowserAuthSession | null {
+    this.clearAuthPoll();
+    if (this.activeAuthSession && this.activeAuthSession.status === 'pending') {
+      this.activeAuthSession = {
+        ...this.activeAuthSession,
+        status: 'cancelled',
+        error: null,
+      };
+    }
+    return this.activeAuthSession ? { ...this.activeAuthSession } : null;
+  }
+
+  async startBrowserAuth(opts?: {
+    scope?: 'project' | 'user';
+    pollIntervalMs?: number;
+  }): Promise<ComposioBrowserAuthSession> {
+    this.clearAuthPoll();
+    const scope: 'project' | 'user' = opts?.scope === 'user' ? 'user' : 'project';
+    const primaryBase = this.getBaseUrl();
+    const candidateBases = primaryBase.endsWith('/api/v3')
+      ? [primaryBase, `${primaryBase.slice(0, -'/api/v3'.length)}/api/v3.1`]
+      : [primaryBase];
+
+    let usedBase = primaryBase;
+    let payload: Record<string, unknown> | null = null;
+    let lastError: Error | null = null;
+
+    for (let i = 0; i < candidateBases.length; i++) {
+      const base = candidateBases[i];
+      const res = await fetch(`${base}/cli/create-session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope, source: 'Command Center' }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (res.status === 404 && i < candidateBases.length - 1) {
+        continue;
+      }
+      if (!res.ok) {
+        const bodyText = await res.text().catch(() => '');
+        const classified = classifyProviderHttpError(res.status, this.scrub(bodyText), res.headers.get('retry-after'));
+        lastError = new Error(`Failed to start Composio browser login: ${classified.message}`);
+        break;
+      }
+      usedBase = base;
+      payload = (await res.json()) as Record<string, unknown>;
+      break;
+    }
+
+    if (!payload) {
+      throw lastError ?? new Error('Failed to start Composio browser login session.');
+    }
+
+    const id = String(payload.id ?? payload.session_id ?? '').trim();
+    const code = String(payload.code ?? payload.cli_code ?? payload.user_code ?? '').trim();
+    if (!id || !code) {
+      throw new Error('Composio did not return a valid browser login session ID and code.');
+    }
+    const rawExpires = payload.expiresAt ?? payload.expires_at;
+    const expiresAt =
+      typeof rawExpires === 'string' && !Number.isNaN(Date.parse(rawExpires))
+        ? rawExpires
+        : new Date(Date.now() + 10 * 60_000).toISOString();
+    const verificationUrl =
+      typeof payload.verification_url === 'string' && payload.verification_url.trim()
+        ? payload.verification_url.trim()
+        : typeof payload.verificationUrl === 'string' && payload.verificationUrl.trim()
+          ? payload.verificationUrl.trim()
+          : typeof payload.url === 'string' && payload.url.trim()
+            ? payload.url.trim()
+            : `https://dashboard.composio.dev/?cliKey=${encodeURIComponent(code)}`;
+
+    this.activeAuthSession = {
+      id,
+      code,
+      verificationUrl,
+      scope,
+      status: 'pending',
+      accountEmail: null,
+      error: null,
+      expiresAt,
+      createdAt: new Date().toISOString(),
+    };
+    this.authPollBaseUrl = usedBase;
+    const intervalMs = Math.max(50, opts?.pollIntervalMs ?? 2_000);
+    this.authPollTimer = setInterval(() => {
+      void this.pollBrowserAuthOnce();
+    }, intervalMs);
+    this.authPollTimer.unref?.();
+
+    return { ...this.activeAuthSession };
+  }
+
+  private async pollBrowserAuthOnce(): Promise<void> {
+    const current = this.activeAuthSession;
+    const pollBase = this.authPollBaseUrl;
+    if (!current || current.status !== 'pending' || !pollBase || this.authPollInFlight) {
+      return;
+    }
+    if (Date.now() > Date.parse(current.expiresAt)) {
+      this.activeAuthSession = {
+        ...current,
+        status: 'expired',
+        error: 'Browser login session expired. Start a new login to try again.',
+      };
+      this.clearAuthPoll();
+      return;
+    }
+
+    this.authPollInFlight = true;
+    try {
+      const res = await fetch(`${pollBase}/cli/get-session?id=${encodeURIComponent(current.id)}`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!this.activeAuthSession || this.activeAuthSession.id !== current.id || this.activeAuthSession.status !== 'pending') {
+        return;
+      }
+      if (!res.ok) {
+        if (res.status === 404 || res.status === 410) {
+          this.activeAuthSession = {
+            ...current,
+            status: 'expired',
+            error: 'Browser login session expired or was not found.',
+          };
+          this.clearAuthPoll();
+        }
+        return;
+      }
+
+      const body = (await res.json()) as Record<string, unknown>;
+      if (!this.activeAuthSession || this.activeAuthSession.id !== current.id || this.activeAuthSession.status !== 'pending') {
+        return;
+      }
+      const status = String(body.status ?? '').trim().toLowerCase();
+      if (status === 'expired') {
+        this.activeAuthSession = {
+          ...current,
+          status: 'expired',
+          error: 'Browser login session expired. Start a new login to try again.',
+        };
+        this.clearAuthPoll();
+        return;
+      }
+      if (status === 'failed' || status === 'cancelled' || status === 'canceled') {
+        this.activeAuthSession = {
+          ...current,
+          status: status === 'failed' ? 'failed' : 'cancelled',
+          error: typeof body.error === 'string' ? this.scrub(body.error) : null,
+        };
+        this.clearAuthPoll();
+        return;
+      }
+      if (status !== 'linked' && status !== 'completed' && status !== 'active' && status !== 'success') {
+        return;
+      }
+
+      const accountObj =
+        body.account && typeof body.account === 'object'
+          ? (body.account as Record<string, unknown>)
+          : null;
+      const accountEmail =
+        typeof accountObj?.email === 'string' && accountObj.email.trim()
+          ? accountObj.email.trim()
+          : typeof body.email === 'string' && body.email.trim()
+            ? body.email.trim()
+            : null;
+      const candidates = [
+        body.api_key,
+        body.apiKey,
+        body.key,
+        accountObj?.api_key,
+        accountObj?.apiKey,
+        body.cliKey,
+      ];
+      // Never mistake the short 6-character pairing code for a provisioned API key.
+      const apiKey =
+        candidates
+          .map((c) => (typeof c === 'string' ? c.trim() : ''))
+          .find((c) => c.length > 10 && c.toLowerCase() !== current.code.toLowerCase()) ?? '';
+
+      if (!apiKey) {
+        this.activeAuthSession = {
+          ...current,
+          status: 'failed',
+          accountEmail,
+          error: 'Composio session was linked, but no API key was returned.',
+        };
+        this.clearAuthPoll();
+        return;
+      }
+
+      this.clearAuthPoll();
+      try {
+        await this.saveApiKey(apiKey);
+        this.activeAuthSession = {
+          ...current,
+          status: 'linked',
+          accountEmail,
+          error: null,
+        };
+      } catch (err) {
+        this.activeAuthSession = {
+          ...current,
+          status: 'failed',
+          accountEmail,
+          error: this.scrub(err instanceof Error ? err.message : String(err)).slice(0, 300),
+        };
+      }
+    } catch {
+      // Transient network error — keep polling until expiry or cancel
+    } finally {
+      this.authPollInFlight = false;
+    }
   }
 
   private async requestJson<T = unknown>(
@@ -226,6 +481,7 @@ export class ComposioService {
   }
 
   disconnect(): ComposioStatusSnapshot {
+    this.cancelBrowserAuth();
     const current = this.getSettings();
     const handle = current.vaultKeyHandle || COMPOSIO_VAULT_HANDLE;
     if (this.vault.hasEntry(handle)) {

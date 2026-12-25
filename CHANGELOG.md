@@ -4,6 +4,12 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.8] - 2026-12-25 — Composio 1-Click Browser Login
+### Added
+- **1-Click Browser Login for Native Composio Connector (`composioService.ts` + 3 `/api/connectors/composio/auth/*` routes):** Official CLI browser-login session pairing (`POST /api/v3/cli/create-session` + background polling on `GET /api/v3/cli/get-session` with `/api/v3.1` 404 fallback), saving the provisioned API key straight into the AES-256-GCM Vault (`connector-composio`) with zero raw key exposure in status endpoints, logs, or SQLite.
+- **Project & User Key Header Support:** Automatic `x-api-key` vs. `x-user-api-key` (`uak_`) header selection for REST requests and Hosted MCP Session sync, plus clean timer disposal on cancel, disconnect, and daemon shutdown.
+- **UI & Verification:** 2-tab auth mode switcher (`BROWSER LOGIN (1-CLICK)` / `API KEY (VAULT)`) with 6-character pairing code, copy button, live 1.5s status polling, `CANCEL`, and `I'VE SIGNED IN — REFRESH ACCOUNTS` in `McpHubModal.tsx`, verified by **Check 8** in `verify:composio` (**8/8** passed).
+
 ## [0.15.7] - 2026-12-25 — Native Composio Connector (API v3 & OAuth Connect Links)
 ### Added
 - **Native Composio Connector (`composioService.ts` + 11 `/api/connectors/composio/*` routes):** Official Composio v3 REST integration (`https://backend.composio.dev/api/v3`) using a single Vault-encrypted `COMPOSIO_API_KEY` (`connector-composio`, scoped to `backend.composio.dev`, scrubbed from native OS sandboxes), auto-creating Composio-managed OAuth auth configs (`use_composio_managed_auth`) and hosted Connect Links, with sanitized connected account management and optional Hosted MCP Session sync (`mcpHub.ts` Vault header injection — zero plaintext keys in SQLite).

@@ -2,7 +2,7 @@
 
 **Command Center** is a self-hosted, locally run multi-agent workspace for Windows 11 (primary) and Linux. It ships as both a local web app and a packaged Electron desktop application (`.exe`), storing all chats, agent workspaces, memory, tool audit logs, dashboards, and encrypted credentials on your own disk in SQLite with zero telemetry and no external control plane.
 
-> **Version:** `0.15.7` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
+> **Version:** `0.15.8` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
 
 ---
 
@@ -20,7 +20,7 @@ Every agent can be pinned to its own provider, model, reasoning effort level, an
 - **Local Models:** OpenAI-compatible servers (`llama-server` / `llama.cpp`, Ollama, LM Studio, vLLM) with concurrency slot limits, health checks, and a **Gaming Mode / Pause Local Models** toggle.
 
 ### Native Composio Connector (250+ Apps)
-- Connect Gmail, GitHub, Slack, Notion, Google Calendar, Linear, Jira, and more via Composio's official v3 REST API (`https://backend.composio.dev/api/v3`) using a single Vault-encrypted `COMPOSIO_API_KEY` (zero plaintext in SQLite).
+- Connect Gmail, GitHub, Slack, Notion, Google Calendar, Linear, Jira, and more via Composio's official v3 REST API (`https://backend.composio.dev/api/v3`) using either 1-click **Browser Login** (`SIGN IN WITH BROWSER`, which pairs via Composio's official CLI login session and stores the key directly in the Vault) or a manual Vault-encrypted `COMPOSIO_API_KEY` (zero plaintext in SQLite).
 - Includes Composio-managed OAuth Connect Links, per-agent toolkit allowlists, 4 token-efficient native tools (`composio_list_toolkits`, `composio_search_tools`, `composio_get_connect_link`, `composio_execute_tool`) hidden when disabled, dynamic per-tool risk gating (`READ_ONLY` / `EXTERNAL_SIDE_EFFECT` / `DESTRUCTIVE` / `FINANCIAL`), untrusted output fencing, and optional Hosted MCP Session sync.
 
 ### Persistent Multi-Agent Team

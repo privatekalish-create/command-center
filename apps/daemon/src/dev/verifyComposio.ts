@@ -6,6 +6,7 @@ import path from 'node:path';
 import type {
   AgentRecord,
   ApprovalRecord,
+  ComposioBrowserAuthSession,
   ComposioConnectLinkResult,
   ComposioSessionResult,
   ComposioStatusSnapshot,
@@ -41,6 +42,8 @@ interface MockComposioControl {
   lastExecuteSlug: string | null;
   lastExecuteBody: Record<string, unknown> | null;
   deletedAccountId: string | null;
+  cliPollCount: number;
+  cliAuthKey: string;
 }
 
 function startMockComposioServer(ctrl: MockComposioControl): Promise<{ url: string; close: () => Promise<void> }> {
@@ -73,7 +76,50 @@ function startMockComposioServer(ctrl: MockComposioControl): Promise<{ url: stri
         }
       }
 
-      ctrl.lastApiKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'] : null;
+      ctrl.lastApiKey =
+        typeof req.headers['x-api-key'] === 'string'
+          ? req.headers['x-api-key']
+          : typeof req.headers['x-user-api-key'] === 'string'
+            ? req.headers['x-user-api-key']
+            : null;
+
+      // CLI Browser Login endpoints (unauthenticated)
+      if (req.method === 'POST' && p === '/api/v3/cli/create-session') {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'cli_sess_1',
+            code: 'CMP789',
+            expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+            status: 'pending',
+            scope: (body?.scope as string | undefined) ?? 'project',
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && p === '/api/v3/cli/get-session') {
+        const sid = fullUrl.searchParams.get('id');
+        if (sid !== 'cli_sess_1') {
+          res.writeHead(404);
+          res.end(JSON.stringify({ error: 'Session not found' }));
+          return;
+        }
+        ctrl.cliPollCount += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (ctrl.cliPollCount < 2) {
+          res.end(JSON.stringify({ id: 'cli_sess_1', status: 'pending' }));
+        } else {
+          res.end(
+            JSON.stringify({
+              id: 'cli_sess_1',
+              status: 'linked',
+              api_key: ctrl.cliAuthKey,
+              account: { email: 'owner@example.com' },
+            }),
+          );
+        }
+        return;
+      }
 
       if (ctrl.httpStatus !== 200) {
         res.writeHead(ctrl.httpStatus, {
@@ -269,6 +315,8 @@ async function main(): Promise<void> {
     lastExecuteSlug: null,
     lastExecuteBody: null,
     deletedAccountId: null,
+    cliPollCount: 0,
+    cliAuthKey: 'ak_browser_login_secret_991122',
   };
   const mockComposio = await startMockComposioServer(ctrl);
   const daemon = await createDaemonApp({
@@ -535,7 +583,65 @@ async function main(): Promise<void> {
     assert.ok(!finalDbText.includes(fakeKey), 'Composio API key must remain absent from SQLite after MCP sync');
     pass('7. Hosted MCP Session sync', 'Vault header injection configured with zero plaintext in SQLite');
 
-    console.log('\nALL 7/7 COMPOSIO CONNECTOR VERIFICATION CHECKS PASSED');
+    // ── Check 8: 1-Click Browser Login session flow + zero secret leak ───────
+    const disc = await jsonFetch<{ status: ComposioStatusSnapshot }>(
+      `${daemon.url}/api/connectors/composio/disconnect`,
+      { method: 'POST' },
+    );
+    assert.equal(disc.data.status.configured, false);
+
+    ctrl.cliPollCount = 0;
+    const started = await daemon.composioService.startBrowserAuth({ scope: 'project', pollIntervalMs: 60 });
+    assert.equal(started.id, 'cli_sess_1');
+    assert.equal(started.code, 'CMP789');
+    assert.equal(started.status, 'pending');
+    assert.ok(started.verificationUrl.includes('CMP789'));
+
+    // Poll until linked
+    let authStatus: { session: ComposioBrowserAuthSession | null; status: ComposioStatusSnapshot } | null = null;
+    const deadline = Date.now() + 4_000;
+    while (Date.now() < deadline) {
+      const res = await jsonFetch<{ session: ComposioBrowserAuthSession | null; status: ComposioStatusSnapshot }>(
+        `${daemon.url}/api/connectors/composio/auth/status`,
+      );
+      assert.equal(res.status, 200);
+      assert.ok(
+        !JSON.stringify(res.data).includes(ctrl.cliAuthKey),
+        'auth/status must NEVER leak raw provisioned API key',
+      );
+      if (res.data.session?.status === 'linked') {
+        authStatus = res.data;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(authStatus, 'Expected browser auth session to reach linked state');
+    assert.equal(authStatus.session?.accountEmail, 'owner@example.com');
+    assert.equal(authStatus.status.configured, true);
+    assert.equal(authStatus.status.hasVaultApiKey, true);
+    assert.equal(authStatus.status.healthStatus, 'healthy');
+    assert.equal(ctrl.lastApiKey, ctrl.cliAuthKey);
+
+    const postAuthDbText = fs.readFileSync(path.join(tempDir, 'command-center.db')).toString('latin1');
+    assert.ok(!postAuthDbText.includes(ctrl.cliAuthKey), 'Provisioned browser-login API key must never appear plaintext in SQLite');
+
+    // Verify cancel on a pending session
+    ctrl.cliPollCount = -100;
+    const cancelStart = await jsonFetch<{ session: ComposioBrowserAuthSession }>(
+      `${daemon.url}/api/connectors/composio/auth/start`,
+      { method: 'POST', body: JSON.stringify({ scope: 'project' }) },
+    );
+    assert.equal(cancelStart.status, 200);
+    assert.equal(cancelStart.data.session.status, 'pending');
+    const cancelled = await jsonFetch<{ session: ComposioBrowserAuthSession }>(
+      `${daemon.url}/api/connectors/composio/auth/cancel`,
+      { method: 'POST' },
+    );
+    assert.equal(cancelled.status, 200);
+    assert.equal(cancelled.data.session.status, 'cancelled');
+    pass('8. 1-Click Browser Login flow', 'paired, saved to Vault, zero leaked key in status/SQLite, cancel clean');
+
+    console.log('\nALL 8/8 COMPOSIO CONNECTOR VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await mockComposio.close();

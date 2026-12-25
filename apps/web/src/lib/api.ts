@@ -12,6 +12,7 @@ import type {
   BuiltInToolMetadata,
   ChangelogEntry,
   ChannelWithMembers,
+  ComposioBrowserAuthSession,
   ComposioConnectedAccountRecord,
   ComposioConnectLinkResult,
   ComposioSessionResult,
@@ -808,6 +809,19 @@ export const api = {
     apiFetch<{ status: ComposioStatusSnapshot }>(
       `/api/connectors/composio/status${refresh ? '?refresh=true' : ''}`,
     ).then((r) => r.status),
+  startComposioBrowserAuth: (scope: 'project' | 'user' = 'project') =>
+    apiFetch<{ session: ComposioBrowserAuthSession }>('/api/connectors/composio/auth/start', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    }).then((r) => r.session),
+  getComposioBrowserAuthStatus: () =>
+    apiFetch<{ session: ComposioBrowserAuthSession | null; status: ComposioStatusSnapshot }>(
+      '/api/connectors/composio/auth/status',
+    ),
+  cancelComposioBrowserAuth: () =>
+    apiFetch<{ session: ComposioBrowserAuthSession | null }>('/api/connectors/composio/auth/cancel', {
+      method: 'POST',
+    }).then((r) => r.session),
   saveComposioApiKey: (apiKey: string) =>
     apiFetch<{ status: ComposioStatusSnapshot }>('/api/connectors/composio/api-key', {
       method: 'POST',

@@ -2531,6 +2531,35 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { status };
   });
 
+  app.post('/api/connectors/composio/auth/start', async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      scope?: 'project' | 'user';
+    };
+    const scope = body.scope === 'user' ? 'user' : 'project';
+    try {
+      const session = await composioService.startBrowserAuth({ scope });
+      return { session };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/connectors/composio/auth/status', async (_req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    return {
+      session: composioService.getBrowserAuthSession(),
+      status: composioService.getCachedStatus(),
+    };
+  });
+
+  app.post('/api/connectors/composio/auth/cancel', async (_req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    return {
+      session: composioService.cancelBrowserAuth(),
+    };
+  });
+
   app.post('/api/connectors/composio/api-key', async (req, reply) => {
     if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { apiKey?: string };
@@ -2657,7 +2686,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         const settings = composioService.getSettings();
         const mcpConfig = {
           url: session.mcpUrl,
-          vaultHeaderName: 'x-api-key',
+          vaultHeaderName: composioService.getVaultHeaderName(),
           vaultKeyHandle: settings.vaultKeyHandle || COMPOSIO_VAULT_HANDLE,
           sessionId: session.sessionId,
         };

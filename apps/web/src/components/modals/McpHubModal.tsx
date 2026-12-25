@@ -4,6 +4,7 @@ import type {
   AgentRecord,
   ApprovalGrantRecord,
   BuiltInToolMetadata,
+  ComposioBrowserAuthSession,
   ComposioConnectLinkResult,
   ComposioDefaultAgentAccess,
   ComposioStatusSnapshot,
@@ -13,7 +14,7 @@ import type {
   McpTransport,
   VaultHandleRecord,
 } from '@command-center/shared';
-import { Clock, ExternalLink, KeyRound, Lock, Plug, Plus, RefreshCw, Shield, Trash2, Unplug, X } from 'lucide-react';
+import { Check, Clock, Copy, ExternalLink, KeyRound, Lock, Plug, Plus, RefreshCw, Shield, Trash2, Unplug, X } from 'lucide-react';
 import { api } from '../../lib/api.js';
 
 interface McpHubModalProps {
@@ -78,6 +79,9 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
 
   // Native Composio tab state
   const [composioStatus, setComposioStatus] = useState<ComposioStatusSnapshot | null>(null);
+  const [composioAuthMode, setComposioAuthMode] = useState<'browser' | 'api_key'>('browser');
+  const [composioAuthSession, setComposioAuthSession] = useState<ComposioBrowserAuthSession | null>(null);
+  const [composioCodeCopied, setComposioCodeCopied] = useState(false);
   const [composioApiKey, setComposioApiKey] = useState('');
   const [composioEnabled, setComposioEnabled] = useState(false);
   const [composioUserId, setComposioUserId] = useState('command-center-owner');
@@ -94,8 +98,14 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
 
   const loadComposio = useCallback(async (refreshAccounts = false) => {
     try {
-      const st = await api.getComposioStatus(refreshAccounts);
+      const [st, authState] = await Promise.all([
+        api.getComposioStatus(refreshAccounts),
+        api.getComposioBrowserAuthStatus().catch(() => null),
+      ]);
       setComposioStatus(st);
+      if (authState) {
+        setComposioAuthSession(authState.session);
+      }
       setComposioEnabled(st.enabled);
       setComposioUserId(st.userId);
       setComposioBaseUrl(st.baseUrl);
@@ -181,6 +191,31 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
     if (!open || !activeAgentId) return;
     void loadAgentPolicy(activeAgentId);
   }, [open, activeAgentId, loadAgentPolicy]);
+
+  useEffect(() => {
+    if (!open || composioAuthSession?.status !== 'pending') return;
+    const timer = setInterval(() => {
+      void api
+        .getComposioBrowserAuthStatus()
+        .then((res) => {
+          setComposioAuthSession(res.session);
+          if (res.session?.status === 'linked') {
+            setComposioStatus(res.status);
+            setComposioEnabled(res.status.enabled);
+            setNotice(
+              `Signed in to Composio${res.session.accountEmail ? ` (${res.session.accountEmail})` : ''}. API key saved to encrypted Vault.`,
+            );
+            void loadComposioRef.current(true);
+          } else if (res.session?.status === 'failed' || res.session?.status === 'expired') {
+            if (res.session.error) setError(res.session.error);
+          }
+        })
+        .catch(() => {
+          // keep polling on transient error
+        });
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [open, composioAuthSession?.status]);
 
   if (!open) return null;
 
@@ -338,6 +373,45 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
       setNotice('Agent Composio connector policy saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleComposioStartBrowserAuth = async () => {
+    setComposioBusy(true);
+    setError(null);
+    setNotice(null);
+    setComposioCodeCopied(false);
+    try {
+      const session = await api.startComposioBrowserAuth('project');
+      setComposioAuthSession(session);
+      setNotice(`Browser login started. Approve code ${session.code} in Composio.`);
+      window.open(session.verificationUrl, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setComposioBusy(false);
+    }
+  };
+
+  const handleComposioCancelBrowserAuth = async () => {
+    setComposioBusy(true);
+    try {
+      const session = await api.cancelComposioBrowserAuth();
+      setComposioAuthSession(session);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setComposioBusy(false);
+    }
+  };
+
+  const handleComposioCopyCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setComposioCodeCopied(true);
+      setTimeout(() => setComposioCodeCopied(false), 1800);
+    } catch {
+      // clipboard unavailable
     }
   };
 
@@ -579,7 +653,7 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
                       NATIVE COMPOSIO CONNECTOR (API v3)
                     </div>
                     <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      Connect Gmail, GitHub, Slack, Notion, Calendar, Linear, and 250+ apps with one Vault-encrypted <code>COMPOSIO_API_KEY</code>.
+                      Connect Gmail, GitHub, Slack, Notion, Calendar, Linear, and 250+ apps with 1-click browser login or a Vault-encrypted <code>COMPOSIO_API_KEY</code>.
                     </p>
                   </div>
                   <span
@@ -617,82 +691,209 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
                   </span>
                 </div>
 
-                <div className="flex gap-1.5 flex-wrap sm:flex-nowrap">
-                  <input
-                    type="password"
-                    value={composioApiKey}
-                    onChange={(e) => setComposioApiKey(e.target.value)}
-                    placeholder={
-                      composioStatus?.hasVaultApiKey
-                        ? 'Stored in encrypted Vault — paste new key to rotate'
-                        : 'Paste Composio API key (from app.composio.dev/settings)...'
-                    }
-                    className="flex-1 min-w-[200px] px-2.5 py-1.5 border outline-none font-mono-tech text-[10.5px]"
-                    style={{
-                      backgroundColor: 'var(--bg-input)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-primary)',
-                    }}
-                  />
-                  <button
-                    type="button"
-                    disabled={composioBusy}
-                    onClick={() => void handleComposioSaveKey()}
-                    className="px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--status-success-bg)',
-                      borderColor: 'var(--status-success-muted)',
-                      color: 'var(--status-success)',
-                    }}
-                  >
-                    SAVE KEY
-                  </button>
-                  {composioStatus?.configured && (
-                    <>
+                {/* 2-Tab Auth Mode Switcher */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div
+                      className="inline-flex border control-radius overflow-hidden"
+                      style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-input)' }}
+                    >
                       <button
                         type="button"
-                        disabled={composioBusy}
-                        onClick={() => {
-                          setComposioBusy(true);
-                          setError(null);
-                          void api
-                            .testComposioConnection()
-                            .then((st) => {
-                              setComposioStatus(st);
-                              setNotice(st.healthDetail || 'Composio connection tested.');
-                              return loadComposio(true);
-                            })
-                            .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-                            .finally(() => setComposioBusy(false));
+                        onClick={() => setComposioAuthMode('browser')}
+                        className="px-2.5 py-1 font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: composioAuthMode === 'browser' ? 'var(--accent-bg)' : 'transparent',
+                          color: composioAuthMode === 'browser' ? 'var(--accent-primary)' : 'var(--text-muted)',
                         }}
-                        className="px-2.5 py-1.5 border control-radius font-mono-tech text-[10px] cursor-pointer"
-                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
                       >
-                        TEST
+                        BROWSER LOGIN (1-CLICK)
                       </button>
                       <button
                         type="button"
-                        disabled={composioBusy}
-                        onClick={() => {
-                          setComposioBusy(true);
-                          setError(null);
-                          void api
-                            .disconnectComposio()
-                            .then((st) => {
-                              setComposioStatus(st);
-                              setComposioEnabled(false);
-                              setComposioToolkits([]);
-                              setNotice('Composio connector disconnected and Vault key removed.');
-                            })
-                            .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-                            .finally(() => setComposioBusy(false));
+                        onClick={() => setComposioAuthMode('api_key')}
+                        className="px-2.5 py-1 font-mono-tech text-[9.5px] font-semibold border-l cursor-pointer"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          backgroundColor: composioAuthMode === 'api_key' ? 'var(--accent-bg)' : 'transparent',
+                          color: composioAuthMode === 'api_key' ? 'var(--accent-primary)' : 'var(--text-muted)',
                         }}
-                        className="px-2.5 py-1.5 border control-radius font-mono-tech text-[10px] cursor-pointer"
-                        style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger-text)' }}
                       >
-                        DISCONNECT
+                        API KEY (VAULT)
                       </button>
-                    </>
+                    </div>
+                    {composioStatus?.configured && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={composioBusy}
+                          onClick={() => {
+                            setComposioBusy(true);
+                            setError(null);
+                            void api
+                              .testComposioConnection()
+                              .then((st) => {
+                                setComposioStatus(st);
+                                setNotice(st.healthDetail || 'Composio connection tested.');
+                                return loadComposio(true);
+                              })
+                              .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                              .finally(() => setComposioBusy(false));
+                          }}
+                          className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                        >
+                          TEST
+                        </button>
+                        <button
+                          type="button"
+                          disabled={composioBusy}
+                          onClick={() => {
+                            setComposioBusy(true);
+                            setError(null);
+                            void api
+                              .disconnectComposio()
+                              .then((st) => {
+                                setComposioStatus(st);
+                                setComposioAuthSession(null);
+                                setComposioEnabled(false);
+                                setComposioToolkits([]);
+                                setNotice('Composio connector disconnected and Vault key removed.');
+                              })
+                              .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                              .finally(() => setComposioBusy(false));
+                          }}
+                          className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                          style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger-text)' }}
+                        >
+                          DISCONNECT
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {composioAuthMode === 'browser' ? (
+                    composioAuthSession?.status === 'pending' ? (
+                      <div
+                        className="p-3 border control-radius space-y-2.5"
+                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--accent-primary)' }}
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="space-y-0.5">
+                            <div className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                              WAITING FOR BROWSER APPROVAL...
+                            </div>
+                            <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                              Approve the pairing code below in your browser. Your key will be saved straight into the encrypted Vault automatically.
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="px-2.5 py-1 border font-mono-tech text-xs font-bold tracking-[0.2em]"
+                              style={{
+                                backgroundColor: 'var(--bg-elevated)',
+                                borderColor: 'var(--border-focus)',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {composioAuthSession.code}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleComposioCopyCode(composioAuthSession.code)}
+                              className="p-1.5 border control-radius cursor-pointer"
+                              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                              title="Copy pairing code"
+                            >
+                              {composioCodeCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <a
+                            href={composioAuthSession.verificationUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold"
+                            style={{
+                              backgroundColor: 'var(--accent-bg-strong)',
+                              borderColor: 'var(--accent-primary)',
+                              color: 'var(--accent-primary)',
+                            }}
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            OPEN COMPOSIO LOGIN
+                          </a>
+                          <button
+                            type="button"
+                            disabled={composioBusy}
+                            onClick={() => void handleComposioCancelBrowserAuth()}
+                            className="px-2.5 py-1.5 border control-radius font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
+                            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                          >
+                            CANCEL
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                          {composioAuthSession?.status === 'linked' && composioStatus?.configured ? (
+                            <span style={{ color: 'var(--status-success)' }}>
+                              Signed in{composioAuthSession.accountEmail ? ` as ${composioAuthSession.accountEmail}` : ''}. Click below to re-authenticate or switch accounts.
+                            </span>
+                          ) : (
+                            'Opens Composio in your browser, pairs with a 6-character code, and stores the key straight into the encrypted Vault.'
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={composioBusy}
+                          onClick={() => void handleComposioStartBrowserAuth()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                          style={{
+                            backgroundColor: 'var(--accent-bg)',
+                            borderColor: 'var(--border-focus)',
+                            color: 'var(--accent-primary)',
+                          }}
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          SIGN IN WITH BROWSER
+                        </button>
+                      </div>
+                    )
+                  ) : (
+                    <div className="flex gap-1.5 flex-wrap sm:flex-nowrap">
+                      <input
+                        type="password"
+                        value={composioApiKey}
+                        onChange={(e) => setComposioApiKey(e.target.value)}
+                        placeholder={
+                          composioStatus?.hasVaultApiKey
+                            ? 'Stored in encrypted Vault — paste new key to rotate'
+                            : 'Paste Composio API key (from app.composio.dev/settings)...'
+                        }
+                        className="flex-1 min-w-[200px] px-2.5 py-1.5 border outline-none font-mono-tech text-[10.5px]"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={composioBusy}
+                        onClick={() => void handleComposioSaveKey()}
+                        className="px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                        style={{
+                          backgroundColor: 'var(--status-success-bg)',
+                          borderColor: 'var(--status-success-muted)',
+                          color: 'var(--status-success)',
+                        }}
+                      >
+                        SAVE KEY
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -789,20 +990,38 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
                       Complete sign-in in your browser, then click Refresh Accounts below.
                     </div>
                   </div>
-                  <a
-                    href={composioConnectLink.redirectUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold"
-                    style={{
-                      backgroundColor: 'var(--accent-bg-strong)',
-                      borderColor: 'var(--accent-primary)',
-                      color: 'var(--accent-primary)',
-                    }}
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    OPEN OAUTH LINK
-                  </a>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <a
+                      href={composioConnectLink.redirectUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold"
+                      style={{
+                        backgroundColor: 'var(--accent-bg-strong)',
+                        borderColor: 'var(--accent-primary)',
+                        color: 'var(--accent-primary)',
+                      }}
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      OPEN OAUTH LINK
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void loadComposio(true);
+                        setComposioConnectLink(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                      style={{
+                        borderColor: 'var(--status-success-muted)',
+                        backgroundColor: 'var(--status-success-bg)',
+                        color: 'var(--status-success)',
+                      }}
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      I&apos;VE SIGNED IN — REFRESH ACCOUNTS
+                    </button>
+                  </div>
                 </div>
               )}
 

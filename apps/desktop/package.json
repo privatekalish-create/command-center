@@ -1,6 +1,7 @@
 {
   "name": "@command-center/desktop",
-  "version": "0.15.10",
+  "version": "0.15.11",
+  "license": "Apache-2.0",
   "private": true,
   "type": "commonjs",
   "description": "Command Center — Self-hosted multi-agent desktop workspace",

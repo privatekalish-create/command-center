@@ -1,0 +1,255 @@
+name: Release Windows (SignPath)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      enable_signing:
+        description: 'Submit artifacts to SignPath Foundation (requires SIGNPATH_* secrets)'
+        type: boolean
+        default: true
+      publish_release:
+        description: 'Publish/attach artifacts to a GitHub Release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-win-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-sign-release:
+    name: Build, Sign & Release (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CI: 'true'
+      CC_PUBLIC_RELEASE: '1'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check version & SignPath configuration
+        id: meta
+        env:
+          SP_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SP_ORG: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          INPUT_ENABLE_SIGNING: ${{ inputs.enable_signing }}
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $version = [string]$pkg.version
+          $tagName = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v$version" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            Write-Warning "Tag $env:GITHUB_REF_NAME does not match package.json version v$version"
+          }
+          $signingRequested = ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') -or ($env:INPUT_ENABLE_SIGNING -eq 'true')
+          $hasSecrets = (-not [string]::IsNullOrWhiteSpace($env:SP_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SP_ORG))
+          $signEnabled = $signingRequested -and $hasSecrets
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag_name=$tagName"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "sign_enabled=$($signEnabled.ToString().ToLowerInvariant())"
+          Write-Host "Version: $version | Tag: $tagName | SignPath enabled: $signEnabled (hasSecrets=$hasSecrets)"
+
+      - name: Typecheck all workspaces
+        run: npm run typecheck
+
+      - name: Verify updater
+        run: npm run verify:updater
+
+      - name: Verify settings & auth
+        run: npm run verify:settings
+
+      - name: Build shared, daemon, and web packages
+        run: npm run build
+
+      - name: Generate icon and bundle desktop app (public mode)
+        run: |
+          npm run icon --workspace=@command-center/desktop
+          npm run bundle --workspace=@command-center/desktop
+
+      - name: Stage 1 — Build unpacked Windows app dir
+        run: node apps/desktop/scripts/buildWin.mjs --dir-only
+
+      - name: Upload unsigned inner Command Center.exe
+        if: steps.meta.outputs.sign_enabled == 'true'
+        id: upload-app-exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-app-exe
+          path: release/win-unpacked/Command Center.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Stage 1b — Sign Command Center.exe via SignPath
+        if: steps.meta.outputs.sign_enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'command-center' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'windows-zip-pe' }}
+          github-artifact-id: ${{ steps.upload-app-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: release/signed-app-exe
+
+      - name: Replace & verify signed inner Command Center.exe
+        if: steps.meta.outputs.sign_enabled == 'true'
+        run: |
+          $signedExe = Join-Path "release/signed-app-exe" "Command Center.exe"
+          $targetExe = Join-Path "release/win-unpacked" "Command Center.exe"
+          if (-not (Test-Path $signedExe)) { throw "Missing signed binary: $signedExe" }
+          Copy-Item -Path $signedExe -Destination $targetExe -Force
+          $sig = Get-AuthenticodeSignature -FilePath $targetExe
+          Write-Host "Inner exe signature: $($sig.Status) | Subject: $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') {
+            throw "Signed inner executable failed Authenticode verification: $($sig.Status)"
+          }
+
+      - name: Stage 2 — Package NSIS Setup and Portable executables
+        run: node apps/desktop/scripts/buildWin.mjs --prepackaged
+
+      - name: Upload unsigned NSIS Setup and Portable executables
+        if: steps.meta.outputs.sign_enabled == 'true'
+        id: upload-installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installers
+          path: |
+            release/Command Center-Setup-*.exe
+            release/Command Center-*-portable.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Stage 2b — Sign NSIS Setup and Portable executables via SignPath
+        if: steps.meta.outputs.sign_enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'command-center' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'windows-zip-pe' }}
+          github-artifact-id: ${{ steps.upload-installers.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: release/signed-installers
+
+      - name: Replace & verify signed installers
+        if: steps.meta.outputs.sign_enabled == 'true'
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $files = @(
+            "Command Center-Setup-$version.exe",
+            "Command Center-$version-portable.exe"
+          )
+          foreach ($f in $files) {
+            $signedPath = Join-Path "release/signed-installers" $f
+            $destPath = Join-Path "release" $f
+            if (-not (Test-Path $signedPath)) { throw "Missing signed installer: $signedPath" }
+            Copy-Item -Path $signedPath -Destination $destPath -Force
+            $sig = Get-AuthenticodeSignature -FilePath $destPath
+            Write-Host "$f signature: $($sig.Status) | Subject: $($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') {
+              throw "$f failed Authenticode verification: $($sig.Status)"
+            }
+          }
+
+      - name: Stage 3 — Finalize SHA256SUMS.txt & latest-build.json
+        run: node apps/desktop/scripts/buildWin.mjs --finalize-feed
+
+      - name: Stage 4 — Generate GitHub Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release/Command Center-Setup-*.exe
+            release/Command Center-*-portable.exe
+            release/SHA256SUMS.txt
+
+      - name: Upload release artifacts from workflow
+        uses: actions/upload-artifact@v4
+        with:
+          name: command-center-windows-${{ steps.meta.outputs.version }}
+          path: |
+            release/Command Center-Setup-*.exe
+            release/Command Center-*-portable.exe
+            release/SHA256SUMS.txt
+            release/latest-build.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build release notes
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $signed = "${{ steps.meta.outputs.sign_enabled }}" -eq "true"
+          $changelog = Get-Content CHANGELOG.md -Raw
+          $escaped = [regex]::Escape($version)
+          $match = [regex]::Match($changelog, "(?ms)^## \[$escaped\].*?(?=^## \[|\z)")
+          $notes = if ($match.Success) { $match.Value.Trim() } else { "## Command Center v$version" }
+
+          if ($signed) {
+            $lines = @(
+              '',
+              '---',
+              '',
+              '### Code Signing & Verification',
+              'Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](https://github.com/${{ github.repository }}/blob/main/CODE_SIGNING_POLICY.md).',
+              '',
+              '```powershell',
+              '# Verify Authenticode signature',
+              "Get-AuthenticodeSignature `"Command Center-Setup-$version.exe`" | Format-List Status, SignerCertificate",
+              '',
+              '# Verify SHA-256 checksum',
+              "Get-FileHash `"Command Center-Setup-$version.exe`" -Algorithm SHA256",
+              'Get-Content SHA256SUMS.txt',
+              '',
+              '# Verify GitHub build provenance attestation',
+              "gh attestation verify `"Command Center-Setup-$version.exe`" --repo ${{ github.repository }}",
+              '```'
+            )
+          } else {
+            $lines = @(
+              '',
+              '---',
+              '',
+              '> **Unsigned Draft Release:** SignPath Foundation secrets (`SIGNPATH_API_TOKEN` / `SIGNPATH_ORGANIZATION_ID`) were not configured when this build ran. Verify checksums against `SHA256SUMS.txt` and GitHub Build Provenance Attestations before running.'
+            )
+          }
+
+          Set-Content -Path release/RELEASE_NOTES.md -Value ($notes + "`n" + ($lines -join "`n") + "`n") -Encoding utf8
+
+      - name: Stage 5 — Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: Command Center ${{ steps.meta.outputs.tag_name }}
+          body_path: release/RELEASE_NOTES.md
+          draft: ${{ steps.meta.outputs.sign_enabled != 'true' }}
+          generate_release_notes: false
+          files: |
+            release/Command Center-Setup-*.exe
+            release/Command Center-*-portable.exe
+            release/SHA256SUMS.txt
+            release/latest-build.json

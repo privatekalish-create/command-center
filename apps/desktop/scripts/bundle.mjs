@@ -77,7 +77,10 @@ const contentHash = hash.digest('hex');
 const builtAt = new Date().toISOString();
 const compactTime = builtAt.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 const buildId = `${version}-${compactTime}-${contentHash.slice(0, 8)}`;
-const defaultFeedPath = path.resolve(desktopDir, '..', '..', 'release', 'latest-build.json');
+const isPublicBuild = process.env.CI === 'true' || process.env.CC_PUBLIC_RELEASE === '1';
+const defaultFeedPath = isPublicBuild
+  ? ''
+  : path.resolve(desktopDir, '..', '..', 'release', 'latest-build.json');
 
 const buildInfo = {
   version,

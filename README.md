@@ -2,7 +2,7 @@
 
 **Command Center** is a self-hosted, locally run multi-agent workspace for Windows 11 (primary) and Linux. It ships as both a local web app and a packaged Electron desktop application (`.exe`), storing all chats, agent workspaces, memory, tool audit logs, dashboards, and encrypted credentials on your own disk in SQLite with zero telemetry and no external control plane.
 
-> **Version:** `0.15.10` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
+> **Version:** `0.15.11` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
 
 ---
 
@@ -59,6 +59,16 @@ Switch approval strictness per agent directly from the composer footer (with glo
 - **Composer `+` Menu:** Multi-image/file uploads (also drag-and-drop & `Ctrl+V` paste) plus **Teach a Task** workflow recording that drafts reusable skills or routines from live browser/desktop demonstrations.
 - **Global Settings (`Ctrl+,`):** Appearance (themes, custom colors, uploaded/animated wallpapers, dim/blur sliders, Verbose Mode), Context & Memory (global/per-agent auto-compact, memory caps), Providers & Local, Skills & Learning, Vault & Security, Alerts & Backups (desktop toasts, Web Push / `ntfy` / Discord / Telegram, online SQLite backups), Environments (Personal/Enterprise setup profile, Podman/WSL2 health, desktop image builder, Tier 3 remote microVM), and Advanced.
 - **Local Auto-Updater:** Packaged Windows `.exe` builds (portable + NSIS installer) check a SHA-256-verified local build feed on startup.
+
+---
+
+## Downloads & Code Signing
+
+Official Windows release installers (`Command Center-Setup-<version>.exe` and `Command Center-<version>-portable.exe`) are built via GitHub Actions ([`.github/workflows/release-win.yml`](./.github/workflows/release-win.yml)) with `SHA256SUMS.txt` and GitHub Build Provenance Attestations.
+
+Free code signing is provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). See [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md) and [docs/SIGNPATH-SETUP.md](./docs/SIGNPATH-SETUP.md).
+
+Licensed under the [Apache License 2.0](./LICENSE).
 
 ---
 

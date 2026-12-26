@@ -700,7 +700,22 @@ async function main(): Promise<void> {
 
     pass('9. Remote / Tailscale Auth session cookie', '401 unauth, HttpOnly cookie works on API+attachments, rotation invalidates old cookie, disable restores open loopback');
 
-    console.log('\nALL 9/9 GLOBAL SETTINGS VERIFICATION CHECKS PASSED');
+    // 10. CORS origin allowlist (loopback & Tailscale HTTPS allowed; arbitrary web origins blocked)
+    const corsLoop = await fetch(`${daemon.url}/api/health`, {
+      headers: { Origin: 'http://127.0.0.1:5173' },
+    });
+    assert.equal(corsLoop.headers.get('access-control-allow-origin'), 'http://127.0.0.1:5173');
+    const corsTs = await fetch(`${daemon.url}/api/health`, {
+      headers: { Origin: 'https://my-box.tail1234.ts.net' },
+    });
+    assert.equal(corsTs.headers.get('access-control-allow-origin'), 'https://my-box.tail1234.ts.net');
+    const corsEvil = await fetch(`${daemon.url}/api/health`, {
+      headers: { Origin: 'https://evil.example.com' },
+    });
+    assert.equal(corsEvil.headers.get('access-control-allow-origin'), null, 'Arbitrary web origin must not receive CORS allow header');
+    pass('10. CORS origin allowlist', 'loopback & Tailscale allowed; evil.example.com blocked');
+
+    console.log('\nALL 10/10 GLOBAL SETTINGS VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await mockLlm.close();

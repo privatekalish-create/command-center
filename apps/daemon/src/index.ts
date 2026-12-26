@@ -195,7 +195,28 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
   const routineScheduler = new RoutineScheduler(store, orchestrator, eventBus);
 
   const app = Fastify({ logger: options?.logger ?? false, bodyLimit: 32 * 1024 * 1024 });
-  await app.register(cors, { origin: true });
+  const extraAllowedOrigins = new Set(
+    (process.env.CC_ALLOWED_ORIGINS ?? '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+  const TAILSCALE_ORIGIN_RE = /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net(:\d+)?$/i;
+  await app.register(cors, {
+    origin: (origin, cb) => {
+      if (!origin) return cb(null, true);
+      if (
+        LOOPBACK_ORIGIN_RE.test(origin) ||
+        TAILSCALE_ORIGIN_RE.test(origin) ||
+        extraAllowedOrigins.has(origin.toLowerCase())
+      ) {
+        return cb(null, true);
+      }
+      return cb(null, false);
+    },
+    credentials: true,
+  });
   await app.register(websocket);
   acpToolBridge.registerRoutes(app);
 

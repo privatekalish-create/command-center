@@ -4,6 +4,14 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.11] - 2026-12-25 — SignPath Code-Signing Pipeline, Apache-2.0 License & Pre-Public Security Hardening
+### Added
+- **SignPath Foundation CI Release Pipeline (`.github/workflows/release-win.yml`, `buildWin.mjs`):** Added 2-stage Windows build/signing support (`--dir-only`, `--prepackaged`, `--finalize-feed`), `SHA256SUMS.txt` checksum generation, GitHub Build Provenance Attestations (`actions/attest-build-provenance@v2`), and `signpath/github-action-submit-signing-request@v2` integration (automatically saving unsigned draft releases until SignPath secrets are configured after going public).
+- **Apache-2.0 License & Governance Docs (`LICENSE`, `CODE_SIGNING_POLICY.md`, `docs/SIGNPATH-SETUP.md`):** Added verbatim Apache License 2.0, declared `"license": "Apache-2.0"` across all 5 workspace `package.json` files, and published the public Code Signing Policy and SignPath setup guide.
+
+### Changed
+- **Pre-Public Security Hardening (`index.ts`, `bundle.mjs`, `updaterCore.ts`, `electron-builder.json`):** Restricted daemon CORS to an explicit allowlist (loopback, Tailscale HTTPS `*.ts.net`, and optional `CC_ALLOWED_ORIGINS`), stripped developer absolute `defaultFeedPath` and `installerPath` in CI/public builds (`CI=true` / `CC_PUBLIC_RELEASE=1`), removed the hidden PowerShell script (`apps/desktop/scripts/installer.nsh`), and verified via `verify:updater` (**9/9**) and `verify:settings` (**10/10**).
+
 ## [0.15.10] - 2026-12-25 — Remote / Tailscale Browser Sign-In & Zero-Lockout Desktop Auto-Auth
 ### Fixed
 - **Fixed Remote / Tailscale Bearer Auth Lockout (`remoteAuth.ts`, `api.ts`, `wsRoutes.ts`):** Added HMAC-SHA256 `HttpOnly` `cc_session` cookie authentication accepted across all HTTP APIs, attachment/image endpoints, SSE, and all 5 WebSocket routes (rotating the bearer token automatically invalidates all prior cookies), plus `/api/auth/status`, `/api/auth/login`, `/api/auth/logout`, and automatic cookie issuance on `POST /api/settings/remote-access`.

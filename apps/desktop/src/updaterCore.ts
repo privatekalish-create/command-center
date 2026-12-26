@@ -116,7 +116,12 @@ export function readBuildInfo(distDir: string): BuildInfo {
   try {
     if (fs.existsSync(filePath)) {
       const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<BuildInfo>;
-      if (parsed.version && parsed.buildId && parsed.builtAt && parsed.defaultFeedPath) {
+      if (
+        parsed.version &&
+        parsed.buildId &&
+        parsed.builtAt &&
+        typeof parsed.defaultFeedPath === 'string'
+      ) {
         return {
           version: parsed.version,
           buildId: parsed.buildId,
@@ -356,7 +361,7 @@ export class LocalAutoUpdaterCore {
 
     const now = new Date().toISOString();
 
-    if (!fs.existsSync(feedPath)) {
+    if (!feedPath || !fs.existsSync(feedPath)) {
       this.pendingFeed = null;
       this.pendingInstallerPath = null;
       this.state = {
@@ -366,7 +371,7 @@ export class LocalAutoUpdaterCore {
         availableBuiltAt: null,
         availableVersion: null,
         lastCheckedAt: now,
-        message: 'No local release feed found',
+        message: feedPath ? 'No local release feed found' : 'No local release feed configured',
       };
       this.emit();
       return this.getState();
@@ -599,6 +604,7 @@ export class LocalAutoUpdaterCore {
     this.dispose();
 
     const feedPath = this.getEffectiveFeedPath();
+    if (!feedPath) return;
     const feedDir = path.dirname(feedPath);
     const feedFile = path.basename(feedPath).toLowerCase();
 

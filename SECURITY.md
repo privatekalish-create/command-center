@@ -90,14 +90,14 @@ When an agent is opted into `isolated_desktop` mode:
 
 ---
 
-## Pre-Public Distribution Hardening Checklist
+## Pre-Public Distribution Hardening Status
 
-Before making a fork or release publicly available on GitHub or distributing installers to third parties, complete these items:
+All pre-public hardening items are implemented:
 
-1. **Restrict CORS Origins (`apps/daemon/src/index.ts`):** Replace `app.register(cors, { origin: true })` with an explicit loopback / configured-origin allowlist to prevent cross-origin requests from arbitrary websites to a local daemon.
-2. **Strip Local Build Feed Paths (`apps/desktop/scripts/bundle.mjs`):** Omit the developer machine's absolute `defaultFeedPath` from `apps/desktop/dist/build-info.json` in public release builds.
-3. **Remove Silent Remote Script Execution in Installer (`apps/desktop/scripts/installer.nsh`):** Replace the hidden `Invoke-Expression (Invoke-WebRequest ...)` bootstrap for `agy` with an opt-in user prompt or documented prerequisite step.
-4. **Add a `LICENSE` File:** Choose and commit an explicit license (e.g., MIT or Apache-2.0) before changing repository visibility to public.
+1. **Restricted CORS Origins (`apps/daemon/src/index.ts`):** Uses an explicit allowlist covering loopback (`127.0.0.1`, `localhost`, `[::1]`), Tailscale HTTPS (`*.ts.net`), and optional `CC_ALLOWED_ORIGINS` — blocking arbitrary cross-origin websites.
+2. **Stripped Local Build Feed Paths (`apps/desktop/scripts/bundle.mjs`, `buildWin.mjs`):** CI/public release builds (`CI=true` or `CC_PUBLIC_RELEASE=1`) omit developer absolute paths (`defaultFeedPath: ""` and relative `installerPath`).
+3. **Removed Hidden Remote Script Execution in Installer:** Removed `apps/desktop/scripts/installer.nsh` so NSIS setup runs no hidden `powershell -ExecutionPolicy Bypass` downloads. Provider CLIs and WSL2 tuning remain explicit opt-in controls inside the app.
+4. **Apache-2.0 `LICENSE` & Code Signing Policy:** Added root [LICENSE](./LICENSE) (Apache License 2.0), declared `"license": "Apache-2.0"` across all workspace packages, and published [CODE_SIGNING_POLICY.md](./CODE_SIGNING_POLICY.md) for SignPath Foundation automated GitHub Actions signing.
 
 ---
 

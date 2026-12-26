@@ -49,8 +49,7 @@
     "createDesktopShortcut": true,
     "createStartMenuShortcut": true,
     "shortcutName": "Command Center",
-    "artifactName": "Command Center-Setup-${version}.exe",
-    "include": "scripts/installer.nsh"
+    "artifactName": "Command Center-Setup-${version}.exe"
   },
   "linux": {
     "target": ["AppImage"],

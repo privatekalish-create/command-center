@@ -1,6 +1,7 @@
 {
   "name": "@command-center/shared",
-  "version": "0.15.10",
+  "version": "0.15.11",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",

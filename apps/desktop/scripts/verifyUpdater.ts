@@ -255,7 +255,37 @@ async function main(): Promise<void> {
     assert.match(s8down.message ?? '', /older/i);
     pass('8. SemVer upgrade & downgrade guards');
 
-    console.log('\nALL 8 AUTO-UPDATER CHECKS PASSED.');
+    // 9. Public build empty defaultFeedPath parses cleanly and disables watcher safely
+    const publicDistDir = path.join(tempRoot, 'public-dist');
+    fs.mkdirSync(publicDistDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(publicDistDir, 'build-info.json'),
+      JSON.stringify({
+        version: '0.6.0',
+        buildId: '0.6.0-public',
+        builtAt: '2026-12-25T00:00:00.000Z',
+        contentHash: 'abc123',
+        defaultFeedPath: '',
+      }),
+    );
+    const { readBuildInfo } = await import('../src/updaterCore.js');
+    const pubInfo = readBuildInfo(publicDistDir);
+    assert.equal(pubInfo.defaultFeedPath, '');
+    assert.equal(pubInfo.buildId, '0.6.0-public');
+    const pubCore = new LocalAutoUpdaterCore({
+      buildInfo: pubInfo,
+      userDataDir: path.join(tempRoot, 'ud-public'),
+      installedExe: path.join(installDir, 'Command Center.exe'),
+      supported: true,
+      pollIntervalMs: 0,
+    });
+    const s9 = await pubCore.checkForUpdates();
+    assert.equal(s9.status, 'up_to_date');
+    pubCore.startWatching();
+    pubCore.dispose();
+    pass('9. Public build empty defaultFeedPath handling');
+
+    console.log('\nALL 9 AUTO-UPDATER CHECKS PASSED.');
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

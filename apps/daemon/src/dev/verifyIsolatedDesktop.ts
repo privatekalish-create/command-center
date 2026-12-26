@@ -1332,7 +1332,144 @@ async function main(): Promise<void> {
         : '101 upgrade stdout/stderr demux verified',
     );
 
-    console.log('\nALL 14/14 ISOLATED DESKTOP VERIFICATION CHECKS PASSED');
+    // ── Check 15: Delayed-first-stdout pipe race & VNC watcher pauses PNG polling ──
+    {
+      const pipePath =
+        process.platform === 'win32'
+          ? `//./pipe/cc-verify-race-${crypto.randomUUID().slice(0, 8)}`
+          : path.join(os.tmpdir(), `cc-verify-race-${crypto.randomUUID().slice(0, 8)}.sock`);
+      const frame = (streamType: 1 | 2, text: string): Buffer => {
+        const payload = Buffer.from(text, 'utf-8');
+        const hdr = Buffer.alloc(8);
+        hdr[0] = streamType;
+        hdr.writeUInt32BE(payload.length, 4);
+        return Buffer.concat([hdr, payload]);
+      };
+      let running = false;
+      const openSockets = new Set<net.Socket>();
+      const raceSrv = http.createServer((req, res) => {
+        const url = req.url ?? '';
+        req.resume();
+        if (req.method === 'POST' && url.endsWith('/exec')) {
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ Id: 'exec-race-1' }));
+          return;
+        }
+        if (req.method === 'GET' && url === '/exec/exec-race-1/json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ Running: running, ExitCode: 0 }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      raceSrv.on('upgrade', (_req, rawSocket) => {
+        const socket = rawSocket as net.Socket;
+        openSockets.add(socket);
+        socket.on('close', () => openSockets.delete(socket));
+        socket.write(
+          'HTTP/1.1 101 Switching Protocols\r\n' +
+            'Content-Type: application/vnd.docker.raw-stream\r\n' +
+            'Connection: Upgrade\r\n' +
+            'Upgrade: tcp\r\n\r\n',
+        );
+        // Simulate Running: false BEFORE first stdout byte arrives on win-sshproxy (110ms delay).
+        running = false;
+        setTimeout(() => {
+          if (!socket.destroyed) {
+            socket.write(frame(1, 'DELAYED_PNG_BASE64_OK'));
+            if (process.platform !== 'win32') socket.end();
+          }
+        }, 110);
+      });
+      await new Promise<void>((resolve, reject) => {
+        raceSrv.once('error', reject);
+        raceSrv.listen(pipePath, () => resolve());
+      });
+      try {
+        const client = new OciHttpEngineClient({
+          engineKind: 'oci-podman',
+          displayName: 'MockRacePipe',
+          endpoint: pipePath,
+          cliBinary: 'podman',
+        });
+        const r = await client.execCommand('ctr-race', { cmd: ['scrot'], timeoutMs: 5_000 });
+        assert.equal(r.killed, false);
+        assert.equal(r.exitCode, 0);
+        assert.equal(r.stdout, 'DELAYED_PNG_BASE64_OK', 'Must wait for delayed first stdout byte after Running:false');
+      } finally {
+        for (const s of openSockets) s.destroy();
+        raceSrv.closeAllConnections?.();
+        await new Promise<void>((resolve) => raceSrv.close(() => resolve()));
+        if (process.platform !== 'win32') {
+          try {
+            fs.rmSync(pipePath, { force: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      // Verify ContainerDesktopRuntime.attachVncWatcher pauses frame polling while VNC is active
+      let shotCalls = 0;
+      const vncMockTransport: OciEngineTransport = {
+        engineKind: 'oci-podman',
+        displayName: 'MockVnc',
+        endpoint: 'mock://vnc',
+        ping: async () => true,
+        isInstalled: () => true,
+        getVersion: async () => ({ version: '5.8.11', apiVersion: '1.44' }),
+        inspectImage: async () => ({ id: 'img-1', repoTags: ['command-center-desktop:latest'], created: '', size: 100 }),
+        buildImage: async () => ({ exitCode: 0 }),
+        listContainers: async () => [],
+        inspectContainer: async (id) => ({
+          id,
+          name: 'cc-desktop-vnc',
+          imageId: 'img-1',
+          state: { status: 'running', running: true, startedAt: new Date().toISOString(), finishedAt: null, exitCode: 0 },
+          ports: { '6901/tcp': [{ hostIp: '127.0.0.1', hostPort: '35001' }] },
+          mounts: [],
+          env: [],
+          hostConfig: { memory: 0, nanoCpus: 0, pidsLimit: 0, capDrop: ['ALL'], securityOpt: ['no-new-privileges:true'] },
+        }),
+        createContainer: async () => ({ id: 'ctr-vnc' }),
+        startContainer: async () => {},
+        stopContainer: async () => {},
+        removeContainer: async () => {},
+        execCommand: async () => ({ exitCode: 0, stdout: '', stderr: '', killed: false }),
+        killExec: async () => {},
+        checkWslStatus: async () => ({ installed: true, version: '2', distros: [] }),
+        getVncProxyTarget: () => null,
+        captureScreenshot: async () => {
+          shotCalls += 1;
+          return TINY_PNG;
+        },
+      };
+      const { ContainerDesktopRuntime: VncRuntime } = await import('../env/containerDesktopRuntime.js');
+      const { EventBus: VncEventBus } = await import('../runtime/eventBus.js');
+      const { SecretRedactor: VncRedactor } = await import('../vault/secretRedactor.js');
+      const vncRuntime = new VncRuntime(
+        tempDir,
+        daemon.store,
+        new VncEventBus(),
+        new VncRedactor(),
+        vncMockTransport,
+      );
+      const fakeWs = { readyState: 1, send: () => {} };
+      const detachVnc = vncRuntime.attachVncWatcher(alpha.id);
+      const detachWatcher = vncRuntime.attachDesktopWatcher(alpha, fakeWs);
+      await vncRuntime.wakeDesktop(alpha);
+      await new Promise((r) => setTimeout(r, 450));
+      assert.equal(shotCalls, 0, 'PNG screenshot polling must stay paused while live VNC watcher is connected');
+      detachVnc();
+      await new Promise((r) => setTimeout(r, 450));
+      assert.ok(shotCalls >= 1, 'PNG screenshot polling must resume after live VNC watcher disconnects');
+      detachWatcher();
+      vncRuntime.dispose();
+    }
+    pass('15. Delayed-stdout pipe race & VNC pauses PNG polling', '220ms initial grace preserved output; scrot paused during live VNC');
+
+    console.log('\nALL 15/15 ISOLATED DESKTOP VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await fixture.close();

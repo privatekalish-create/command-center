@@ -9,9 +9,25 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.14';
+export const APP_VERSION = '0.15.15';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.15',
+    date: '2026-12-26',
+    title: 'Wave 1 Bug Fixes: Live VNC Takeover, ACP Live Activity, Accurate Token Tracking, Files Navigation & Scoped Ops',
+    changes: {
+      fixed: [
+        '**Live VNC Takeover & Podman Exec Latency/Race (`rfbClient.ts`, `LiveDesktopPanel.tsx`, `wsRoutes.ts`, `containerDesktopRuntime.ts`, `ociTransport.ts`, `verifyIsolatedDesktop.ts`):** Added a zero-dependency RFC 6143 RFB 3.8 WebSocket Canvas client auto-connecting to `/ws/desktop/:agentId/vnc` (supporting Raw, CopyRect, Hextile, DesktopSize, mouse/wheel/keyboard input, clipboard, and clean PNG fallback), buffered early client handshake frames until upstream opens, paused redundant `scrot` PNG polling while live VNC is active, tightened Windows named-pipe polling with a `220ms` delayed-first-stdout grace (preventing empty `exit 0` responses), used UUID temp filenames with retry in `captureScreenshot()`, and added Check 15 (`#17`).',
+        '**SSE Exhaustiveness, 0ms Optimistic Running State & Live Agent Sidebar Updates (`api.ts`, `App.tsx`):** Replaced the incomplete manual SSE event list with an exhaustively typed `Record<SseEvent[\'type\'], true>` map (fixing dropped `agent_created`, `agent_updated`, `status_change`, `thinking_delta`, `tool_start`, `tool_output`, `tool_end`, `approval_wait`, `turn_summary`, and `session_changed` events), synced `desktopStatesByAgent` on `agent_created`, and added an immediate 0ms optimistic running indicator upon message send while preserving elapsed timer continuity (`#21`, `#23`, `#24`).',
+        '**ACP-Native Live Tool & Reasoning Streaming (`types.ts`, `googleAcpAdapter.ts`, `orchestrator.ts`):** Parsed `agent_thought_chunk`, `tool_call`, `tool_call_update`, `usage_update`, and `session/prompt` `usage` payloads from ACP sessions and emitted live `tool_start`/`tool_end` steps for non-bridged ACP-native tools alongside bridged MCP tools (`#24`, `#25`).',
+        '**Accurate Context Token Tracking & Reconciled Message Counts (`types.ts`, `database.ts`, `sessionCompactor.ts`, `orchestrator.ts`, `SessionHistoryModal.tsx`, `OperationsConsole.tsx`, `verifySessions.ts`):** Persisted real provider/ACP input, output, and cached token telemetry on `agent_sessions` (resetting on compaction), expanded fallback estimation to include `message_steps` tool arguments/outputs, reasoning, image budgets (`1,600` tok/image), file previews, and system/tool schema baselines, drove auto-compaction off the accurate total, badged `Exact (Provider)` vs `Estimated`, and reconciled `conversational = uncompacted + compacted` plus `system` message counts (`#25`).',
+        '**Interactive Folder Navigation in `FILES` Panel (`FilesPanel.tsx`):** Made folder rows clickable with breadcrumb navigation, up-folder button, item counts (`empty` / `1 item` / `N items`), empty-folder states, and folder-targeted `UPLOAD` (`#26`).',
+        '**Top-Bar `AUTH` Pill Pending Approvals Popover (`TopStatusBar.tsx`, `App.tsx`):** Clicking the top-bar `AUTH <n>` pill now opens a dedicated fixed-position **Pending Approvals** popover with Approve/Deny cards, explicit clear state when 0, `STANDING APPROVALS` shortcut (`grants` tab), and `AGENT OPS DRAWER` link (`#30`).',
+        '**Agent-Scoped Right-Drawer `OPS` Tab (`IntelDrawer.tsx`):** Scoped the right-drawer `OPS` tab to the selected agent by default with a `THIS AGENT | ALL AGENTS` toggle, explicit empty approval states, and agent badges, timestamps, step counts, and durations on job and audit cards (`#31`).',
+      ],
+    },
+  },
   {
     version: '0.15.14',
     date: '2026-12-26',

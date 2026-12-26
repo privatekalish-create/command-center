@@ -154,6 +154,7 @@ interface DesktopMeta {
   lastError: string | null;
   updatedAt: string;
   watchers: Set<DesktopWatcherSocket>;
+  vncWatchers: number;
   frameTimer: ReturnType<typeof setInterval> | null;
   capturingFrame: boolean;
   immediateFrameTimer?: ReturnType<typeof setTimeout> | null;
@@ -392,6 +393,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         lastError: null,
         updatedAt: new Date().toISOString(),
         watchers: new Set(),
+        vncWatchers: 0,
         frameTimer: null,
         capturingFrame: false,
       };
@@ -1110,6 +1112,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         return (
           m.status === 'running' &&
           m.watchers.size === 0 &&
+          m.vncWatchers === 0 &&
           m.controlMode === 'agent' &&
           !term?.runningCommand
         );
@@ -1442,7 +1445,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       const now = Date.now();
       for (const m of Array.from(this.metas.values())) {
         if (m.status !== 'running') continue;
-        if (m.watchers.size > 0 || m.controlMode === 'human_takeover') continue;
+        if (m.watchers.size > 0 || m.vncWatchers > 0 || m.controlMode === 'human_takeover') continue;
         const term = this.terminalSessions.get(m.agentId);
         if (term?.runningCommand) continue;
         const agent = this.store.getAgent(m.agentId);
@@ -1463,7 +1466,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
   private captureAndBroadcastFrame(agent: AgentRecord): void {
     const m = this.ensureMeta(agent);
-    if (m.watchers.size === 0 || m.status !== 'running' || !m.containerId || m.capturingFrame) return;
+    if (m.watchers.size === 0 || m.vncWatchers > 0 || m.status !== 'running' || !m.containerId || m.capturingFrame) return;
     const pinned = this.getPinnedTransport(m);
     if (!pinned.captureScreenshot) return;
     m.capturingFrame = true;
@@ -1505,7 +1508,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
   private ensureFrameLoop(agent: AgentRecord): void {
     const m = this.ensureMeta(agent);
-    if (m.frameTimer || m.watchers.size === 0 || m.status !== 'running' || !m.containerId) return;
+    if (m.frameTimer || m.watchers.size === 0 || m.vncWatchers > 0 || m.status !== 'running' || !m.containerId) return;
     if (!this.transport.captureScreenshot) return;
     const fps = Math.max(1, Math.min(10, this.store.getGlobalSettings().desktopEnvironments.vncMaxFps));
     const intervalMs = Math.max(150, Math.round(1000 / Math.min(fps, 5)));
@@ -1524,6 +1527,26 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       clearTimeout(m.immediateFrameTimer);
       m.immediateFrameTimer = null;
     }
+  }
+
+  attachVncWatcher(agentId: string): () => void {
+    const agent = this.store.getAgent(agentId);
+    const m = this.metas.get(agentId) ?? (agent ? this.ensureMeta(agent) : null);
+    if (!m) return () => {};
+    m.vncWatchers += 1;
+    this.touch(agentId);
+    // Pause redundant PNG scrot polling while live RFB/VNC streaming is active.
+    this.stopFrameLoop(m);
+    let detached = false;
+    return () => {
+      if (detached) return;
+      detached = true;
+      m.vncWatchers = Math.max(0, m.vncWatchers - 1);
+      if (m.vncWatchers === 0 && m.watchers.size > 0 && m.status === 'running') {
+        const freshAgent = this.store.getAgent(agentId);
+        if (freshAgent) this.ensureFrameLoop(freshAgent);
+      }
+    };
   }
 
   attachDesktopWatcher(agent: AgentRecord, ws: DesktopWatcherSocket): () => void {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ProviderTelemetry, ThemeMode } from '@command-center/shared';
+import type { AgentRecord, ApprovalRecord, ProviderTelemetry, ResolveApprovalInput, ThemeMode } from '@command-center/shared';
 import { Activity, BarChart3, Bug, Cpu, Download, Eye, FolderOpen, KeyRound, LayoutDashboard, OctagonX, PanelLeft, PanelRight, Pause, Play, Plug, Server, Settings, ShieldAlert, Clock, Table2 } from 'lucide-react';
+import { ApprovalCard } from '../console/ApprovalCard.js';
 import { AppLogoIcon } from '../icons/BrandIcons.js';
 import type { DesktopUpdateState } from '../../types/desktop.js';
 
@@ -10,6 +11,10 @@ interface TopStatusBarProps {
   totalAgents: number;
   runningJobs: number;
   pendingApprovals: number;
+  pendingApprovalItems?: ApprovalRecord[];
+  agents?: AgentRecord[];
+  onResolveApproval?: (approvalId: string, input: ResolveApprovalInput) => Promise<void>;
+  onOpenStandingApprovals?: () => void;
   scheduledRoutines: number;
   providers: ProviderTelemetry[];
   themeMode: ThemeMode;
@@ -50,6 +55,10 @@ export function TopStatusBar({
   totalAgents,
   runningJobs,
   pendingApprovals,
+  pendingApprovalItems = [],
+  agents = [],
+  onResolveApproval,
+  onOpenStandingApprovals,
   scheduledRoutines,
   providers,
   themeMode,
@@ -81,6 +90,11 @@ export function TopStatusBar({
   const [gpuPopoverPos, setGpuPopoverPos] = useState<{ top: number; left: number } | null>(null);
   const gpuBtnRef = useRef<HTMLButtonElement | null>(null);
   const gpuPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const [authPopoverOpen, setAuthPopoverOpen] = useState(false);
+  const [authPopoverPos, setAuthPopoverPos] = useState<{ top: number; left: number } | null>(null);
+  const authBtnRef = useRef<HTMLButtonElement | null>(null);
+  const authPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const localProviders = providers.filter((p) => p.isLocal && p.enabled);
   const allLocalProviders = providers.filter((p) => p.isLocal);
@@ -119,6 +133,36 @@ export function TopStatusBar({
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [gpuPopoverOpen]);
+
+  useEffect(() => {
+    if (!authPopoverOpen) return;
+    const updatePos = () => {
+      const rect = authBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const width = 380;
+      setAuthPopoverPos({
+        top: rect.bottom + 6,
+        left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
+      });
+    };
+    updatePos();
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (authPopoverRef.current?.contains(target) || authBtnRef.current?.contains(target)) return;
+      setAuthPopoverOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAuthPopoverOpen(false);
+    };
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [authPopoverOpen]);
 
   return (
     <header
@@ -425,12 +469,25 @@ export function TopStatusBar({
         </div>
 
         <button
+          ref={authBtnRef}
           type="button"
-          onClick={onOpenApprovals}
+          onClick={() => {
+            setGpuPopoverOpen(false);
+            setAuthPopoverOpen((v) => !v);
+          }}
+          aria-expanded={authPopoverOpen}
           className="flex items-center gap-1.5 px-2.5 py-1 border control-radius cursor-pointer hover:brightness-125"
           style={{
-            backgroundColor: pendingApprovals > 0 ? 'var(--status-danger-bg)' : 'var(--bg-elevated)',
-            borderColor: pendingApprovals > 0 ? 'var(--status-danger)' : 'var(--border-subtle)',
+            backgroundColor: authPopoverOpen
+              ? 'var(--accent-bg)'
+              : pendingApprovals > 0
+                ? 'var(--status-danger-bg)'
+                : 'var(--bg-elevated)',
+            borderColor: authPopoverOpen
+              ? 'var(--accent-primary)'
+              : pendingApprovals > 0
+                ? 'var(--status-danger)'
+                : 'var(--border-subtle)',
           }}
           title="View Pending Approvals"
         >
@@ -443,6 +500,92 @@ export function TopStatusBar({
             {pendingApprovals}
           </span>
         </button>
+
+        {authPopoverOpen && authPopoverPos && (
+          <div
+            ref={authPopoverRef}
+            role="dialog"
+            aria-label="Pending Approvals"
+            data-testid="auth-approvals-popover"
+            className="fixed z-50 w-[380px] max-w-[92vw] p-3 border panel-radius shadow-xl space-y-2.5 font-mono-tech text-[10.5px] whitespace-normal"
+            style={{
+              top: authPopoverPos.top,
+              left: authPopoverPos.left,
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: pendingApprovalItems.length > 0 ? 'var(--status-danger)' : 'var(--border-default)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold tracking-wider" style={{ color: pendingApprovalItems.length > 0 ? 'var(--status-danger)' : 'var(--accent-primary)' }}>
+                PENDING APPROVALS ({pendingApprovalItems.length})
+              </span>
+              <span
+                className="px-1.5 py-0.5 border text-[9px] font-semibold uppercase"
+                style={{
+                  color: pendingApprovalItems.length > 0 ? 'var(--status-danger-text)' : 'var(--status-success)',
+                  backgroundColor: pendingApprovalItems.length > 0 ? 'var(--status-danger-bg)' : 'var(--status-success-bg)',
+                  borderColor: pendingApprovalItems.length > 0 ? 'var(--status-danger)' : 'var(--status-success-muted)',
+                }}
+              >
+                {pendingApprovalItems.length > 0 ? 'ACTION REQUIRED' : 'CLEAR'}
+              </span>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto space-y-2">
+              {pendingApprovalItems.length === 0 ? (
+                <div
+                  className="p-3 border text-[11px] font-sans text-center"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                >
+                  No pending approvals — all agent actions are currently clear.
+                </div>
+              ) : (
+                pendingApprovalItems.map((ap) => (
+                  <ApprovalCard
+                    key={ap.id}
+                    approval={ap}
+                    agentName={agents.find((a) => a.id === ap.agentId)?.name}
+                    compact
+                    onResolve={onResolveApproval ?? (async () => {})}
+                  />
+                ))
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthPopoverOpen(false);
+                  onOpenStandingApprovals?.();
+                }}
+                className="py-1.5 px-2 border control-radius inline-flex items-center justify-center gap-1 text-[9.5px] font-semibold cursor-pointer hover:brightness-110"
+                style={{
+                  backgroundColor: 'var(--accent-bg)',
+                  borderColor: 'var(--border-focus)',
+                  color: 'var(--accent-primary)',
+                }}
+              >
+                STANDING APPROVALS
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthPopoverOpen(false);
+                  onOpenApprovals();
+                }}
+                className="py-1.5 px-2 border control-radius inline-flex items-center justify-center gap-1 text-[9.5px] font-semibold cursor-pointer hover:brightness-110"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                AGENT OPS DRAWER
+              </button>
+            </div>
+          </div>
+        )}
 
         <button
           type="button"

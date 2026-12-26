@@ -860,17 +860,106 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
         const update = (msg.params.update ?? msg.params) as Record<string, unknown>;
         const kind = String(update.sessionUpdate ?? '');
         const content = update.content as { type?: string; text?: string } | undefined;
+        const activeModel = req.modelOverride || this.defaultModel || this.command;
+
+        const extractUsage = (raw: unknown): { inputTokens?: number; outputTokens?: number; cachedTokens?: number } | null => {
+          if (!raw || typeof raw !== 'object') return null;
+          const u = raw as Record<string, unknown>;
+          const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined);
+          const inputTokens =
+            num(u.inputTokens) ??
+            num(u.promptTokens) ??
+            num(u.input_tokens) ??
+            num(u.prompt_tokens) ??
+            num(u.used);
+          const outputTokens =
+            num(u.outputTokens) ??
+            num(u.completionTokens) ??
+            num(u.output_tokens) ??
+            num(u.completion_tokens);
+          const cachedTokens =
+            num(u.cachedReadTokens) ??
+            num(u.cachedTokens) ??
+            num(u.cached_read_tokens) ??
+            num(u.cached_tokens);
+          if (inputTokens === undefined && outputTokens === undefined && cachedTokens === undefined) return null;
+          return { inputTokens, outputTokens, cachedTokens };
+        };
+
         if (kind === 'agent_message_chunk' && content?.type === 'text' && typeof content.text === 'string') {
           sink.events.push({ type: 'text_delta', text: content.text });
-        } else if (kind === 'agent_thought_chunk' && content?.type === 'text' && typeof content.text === 'string') {
-          sink.events.push({ type: 'reasoning_delta', text: content.text });
+        } else if (kind === 'agent_thought_chunk') {
+          const thoughtText =
+            content?.type === 'text' && typeof content.text === 'string'
+              ? content.text
+              : typeof update.text === 'string'
+                ? update.text
+                : typeof update.thought === 'string'
+                  ? update.thought
+                  : '';
+          if (thoughtText) {
+            sink.events.push({ type: 'reasoning_delta', text: thoughtText });
+          }
         } else if (kind === 'tool_call') {
+          const args =
+            (update.rawInput as Record<string, unknown>) ??
+            (update.arguments as Record<string, unknown>) ??
+            {};
           sink.events.push({
             type: 'tool_call_requested',
             callId: String(update.toolCallId ?? `acp-${Date.now()}`),
-            name: String(update.title ?? update.kind ?? 'acp_tool'),
-            args: (update.rawInput as Record<string, unknown>) ?? {},
+            name: String(update.title ?? update.name ?? update.kind ?? 'acp_tool'),
+            args,
           });
+        } else if (kind === 'tool_call_update') {
+          const callId = String(update.toolCallId ?? '');
+          const rawStatus = String(update.status ?? '').toLowerCase();
+          const mappedStatus: 'running' | 'completed' | 'failed' =
+            rawStatus === 'completed' || rawStatus === 'done' || rawStatus === 'succeeded' || rawStatus === 'ok'
+              ? 'completed'
+              : rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'cancelled' || rawStatus === 'denied'
+                ? 'failed'
+                : 'running';
+          let output = '';
+          if (typeof update.rawOutput === 'string') {
+            output = update.rawOutput;
+          } else if (update.rawOutput !== undefined && update.rawOutput !== null) {
+            try {
+              output = JSON.stringify(update.rawOutput);
+            } catch {
+              output = String(update.rawOutput);
+            }
+          } else if (Array.isArray(update.content)) {
+            output = (update.content as Array<Record<string, unknown>>)
+              .map((item) => {
+                if (typeof item?.text === 'string') return item.text;
+                const inner = item?.content as { text?: string } | undefined;
+                return typeof inner?.text === 'string' ? inner.text : '';
+              })
+              .filter(Boolean)
+              .join('\n');
+          }
+          if (callId) {
+            sink.events.push({
+              type: 'tool_call_updated',
+              callId,
+              status: mappedStatus,
+              title: typeof update.title === 'string' ? update.title : undefined,
+              output: output || undefined,
+            });
+          }
+        } else if (kind === 'usage_update') {
+          const parsedUsage = extractUsage(update.usage ?? update);
+          if (parsedUsage) {
+            sink.events.push({ type: 'usage', ...parsedUsage, model: activeModel });
+          }
+        }
+
+        if (kind !== 'usage_update' && update.usage) {
+          const parsedUsage = extractUsage(update.usage);
+          if (parsedUsage) {
+            sink.events.push({ type: 'usage', ...parsedUsage, model: activeModel });
+          }
         }
         return;
       }
@@ -1158,11 +1247,26 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
         session.turnCount += 1;
         session.lastUsedAt = Date.now();
 
+        const activeModel = req.modelOverride || this.defaultModel || this.command;
+        if (promptResult.usage && typeof promptResult.usage === 'object') {
+          const u = promptResult.usage as Record<string, unknown>;
+          const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined);
+          const inputTokens =
+            num(u.inputTokens) ?? num(u.promptTokens) ?? num(u.input_tokens) ?? num(u.prompt_tokens);
+          const outputTokens =
+            num(u.outputTokens) ?? num(u.completionTokens) ?? num(u.output_tokens) ?? num(u.completion_tokens);
+          const cachedTokens =
+            num(u.cachedReadTokens) ?? num(u.cachedTokens) ?? num(u.cached_read_tokens) ?? num(u.cached_tokens);
+          if (inputTokens !== undefined || outputTokens !== undefined || cachedTokens !== undefined) {
+            events.push({ type: 'usage', inputTokens, outputTokens, cachedTokens, model: activeModel });
+          }
+        }
+
         const stopReason = String(promptResult.stopReason ?? 'end_turn');
         events.push({
           type: 'completed',
           finishReason: req.signal.aborted || stopReason === 'cancelled' ? 'cancelled' : 'stop',
-          model: req.modelOverride || this.defaultModel || this.command,
+          model: activeModel,
         });
       } catch (err) {
         turnErrored = true;

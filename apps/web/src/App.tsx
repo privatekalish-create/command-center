@@ -455,6 +455,10 @@ export function App() {
             .listBrowserProfiles()
             .then((profs) => setBrowserProfiles(profs))
             .catch(() => {});
+          void api
+            .listDesktops()
+            .then((dk) => setDesktopStatesByAgent(Object.fromEntries(dk.map((d) => [d.agentId, d]))))
+            .catch(() => {});
           break;
 
         case 'provider_telemetry':
@@ -520,6 +524,16 @@ export function App() {
 
         case 'status_change':
           setStreaming((prev) => {
+            if (prev && prev.channelId === ev.data.channelId && prev.messageId.startsWith('optimistic-')) {
+              return {
+                ...prev,
+                messageId: ev.data.messageId,
+                jobId: ev.data.jobId,
+                phase: ev.data.phase,
+                phaseLabel: ev.data.label,
+                modelUsed: ev.data.modelUsed ?? prev.modelUsed,
+              };
+            }
             if (!prev || prev.messageId !== ev.data.messageId) {
               return {
                 channelId: ev.data.channelId,
@@ -546,8 +560,10 @@ export function App() {
 
         case 'thinking_delta':
           setStreaming((prev) => {
+            const adoptingOptimistic =
+              prev && prev.channelId === ev.data.channelId && prev.messageId.startsWith('optimistic-');
             const base: LiveTurnActivity =
-              !prev || prev.messageId !== ev.data.messageId
+              !prev || (!adoptingOptimistic && prev.messageId !== ev.data.messageId)
                 ? {
                     channelId: ev.data.channelId,
                     messageId: ev.data.messageId,
@@ -560,7 +576,7 @@ export function App() {
                     text: '',
                     reasoning: '',
                   }
-                : prev;
+                : { ...prev, messageId: ev.data.messageId, jobId: ev.data.jobId };
             const exists = base.steps.some((s) => s.id === ev.data.stepId);
             const steps = exists
               ? base.steps.map((s) =>
@@ -591,8 +607,10 @@ export function App() {
 
         case 'tool_start':
           setStreaming((prev) => {
+            const adoptingOptimistic =
+              prev && prev.channelId === ev.data.channelId && prev.messageId.startsWith('optimistic-');
             const base: LiveTurnActivity =
-              !prev || prev.messageId !== ev.data.messageId
+              !prev || (!adoptingOptimistic && prev.messageId !== ev.data.messageId)
                 ? {
                     channelId: ev.data.channelId,
                     messageId: ev.data.messageId,
@@ -605,7 +623,7 @@ export function App() {
                     text: '',
                     reasoning: '',
                   }
-                : prev;
+                : { ...prev, messageId: ev.data.messageId, jobId: ev.data.jobId };
             const exists = base.steps.some((s) => s.id === ev.data.step.id);
             const steps = exists
               ? base.steps.map((s) => (s.id === ev.data.step.id ? ev.data.step : s))
@@ -675,7 +693,9 @@ export function App() {
 
         case 'message_delta':
           setStreaming((prev) => {
-            if (!prev || prev.messageId !== ev.data.messageId) {
+            const adoptingOptimistic =
+              prev && prev.channelId === ev.data.channelId && prev.messageId.startsWith('optimistic-');
+            if (!prev || (!adoptingOptimistic && prev.messageId !== ev.data.messageId)) {
               return {
                 channelId: ev.data.channelId,
                 messageId: ev.data.messageId,
@@ -691,6 +711,8 @@ export function App() {
             }
             return {
               ...prev,
+              messageId: ev.data.messageId,
+              jobId: ev.data.jobId,
               phase: ev.data.kind === 'text' ? 'writing' : prev.phase,
               phaseLabel: ev.data.kind === 'text' ? 'Writing' : prev.phaseLabel,
               text: ev.data.kind === 'text' ? prev.text + ev.data.delta : prev.text,
@@ -909,9 +931,30 @@ export function App() {
 
   const handleSendMessage = async (content: string, attachmentIds: string[] = []) => {
     if (!activeChannelId) return;
+    const optimisticId = `optimistic-${Date.now()}`;
+    const startedIso = new Date().toISOString();
+    setStreaming((prev) =>
+      prev && prev.channelId === activeChannelId
+        ? prev
+        : {
+            channelId: activeChannelId,
+            messageId: optimisticId,
+            jobId: optimisticId,
+            phase: 'thinking',
+            phaseLabel: attachmentIds.length > 0 ? 'Dispatching with attachments…' : 'Dispatching to agent…',
+            startedAt: startedIso,
+            modelUsed: selectedAgent?.modelOverride ?? null,
+            steps: [],
+            text: '',
+            reasoning: '',
+          },
+    );
     setSending(true);
     try {
       await api.sendMessage(activeChannelId, content, attachmentIds);
+    } catch (err) {
+      setStreaming((prev) => (prev && prev.messageId === optimisticId ? null : prev));
+      throw err;
     } finally {
       setSending(false);
     }
@@ -1070,6 +1113,13 @@ export function App() {
         totalAgents={agents.length}
         runningJobs={runningJobsCount}
         pendingApprovals={pendingApprovals.length}
+        pendingApprovalItems={pendingApprovals}
+        agents={agents}
+        onResolveApproval={handleResolveApproval}
+        onOpenStandingApprovals={() => {
+          setMcpInitialTab('grants');
+          setMcpModalOpen(true);
+        }}
         scheduledRoutines={scheduledRoutines}
         providers={providerTelemetry}
         themeMode={themeMode}

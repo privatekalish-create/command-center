@@ -958,7 +958,7 @@ export function OperationsConsole({
                   type="button"
                   data-testid="context-usage-meter"
                   onClick={() => onOpenSessionHistory?.()}
-                  title={`Context: ~${u.currentTokens.toLocaleString()} / ${u.thresholdTokens.toLocaleString()} threshold / ${u.maxContextTokens.toLocaleString()} max (${u.policySource}). Click for Session History.`}
+                  title={`Context: ${u.usageSource === 'provider' ? '' : '~'}${u.currentTokens.toLocaleString()} / ${u.thresholdTokens.toLocaleString()} threshold / ${u.maxContextTokens.toLocaleString()} max (${u.usageSource === 'provider' ? 'Exact Provider Telemetry' : 'Estimated'} · ${u.policySource}). Click for Session History.`}
                   className="inline-flex items-center gap-1.5 px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer hover:brightness-115"
                   style={{
                     borderColor: 'var(--border-subtle)',
@@ -967,7 +967,7 @@ export function OperationsConsole({
                   }}
                 >
                   <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: dotColor }} />
-                  <span>{fmt(u.currentTokens)}/{fmt(u.thresholdTokens)}</span>
+                  <span>{u.usageSource === 'provider' ? '' : '~'}{fmt(u.currentTokens)}/{fmt(u.thresholdTokens)}</span>
                 </button>
 
                 {onCompactSession && (

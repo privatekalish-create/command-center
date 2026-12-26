@@ -130,6 +130,7 @@ export function IntelDrawer({
 
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [drawerWidthMode, setDrawerWidthMode] = useState<'normal' | 'wide' | 'fullscreen'>('normal');
+  const [opsScope, setOpsScope] = useState<'agent' | 'all'>('agent');
 
   useEffect(() => {
     setSoulDraft(brain?.soulMd ?? '');
@@ -750,124 +751,209 @@ export function IntelDrawer({
           <FilesPanel agent={agent} fileChangeTick={fileChangeTick} />
         ) : activeTab === 'activity' ? (
           <ActivityPanel items={envActivities} />
-        ) : (
-          <div className="space-y-4">
-            {pendingApprovals.length > 0 && (
-              <div className="space-y-2">
-                <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--status-danger)' }}>
-                  PENDING APPROVALS ({pendingApprovals.length})
-                </div>
-                {pendingApprovals.map((ap) => (
-                  <ApprovalCard
-                    key={ap.id}
-                    approval={ap}
-                    agentName={agents.find((a) => a.id === ap.agentId)?.name}
-                    compact
-                    onResolve={onResolveApproval}
-                  />
-                ))}
-              </div>
-            )}
+        ) : (() => {
+          const scopedApprovals =
+            opsScope === 'agent' ? pendingApprovals.filter((ap) => ap.agentId === agent.id) : pendingApprovals;
+          const scopedJobs = opsScope === 'agent' ? jobs.filter((j) => j.agentId === agent.id) : jobs;
+          const scopedAuditLogs = opsScope === 'agent' ? auditLogs.filter((l) => l.agentId === agent.id) : auditLogs;
+          const fmtShortTime = (iso: string) => {
+            try {
+              return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            } catch {
+              return '';
+            }
+          };
+          const fmtDuration = (job: JobRecord) => {
+            const start = new Date(job.startedAt || job.createdAt).getTime();
+            const end = job.status === 'running' ? Date.now() : new Date(job.finishedAt || job.startedAt || job.createdAt).getTime();
+            const ms = Math.max(0, end - start);
+            if (ms < 1000) return `${ms}ms`;
+            if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+            return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
+          };
 
-            <div className="space-y-2">
-              <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--accent-primary)' }}>
-                ACTIVE &amp; RECENT OPS ({jobs.length})
-              </div>
-              {jobs.length === 0 ? (
-                <div className="text-xs font-mono-tech" style={{ color: 'var(--text-muted)' }}>
-                  No jobs recorded yet.
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {jobs.slice(0, 12).map((job) => (
-                    <div
-                      key={job.id}
-                      className="p-2 border control-radius flex items-center justify-between gap-2 font-mono-tech text-[10px]"
-                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate" style={{ color: 'var(--text-primary)' }}>
-                          {job.modelUsed || job.providerId || job.id}
-                        </div>
-                        <div
-                          style={{
-                            color:
-                              job.status === 'running'
-                                ? 'var(--status-success)'
-                                : job.status === 'failed'
-                                  ? 'var(--status-danger)'
-                                  : 'var(--text-muted)',
-                          }}
-                        >
-                          {job.status.toUpperCase()}
-                        </div>
-                      </div>
-                      {job.status === 'running' && (
-                        <button
-                          type="button"
-                          onClick={() => onCancelJob(job.id)}
-                          className="p-1 border cursor-pointer"
-                          style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger)' }}
-                          title="Abort op"
-                        >
-                          <Square className="w-3 h-3 fill-current" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
-              <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--accent-primary)' }}>
-                LIVE AUDIT LEDGER
-              </div>
-              <div className="space-y-1.5">
-                {auditLogs.slice(0, 30).map((log) => (
-                  <div
-                    key={log.id}
-                    className="px-2 py-1.5 border text-[10px] font-mono-tech space-y-0.5"
-                    style={{
-                      backgroundColor: 'var(--bg-input)',
-                      borderColor:
-                        log.decision === 'error' || log.decision === 'blocked' || log.decision === 'denied'
-                          ? 'rgba(239,68,68,0.45)'
-                          : 'var(--accent-bg-strong)',
-                    }}
-                  >
-                    <div className="flex justify-between gap-2">
-                      <span style={{ color: 'var(--accent-primary)' }}>
-                        {log.actionType}
-                        {log.toolName ? ` · ${log.toolName}` : ''}
-                      </span>
-                      <span
+          return (
+            <div className="space-y-4">
+              {/* Scope Toggle */}
+              <div className="flex items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                <span className="font-mono-tech text-[10px] tracking-wider truncate" style={{ color: 'var(--text-muted)' }}>
+                  {opsScope === 'agent' ? `SCOPED TO ${agent.name.toUpperCase()}` : 'ALL AGENTS (FLEET)'}
+                </span>
+                <div className="flex items-center border control-radius overflow-hidden shrink-0" style={{ borderColor: 'var(--border-subtle)' }}>
+                  {(['agent', 'all'] as const).map((sc) => {
+                    const active = opsScope === sc;
+                    return (
+                      <button
+                        key={sc}
+                        type="button"
+                        onClick={() => setOpsScope(sc)}
+                        className="px-2 py-0.5 font-mono-tech text-[9.5px] font-semibold cursor-pointer"
                         style={{
-                          color:
-                            log.decision === 'ok' || log.decision === 'allowed' || log.decision === 'approved'
-                              ? 'var(--status-success)'
-                              : log.decision === 'fallback' || log.decision === 'edited_approved' || log.decision === 'awaiting_approval'
-                                ? 'var(--accent-primary)'
-                                : 'var(--status-danger)',
+                          backgroundColor: active ? 'var(--accent-bg-strong)' : 'var(--bg-input)',
+                          color: active ? 'var(--accent-primary)' : 'var(--text-muted)',
                         }}
                       >
-                        {log.decision.toUpperCase()}
-                      </span>
-                    </div>
-                    {log.accountScope && (
-                      <div style={{ color: 'var(--status-success-muted)' }}>scope: {log.accountScope}</div>
-                    )}
-                    {log.outputSummary && (
-                      <div className="truncate" style={{ color: 'var(--text-muted)' }}>
-                        {log.outputSummary}
-                      </div>
-                    )}
+                        {sc === 'agent' ? 'THIS AGENT' : 'ALL AGENTS'}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: scopedApprovals.length > 0 ? 'var(--status-danger)' : 'var(--text-muted)' }}>
+                  PENDING APPROVALS ({scopedApprovals.length})
+                </div>
+                {scopedApprovals.length === 0 ? (
+                  <div className="px-2.5 py-2 border control-radius text-[11px]" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                    {opsScope === 'agent' ? `No pending approvals for ${agent.name}.` : 'No pending approvals.'}
                   </div>
-                ))}
+                ) : (
+                  scopedApprovals.map((ap) => (
+                    <ApprovalCard
+                      key={ap.id}
+                      approval={ap}
+                      agentName={agents.find((a) => a.id === ap.agentId)?.name}
+                      compact
+                      onResolve={onResolveApproval}
+                    />
+                  ))
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--accent-primary)' }}>
+                  ACTIVE &amp; RECENT OPS ({scopedJobs.length})
+                </div>
+                {scopedJobs.length === 0 ? (
+                  <div className="text-xs font-mono-tech" style={{ color: 'var(--text-muted)' }}>
+                    {opsScope === 'agent' ? `No jobs recorded for ${agent.name} yet.` : 'No jobs recorded yet.'}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {scopedJobs.slice(0, 16).map((job) => {
+                      const jobAgent = agents.find((a) => a.id === job.agentId);
+                      return (
+                        <div
+                          key={job.id}
+                          className="p-2 border control-radius flex items-center justify-between gap-2 font-mono-tech text-[10px]"
+                          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {jobAgent && (
+                                <span
+                                  className="px-1 py-0.5 border text-[8.5px] font-semibold uppercase"
+                                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}
+                                >
+                                  {jobAgent.name}
+                                </span>
+                              )}
+                              <span className="truncate" style={{ color: 'var(--text-primary)' }}>
+                                {job.modelUsed || job.providerId || job.id}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                              <span
+                                style={{
+                                  color:
+                                    job.status === 'running'
+                                      ? 'var(--status-success)'
+                                      : job.status === 'failed'
+                                        ? 'var(--status-danger)'
+                                        : 'var(--text-muted)',
+                                }}
+                              >
+                                {job.status.toUpperCase()}
+                              </span>
+                              <span>{fmtShortTime(job.createdAt)}</span>
+                              <span>{fmtDuration(job)}</span>
+                              {job.stepCount > 0 && <span>{job.stepCount} steps</span>}
+                            </div>
+                          </div>
+                          {job.status === 'running' && (
+                            <button
+                              type="button"
+                              onClick={() => onCancelJob(job.id)}
+                              className="p-1 border cursor-pointer shrink-0"
+                              style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger)' }}
+                              title="Abort op"
+                            >
+                              <Square className="w-3 h-3 fill-current" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--accent-primary)' }}>
+                  LIVE AUDIT LEDGER ({scopedAuditLogs.length})
+                </div>
+                <div className="space-y-1.5">
+                  {scopedAuditLogs.length === 0 ? (
+                    <div className="text-xs font-mono-tech" style={{ color: 'var(--text-muted)' }}>
+                      No audit entries yet.
+                    </div>
+                  ) : (
+                    scopedAuditLogs.slice(0, 30).map((log) => {
+                      const logAgent = log.agentId ? agents.find((a) => a.id === log.agentId) : null;
+                      return (
+                        <div
+                          key={log.id}
+                          className="px-2 py-1.5 border text-[10px] font-mono-tech space-y-0.5"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor:
+                              log.decision === 'error' || log.decision === 'blocked' || log.decision === 'denied'
+                                ? 'rgba(239,68,68,0.45)'
+                                : 'var(--accent-bg-strong)',
+                          }}
+                        >
+                          <div className="flex justify-between gap-2">
+                            <span className="truncate" style={{ color: 'var(--accent-primary)' }}>
+                              {opsScope === 'all' && logAgent ? `[${logAgent.name}] ` : ''}
+                              {log.actionType}
+                              {log.toolName ? ` · ${log.toolName}` : ''}
+                            </span>
+                            <span
+                              className="shrink-0"
+                              style={{
+                                color:
+                                  log.decision === 'ok' || log.decision === 'allowed' || log.decision === 'approved'
+                                    ? 'var(--status-success)'
+                                    : log.decision === 'fallback' || log.decision === 'edited_approved' || log.decision === 'awaiting_approval'
+                                      ? 'var(--accent-primary)'
+                                      : 'var(--status-danger)',
+                              }}
+                            >
+                              {log.decision.toUpperCase()}
+                            </span>
+                          </div>
+                          <div className="flex justify-between gap-2 text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                            <span>{fmtShortTime(log.createdAt)}</span>
+                            {log.durationMs ? <span>{log.durationMs}ms</span> : null}
+                          </div>
+                          {log.accountScope && (
+                            <div style={{ color: 'var(--status-success-muted)' }}>scope: {log.accountScope}</div>
+                          )}
+                          {log.outputSummary && (
+                            <div className="truncate" style={{ color: 'var(--text-muted)' }}>
+                              {log.outputSummary}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
     </aside>
   );

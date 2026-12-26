@@ -2513,6 +2513,11 @@ export interface AgentSessionRecord {
   compactedUpToMsgId: string | null;
   compactedAt: string | null;
   compactedTurnCount: number;
+  lastProviderInputTokens?: number | null;
+  lastProviderOutputTokens?: number | null;
+  lastProviderCachedTokens?: number | null;
+  lastUsageAt?: string | null;
+  usageSource?: 'provider' | 'estimated' | null;
   messageCount: number;
   preview: string | null;
   createdAt: string;
@@ -2533,8 +2538,15 @@ export interface AgentContextUsage {
   keepRecentTurns: number;
   uncompactedMessageCount: number;
   totalMessageCount: number;
+  conversationalMessageCount?: number;
+  compactedMessageCount?: number;
+  systemMessageCount?: number;
   compactedTurnCount: number;
   hasCompactedSummary: boolean;
+  usageSource?: 'provider' | 'estimated';
+  providerInputTokens?: number | null;
+  providerOutputTokens?: number | null;
+  providerCachedTokens?: number | null;
 }
 
 export interface AgentSessionsSnapshot {

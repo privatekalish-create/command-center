@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentRecord, EnvironmentFileEntry } from '@command-center/shared';
-import { Download, Eye, FileText, Folder, RefreshCw, Trash2, Upload, X } from 'lucide-react';
+import { ChevronRight, CornerLeftUp, Download, Eye, FileText, Folder, RefreshCw, Trash2, Upload, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api } from '../../lib/api.js';
@@ -14,6 +14,15 @@ function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function normalizeRelPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+
+function getParentDir(normPath: string): string {
+  const idx = normPath.lastIndexOf('/');
+  return idx >= 0 ? normPath.slice(0, idx) : '';
 }
 
 function fileToBase64(file: File): Promise<string> {
@@ -31,6 +40,7 @@ function fileToBase64(file: File): Promise<string> {
 
 export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
   const [scope, setScope] = useState<'workspace' | 'shared'>('workspace');
+  const [currentDir, setCurrentDir] = useState<string>('');
   const [files, setFiles] = useState<EnvironmentFileEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -41,6 +51,11 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
     isImage: boolean;
   } | null>(null);
   const uploadRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setCurrentDir('');
+    setPreview(null);
+  }, [agent.id, scope]);
 
   const loadFiles = useCallback(async () => {
     setLoading(true);
@@ -59,8 +74,77 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
     void loadFiles();
   }, [loadFiles, fileChangeTick]);
 
+  const { childDirs, childFiles } = useMemo(() => {
+    const dirMap = new Map<string, EnvironmentFileEntry>();
+    const allFilePaths = new Set<string>();
+    const allDirPaths = new Set<string>();
+    const directFiles: EnvironmentFileEntry[] = [];
+
+    for (const entry of files) {
+      const norm = normalizeRelPath(entry.path);
+      if (!norm) continue;
+      if (entry.isDirectory) {
+        dirMap.set(norm, { ...entry, path: norm, name: entry.name || norm.split('/').pop() || norm });
+        allDirPaths.add(norm);
+      } else {
+        allFilePaths.add(norm);
+        const parent = getParentDir(norm);
+        if (parent === currentDir) {
+          directFiles.push({ ...entry, path: norm });
+        }
+        // Synthesize implicit ancestor folders if missing from flat listing
+        let anc = parent;
+        while (anc) {
+          if (!dirMap.has(anc)) {
+            dirMap.set(anc, {
+              scope: entry.scope,
+              path: anc,
+              name: anc.split('/').pop() || anc,
+              isDirectory: true,
+              size: 0,
+              updatedAt: entry.updatedAt,
+            });
+            allDirPaths.add(anc);
+          }
+          anc = getParentDir(anc);
+        }
+      }
+    }
+
+    const dirs = Array.from(dirMap.values())
+      .filter((d) => getParentDir(d.path) === currentDir)
+      .map((d) => {
+        let count = 0;
+        for (const fp of allFilePaths) {
+          if (getParentDir(fp) === d.path) count += 1;
+        }
+        for (const dp of allDirPaths) {
+          if (getParentDir(dp) === d.path) count += 1;
+        }
+        return { entry: d, itemCount: count };
+      })
+      .sort((a, b) => a.entry.name.localeCompare(b.entry.name));
+
+    directFiles.sort((a, b) => a.name.localeCompare(b.name));
+    return { childDirs: dirs, childFiles: directFiles };
+  }, [files, currentDir]);
+
+  const breadcrumbs = useMemo(() => {
+    if (!currentDir) return [] as Array<{ label: string; path: string }>;
+    const parts = currentDir.split('/').filter(Boolean);
+    const out: Array<{ label: string; path: string }> = [];
+    parts.forEach((part, idx) => {
+      out.push({ label: part, path: parts.slice(0, idx + 1).join('/') });
+    });
+    return out;
+  }, [currentDir]);
+
   const handleOpenPreview = async (entry: EnvironmentFileEntry) => {
-    if (entry.isDirectory) return;
+    if (entry.isDirectory) {
+      setCurrentDir(normalizeRelPath(entry.path));
+      setPreview(null);
+      return;
+    }
     setError(null);
     const isImage = /\.(png|jpe?g|webp|gif|svg)$/i.test(entry.name);
     if (isImage) {
@@ -81,7 +165,8 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
     for (const file of Array.from(fileList)) {
       try {
         const dataBase64 = await fileToBase64(file);
-        await api.uploadEnvFile(agent.id, { scope, path: file.name, dataBase64 });
+        const targetPath = currentDir ? `${currentDir}/${file.name}` : file.name;
+        await api.uploadEnvFile(agent.id, { scope, path: targetPath, dataBase64 });
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
@@ -107,6 +192,7 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
 
   const isIsolated = agent.environment?.mode === 'isolated_desktop';
   const sharedMode = agent.environment?.mountSharedFolder ?? 'none';
+  const rootLabel = scope === 'workspace' ? (isIsolated ? '/home/agent' : 'files') : 'Shared';
 
   return (
     <div className="flex flex-col h-full gap-2.5 text-xs">
@@ -136,6 +222,7 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
                   aria-selected={active}
                   onClick={() => {
                     setScope(sc);
+                    setCurrentDir('');
                     setPreview(null);
                   }}
                   className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer"
@@ -161,6 +248,7 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
           <button
             type="button"
             onClick={() => uploadRef.current?.click()}
+            title={`Upload to ${currentDir ? `${rootLabel}/${currentDir}` : rootLabel}`}
             className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
             style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
           >
@@ -179,21 +267,95 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
         </div>
       </div>
 
+      {/* Breadcrumbs Navigation */}
+      <div
+        className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] shrink-0 overflow-x-auto"
+        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+        data-testid="files-breadcrumbs"
+      >
+        {currentDir && (
+          <button
+            type="button"
+            onClick={() => setCurrentDir(getParentDir(currentDir))}
+            className="p-0.5 mr-0.5 cursor-pointer hover:brightness-125 shrink-0"
+            style={{ color: 'var(--accent-primary)' }}
+            title="Go up one folder"
+            aria-label="Go up one folder"
+          >
+            <CornerLeftUp className="w-3 h-3" />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setCurrentDir('')}
+          className="cursor-pointer hover:underline whitespace-nowrap shrink-0"
+          style={{ color: currentDir ? 'var(--text-secondary)' : 'var(--accent-primary)' }}
+        >
+          {rootLabel}
+        </button>
+        {breadcrumbs.map((crumb, idx) => {
+          const isLast = idx === breadcrumbs.length - 1;
+          return (
+            <span key={crumb.path} className="inline-flex items-center gap-1 shrink-0">
+              <ChevronRight className="w-3 h-3" style={{ color: 'var(--text-muted)' }} />
+              <button
+                type="button"
+                onClick={() => setCurrentDir(crumb.path)}
+                className="cursor-pointer hover:underline whitespace-nowrap"
+                style={{ color: isLast ? 'var(--accent-primary)' : 'var(--text-secondary)' }}
+              >
+                {crumb.label}
+              </button>
+            </span>
+          );
+        })}
+      </div>
+
       {error && (
         <div className="px-2 py-1.5 border text-[11px]" style={{ backgroundColor: 'var(--status-danger-bg)', borderColor: 'var(--status-danger)', color: 'var(--status-danger-text)' }}>
           {error}
         </div>
       )}
 
-      {/* File List */}
-      <div className="border control-radius overflow-y-auto max-h-[240px]" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-input)' }}>
-        {files.length === 0 ? (
+      {/* File & Folder List */}
+      <div className="border control-radius overflow-y-auto max-h-[260px]" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-input)' }}>
+        {childDirs.length === 0 && childFiles.length === 0 ? (
           <div className="p-4 text-center font-mono-tech text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-            {scope === 'workspace' ? 'Private workspace files/ folder is empty.' : 'Shared team folder is empty.'}
+            {currentDir
+              ? `Folder "${currentDir}" is empty. Click UPLOAD to add files here.`
+              : scope === 'workspace'
+                ? isIsolated
+                  ? 'Desktop home folder is empty.'
+                  : 'Private workspace files/ folder is empty.'
+                : 'Shared team folder is empty.'}
           </div>
         ) : (
           <ul className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-            {files.map((f) => (
+            {childDirs.map(({ entry: dir, itemCount }) => (
+              <li key={`${dir.scope}:dir:${dir.path}`} className="hover:brightness-115">
+                <button
+                  type="button"
+                  data-testid={`files-folder-${dir.name}`}
+                  onClick={() => {
+                    setCurrentDir(dir.path);
+                    setPreview(null);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left cursor-pointer"
+                >
+                  <span className="flex items-center gap-2 min-w-0 flex-1">
+                    <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                    <span className="font-mono-tech text-[10.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }} title={dir.path}>
+                      {dir.name}
+                    </span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 shrink-0 font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                    <span>{itemCount === 0 ? 'empty' : `${itemCount} ${itemCount === 1 ? 'item' : 'items'}`}</span>
+                    <ChevronRight className="w-3 h-3" />
+                  </span>
+                </button>
+              </li>
+            ))}
+            {childFiles.map((f) => (
               <li
                 key={`${f.scope}:${f.path}`}
                 className="flex items-center justify-between gap-2 px-2.5 py-1.5 hover:brightness-110"
@@ -203,17 +365,12 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
               >
                 <button
                   type="button"
-                  disabled={f.isDirectory}
                   onClick={() => void handleOpenPreview(f)}
-                  className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer disabled:cursor-default"
+                  className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
                 >
-                  {f.isDirectory ? (
-                    <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-                  ) : (
-                    <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />
-                  )}
+                  <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />
                   <span className="font-mono-tech text-[10.5px] truncate" style={{ color: 'var(--text-primary)' }} title={f.path}>
-                    {f.path}
+                    {f.name}
                   </span>
                   {f.recentAction && (
                     <span className="px-1 border font-mono-tech text-[8.5px] uppercase shrink-0" style={{ borderColor: 'var(--status-success-muted)', color: 'var(--status-success)' }}>
@@ -221,22 +378,20 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
                     </span>
                   )}
                 </button>
-                {!f.isDirectory && (
-                  <div className="flex items-center gap-1 shrink-0">
-                    <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                      {formatSize(f.size)}
-                    </span>
-                    <button type="button" onClick={() => void handleOpenPreview(f)} className="p-0.5 cursor-pointer" style={{ color: 'var(--accent-primary)' }} title="Preview">
-                      <Eye className="w-3 h-3" />
-                    </button>
-                    <a href={downloadUrl(f)} download={f.name} className="p-0.5" style={{ color: 'var(--text-secondary)' }} title="Download">
-                      <Download className="w-3 h-3" />
-                    </a>
-                    <button type="button" onClick={() => void handleDelete(f)} className="p-0.5 cursor-pointer" style={{ color: 'var(--text-muted)' }} title="Delete">
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
-                )}
+                <div className="flex items-center gap-1 shrink-0">
+                  <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                    {formatSize(f.size)}
+                  </span>
+                  <button type="button" onClick={() => void handleOpenPreview(f)} className="p-0.5 cursor-pointer" style={{ color: 'var(--accent-primary)' }} title="Preview">
+                    <Eye className="w-3 h-3" />
+                  </button>
+                  <a href={downloadUrl(f)} download={f.name} className="p-0.5" style={{ color: 'var(--text-secondary)' }} title="Download">
+                    <Download className="w-3 h-3" />
+                  </a>
+                  <button type="button" onClick={() => void handleDelete(f)} className="p-0.5 cursor-pointer" style={{ color: 'var(--text-muted)' }} title="Delete">
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
               </li>
             ))}
           </ul>

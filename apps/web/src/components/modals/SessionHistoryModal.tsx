@@ -228,12 +228,25 @@ export function SessionHistoryModal({
                   <span className="font-semibold truncate">{activeSession.title}</span>
                 </div>
                 <div className="font-mono-tech text-[10px] mt-1" style={{ color: 'var(--text-muted)' }}>
-                  {activeSession.messageCount} messages · {contextUsage.uncompactedMessageCount} uncompacted · {contextUsage.compactedTurnCount} compacted · Policy: {contextUsage.policySource.toUpperCase()}
+                  {contextUsage.conversationalMessageCount ?? activeSession.messageCount} messages · {contextUsage.uncompactedMessageCount} uncompacted · {contextUsage.compactedMessageCount ?? contextUsage.compactedTurnCount} compacted
+                  {(contextUsage.systemMessageCount ?? 0) > 0 ? ` · ${contextUsage.systemMessageCount} system` : ''} · Policy: {contextUsage.policySource.toUpperCase()}
                 </div>
               </div>
               <div className="text-right font-mono-tech text-[10.5px]">
-                <div style={{ color: meterColor, fontWeight: 600 }}>
-                  ~{formatTokens(contextUsage.currentTokens)} / {formatTokens(contextUsage.thresholdTokens)} tok
+                <div className="flex items-center justify-end gap-1.5" style={{ color: meterColor, fontWeight: 600 }}>
+                  <span
+                    className="px-1 py-0.5 border text-[8.5px] font-semibold uppercase"
+                    style={{
+                      borderColor: contextUsage.usageSource === 'provider' ? 'var(--status-success-muted)' : 'var(--border-subtle)',
+                      color: contextUsage.usageSource === 'provider' ? 'var(--status-success)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {contextUsage.usageSource === 'provider' ? 'Exact (Provider)' : 'Estimated'}
+                  </span>
+                  <span>
+                    {contextUsage.usageSource === 'provider' ? '' : '~'}
+                    {formatTokens(contextUsage.currentTokens)} / {formatTokens(contextUsage.thresholdTokens)} tok
+                  </span>
                 </div>
                 <div style={{ color: 'var(--text-muted)', fontSize: '9.5px' }}>
                   Max {formatTokens(contextUsage.maxContextTokens)} ({contextUsage.percentUsed}%)

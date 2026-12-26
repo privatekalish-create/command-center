@@ -353,7 +353,60 @@ async function main(): Promise<void> {
     assert.equal(customSnap.contextUsage.level, 'red');
     pass('5. Context usage meter thresholds & custom override', `level=${customSnap.contextUsage.level}, source=${customSnap.contextUsage.policySource}, tok=${customSnap.contextUsage.currentTokens}/${customSnap.contextUsage.thresholdTokens}`);
 
-    console.log('\n[verify:sessions] ALL 5/5 CHECKS PASSED.');
+    // ── Check 6: Reconciled message counts, tool/image estimation & provider telemetry ──
+    const toolMsg = daemon.store.createMessage({
+      channelId: aCh,
+      senderType: 'agent',
+      senderAgentId: agentA.id,
+      contentMd: 'Done.',
+      metadata: {
+        attachments: [
+          { id: 'img-1', agentId: agentA.id, channelId: aCh, messageId: null, kind: 'image', filename: 's.png', storedName: 's.png', workspaceRelPath: 'files/s.png', mimeType: 'image/png', sizeBytes: 12000, createdAt: new Date().toISOString() },
+        ],
+      },
+    });
+    daemon.store.saveMessageSteps(toolMsg.id, aCh, null, [
+      {
+        id: 'stp-tok-1',
+        seq: 1,
+        kind: 'tool',
+        status: 'success',
+        label: 'Run shell',
+        toolName: 'desktop_exec',
+        inputArgs: { command: 'ls -la' },
+        outputText: 'T'.repeat(8_000), // ~2k tokens
+        startedAt: new Date().toISOString(),
+      },
+    ]);
+    const estSnap = (await (await fetch(`${base}/api/agents/${agentA.id}/sessions`)).json()) as AgentSessionsSnapshot;
+    const u6 = estSnap.contextUsage;
+    assert.equal(
+      (u6.conversationalMessageCount ?? 0),
+      u6.uncompactedMessageCount + (u6.compactedMessageCount ?? 0),
+      'conversationalMessageCount MUST equal uncompacted + compacted',
+    );
+    assert.equal(
+      u6.totalMessageCount,
+      (u6.conversationalMessageCount ?? 0) + (u6.systemMessageCount ?? 0),
+      'totalMessageCount MUST equal conversational + system',
+    );
+    assert.equal(u6.usageSource, 'estimated');
+    assert.ok(u6.currentTokens >= 3_500, `Expected tool+image+baseline >= 3500 tokens, got ${u6.currentTokens}`);
+
+    // Provider telemetry overrides estimate until compaction resets it
+    daemon.store.recordSessionUsage(estSnap.activeSession.id, {
+      inputTokens: 42_500,
+      outputTokens: 1_200,
+      cachedTokens: 30_000,
+      source: 'provider',
+    });
+    const provSnap = (await (await fetch(`${base}/api/agents/${agentA.id}/sessions`)).json()) as AgentSessionsSnapshot;
+    assert.equal(provSnap.contextUsage.usageSource, 'provider');
+    assert.equal(provSnap.contextUsage.currentTokens, 42_500);
+    assert.equal(provSnap.contextUsage.providerCachedTokens, 30_000);
+    pass('6. Reconciled counts, tool/image estimation & provider usage', `est=${u6.currentTokens} tok, provider=${provSnap.contextUsage.currentTokens} tok, sum=${u6.uncompactedMessageCount}+${u6.compactedMessageCount}+${u6.systemMessageCount}=${u6.totalMessageCount}`);
+
+    console.log('\n[verify:sessions] ALL 6/6 CHECKS PASSED.');
   } finally {
     await daemon.close();
     await mockLlm.close();

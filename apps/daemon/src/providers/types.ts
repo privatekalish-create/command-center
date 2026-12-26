@@ -93,8 +93,15 @@ export type TurnEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'reasoning_delta'; text: string }
   | { type: 'tool_call_requested'; callId: string; name: string; args: Record<string, unknown> }
+  | {
+      type: 'tool_call_updated';
+      callId: string;
+      status?: 'running' | 'completed' | 'failed';
+      title?: string;
+      output?: string;
+    }
   | { type: 'tool_call_result'; callId: string; output: string; tainted: boolean }
-  | { type: 'usage'; inputTokens?: number; outputTokens?: number; model: string }
+  | { type: 'usage'; inputTokens?: number; outputTokens?: number; cachedTokens?: number; model: string }
   | { type: 'completed'; finishReason: 'stop' | 'quiet_exit' | 'cancelled'; model?: string }
   | { type: 'error'; code: string; message: string; retryable: boolean; retryAfterSec?: number };
 

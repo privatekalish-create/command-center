@@ -4,15 +4,22 @@ import {
   type AgentRecord,
   type AgentSessionRecord,
   type CompactSessionResult,
+  type MessageActivityStep,
+  type MessageAttachmentRecord,
   type MessageRecord,
 } from '@command-center/shared';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
 import { findCatalogModel, getProviderFamily } from '../providers/providerCatalog.js';
+import { normalizeAgentToolPolicy } from '../safety/policyEngine.js';
 import type { EventBus } from './eventBus.js';
 
 const MAX_SUMMARY_CHARS = 3_500;
 const PATH_EXTRACT_RE = /([a-zA-Z0-9_.-]+[\\/][a-zA-Z0-9_./\\-]{2,80})/g;
+const IMAGE_EST_TOKENS = 1_600;
+const TOOL_STEP_FALLBACK_CHARS = 350;
+const TOOL_SCHEMA_TOKENS_EACH = 140;
+const SYSTEM_BASE_FRAMING_TOKENS = 1_200;
 
 export function sliceUncompactedMessages(
   messages: MessageRecord[],
@@ -25,15 +32,78 @@ export function sliceUncompactedMessages(
   return conversational.slice(idx + 1);
 }
 
+export interface EstimateSessionTokensOptions {
+  stepsByMessageId?: Map<string, MessageActivityStep[]>;
+  systemBaselineTokens?: number;
+}
+
 export function estimateSessionTokens(
   uncompactedMessages: MessageRecord[],
   compactedSummary?: string | null,
+  opts?: EstimateSessionTokensOptions,
 ): number {
   let chars = compactedSummary ? compactedSummary.length : 0;
+  let imageTokens = 0;
+
   for (const m of uncompactedMessages) {
     chars += (m.contentMd ?? '').length;
+
+    const reasoningMetaLen = typeof m.metadata?.reasoning === 'string' ? m.metadata.reasoning.length : 0;
+    const steps =
+      opts?.stepsByMessageId?.get(m.id) ??
+      (Array.isArray(m.metadata?.activitySteps) ? (m.metadata.activitySteps as MessageActivityStep[]) : []);
+    if (steps.length > 0) {
+      let stepReasoningLen = 0;
+      for (const st of steps) {
+        if (st.inputArgs) {
+          try {
+            chars += JSON.stringify(st.inputArgs).length;
+          } catch {
+            // ignore
+          }
+        }
+        if (st.outputText) chars += st.outputText.length;
+        if (st.reasoningText) stepReasoningLen += st.reasoningText.length;
+      }
+      chars += Math.max(reasoningMetaLen, stepReasoningLen);
+    } else {
+      chars += reasoningMetaLen;
+      if (Array.isArray(m.metadata?.toolSteps)) {
+        chars += m.metadata.toolSteps.length * TOOL_STEP_FALLBACK_CHARS;
+      }
+    }
+
+    if (Array.isArray(m.metadata?.attachments)) {
+      for (const att of m.metadata.attachments as MessageAttachmentRecord[]) {
+        if (att.kind === 'image') {
+          imageTokens += IMAGE_EST_TOKENS;
+        } else {
+          chars += att.textPreview ? att.textPreview.length : Math.min(Number(att.sizeBytes ?? 0), 8_000);
+        }
+      }
+    }
   }
-  return Math.ceil(chars / 4);
+
+  const base = opts?.systemBaselineTokens ?? 0;
+  return Math.ceil(chars / 4) + imageTokens + base;
+}
+
+export function estimateAgentSystemBaselineTokens(
+  store: CommandCenterStore,
+  agent: AgentRecord,
+): number {
+  let chars = 0;
+  try {
+    const coreMemories = store.listMemoryItems(agent.id).filter((m) => m.tier === 'core' || m.pinned);
+    for (const mem of coreMemories) {
+      chars += (mem.content ?? '').length + 24;
+    }
+  } catch {
+    // ignore if unavailable
+  }
+  const policy = normalizeAgentToolPolicy(agent.toolPolicy);
+  const toolCount = Array.isArray(policy.allowedBuiltInTools) ? policy.allowedBuiltInTools.length : 0;
+  return SYSTEM_BASE_FRAMING_TOKENS + Math.ceil(chars / 4) + toolCount * TOOL_SCHEMA_TOKENS_EACH;
 }
 
 function truncateLine(text: string, maxLen: number): string {
@@ -126,8 +196,39 @@ export function computeAgentContextUsage(
   const effective = resolveEffectiveCompactionPolicy(agent, settings, isLocal);
   const session = sessionOverride ?? store.ensureActiveSessionForAgent(agent.id);
   const allMessages = store.listMessagesForSession(session.channelId, session.id, 500);
+  const conversational = allMessages.filter((m) => m.senderType === 'user' || m.senderType === 'agent');
+  const systemMessageCount = allMessages.length - conversational.length;
   const uncompacted = sliceUncompactedMessages(allMessages, session.compactedUpToMsgId);
-  const currentTokens = estimateSessionTokens(uncompacted, session.compactedSummary);
+  const compactedMessageCount = Math.max(0, conversational.length - uncompacted.length);
+
+  const hasContext = uncompacted.length > 0 || Boolean(session.compactedSummary);
+  const stepsByMessageId = hasContext
+    ? store.listMessageStepsByMessageIds(uncompacted.map((m) => m.id))
+    : new Map<string, MessageActivityStep[]>();
+  const systemBaselineTokens = hasContext ? estimateAgentSystemBaselineTokens(store, agent) : 0;
+  const estimatedTokens = hasContext
+    ? estimateSessionTokens(uncompacted, session.compactedSummary, { stepsByMessageId, systemBaselineTokens })
+    : 0;
+
+  let currentTokens = estimatedTokens;
+  let usageSource: 'provider' | 'estimated' = 'estimated';
+  const hasProviderUsage =
+    session.usageSource === 'provider' &&
+    typeof session.lastProviderInputTokens === 'number' &&
+    session.lastProviderInputTokens > 0;
+  if (hasProviderUsage && hasContext) {
+    const usageAtMs = session.lastUsageAt ? new Date(session.lastUsageAt).getTime() : 0;
+    const postUsageMessages = usageAtMs
+      ? uncompacted.filter((m) => new Date(m.createdAt).getTime() > usageAtMs)
+      : [];
+    const postDelta =
+      postUsageMessages.length > 0
+        ? estimateSessionTokens(postUsageMessages, null, { stepsByMessageId })
+        : 0;
+    currentTokens = session.lastProviderInputTokens! + postDelta;
+    usageSource = 'provider';
+  }
+
   const maxContextTokens = effective.maxContextTokens ?? providerCtx;
   const thresholdTokens = Math.max(
     128,
@@ -156,8 +257,15 @@ export function computeAgentContextUsage(
     keepRecentTurns: effective.keepRecentTurns,
     uncompactedMessageCount: uncompacted.length,
     totalMessageCount: allMessages.length,
+    conversationalMessageCount: conversational.length,
+    compactedMessageCount,
+    systemMessageCount,
     compactedTurnCount: session.compactedTurnCount,
     hasCompactedSummary: Boolean(session.compactedSummary),
+    usageSource,
+    providerInputTokens: session.lastProviderInputTokens ?? null,
+    providerOutputTokens: session.lastProviderOutputTokens ?? null,
+    providerCachedTokens: session.lastProviderCachedTokens ?? null,
   };
 }
 

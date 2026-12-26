@@ -37,6 +37,7 @@ import {
 import type { ContextBuilder } from './contextBuilder.js';
 import {
   buildStructuredCompactionSummary,
+  computeAgentContextUsage,
   estimateSessionTokens,
   sliceUncompactedMessages,
 } from './sessionCompactor.js';
@@ -470,7 +471,9 @@ export class AgentOrchestrator {
     let stepCount = 0;
     let turnInputTokens = 0;
     let turnOutputTokens = 0;
+    let turnCachedTokens = 0;
     let hasUsage = false;
+    let activeDmSessionId: string | null = null;
     let emittedWritingPhase = false;
     let turnTainted = opts.initialTainted;
     let mutatedBrain = false;
@@ -479,6 +482,7 @@ export class AgentOrchestrator {
     const toolSteps: RecordedToolStep[] = [];
     const activitySteps: MessageActivityStep[] = [];
     const activeToolStepsByCallId = new Map<string, MessageActivityStep>();
+    const acpNativeStepsByCallId = new Map<string, MessageActivityStep>();
     let activeReasoningStep: MessageActivityStep | null = null;
     const isAutomated = opts.triggerType === 'cron' || opts.triggerType === 'webhook';
     const isHandoffChild = opts.triggerType === 'handoff';
@@ -722,6 +726,7 @@ export class AgentOrchestrator {
         );
         const activeDmSession =
           this.store.getChannel(channelId)?.kind === 'dm' ? this.store.ensureActiveSessionForAgent(agent.id) : null;
+        activeDmSessionId = activeDmSession?.id ?? null;
         const recent = activeDmSession
           ? this.store.listMessagesForSession(channelId, activeDmSession.id, 120)
           : this.store.listMessages(channelId, effectiveCompact.autoCompactEnabled ? 80 : 20);
@@ -736,7 +741,9 @@ export class AgentOrchestrator {
           : null;
 
         if (effectiveCompact.autoCompactEnabled && userAndAgent.length > effectiveCompact.keepRecentTurns) {
-          const estTokens = estimateSessionTokens(userAndAgent, activeDmSession?.compactedSummary);
+          const estTokens = activeDmSession
+            ? computeAgentContextUsage(this.store, agent, activeDmSession).currentTokens
+            : estimateSessionTokens(userAndAgent, null);
           const cfgCtx =
             typeof selection.provider.config.contextWindow === 'number'
               ? selection.provider.config.contextWindow
@@ -946,6 +953,9 @@ export class AgentOrchestrator {
       let finishReason: 'stop' | 'quiet_exit' | 'cancelled' = 'stop';
 
       const maxSteps = selection.adapter.capabilities.nativeToolLoop ? 1 : policy.maxToolSteps;
+      const allowedToolNamesSet = new Set(allowedTools.map((t) => t.name));
+
+      emitStatus('thinking', `Waiting on ${selection.provider.name}…`);
 
       for (let step = 0; step < maxSteps; step += 1) {
         let stepText = '';
@@ -1281,12 +1291,15 @@ export class AgentOrchestrator {
             }
           } else if (ev.type === 'usage') {
             if (typeof ev.inputTokens === 'number') {
-              turnInputTokens += ev.inputTokens;
+              turnInputTokens = ev.inputTokens;
               hasUsage = true;
             }
             if (typeof ev.outputTokens === 'number') {
               turnOutputTokens += ev.outputTokens;
               hasUsage = true;
+            }
+            if (typeof ev.cachedTokens === 'number') {
+              turnCachedTokens = Math.max(turnCachedTokens, ev.cachedTokens);
             }
             if (ev.model) modelUsed = ev.model;
           } else if (ev.type === 'tool_call_requested') {
@@ -1301,8 +1314,79 @@ export class AgentOrchestrator {
                 decision: 'observed',
               });
               this.eventBus.emitEvent({ type: 'audit_logged', data: audit });
+
+              const mcpMatch = ev.name.trim().match(/^MCP\s+Tool\s+([a-z0-9_.:-]+)$/i);
+              const candidateName = mcpMatch ? mcpMatch[1] : ev.name.trim();
+              const isBridged =
+                allowedToolNamesSet.has(candidateName) || Boolean(getBuiltInToolMeta(candidateName));
+              if (!isBridged && !acpNativeStepsByCallId.has(ev.callId)) {
+                closeActiveReasoningStep('success');
+                const label = formatToolHumanLabel(ev.name);
+                const stepObj: MessageActivityStep = {
+                  id: `stp-${crypto.randomUUID().slice(0, 10)}`,
+                  seq: activitySteps.length + 1,
+                  kind: 'tool',
+                  status: 'running',
+                  label,
+                  toolName: ev.name,
+                  source: 'acp',
+                  targetSummary: summarizeToolTarget(ev.name, ev.args ?? {}, this.redactor),
+                  summary: null,
+                  inputArgs: redactSensitiveValue(ev.args ?? {}, this.redactor),
+                  modelUsed,
+                  startedAt: new Date().toISOString(),
+                };
+                activitySteps.push(stepObj);
+                acpNativeStepsByCallId.set(ev.callId, stepObj);
+                activeToolStepsByCallId.set(ev.callId, stepObj);
+                if (!isAutomated) {
+                  this.eventBus.emitEvent({
+                    type: 'tool_start',
+                    data: { channelId, messageId: assistantMsgId, jobId, step: { ...stepObj } },
+                  });
+                  emitStatus('working', `Running ${label}`, ev.name);
+                }
+              }
             } else {
               pendingToolCalls.push({ callId: ev.callId, name: ev.name, args: ev.args });
+            }
+          } else if (ev.type === 'tool_call_updated') {
+            if (selection.adapter.capabilities.nativeToolLoop) {
+              const st = acpNativeStepsByCallId.get(ev.callId);
+              if (st && (ev.status === 'completed' || ev.status === 'failed')) {
+                const nowIso = new Date().toISOString();
+                st.status = ev.status === 'failed' ? 'error' : 'success';
+                st.decision = ev.status === 'failed' ? 'error' : 'observed';
+                st.finishedAt = nowIso;
+                st.durationMs = Math.max(0, new Date(nowIso).getTime() - new Date(st.startedAt).getTime());
+                const outputClean = ev.output ? truncateActivityOutput(this.scrub(ev.output)) : '';
+                if (outputClean) st.outputText = outputClean;
+                if (ev.title && !st.label) st.label = formatToolHumanLabel(ev.title);
+                st.summary =
+                  ev.status === 'failed'
+                    ? outputClean.slice(0, 140) || 'Failed'
+                    : st.targetSummary
+                      ? `${st.label}: ${st.targetSummary}`
+                      : `${st.label} completed`;
+                acpNativeStepsByCallId.delete(ev.callId);
+                activeToolStepsByCallId.delete(ev.callId);
+                if (!isAutomated) {
+                  if (outputClean) {
+                    this.eventBus.emitEvent({
+                      type: 'tool_output',
+                      data: { channelId, messageId: assistantMsgId, jobId, stepId: st.id, chunk: outputClean, stream: 'output' },
+                    });
+                  }
+                  this.eventBus.emitEvent({
+                    type: 'tool_end',
+                    data: { channelId, messageId: assistantMsgId, jobId, step: { ...st } },
+                  });
+                  if (!signal.aborted && activeToolStepsByCallId.size === 0) {
+                    emittedWritingPhase = false;
+                    emitStatus('thinking', 'Thinking');
+                  }
+                }
+              }
             }
           } else if (ev.type === 'completed') {
             finishReason = ev.finishReason;
@@ -1533,6 +1617,14 @@ export class AgentOrchestrator {
       });
       this.store.saveMessageSteps(assistantMsg.id, channelId, jobId, activitySteps);
       assistantMsg.metadata = { ...assistantMsg.metadata, activitySteps };
+      if (activeDmSessionId && hasUsage && turnInputTokens > 0) {
+        this.store.recordSessionUsage(activeDmSessionId, {
+          inputTokens: turnInputTokens,
+          outputTokens: turnOutputTokens,
+          cachedTokens: turnCachedTokens,
+          source: 'provider',
+        });
+      }
       if (!isAutomated) {
         this.eventBus.emitEvent({
           type: 'turn_summary',

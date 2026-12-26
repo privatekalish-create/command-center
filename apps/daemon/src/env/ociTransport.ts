@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type net from 'node:net';
@@ -672,11 +673,12 @@ export class OciHttpEngineClient implements OciEngineTransport {
       let drainTimer: ReturnType<typeof setTimeout> | null = null;
       let hardDrainTimer: ReturnType<typeof setTimeout> | null = null;
       let runningFalseSeenAt: number | null = null;
-      let lastDataAt = Date.now();
+      let bytesReceived = 0;
       let pending: Buffer = Buffer.alloc(0);
       let req: http.ClientRequest | null = null;
 
-      const DRAIN_IDLE_MS = 120;
+      const DRAIN_IDLE_AFTER_DATA_MS = 80;
+      const DRAIN_INITIAL_GRACE_MS = 220;
       const DRAIN_MAX_MS = 2_000;
 
       const clearTimers = () => {
@@ -709,7 +711,7 @@ export class OciHttpEngineClient implements OciEngineTransport {
         resolve();
       };
 
-      const scheduleDrain = () => {
+      const scheduleDrain = (delayOverride?: number) => {
         if (finished) return;
         if (drainTimer) {
           clearTimeout(drainTimer);
@@ -721,13 +723,14 @@ export class OciHttpEngineClient implements OciEngineTransport {
           finish();
           return;
         }
-        drainTimer = setTimeout(() => finish(), Math.min(DRAIN_IDLE_MS, remainingCap));
+        const targetDelay = delayOverride ?? DRAIN_IDLE_AFTER_DATA_MS;
+        drainTimer = setTimeout(() => finish(), Math.min(targetDelay, remainingCap));
         drainTimer.unref?.();
       };
 
       const handleChunk = (chunk: Buffer) => {
         if (!chunk || chunk.length === 0) return;
-        lastDataAt = Date.now();
+        bytesReceived += chunk.length;
         pending = Buffer.concat([pending, chunk]) as Buffer;
         pending = demuxOciStream(
           pending,
@@ -741,7 +744,7 @@ export class OciHttpEngineClient implements OciEngineTransport {
           },
         ) as Buffer;
         if (runningFalseSeenAt !== null) {
-          scheduleDrain();
+          scheduleDrain(DRAIN_IDLE_AFTER_DATA_MS);
         }
       };
 
@@ -804,7 +807,7 @@ export class OciHttpEngineClient implements OciEngineTransport {
       // Poll /exec/:id/json and drain until idle after Running === false (never call socket.end()
       // on upgrade because that prematurely aborts long-running commands before output arrives).
       if (winPipe) {
-        const pollDelays = [50, 100, 200];
+        const pollDelays = [25, 40, 60, 100, 200];
         let pollStep = 0;
         const schedulePoll = () => {
           if (finished) return;
@@ -826,13 +829,8 @@ export class OciHttpEngineClient implements OciEngineTransport {
                 runningFalseSeenAt = Date.now();
                 hardDrainTimer = setTimeout(() => finish(), DRAIN_MAX_MS);
                 hardDrainTimer.unref?.();
-                const quietMs = Date.now() - lastDataAt;
-                if (quietMs >= DRAIN_IDLE_MS) {
-                  finish();
-                } else {
-                  drainTimer = setTimeout(() => finish(), DRAIN_IDLE_MS - quietMs);
-                  drainTimer.unref?.();
-                }
+                // Never short-circuit immediately on zero bytes: give win-sshproxy time to flush stdout.
+                scheduleDrain(bytesReceived > 0 ? DRAIN_IDLE_AFTER_DATA_MS : DRAIN_INITIAL_GRACE_MS);
                 return;
               }
             } catch {
@@ -996,16 +994,24 @@ export class OciHttpEngineClient implements OciEngineTransport {
   }
 
   async captureScreenshot(containerId: string): Promise<Buffer> {
-    const tmp = `/tmp/cc-shot-${Date.now()}.png`;
-    const res = await this.execCommand(containerId, {
-      cmd: ['/bin/sh', '-c', `DISPLAY=:1 scrot -o "${tmp}" && base64 -w 0 "${tmp}" && rm -f "${tmp}"`],
-      timeoutMs: 10_000,
-      maxOutputBytes: 12 * 1024 * 1024,
-    });
-    if (res.exitCode !== 0 || !res.stdout.trim()) {
-      throw new Error(`Desktop screenshot failed: ${res.stderr || `exit ${res.exitCode}`}`);
+    let lastErr = '';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const tmp = `/tmp/cc-shot-${crypto.randomUUID().slice(0, 10)}.png`;
+      const res = await this.execCommand(containerId, {
+        cmd: ['/bin/sh', '-c', `DISPLAY=:1 scrot -o "${tmp}" && base64 -w 0 "${tmp}" && rm -f "${tmp}"`],
+        timeoutMs: 10_000,
+        maxOutputBytes: 12 * 1024 * 1024,
+      });
+      const b64 = res.stdout.trim();
+      if (res.exitCode === 0 && b64.length > 0) {
+        return Buffer.from(b64, 'base64');
+      }
+      lastErr = res.stderr || (res.exitCode === 0 ? 'empty screenshot output (exit 0)' : `exit ${res.exitCode}`);
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
     }
-    return Buffer.from(res.stdout.trim(), 'base64');
+    throw new Error(`Desktop screenshot failed: ${lastErr}`);
   }
 }
 

@@ -450,7 +450,9 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
     }
 
     let upstream: WebSocket | null = null;
+    let detachVnc: (() => void) | null = null;
     let closed = false;
+    const pendingToUpstream: Buffer[] = [];
     try {
       upstream = new WebSocket(target.url);
       upstream.binaryType = 'arraybuffer';
@@ -458,6 +460,21 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
       clientWs.close(1011, 'Upstream VNC connect failed');
       return;
     }
+
+    upstream.addEventListener('open', () => {
+      if (closed || !upstream || upstream.readyState !== WebSocket.OPEN) return;
+      if (typeof desktopRuntime.attachVncWatcher === 'function') {
+        detachVnc = desktopRuntime.attachVncWatcher(agentId);
+      }
+      while (pendingToUpstream.length > 0) {
+        const next = pendingToUpstream.shift()!;
+        try {
+          upstream.send(next);
+        } catch {
+          break;
+        }
+      }
+    });
 
     upstream.addEventListener('message', (ev) => {
       if (closed || clientWs.readyState !== 1) return;
@@ -475,6 +492,8 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
     upstream.addEventListener('close', () => {
       if (!closed) {
         closed = true;
+        detachVnc?.();
+        detachVnc = null;
         try {
           clientWs.close();
         } catch {
@@ -485,6 +504,8 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
     upstream.addEventListener('error', () => {
       if (!closed) {
         closed = true;
+        detachVnc?.();
+        detachVnc = null;
         try {
           clientWs.close(1011, 'Upstream VNC error');
         } catch {
@@ -494,18 +515,25 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
     });
 
     clientWs.on('message', (raw) => {
-      if (closed || !upstream || upstream.readyState !== WebSocket.OPEN) return;
+      if (closed || !upstream) return;
       const buf = Array.isArray(raw)
         ? Buffer.concat(raw)
         : raw instanceof ArrayBuffer
           ? Buffer.from(raw)
           : Buffer.from(raw);
-      // Drop RFB client->server KeyEvent (0x04) & PointerEvent (0x05) whenever Watch Mode is active!
+      // Drop RFB client->server KeyEvent (0x04), PointerEvent (0x05), & ClientCutText (0x06) whenever Watch Mode is active!
       if (buf.length > 0 && (buf[0] === 0x04 || buf[0] === 0x05 || buf[0] === 0x06)) {
         if (desktopRuntime.getControlMode(agentId) !== 'human_takeover') {
           return;
         }
       }
+      if (upstream.readyState === WebSocket.CONNECTING) {
+        if (pendingToUpstream.length < 64) {
+          pendingToUpstream.push(Buffer.from(buf));
+        }
+        return;
+      }
+      if (upstream.readyState !== WebSocket.OPEN) return;
       try {
         upstream.send(buf);
       } catch {
@@ -516,6 +544,9 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      detachVnc?.();
+      detachVnc = null;
+      pendingToUpstream.length = 0;
       try {
         upstream?.close();
       } catch {

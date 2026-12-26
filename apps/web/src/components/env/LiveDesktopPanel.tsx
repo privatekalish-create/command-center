@@ -15,6 +15,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { api, buildWsUrl } from '../../lib/api.js';
+import { domKeyToX11Keysym, RfbVncClient } from './rfbClient.js';
 
 interface LiveDesktopPanelProps {
   agent: AgentRecord;
@@ -37,6 +38,8 @@ export function LiveDesktopPanel({
   expanded = false,
 }: LiveDesktopPanelProps) {
   const [wsConnected, setWsConnected] = useState(false);
+  const [vncConnected, setVncConnected] = useState(false);
+  const [vncFallback, setVncFallback] = useState(false);
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -45,6 +48,8 @@ export function LiveDesktopPanel({
   const [clipboardText, setClipboardText] = useState('');
   const [showClipboard, setShowClipboard] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const rfbRef = useRef<RfbVncClient | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const viewportWrapRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef(false);
@@ -120,10 +125,65 @@ export function LiveDesktopPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agent.id, isIsolated]);
 
-  // Auto-focus desktop viewport whenever the user clicks Take Over
+  // Auto-connect low-latency RFC 6143 RFB/VNC WebSocket stream whenever container is running
+  useEffect(() => {
+    if (!isIsolated || status !== 'running' || !canvasRef.current) {
+      rfbRef.current?.disconnect();
+      rfbRef.current = null;
+      setVncConnected(false);
+      setVncFallback(false);
+      return;
+    }
+
+    let disposed = false;
+    let reconnectTimer: number | null = null;
+    let attempts = 0;
+
+    const connectVnc = () => {
+      if (disposed || !canvasRef.current) return;
+      const client = new RfbVncClient(
+        buildWsUrl(`/ws/desktop/${encodeURIComponent(agent.id)}/vnc`),
+        canvasRef.current,
+        {
+          onConnect: () => {
+            if (disposed) return;
+            attempts = 0;
+            setVncConnected(true);
+            setVncFallback(false);
+          },
+          onDisconnect: () => {
+            if (rfbRef.current === client) rfbRef.current = null;
+            if (disposed) return;
+            setVncConnected(false);
+            setVncFallback(true);
+            attempts += 1;
+            const delay = Math.min(4000, attempts * 1000);
+            reconnectTimer = window.setTimeout(connectVnc, delay);
+          },
+        },
+      );
+      rfbRef.current = client;
+      client.connect();
+    };
+
+    connectVnc();
+
+    return () => {
+      disposed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      const cur = rfbRef.current;
+      rfbRef.current = null;
+      cur?.disconnect();
+      setVncConnected(false);
+    };
+  }, [agent.id, isIsolated, status]);
+
+  // Auto-focus desktop viewport & release stuck input whenever Take Over toggles
   useEffect(() => {
     if (isTakeOver && !prevTakeOverRef.current && status === 'running') {
       window.setTimeout(() => viewportWrapRef.current?.focus(), 0);
+    } else if (!isTakeOver && prevTakeOverRef.current) {
+      rfbRef.current?.releaseAllInput();
     }
     prevTakeOverRef.current = isTakeOver;
   }, [isTakeOver, status]);
@@ -205,15 +265,24 @@ export function LiveDesktopPanel({
     }
   };
 
-  const mapPointerCoords = (clientX: number, clientY: number) => {
-    const el = imgRef.current;
+  const mapElementCoords = (el: HTMLImageElement | HTMLCanvasElement | null, clientX: number, clientY: number) => {
     if (!el) return null;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
 
-    // Defense-in-depth: map against the actual painted image area (handles object-contain letterboxing too).
-    const natW = el.naturalWidth > 0 ? el.naturalWidth : VIRTUAL_WIDTH;
-    const natH = el.naturalHeight > 0 ? el.naturalHeight : VIRTUAL_HEIGHT;
+    // Map against the actual painted image/canvas area (handles object-contain letterboxing too).
+    const natW =
+      el instanceof HTMLCanvasElement
+        ? el.width || VIRTUAL_WIDTH
+        : el.naturalWidth > 0
+          ? el.naturalWidth
+          : VIRTUAL_WIDTH;
+    const natH =
+      el instanceof HTMLCanvasElement
+        ? el.height || VIRTUAL_HEIGHT
+        : el.naturalHeight > 0
+          ? el.naturalHeight
+          : VIRTUAL_HEIGHT;
     const natRatio = natW / natH;
     const boxRatio = rect.width / rect.height;
 
@@ -236,9 +305,14 @@ export function LiveDesktopPanel({
     const x = Math.round(relX * natW);
     const y = Math.round(relY * natH);
     return {
-      x: Math.max(0, Math.min(natW, x)),
-      y: Math.max(0, Math.min(natH, y)),
+      x: Math.max(0, Math.min(natW - 1, x)),
+      y: Math.max(0, Math.min(natH - 1, y)),
     };
+  };
+
+  const mapPointerCoords = (clientX: number, clientY: number) => {
+    const activeEl = vncConnected ? canvasRef.current : imgRef.current;
+    return mapElementCoords(activeEl, clientX, clientY);
   };
 
   const buttonName = (button: number): 'left' | 'middle' | 'right' =>
@@ -327,15 +401,26 @@ export function LiveDesktopPanel({
             {pill.label}
           </span>
           {status === 'running' && (
-            <span className="font-mono-tech text-[9px]" style={{ color: isTakeOver ? (viewportFocused ? 'var(--status-success)' : 'var(--accent-primary)') : 'var(--text-muted)' }}>
-              {isTakeOver
-                ? viewportFocused
-                  ? 'INPUT LIVE · FOCUSED'
-                  : 'CLICK DESKTOP TO TYPE'
-                : wsConnected
-                  ? 'WATCH ONLY'
-                  : 'RECONNECTING...'}
-            </span>
+            <>
+              <span
+                className="px-1.5 py-0.5 border font-mono-tech text-[8.5px] whitespace-nowrap"
+                style={{
+                  borderColor: vncConnected ? 'var(--status-success-muted)' : 'var(--border-subtle)',
+                  color: vncConnected ? 'var(--status-success)' : 'var(--text-muted)',
+                }}
+              >
+                {vncConnected ? 'LIVE VNC' : vncFallback ? 'PNG FALLBACK' : 'CONNECTING VNC'}
+              </span>
+              <span className="font-mono-tech text-[9px]" style={{ color: isTakeOver ? (viewportFocused ? 'var(--status-success)' : 'var(--accent-primary)') : 'var(--text-muted)' }}>
+                {isTakeOver
+                  ? viewportFocused
+                    ? 'INPUT LIVE · FOCUSED'
+                    : 'CLICK DESKTOP TO TYPE'
+                  : wsConnected
+                    ? 'WATCH ONLY'
+                    : 'RECONNECTING...'}
+              </span>
+            </>
           )}
         </div>
 
@@ -462,7 +547,11 @@ export function LiveDesktopPanel({
             type="button"
             onClick={() => {
               if (clipboardText) {
-                sendInput({ type: 'clipboard', text: clipboardText });
+                if (rfbRef.current?.isConnected) {
+                  rfbRef.current.sendClipboardText(clipboardText);
+                } else {
+                  sendInput({ type: 'clipboard', text: clipboardText });
+                }
                 setClipboardText('');
                 setShowClipboard(false);
               }
@@ -483,6 +572,7 @@ export function LiveDesktopPanel({
         onBlur={() => {
           setViewportFocused(false);
           draggingRef.current = false;
+          rfbRef.current?.releaseAllInput();
         }}
         onKeyDown={(e) => {
           if (!isTakeOver) return;
@@ -492,6 +582,11 @@ export function LiveDesktopPanel({
           }
           e.preventDefault();
           e.stopPropagation();
+          if (rfbRef.current?.isConnected) {
+            const ks = domKeyToX11Keysym(e.nativeEvent);
+            if (ks !== null) rfbRef.current.sendKey(ks, true);
+            return;
+          }
           if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
             sendInput({ type: 'insert_text', text: e.key });
           } else {
@@ -499,13 +594,64 @@ export function LiveDesktopPanel({
             if (combo) sendInput({ type: 'key', key: combo });
           }
         }}
+        onKeyUp={(e) => {
+          if (!isTakeOver || !rfbRef.current?.isConnected) return;
+          const target = e.target as HTMLElement | null;
+          if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          const ks = domKeyToX11Keysym(e.nativeEvent);
+          if (ks !== null) rfbRef.current.sendKey(ks, false);
+        }}
         className="relative flex-1 min-h-[260px] border overflow-hidden flex items-center justify-center outline-none"
         style={{
           backgroundColor: '#090c11',
           borderColor: isTakeOver ? (viewportFocused ? 'var(--status-success)' : 'var(--accent-primary)') : 'var(--border-subtle)',
         }}
       >
-        {status === 'running' && frameSrc ? (
+        <canvas
+          ref={canvasRef}
+          width={VIRTUAL_WIDTH}
+          height={VIRTUAL_HEIGHT}
+          className={status === 'running' && vncConnected ? 'max-w-full max-h-full w-auto h-auto block select-none' : 'hidden'}
+          style={{ cursor: isTakeOver ? 'crosshair' : 'default' }}
+          onMouseDown={(e) => {
+            if (!isTakeOver || !rfbRef.current?.isConnected) return;
+            e.preventDefault();
+            viewportWrapRef.current?.focus();
+            draggingRef.current = true;
+            const pt = mapElementCoords(canvasRef.current, e.clientX, e.clientY);
+            if (pt) rfbRef.current.setButtonDown(pt.x, pt.y, buttonName(e.button), true);
+          }}
+          onMouseUp={(e) => {
+            if (!isTakeOver || !rfbRef.current?.isConnected) return;
+            e.preventDefault();
+            draggingRef.current = false;
+            const pt = mapElementCoords(canvasRef.current, e.clientX, e.clientY);
+            if (pt) rfbRef.current.setButtonDown(pt.x, pt.y, buttonName(e.button), false);
+          }}
+          onMouseMove={(e) => {
+            if (!isTakeOver || !rfbRef.current?.isConnected) return;
+            const now = performance.now();
+            if (now - lastMoveSentRef.current < 16) return;
+            lastMoveSentRef.current = now;
+            const pt = mapElementCoords(canvasRef.current, e.clientX, e.clientY);
+            if (pt) rfbRef.current.sendPointer(pt.x, pt.y);
+          }}
+          onContextMenu={(e) => {
+            if (isTakeOver) e.preventDefault();
+          }}
+          onWheel={(e) => {
+            if (!isTakeOver || !rfbRef.current?.isConnected) return;
+            e.preventDefault();
+            const pt = mapElementCoords(canvasRef.current, e.clientX, e.clientY);
+            if (pt) rfbRef.current.sendWheel(pt.x, pt.y, e.deltaX, e.deltaY);
+          }}
+        />
+
+        {status === 'running' && !vncConnected && frameSrc ? (
           <img
             ref={imgRef}
             src={frameSrc}
@@ -578,7 +724,7 @@ export function LiveDesktopPanel({
               });
             }}
           />
-        ) : status === 'engine_offline' ? (
+        ) : status === 'running' && vncConnected ? null : status === 'engine_offline' ? (
           <div className="p-4 max-w-sm text-center space-y-2.5">
             <Monitor className="w-8 h-8 mx-auto opacity-50" style={{ color: 'var(--status-danger)' }} />
             <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
@@ -633,7 +779,8 @@ export function LiveDesktopPanel({
             onChange={(e) => setMobileText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && mobileText.trim()) {
-                sendInput({ type: 'insert_text', text: mobileText });
+                if (rfbRef.current?.isConnected) rfbRef.current.sendText(mobileText);
+                else sendInput({ type: 'insert_text', text: mobileText });
                 setMobileText('');
               }
             }}
@@ -645,7 +792,8 @@ export function LiveDesktopPanel({
             type="button"
             onClick={() => {
               if (mobileText.trim()) {
-                sendInput({ type: 'insert_text', text: mobileText });
+                if (rfbRef.current?.isConnected) rfbRef.current.sendText(mobileText);
+                else sendInput({ type: 'insert_text', text: mobileText });
                 setMobileText('');
               }
             }}

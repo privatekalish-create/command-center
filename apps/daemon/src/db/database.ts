@@ -912,6 +912,27 @@ export class CommandCenterStore {
       'CREATE INDEX IF NOT EXISTS idx_messages_channel_session ON messages(channel_id, session_id, created_at);',
     );
 
+    const sessionCols = new Set(
+      (this.db.prepare('PRAGMA table_info(agent_sessions)').all() as unknown as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!sessionCols.has('last_provider_input_tokens')) {
+      this.db.exec('ALTER TABLE agent_sessions ADD COLUMN last_provider_input_tokens INTEGER;');
+    }
+    if (!sessionCols.has('last_provider_output_tokens')) {
+      this.db.exec('ALTER TABLE agent_sessions ADD COLUMN last_provider_output_tokens INTEGER;');
+    }
+    if (!sessionCols.has('last_provider_cached_tokens')) {
+      this.db.exec('ALTER TABLE agent_sessions ADD COLUMN last_provider_cached_tokens INTEGER;');
+    }
+    if (!sessionCols.has('last_usage_at')) {
+      this.db.exec('ALTER TABLE agent_sessions ADD COLUMN last_usage_at TEXT;');
+    }
+    if (!sessionCols.has('usage_source')) {
+      this.db.exec('ALTER TABLE agent_sessions ADD COLUMN usage_source TEXT;');
+    }
+
     // One-time backfill granting dashboard_* built-in tools to existing agents
     const dashMig = this.db
       .prepare('SELECT value FROM schema_meta WHERE key = ?')
@@ -1906,6 +1927,23 @@ export class CommandCenterStore {
       compactedUpToMsgId: row.compacted_up_to_msg_id ? String(row.compacted_up_to_msg_id) : null,
       compactedAt: row.compacted_at ? String(row.compacted_at) : null,
       compactedTurnCount: Number(row.compacted_turn_count ?? 0),
+      lastProviderInputTokens:
+        row.last_provider_input_tokens !== null && row.last_provider_input_tokens !== undefined
+          ? Number(row.last_provider_input_tokens)
+          : null,
+      lastProviderOutputTokens:
+        row.last_provider_output_tokens !== null && row.last_provider_output_tokens !== undefined
+          ? Number(row.last_provider_output_tokens)
+          : null,
+      lastProviderCachedTokens:
+        row.last_provider_cached_tokens !== null && row.last_provider_cached_tokens !== undefined
+          ? Number(row.last_provider_cached_tokens)
+          : null,
+      lastUsageAt: row.last_usage_at ? String(row.last_usage_at) : null,
+      usageSource:
+        row.usage_source === 'provider' || row.usage_source === 'estimated'
+          ? row.usage_source
+          : null,
       messageCount: Number(row.message_count ?? 0),
       preview: row.preview ? String(row.preview) : null,
       createdAt: String(row.created_at),
@@ -2051,13 +2089,38 @@ export class CommandCenterStore {
     this.db
       .prepare(
         `UPDATE agent_sessions
-         SET compacted_summary = ?, compacted_up_to_msg_id = ?, compacted_at = ?, compacted_turn_count = ?, updated_at = ?
+         SET compacted_summary = ?, compacted_up_to_msg_id = ?, compacted_at = ?, compacted_turn_count = ?,
+             last_provider_input_tokens = NULL, last_provider_output_tokens = NULL, last_provider_cached_tokens = NULL,
+             last_usage_at = NULL, usage_source = NULL, updated_at = ?
          WHERE id = ?`,
       )
       .run(data.summary, data.upToMsgId, now, data.compactedTurnCount, now, sessionId);
     const updated = this.loadSessionWithStats(sessionId);
     if (!updated) throw new Error(`Session not found: ${sessionId}`);
     return updated;
+  }
+
+  recordSessionUsage(
+    sessionId: string,
+    usage: { inputTokens: number; outputTokens?: number; cachedTokens?: number; source: 'provider' | 'estimated' },
+  ): void {
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE agent_sessions
+         SET last_provider_input_tokens = ?, last_provider_output_tokens = ?, last_provider_cached_tokens = ?,
+             last_usage_at = ?, usage_source = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        Math.max(0, Math.round(usage.inputTokens)),
+        usage.outputTokens !== undefined ? Math.max(0, Math.round(usage.outputTokens)) : null,
+        usage.cachedTokens !== undefined ? Math.max(0, Math.round(usage.cachedTokens)) : null,
+        now,
+        usage.source,
+        now,
+        sessionId,
+      );
   }
 
   startFreshSession(

@@ -106,6 +106,30 @@ export interface ProviderAuthSession {
   finishedAt: string | null;
 }
 
+export interface ProviderCliInstallSpec {
+  method: 'npm_global' | 'official_script';
+  packageName: string | null;
+  commandPreview: string;
+  requiresNpm: boolean;
+}
+
+export interface ProviderCliInstallSession {
+  id: string;
+  family: ProviderFamily;
+  displayName: string;
+  cliCommand: string;
+  packageName: string | null;
+  commandPreview: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  outputLog: string;
+  error: string | null;
+  cliInstalled: boolean;
+  cliPath: string | null;
+  cliVersion: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+}
+
 export const GoogleAcpConfigSchema = z.object({
   command: z.string().min(1).default('agy'),
   args: z.array(z.string()).default(['acp']),
@@ -300,6 +324,7 @@ export interface ProviderFamilyCatalogItem {
   cliInstalled: boolean;
   cliPath: string | null;
   cliVersion: string | null;
+  cliInstallSpec?: ProviderCliInstallSpec | null;
   installHint: string;
   apiKeyEnv: string | null;
   defaultApiBaseUrl: string | null;
@@ -1611,6 +1636,17 @@ export const CreateSharedTableInputSchema = z.object({
   columns: z.array(TableColumnDefSchema).min(1).max(20),
 });
 export type CreateSharedTableInput = z.infer<typeof CreateSharedTableInputSchema>;
+
+export const UpdateSharedTableInputSchema = z
+  .object({
+    name: z.string().min(1).max(100).optional(),
+    description: z.string().max(400).optional(),
+    columns: z.array(TableColumnDefSchema).min(1).max(20).optional(),
+  })
+  .refine((v) => v.name !== undefined || v.description !== undefined || v.columns !== undefined, {
+    message: 'At least one of name, description, or columns must be provided',
+  });
+export type UpdateSharedTableInput = z.infer<typeof UpdateSharedTableInputSchema>;
 
 export const UpsertSharedRowInputSchema = z.object({
   rowId: z.string().optional(),

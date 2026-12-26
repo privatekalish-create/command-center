@@ -49,21 +49,45 @@ export function locateOnPath(command: string): string | null {
 
   // Fallback for freshly installed binaries not yet reflected in the process PATH
   const base = path.basename(command).toLowerCase();
+  const candidates: string[] = [];
   if (base === 'agy' || base === 'agy.exe') {
-    const candidates =
-      process.platform === 'win32'
-        ? [
-            path.join(process.env.LOCALAPPDATA ?? '', 'agy', 'bin', 'agy.exe'),
-            path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
-          ]
-        : [
-            path.join(os.homedir(), '.local', 'bin', 'agy'),
-            '/usr/local/bin/agy',
-            '/opt/homebrew/bin/agy',
-          ];
-    for (const c of candidates) {
-      if (c && fs.existsSync(c)) return c;
+    if (process.platform === 'win32') {
+      candidates.push(
+        path.join(process.env.LOCALAPPDATA ?? '', 'agy', 'bin', 'agy.exe'),
+        path.join(os.homedir(), 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
+      );
+    } else {
+      candidates.push(
+        path.join(os.homedir(), '.local', 'bin', 'agy'),
+        '/usr/local/bin/agy',
+        '/opt/homebrew/bin/agy',
+      );
     }
+  }
+  if (process.platform === 'win32') {
+    const stem = base.replace(/\.(?:exe|cmd|bat)$/i, '');
+    const npmBinDir = path.join(
+      process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming'),
+      'npm',
+    );
+    candidates.push(path.join(npmBinDir, `${stem}.exe`), path.join(npmBinDir, `${stem}.cmd`));
+    const nodeDir = path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'nodejs');
+    if (stem === 'node') {
+      candidates.push(path.join(nodeDir, 'node.exe'));
+    }
+    if (stem === 'npm') {
+      candidates.push(path.join(nodeDir, 'npm.cmd'));
+    }
+  } else {
+    candidates.push(
+      path.join(os.homedir(), '.npm-global', 'bin', base),
+      path.join(os.homedir(), '.local', 'bin', base),
+      path.join('/usr/local/bin', base),
+      path.join('/opt/homebrew/bin', base),
+    );
+  }
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
   }
   return null;
 }
@@ -129,6 +153,52 @@ export function resolveSpawnTarget(command: string, args: string[]): SpawnTarget
     executable: located,
     args: [...args],
     resolvedFrom: located,
+  };
+}
+
+/**
+ * Resolves `npm` safely for child_process.spawn without relying on parseWindowsNpmCmdShim
+ * (which can match npm-prefix.js ahead of npm-cli.js inside Windows npm.cmd).
+ */
+export function resolveNpmSpawnTarget(npmArgs: string[]): SpawnTarget {
+  const nodePath = locateOnPath('node');
+  const npmPath = locateOnPath('npm');
+  if (!nodePath) {
+    throw new Error(
+      'Prerequisite missing: Node.js was not found on PATH. Install Node.js LTS from https://nodejs.org, then retry.',
+    );
+  }
+  if (!npmPath) {
+    throw new Error(
+      'Prerequisite missing: npm was not found on PATH. Install Node.js (which includes npm) from https://nodejs.org, then retry.',
+    );
+  }
+
+  const lower = npmPath.toLowerCase();
+  if (process.platform === 'win32') {
+    if (lower.endsWith('.exe')) {
+      return { executable: npmPath, args: [...npmArgs], resolvedFrom: npmPath };
+    }
+    if (lower.endsWith('.cmd') || lower.endsWith('.bat')) {
+      const npmDir = path.dirname(npmPath);
+      const npmCliJs = path.join(npmDir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+      if (fs.existsSync(npmCliJs)) {
+        const colocatedNode = path.join(npmDir, 'node.exe');
+        const nodeExe = fs.existsSync(colocatedNode) ? colocatedNode : nodePath;
+        return { executable: nodeExe, args: [npmCliJs, ...npmArgs], resolvedFrom: npmPath };
+      }
+      return {
+        executable: process.env.ComSpec || 'cmd.exe',
+        args: ['/d', '/s', '/c', npmPath, ...npmArgs],
+        resolvedFrom: npmPath,
+      };
+    }
+  }
+
+  return {
+    executable: npmPath,
+    args: [...npmArgs],
+    resolvedFrom: npmPath,
   };
 }
 

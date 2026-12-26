@@ -21,7 +21,7 @@ import { OpenAIApiAdapter } from './openaiApiAdapter.js';
 import { OpenAICompatAdapter } from './openAICompatAdapter.js';
 import { OpenRouterApiAdapter } from './openRouterApiAdapter.js';
 import { probeCliRuntime } from './processUtils.js';
-import { getProviderFamily, PROVIDER_FAMILIES } from './providerCatalog.js';
+import { getCliInstallSpec, getProviderFamily, PROVIDER_FAMILIES } from './providerCatalog.js';
 import type { ModelProviderAdapter } from './types.js';
 import { XaiApiAdapter } from './xaiApiAdapter.js';
 
@@ -255,6 +255,7 @@ export class ModelRouter {
         cliInstalled: cliProbe?.installed ?? false,
         cliPath: cliProbe?.path ?? null,
         cliVersion: cliProbe?.version ?? null,
+        cliInstallSpec: getCliInstallSpec(meta.family),
         installHint: meta.installHint,
         apiKeyEnv: meta.apiKeyEnv,
         defaultApiBaseUrl: meta.defaultApiBaseUrl,

@@ -47,7 +47,7 @@ import { ChannelModal } from './components/modals/ChannelModal.js';
 import { DashboardModal } from './components/modals/DashboardModal.js';
 import { FeedbackModal } from './components/modals/FeedbackModal.js';
 import { GlobalSettingsModal, type SettingsTabId } from './components/modals/GlobalSettingsModal.js';
-import { McpHubModal } from './components/modals/McpHubModal.js';
+import { McpHubModal, type McpHubTab } from './components/modals/McpHubModal.js';
 import { ProvidersModal } from './components/modals/ProvidersModal.js';
 import { SessionHistoryModal } from './components/modals/SessionHistoryModal.js';
 import { TablesModal } from './components/modals/TablesModal.js';
@@ -131,7 +131,7 @@ export function App() {
     Record<string, { code: 'auth_expired' | 'rate_limited'; providerId?: string; message: string }>
   >({});
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
-  const [mcpInitialTab, setMcpInitialTab] = useState<'composio' | 'servers' | 'allowlists' | 'grants'>('servers');
+  const [mcpInitialTab, setMcpInitialTab] = useState<McpHubTab>('servers');
   const [automationModalOpen, setAutomationModalOpen] = useState(false);
   const [vaultModalOpen, setVaultModalOpen] = useState(false);
   const [tablesModalOpen, setTablesModalOpen] = useState(false);

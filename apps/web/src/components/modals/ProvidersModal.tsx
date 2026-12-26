@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type {
   ModelCatalogEntry,
   ProviderAuthSession,
+  ProviderCliInstallSession,
   ProviderFamily,
   ProviderFamilyCatalogItem,
   ProviderKind,
@@ -11,6 +12,7 @@ import {
   Activity,
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   KeyRound,
   LogIn,
@@ -133,6 +135,10 @@ export function ProvidersModal({
   const [authModeByFamily, setAuthModeByFamily] = useState<Record<string, 'oauth' | 'api_key'>>({});
   const [apiKeyDraftByFamily, setApiKeyDraftByFamily] = useState<Record<string, string>>({});
   const [activeAuthSession, setActiveAuthSession] = useState<ProviderAuthSession | null>(null);
+  const [confirmInstallFamily, setConfirmInstallFamily] = useState<ProviderFamily | null>(null);
+  const [installSessionsByFamily, setInstallSessionsByFamily] = useState<
+    Record<string, ProviderCliInstallSession>
+  >({});
   const [busyFamily, setBusyFamily] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -177,8 +183,59 @@ export function ProvidersModal({
     setNotice(null);
     setAddingCustom(false);
     setEditingId(null);
+    setConfirmInstallFamily(null);
     void loadCatalog();
+    void api
+      .listProviderCliInstalls()
+      .then((sessions) => {
+        if (sessions.length === 0) return;
+        setInstallSessionsByFamily((prev) => {
+          const next = { ...prev };
+          for (const s of sessions) next[s.family] = s;
+          return next;
+        });
+      })
+      .catch(() => {});
   }, [open, loadCatalog]);
+
+  // Poll active one-click CLI installs until they complete, fail, or are cancelled
+  const runningInstallFamilies = Object.values(installSessionsByFamily)
+    .filter((s) => s.status === 'running')
+    .map((s) => s.family);
+  const runningInstallKey = runningInstallFamilies.sort().join(',');
+
+  useEffect(() => {
+    if (!open || !runningInstallKey) return;
+    const familiesToPoll = runningInstallKey.split(',') as ProviderFamily[];
+    const timer = setInterval(() => {
+      for (const fam of familiesToPoll) {
+        void api
+          .getProviderCliInstallStatus(fam)
+          .then((sess) => {
+            if (!sess) return;
+            setInstallSessionsByFamily((prev) => {
+              if (
+                prev[fam]?.status === sess.status &&
+                prev[fam]?.outputLog === sess.outputLog &&
+                prev[fam]?.error === sess.error
+              ) {
+                return prev;
+              }
+              return { ...prev, [fam]: sess };
+            });
+            if (sess.status === 'completed') {
+              setNotice(
+                `Installed ${sess.displayName} CLI${sess.cliVersion ? ` (${sess.cliVersion})` : ''}. Ready to sign in.`,
+              );
+              void loadCatalog();
+              void onRefresh();
+            }
+          })
+          .catch(() => {});
+      }
+    }, 750);
+    return () => clearInterval(timer);
+  }, [open, runningInstallKey, loadCatalog, onRefresh]);
 
   // Poll live device-code / OAuth auth flow
   useEffect(() => {
@@ -236,6 +293,25 @@ export function ProvidersModal({
       enabled: true,
     });
     return created.provider;
+  };
+
+  const handleConfirmInstallCli = async (fam: ProviderFamilyCatalogItem) => {
+    setConfirmInstallFamily(null);
+    setError(null);
+    setNotice(null);
+    try {
+      const session = await api.startProviderCliInstall(fam.family);
+      setInstallSessionsByFamily((prev) => ({ ...prev, [fam.family]: session }));
+      if (session.status === 'completed') {
+        setNotice(
+          `Installed ${session.displayName} CLI${session.cliVersion ? ` (${session.cliVersion})` : ''}. Ready to sign in.`,
+        );
+        await loadCatalog();
+        await onRefresh();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleStartSignIn = async (family: ProviderFamilyCatalogItem) => {
@@ -673,89 +749,237 @@ export function ProvidersModal({
                       )}
 
                       {/* OAuth / CLI Mode */}
-                      {fam.cliKind && activeMode === 'oauth' && (
-                        <div
-                          className="p-2.5 border control-radius space-y-2"
-                          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
-                        >
-                          <div className="flex items-start gap-2 font-mono-tech text-[10px]">
-                            <Terminal className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: fam.cliInstalled ? 'var(--status-success)' : 'var(--text-muted)' }} />
-                            <div className="min-w-0 flex-1">
-                              {fam.cliInstalled ? (
-                                <div style={{ color: 'var(--status-success)' }}>
-                                  CLI detected: {fam.cliVersion || fam.cliCommand}
-                                </div>
-                              ) : (
-                                <div className="space-y-1">
-                                  <div style={{ color: 'var(--text-secondary)' }}>
-                                    Official CLI <code>{fam.cliCommand}</code> not found.
+                      {fam.cliKind && activeMode === 'oauth' && (() => {
+                        const installSession = installSessionsByFamily[fam.family] ?? null;
+                        const isInstalling = installSession?.status === 'running';
+                        const showConfirm = confirmInstallFamily === fam.family && !isInstalling && !fam.cliInstalled;
+                        return (
+                          <div
+                            className="p-2.5 border control-radius space-y-2"
+                            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+                          >
+                            <div className="flex items-start gap-2 font-mono-tech text-[10px]">
+                              <Terminal className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: fam.cliInstalled ? 'var(--status-success)' : 'var(--text-muted)' }} />
+                              <div className="min-w-0 flex-1">
+                                {fam.cliInstalled ? (
+                                  <div style={{ color: 'var(--status-success)' }}>
+                                    CLI detected: {fam.cliVersion || fam.cliCommand}
                                   </div>
-                                  <code className="block text-[9.5px] break-all" style={{ color: 'var(--accent-primary)' }}>
-                                    {fam.installHint}
-                                  </code>
-                                </div>
-                              )}
+                                ) : (
+                                  <div className="space-y-1">
+                                    <div style={{ color: 'var(--text-secondary)' }}>
+                                      Official CLI <code>{fam.cliCommand}</code> not found.
+                                    </div>
+                                    <code className="block text-[9.5px] break-all" style={{ color: 'var(--accent-primary)' }}>
+                                      {fam.installHint}
+                                    </code>
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {fam.family === 'google' && !fam.cliInstalled && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {!fam.cliInstalled && fam.cliInstallSpec && (
+                                <button
+                                  type="button"
+                                  disabled={isInstalling || busyFamily === fam.family}
+                                  onClick={() =>
+                                    setConfirmInstallFamily((prev) => (prev === fam.family ? null : fam.family))
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                                  style={{
+                                    backgroundColor: 'var(--status-success-bg)',
+                                    borderColor: 'var(--status-success)',
+                                    color: 'var(--status-success)',
+                                  }}
+                                >
+                                  <Download className="w-3 h-3" />
+                                  {isInstalling ? 'INSTALLING...' : 'INSTALL CLI'}
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                disabled={busyFamily === fam.family}
-                                onClick={() => {
-                                  setBusyFamily(fam.family);
-                                  setError(null);
-                                  setNotice(null);
-                                  void api
-                                    .installAntigravityCli()
-                                    .then(async (res) => {
-                                      if (res.installed) {
-                                        setNotice(`Installed Antigravity CLI ${res.version ?? ''} at ${res.path ?? ''}.`.trim());
-                                        await loadCatalog();
-                                        await onRefresh();
-                                      } else {
-                                        setError(res.output || 'Antigravity CLI install did not complete.');
-                                      }
-                                    })
-                                    .catch((err) => setError(err instanceof Error ? err.message : String(err)))
-                                    .finally(() => setBusyFamily(null));
-                                }}
+                                disabled={!fam.cliInstalled || isInstalling || busyFamily === fam.family}
+                                onClick={() => void handleStartSignIn(fam)}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
                                 style={{
-                                  backgroundColor: 'var(--status-success-bg)',
-                                  borderColor: 'var(--status-success)',
-                                  color: 'var(--status-success)',
+                                  backgroundColor: 'var(--accent-bg-strong)',
+                                  borderColor: 'var(--border-focus)',
+                                  color: 'var(--accent-primary)',
                                 }}
                               >
-                                {busyFamily === fam.family ? 'INSTALLING...' : 'INSTALL ANTIGRAVITY CLI'}
+                                <LogIn className="w-3 h-3" />
+                                SIGN IN
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => void loadCatalog()}
+                                className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                RECHECK
+                              </button>
+                            </div>
+
+                            {showConfirm && fam.cliInstallSpec && (
+                              <div
+                                className="p-2.5 border control-radius space-y-2"
+                                style={{
+                                  backgroundColor: 'var(--bg-elevated)',
+                                  borderColor: 'var(--status-success-muted)',
+                                }}
+                              >
+                                <div className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--status-success)' }}>
+                                  INSTALL {fam.cliCommand?.toUpperCase()} CLI
+                                </div>
+                                {fam.cliInstallSpec.packageName && (
+                                  <div className="text-[10.5px]" style={{ color: 'var(--text-secondary)' }}>
+                                    Package: <code className="font-mono-tech">{fam.cliInstallSpec.packageName}</code>
+                                  </div>
+                                )}
+                                <code
+                                  className="block p-1.5 border font-mono-tech text-[9.5px] break-all"
+                                  style={{
+                                    backgroundColor: 'var(--bg-input)',
+                                    borderColor: 'var(--border-subtle)',
+                                    color: 'var(--accent-primary)',
+                                  }}
+                                >
+                                  {fam.cliInstallSpec.commandPreview}
+                                </code>
+                                {fam.cliInstallSpec.requiresNpm && (
+                                  <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                    Requires Node.js &amp; npm on PATH.
+                                  </div>
+                                )}
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleConfirmInstallCli(fam)}
+                                    className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer"
+                                    style={{
+                                      backgroundColor: 'var(--status-success-bg)',
+                                      borderColor: 'var(--status-success)',
+                                      color: 'var(--status-success)',
+                                    }}
+                                  >
+                                    CONFIRM &amp; INSTALL
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmInstallFamily(null)}
+                                    className="px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                                  >
+                                    CANCEL
+                                  </button>
+                                </div>
+                              </div>
                             )}
-                            <button
-                              type="button"
-                              disabled={!fam.cliInstalled || busyFamily === fam.family}
-                              onClick={() => void handleStartSignIn(fam)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
-                              style={{
-                                backgroundColor: 'var(--accent-bg-strong)',
-                                borderColor: 'var(--border-focus)',
-                                color: 'var(--accent-primary)',
-                              }}
-                            >
-                              <LogIn className="w-3 h-3" />
-                              SIGN IN
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void loadCatalog()}
-                              className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
-                              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              RECHECK
-                            </button>
+
+                            {installSession && (
+                              <div
+                                className="p-2 border control-radius space-y-1.5"
+                                style={{
+                                  backgroundColor: 'var(--bg-elevated)',
+                                  borderColor:
+                                    installSession.status === 'failed'
+                                      ? 'var(--status-danger)'
+                                      : installSession.status === 'completed'
+                                        ? 'var(--status-success-muted)'
+                                        : 'var(--border-subtle)',
+                                }}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span
+                                    className="inline-flex items-center gap-1.5 font-mono-tech text-[9.5px] font-semibold uppercase"
+                                    style={{
+                                      color:
+                                        installSession.status === 'failed'
+                                          ? 'var(--status-danger-text)'
+                                          : installSession.status === 'completed'
+                                            ? 'var(--status-success)'
+                                            : 'var(--accent-primary)',
+                                    }}
+                                  >
+                                    {installSession.status === 'running' && (
+                                      <RefreshCw className="w-3 h-3 animate-spin" />
+                                    )}
+                                    {installSession.status === 'running'
+                                      ? 'INSTALLING...'
+                                      : installSession.status === 'completed'
+                                        ? 'INSTALLED'
+                                        : installSession.status === 'failed'
+                                          ? 'FAILED'
+                                          : 'CANCELLED'}
+                                  </span>
+                                  {installSession.status === 'running' ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void api
+                                          .cancelProviderCliInstall(fam.family)
+                                          .then((res) => {
+                                            if (res.session) {
+                                              setInstallSessionsByFamily((prev) => ({
+                                                ...prev,
+                                                [fam.family]: res.session!,
+                                              }));
+                                            }
+                                          })
+                                          .catch(() => {})
+                                      }
+                                      className="px-1.5 py-0.5 border font-mono-tech text-[9px] cursor-pointer"
+                                      style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger-text)' }}
+                                    >
+                                      CANCEL
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setInstallSessionsByFamily((prev) => {
+                                          const next = { ...prev };
+                                          delete next[fam.family];
+                                          return next;
+                                        })
+                                      }
+                                      className="px-1.5 py-0.5 border font-mono-tech text-[9px] cursor-pointer"
+                                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                                    >
+                                      DISMISS
+                                    </button>
+                                  )}
+                                </div>
+                                {installSession.error && (
+                                  <div
+                                    className="p-1.5 border text-[10px]"
+                                    style={{
+                                      backgroundColor: 'var(--status-danger-bg)',
+                                      borderColor: 'var(--status-danger)',
+                                      color: 'var(--status-danger-text)',
+                                    }}
+                                  >
+                                    {installSession.error}
+                                  </div>
+                                )}
+                                {installSession.outputLog && (
+                                  <pre
+                                    className="max-h-36 overflow-auto p-1.5 border font-mono-tech text-[9.5px] whitespace-pre-wrap break-all"
+                                    style={{
+                                      backgroundColor: 'var(--bg-input)',
+                                      borderColor: 'var(--border-subtle)',
+                                      color: 'var(--text-muted)',
+                                    }}
+                                  >
+                                    {installSession.outputLog}
+                                  </pre>
+                                )}
+                              </div>
+                            )}
                           </div>
-                        </div>
-                      )}
+                        );
+                      })()}
 
                       {/* API Key (Vault) Mode */}
                       {fam.family !== 'local' && fam.apiKind && activeMode === 'api_key' && (

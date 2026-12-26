@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -9,18 +10,21 @@ import type {
   MessageAttachmentRecord,
   MessageRecord,
   ProviderAuthSession,
+  ProviderCliInstallSession,
   ProviderFamilyCatalogItem,
   ProviderRecord,
 } from '@command-center/shared';
 import { createDaemonApp } from '../index.js';
 import { AnthropicApiAdapter } from '../providers/anthropicApiAdapter.js';
 import { ClaudeCliAdapter } from '../providers/claudeCliAdapter.js';
+import { CliInstallManager } from '../providers/cliInstallManager.js';
 import { FireworksApiAdapter } from '../providers/fireworksApiAdapter.js';
 import { buildGeminiThinkingConfig, GeminiApiAdapter } from '../providers/geminiApiAdapter.js';
 import { GoogleAcpAdapter } from '../providers/googleAcpAdapter.js';
 import { GrokCliAdapter } from '../providers/grokCliAdapter.js';
 import { OpenAIApiAdapter } from '../providers/openaiApiAdapter.js';
 import { OpenRouterApiAdapter } from '../providers/openRouterApiAdapter.js';
+import { resolveNpmSpawnTarget } from '../providers/processUtils.js';
 import { XaiApiAdapter } from '../providers/xaiApiAdapter.js';
 import type { TurnEvent } from '../providers/types.js';
 import { startMockOpenAIServer } from './mockOpenAIServer.js';
@@ -1549,7 +1553,123 @@ async function main(): Promise<void> {
     assert.ok(orHangEvents.some((e) => e.type === 'completed' && e.finishReason === 'cancelled'));
 
     pass('9. OpenRouter API adapter & Vault integration', '/key check, Vault scope, /models filtering, reasoning object, 401/429 & abort OK');
-    console.log('\nALL 9/9 MULTI-PROVIDER VERIFICATION CHECKS PASSED');
+
+    // Check 10: One-click provider CLI installer (CliInstallManager & /api/providers/cli-install)
+    const { data: cat10 } = await jsonFetch<{ families: ProviderFamilyCatalogItem[] }>(
+      `${daemon.url}/api/providers/catalog`,
+    );
+    const byFam = new Map(cat10.families.map((f) => [f.family, f]));
+    assert.equal(byFam.get('google')?.cliInstallSpec?.method, 'official_script');
+    assert.equal(byFam.get('google')?.cliInstallSpec?.packageName, null);
+    assert.equal(byFam.get('claude')?.cliInstallSpec?.method, 'npm_global');
+    assert.equal(byFam.get('claude')?.cliInstallSpec?.packageName, '@anthropic-ai/claude-code');
+    assert.equal(byFam.get('chatgpt')?.cliInstallSpec?.packageName, '@openai/codex');
+    assert.equal(byFam.get('grok')?.cliInstallSpec?.packageName, '@xai-org/grok-cli');
+    assert.equal(byFam.get('fireworks')?.cliInstallSpec ?? null, null);
+    assert.equal(byFam.get('openrouter')?.cliInstallSpec ?? null, null);
+    assert.equal(byFam.get('local')?.cliInstallSpec ?? null, null);
+
+    const unsupportedInstall = await jsonFetch(`${daemon.url}/api/providers/cli-install/fireworks`, {
+      method: 'POST',
+    });
+    assert.equal(unsupportedInstall.status, 400);
+    const invalidFamilyInstall = await jsonFetch(`${daemon.url}/api/providers/cli-install/not-a-family`, {
+      method: 'POST',
+    });
+    assert.equal(invalidFamilyInstall.status, 400);
+
+    // Ensure Windows npm spawn resolution points to npm-cli.js (not npm-prefix.js)
+    const npmTarget = resolveNpmSpawnTarget(['install', '-g', '@anthropic-ai/claude-code']);
+    assert.ok(npmTarget.executable.length > 0);
+    assert.ok(
+      !npmTarget.args.some((a) => a.includes('npm-prefix.js')),
+      `resolveNpmSpawnTarget must not pick npm-prefix.js: ${JSON.stringify(npmTarget)}`,
+    );
+
+    const waitForInstallEnd = async (
+      mgr: CliInstallManager,
+      fam: 'claude' | 'chatgpt' | 'grok',
+      timeoutMs = 5000,
+    ): Promise<ProviderCliInstallSession> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const sess = mgr.getSession(fam);
+        if (sess && sess.status !== 'running') return sess;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error(`Timed out waiting for mock CLI install (${fam})`);
+    };
+
+    // 10a. Missing prerequisite (Node.js/npm)
+    const missingMgr = new CliInstallManager({
+      resolveNpmImpl: () => {
+        throw new Error('Prerequisite missing: Node.js was not found on PATH.');
+      },
+    });
+    const missingSess = missingMgr.startInstall('claude');
+    assert.equal(missingSess.status, 'failed');
+    assert.match(missingSess.error ?? '', /Prerequisite missing: Node\.js/i);
+    assert.match(missingSess.outputLog, /Prerequisite missing: Node\.js/i);
+    missingMgr.dispose();
+
+    // 10b. Successful npm install with ANSI stripping & onInstallCompleted callback
+    const completedFamilies: string[] = [];
+    const okMgr = new CliInstallManager({
+      resolveNpmImpl: () => ({
+        executable: process.execPath,
+        args: ['-e', 'process.stdout.write("\\x1b[32madded 1 package\\x1b[0m\\n");'],
+        resolvedFrom: process.execPath,
+      }),
+      probeImpl: (cmd) => ({ installed: true, path: `/mock/bin/${cmd}`, version: '1.2.3' }),
+      onInstallCompleted: (fam) => {
+        completedFamilies.push(fam);
+      },
+    });
+    const startedOk = okMgr.startInstall('claude');
+    assert.equal(startedOk.status, 'running');
+    const doneOk = await waitForInstallEnd(okMgr, 'claude');
+    assert.equal(doneOk.status, 'completed');
+    assert.equal(doneOk.cliInstalled, true);
+    assert.equal(doneOk.cliVersion, '1.2.3');
+    assert.ok(doneOk.outputLog.includes('added 1 package'));
+    assert.ok(!doneOk.outputLog.includes('\x1b['), 'ANSI escape sequences must be stripped');
+    assert.deepEqual(completedFamilies, ['claude']);
+    okMgr.dispose();
+
+    // 10c. Non-zero exit code preserves stderr and fails cleanly
+    const failMgr = new CliInstallManager({
+      resolveNpmImpl: () => ({
+        executable: process.execPath,
+        args: ['-e', 'process.stderr.write("network timeout\\n"); process.exit(2);'],
+        resolvedFrom: process.execPath,
+      }),
+      probeImpl: () => ({ installed: false, path: null, version: null }),
+    });
+    failMgr.startInstall('chatgpt');
+    const doneFail = await waitForInstallEnd(failMgr, 'chatgpt');
+    assert.equal(doneFail.status, 'failed');
+    assert.match(doneFail.error ?? '', /code 2/i);
+    assert.match(doneFail.outputLog, /network timeout/);
+    failMgr.dispose();
+
+    // 10d. Cancel active install terminates child process and marks cancelled
+    const cancelMgr = new CliInstallManager({
+      spawnImpl: spawn,
+      resolveNpmImpl: () => ({
+        executable: process.execPath,
+        args: ['-e', 'setTimeout(() => {}, 30000);'],
+        resolvedFrom: process.execPath,
+      }),
+      probeImpl: () => ({ installed: false, path: null, version: null }),
+    });
+    cancelMgr.startInstall('grok');
+    assert.equal(cancelMgr.cancelInstall('grok'), true);
+    const doneCancel = cancelMgr.getSession('grok');
+    assert.equal(doneCancel?.status, 'cancelled');
+    cancelMgr.dispose();
+
+    pass('10. One-click provider CLI installer', 'catalog specs, API guards, npm-cli.js resolution, ANSI strip, error & cancel OK');
+    console.log('\nALL 10/10 MULTI-PROVIDER VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await apiMock.close();

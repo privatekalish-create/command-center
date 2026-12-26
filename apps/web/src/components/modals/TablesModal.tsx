@@ -96,7 +96,7 @@ export function TablesModal({ open, onClose }: TablesModalProps) {
               SHARED STRUCTURED TABLES
             </h2>
             <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Shared SQLite ledgers readable &amp; editable by both you and agents (<code className="font-mono-tech">table_query</code> / <code className="font-mono-tech">table_upsert_row</code>).
+              Shared SQLite ledgers readable &amp; editable by both you and agents (<code className="font-mono-tech">table_query</code> / <code className="font-mono-tech">table_create</code> / <code className="font-mono-tech">table_upsert_row</code> / <code className="font-mono-tech">table_delete_row</code> / <code className="font-mono-tech">table_delete</code>).
             </p>
           </div>
           <button type="button" aria-label="Close tables modal" onClick={onClose} className="p-1 cursor-pointer" style={{ color: 'var(--text-muted)' }}>

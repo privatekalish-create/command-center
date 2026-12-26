@@ -189,6 +189,10 @@ async function main(): Promise<void> {
     assert.ok(c1Payload.toolNames.includes('workspace_write_file'));
     assert.ok(c1Payload.toolNames.includes('memory_save'));
     assert.ok(c1Payload.toolNames.includes('table_upsert_row'));
+    assert.ok(c1Payload.toolNames.includes('table_create'));
+    assert.ok(c1Payload.toolNames.includes('table_update_schema'));
+    assert.ok(c1Payload.toolNames.includes('table_delete_row'));
+    assert.ok(c1Payload.toolNames.includes('table_delete'));
     const writtenPath = path.join(coordinator.workspacePath, 'files', 'acp-note.txt');
     assert.equal(fs.readFileSync(writtenPath, 'utf8'), 'Written via ACP MCP bridge');
 

@@ -120,6 +120,16 @@ export class ContextBuilder {
       );
     }
 
+    const sharedTables = this.store.listSharedTables();
+    sections.push(
+      '<shared_tables>\n' +
+        'You can create, inspect, and maintain shared structured SQLite tables via `table_query`, `table_create`, `table_update_schema`, `table_upsert_row`, `table_delete_row`, and `table_delete`.' +
+        (sharedTables.length > 0
+          ? '\n' + sharedTables.map((t) => `- slug=\`${t.slug}\` | **${t.name}** (${t.rowCount} rows)`).join('\n')
+          : '') +
+        '\n</shared_tables>',
+    );
+
     sections.push(
       '<ui_appearance>\n' +
         'When the user asks to change the app theme, colors, accent preset, chat density, avatar motion, readability shield, dim/blur, or background/wallpaper, use `ui_get_appearance` to inspect current options/presets/uploaded backgrounds and `ui_update_appearance` to apply changes live (including setting a workspace image via `workspaceImagePath` or sandboxed CSS/HTML backdrop via `backgroundHtml`).\n' +

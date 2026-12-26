@@ -385,6 +385,12 @@ async function run(): Promise<void> {
     assert.equal(classifyToolRisk('browser_scroll'), 'READ_ONLY');
     assert.equal(classifyToolRisk('browser_screenshot'), 'READ_ONLY');
     assert.equal(classifyToolRisk('browser_close_tab'), 'READ_ONLY');
+    assert.equal(classifyToolRisk('table_query'), 'READ_ONLY');
+    assert.equal(classifyToolRisk('table_create'), 'WORKSPACE_WRITE');
+    assert.equal(classifyToolRisk('table_update_schema'), 'WORKSPACE_WRITE');
+    assert.equal(classifyToolRisk('table_upsert_row'), 'WORKSPACE_WRITE');
+    assert.equal(classifyToolRisk('table_delete_row'), 'DESTRUCTIVE');
+    assert.equal(classifyToolRisk('table_delete'), 'DESTRUCTIVE');
     assert.equal(classifyToolRisk('dashboard_list'), 'READ_ONLY');
     assert.equal(classifyToolRisk('dashboard_create'), 'WORKSPACE_WRITE');
     assert.equal(classifyToolRisk('dashboard_delete_widget'), 'DESTRUCTIVE');

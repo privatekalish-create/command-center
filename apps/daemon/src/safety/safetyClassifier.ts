@@ -331,7 +331,9 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     riskTier === 'DESTRUCTIVE' ||
     rawToolName === 'workspace_delete_file' ||
     rawToolName === 'delete_chat' ||
-    rawToolName === 'dashboard_delete_widget'
+    rawToolName === 'dashboard_delete_widget' ||
+    rawToolName === 'table_delete_row' ||
+    rawToolName === 'table_delete'
   ) {
     return {
       safeToAutoApprove: false,
@@ -531,7 +533,9 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
 
   if (
     source === 'builtin' &&
-    (rawToolName === 'table_upsert_row' ||
+    (rawToolName === 'table_create' ||
+      rawToolName === 'table_update_schema' ||
+      rawToolName === 'table_upsert_row' ||
       rawToolName === 'dashboard_create' ||
       rawToolName === 'dashboard_upsert_widget' ||
       rawToolName === 'desktop_open_file' ||

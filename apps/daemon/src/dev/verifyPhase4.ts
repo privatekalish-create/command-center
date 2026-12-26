@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type {
   AgentRecord,
   ApprovalRecord,
@@ -16,6 +17,7 @@ import type {
   TelemetryAnalytics,
 } from '@command-center/shared';
 import { createDaemonApp } from '../index.js';
+import { classifyToolSafety } from '../safety/safetyClassifier.js';
 import { startMockOpenAIServer } from './mockOpenAIServer.js';
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<{ status: number; data: T }> {
@@ -135,7 +137,11 @@ async function main(): Promise<void> {
               'browser_request_takeover',
               'delegate_task',
               'table_query',
+              'table_create',
+              'table_update_schema',
               'table_upsert_row',
+              'table_delete_row',
+              'table_delete',
             ],
             autoApproveWorkspaceWrites: true,
             maxToolSteps: 8,
@@ -279,7 +285,218 @@ async function main(): Promise<void> {
     );
     assert.equal(rowsData.rows.length, 1);
     assert.equal(rowsData.rows[0].data.item, 'Local Patch');
-    pass('6. Shared structured tables & agent tools', 'agent inserted & queried ops-tracker row');
+
+    // Full shared-table lifecycle via agent tools (create, schema update, delete row, delete table)
+    const ac = new AbortController();
+    const engDmChannelId = engineer.dmChannelId!;
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}/approval-mode`, {
+      method: 'PATCH',
+      body: JSON.stringify({ approvalMode: 'smart_auto' }),
+    });
+    const smartEngineer = daemon.store.getAgent(engineer.id)!;
+    const baseSecurity = daemon.store.getGlobalSettings().security;
+
+    const missingRes = await daemon.toolRegistry.executeToolCall({
+      agent: smartEngineer,
+      jobId: tblTurn.data.job.id,
+      channelId: engDmChannelId,
+      callId: 'c-tbl-missing',
+      qualifiedName: 'table_upsert_row',
+      args: { tableSlug: 'qa-test-table', data: { name: 'Should fail' } },
+      turnTainted: false,
+      signal: ac.signal,
+    });
+    assert.equal(missingRes.decision, 'error');
+    assert.match(missingRes.output, /table_create/);
+
+    const dupRes = await daemon.toolRegistry.executeToolCall({
+      agent: smartEngineer,
+      jobId: tblTurn.data.job.id,
+      channelId: engDmChannelId,
+      callId: 'c-tbl-dup',
+      qualifiedName: 'table_create',
+      args: {
+        title: 'Bad Table',
+        slug: 'bad-table',
+        columns: [
+          { key: 'status', label: 'Status A', type: 'status' },
+          { key: 'status', label: 'Status B', type: 'text' },
+        ],
+      },
+      turnTainted: false,
+      signal: ac.signal,
+    });
+    assert.equal(dupRes.decision, 'error');
+    assert.match(dupRes.output, /Duplicate column key/i);
+
+    const createRes = await daemon.toolRegistry.executeToolCall({
+      agent: smartEngineer,
+      jobId: tblTurn.data.job.id,
+      channelId: engDmChannelId,
+      callId: 'c-tbl-create',
+      qualifiedName: 'table_create',
+      args: {
+        title: 'QA Test Table',
+        slug: 'qa-test-table',
+        description: 'Lifecycle test ledger',
+        columns: [
+          { key: 'item', label: 'Item', type: 'text' },
+          { key: 'score', label: 'Score', type: 'number' },
+          { key: 'status', label: 'Status', type: 'status' },
+          { key: 'tested_on', label: 'Tested On', type: 'date' },
+        ],
+      },
+      turnTainted: false,
+      signal: ac.signal,
+    });
+    assert.equal(createRes.decision, 'auto_approved');
+    const createdQa = JSON.parse(createRes.output) as { ok: boolean; table: SharedTableRecord };
+    assert.equal(createdQa.ok, true);
+    assert.equal(createdQa.table.slug, 'qa-test-table');
+    assert.equal(createdQa.table.columns.length, 4);
+
+    const insQaRes = await daemon.toolRegistry.executeToolCall({
+      agent: smartEngineer,
+      jobId: tblTurn.data.job.id,
+      channelId: engDmChannelId,
+      callId: 'c-tbl-ins-qa',
+      qualifiedName: 'table_upsert_row',
+      args: {
+        tableSlug: 'qa-test-table',
+        data: { item: 'Smoke test', score: 99, status: 'pass', tested_on: '2026-12-25' },
+      },
+      turnTainted: false,
+      signal: ac.signal,
+    });
+    assert.equal(insQaRes.decision, 'auto_approved');
+    const insertedRow = (JSON.parse(insQaRes.output) as { ok: boolean; row: SharedRowRecord }).row;
+
+    const schemaRes = await daemon.toolRegistry.executeToolCall({
+      agent: smartEngineer,
+      jobId: tblTurn.data.job.id,
+      channelId: engDmChannelId,
+      callId: 'c-tbl-upd-schema',
+      qualifiedName: 'table_update_schema',
+      args: {
+        tableSlug: 'qa-test-table',
+        description: 'Updated lifecycle description',
+        columns: [
+          { key: 'item', label: 'Item', type: 'text' },
+          { key: 'score', label: 'Score', type: 'number' },
+          { key: 'status', label: 'Status', type: 'status' },
+          { key: 'tested_on', label: 'Tested On', type: 'date' },
+          { key: 'notes', label: 'Notes', type: 'text' },
+        ],
+      },
+      turnTainted: false,
+      signal: ac.signal,
+    });
+    assert.equal(schemaRes.decision, 'auto_approved');
+    const updatedQa = (JSON.parse(schemaRes.output) as { ok: boolean; table: SharedTableRecord }).table;
+    assert.equal(updatedQa.description, 'Updated lifecycle description');
+    assert.equal(updatedQa.columns.length, 5);
+    assert.equal(updatedQa.rowCount, 1);
+
+    const delRowSafety = classifyToolSafety({
+      agent: smartEngineer,
+      rawToolName: 'table_delete_row',
+      source: 'builtin',
+      riskTier: 'DESTRUCTIVE',
+      args: { tableSlug: 'qa-test-table', rowId: insertedRow.id },
+      turnTainted: false,
+      security: baseSecurity,
+    });
+    assert.equal(delRowSafety.safeToAutoApprove, false);
+    assert.equal(delRowSafety.riskCategory, 'DESTRUCTIVE');
+
+    const delTableSafety = classifyToolSafety({
+      agent: smartEngineer,
+      rawToolName: 'table_delete',
+      source: 'builtin',
+      riskTier: 'DESTRUCTIVE',
+      args: { tableSlug: 'qa-test-table' },
+      turnTainted: false,
+      security: baseSecurity,
+    });
+    assert.equal(delTableSafety.safeToAutoApprove, false);
+    assert.equal(delTableSafety.riskCategory, 'DESTRUCTIVE');
+
+    await jsonFetch(`${daemon.url}/api/agents/${engineer.id}/approval-mode`, {
+      method: 'PATCH',
+      body: JSON.stringify({ approvalMode: 'unrestricted' }),
+    });
+    const unresEngineer = daemon.store.getAgent(engineer.id)!;
+
+    const delBadRow = await daemon.toolRegistry.executeToolCall({
+      agent: unresEngineer,
+      jobId: tblTurn.data.job.id,
+      channelId: engDmChannelId,
+      callId: 'c-tbl-del-bad-row',
+      qualifiedName: 'table_delete_row',
+      args: { tableSlug: 'qa-test-table', rowId: 'row-does-not-exist' },
+      turnTainted: false,
+      signal: ac.signal,
+    });
+    assert.equal(delBadRow.decision, 'error');
+    assert.match(delBadRow.output, /Row not found/i);
+
+    const delRowRes = await daemon.toolRegistry.executeToolCall({
+      agent: unresEngineer,
+      jobId: tblTurn.data.job.id,
+      channelId: engDmChannelId,
+      callId: 'c-tbl-del-row',
+      qualifiedName: 'table_delete_row',
+      args: { tableSlug: 'qa-test-table', rowId: insertedRow.id },
+      turnTainted: false,
+      signal: ac.signal,
+    });
+    assert.equal(delRowRes.decision, 'auto_approved');
+    assert.equal(daemon.store.listSharedRows(createdQa.table.id).length, 0);
+
+    const delTblRes = await daemon.toolRegistry.executeToolCall({
+      agent: unresEngineer,
+      jobId: tblTurn.data.job.id,
+      channelId: engDmChannelId,
+      callId: 'c-tbl-del',
+      qualifiedName: 'table_delete',
+      args: { tableSlug: 'qa-test-table' },
+      turnTainted: false,
+      signal: ac.signal,
+    });
+    assert.equal(delTblRes.decision, 'auto_approved');
+    assert.equal(daemon.store.getSharedTable('qa-test-table'), null);
+
+    // Also verify REST PATCH /api/tables/:id and DELETE by slug work
+    const restCreated = await jsonFetch<{ table: SharedTableRecord }>(`${daemon.url}/api/tables`, {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'REST Test Table',
+        slug: 'rest-test-table',
+        columns: [{ key: 'k', label: 'K', type: 'text' }],
+      }),
+    });
+    assert.equal(restCreated.status, 201);
+    const restPatched = await jsonFetch<{ table: SharedTableRecord }>(`${daemon.url}/api/tables/rest-test-table`, {
+      method: 'PATCH',
+      body: JSON.stringify({ description: 'patched via slug' }),
+    });
+    assert.equal(restPatched.status, 200);
+    assert.equal(restPatched.data.table.description, 'patched via slug');
+    const restRow = await jsonFetch<{ row: SharedRowRecord }>(`${daemon.url}/api/tables/rest-test-table/rows`, {
+      method: 'POST',
+      body: JSON.stringify({ data: { k: 'v' }, createdBy: 'operator' }),
+    });
+    const restDelRow = await jsonFetch(`${daemon.url}/api/tables/rest-test-table/rows/${restRow.data.row.id}`, {
+      method: 'DELETE',
+    });
+    assert.equal(restDelRow.status, 200);
+    const restDelTbl = await jsonFetch(`${daemon.url}/api/tables/rest-test-table`, { method: 'DELETE' });
+    assert.equal(restDelTbl.status, 200);
+
+    pass(
+      '6. Shared structured tables & agent tools',
+      'verified table_create, table_update_schema, table_upsert_row, table_delete_row, table_delete & REST slug parity',
+    );
 
     // 7. Telemetry analytics & live Remote/Tailscale bearer-token enforcement
     const analytics = await jsonFetch<TelemetryAnalytics>(`${daemon.url}/api/telemetry/analytics`);
@@ -308,8 +525,24 @@ async function main(): Promise<void> {
     });
     pass('7. Telemetry analytics & Remote auth guard', 'verified 401/200 bearer token + /api/health open');
 
-    // 8. Persistence across daemon restart
+    // 8. Persistence across daemon restart (+ migration_shared_table_tools_v1 backfill)
+    const dbPath = daemon.config.dbPath;
     await daemon.close();
+    {
+      const rawDb = new DatabaseSync(dbPath);
+      const row = rawDb
+        .prepare('SELECT tool_policy_json FROM agents WHERE id = ?')
+        .get(engineer.id) as unknown as { tool_policy_json: string };
+      const parsedPolicy = JSON.parse(row.tool_policy_json) as { allowedBuiltInTools: string[] };
+      parsedPolicy.allowedBuiltInTools = parsedPolicy.allowedBuiltInTools.filter(
+        (t) => !['table_create', 'table_update_schema', 'table_delete_row', 'table_delete'].includes(t),
+      );
+      rawDb
+        .prepare('UPDATE agents SET tool_policy_json = ? WHERE id = ?')
+        .run(JSON.stringify(parsedPolicy), engineer.id);
+      rawDb.prepare('DELETE FROM schema_meta WHERE key = ?').run('migration_shared_table_tools_v1');
+      rawDb.close();
+    }
     daemon = await createDaemonApp({
       dataDir: tempDir,
       host: '127.0.0.1',
@@ -319,13 +552,18 @@ async function main(): Promise<void> {
       autoConnectMcp: false,
       startScheduler: false,
     });
+    const migratedEng = daemon.store.getAgent(engineer.id)!;
+    const migratedTools = new Set((migratedEng.toolPolicy?.allowedBuiltInTools as string[]) ?? []);
+    for (const needed of ['table_create', 'table_update_schema', 'table_delete_row', 'table_delete']) {
+      assert.ok(migratedTools.has(needed), `Expected migration_shared_table_tools_v1 to restore ${needed}`);
+    }
     const chAfter = (await jsonFetch<{ channels: ChannelWithMembers[] }>(`${daemon.url}/api/channels`)).data.channels;
     assert.ok(chAfter.some((c) => c.slug === 'ops-bridge'));
     assert.ok(chAfter.some((c) => c.slug === 'tight-room'));
     const tablesAfter = (await jsonFetch<{ tables: SharedTableRecord[] }>(`${daemon.url}/api/tables`)).data.tables;
     assert.equal(tablesAfter.length, 1);
     assert.equal(tablesAfter[0].rowCount, 1);
-    pass('8. Phase 4 persistence across restart', 'rooms, skills, and shared tables preserved');
+    pass('8. Phase 4 persistence across restart', 'rooms, skills, shared tables, and tool backfill preserved');
 
     console.log('\nALL 8 PHASE 4 CHECKS PASSED.');
   } finally {

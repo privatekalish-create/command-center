@@ -29,6 +29,7 @@ import {
   GlobalSettingsSchema,
   GlobalSettingsSectionSchema,
   MarkdownContentInputSchema,
+  ProviderFamilySchema,
   ResolveApprovalInputSchema,
   resolveEffectiveCompactionPolicy,
   SandboxPolicySettingsSchema,
@@ -43,6 +44,7 @@ import {
   UpdateMemoryItemInputSchema,
   UpdateProviderInputSchema,
   UpdateRemoteAccessInputSchema,
+  UpdateSharedTableInputSchema,
   UpdateRoutineInputSchema,
   UpdateVaultEntryInputSchema,
   UpdateWebhookInputSchema,
@@ -77,6 +79,7 @@ import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
 import { PolicyLockedError, type SandboxRegistry } from '../env/sandboxRegistry.js';
 import type { McpHub } from '../mcp/mcpHub.js';
 import type { AuthFlowManager } from '../providers/authFlowManager.js';
+import type { CliInstallManager } from '../providers/cliInstallManager.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
 import { getFamilyMeta, getProviderFamily, providerVaultHandle } from '../providers/providerCatalog.js';
 import { probeCliRuntime } from '../providers/processUtils.js';
@@ -126,6 +129,7 @@ export interface ApiDependencies {
   workspaces: WorkspaceManager;
   router: ModelRouter;
   authFlowManager?: AuthFlowManager;
+  cliInstallManager?: CliInstallManager;
   orchestrator: AgentOrchestrator;
   eventBus: EventBus;
   approvalGate: ApprovalGate;
@@ -147,6 +151,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     workspaces,
     router,
     authFlowManager,
+    cliInstallManager,
     orchestrator,
     eventBus,
     approvalGate,
@@ -462,6 +467,48 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       version: probe.version,
       output: result.output,
     });
+  });
+
+  app.get('/api/providers/cli-install', async () => ({
+    sessions: cliInstallManager?.listSessions() ?? [],
+  }));
+
+  app.get('/api/providers/cli-install/:family', async (req, reply) => {
+    const { family } = req.params as { family: string };
+    const parsed = ProviderFamilySchema.safeParse(family);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: `Invalid provider family: ${family}` });
+    }
+    return { session: cliInstallManager?.getSession(parsed.data) ?? null };
+  });
+
+  app.post('/api/providers/cli-install/:family', async (req, reply) => {
+    const { family } = req.params as { family: string };
+    const parsed = ProviderFamilySchema.safeParse(family);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: `Invalid provider family: ${family}` });
+    }
+    if (!cliInstallManager) {
+      return reply.code(503).send({ error: 'CliInstallManager unavailable' });
+    }
+    try {
+      const session = cliInstallManager.startInstall(parsed.data);
+      return { session };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/providers/cli-install/:family/cancel', async (req, reply) => {
+    const { family } = req.params as { family: string };
+    const parsed = ProviderFamilySchema.safeParse(family);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: `Invalid provider family: ${family}` });
+    }
+    return {
+      cancelled: cliInstallManager?.cancelInstall(parsed.data) ?? false,
+      session: cliInstallManager?.getSession(parsed.data) ?? null,
+    };
   });
 
   app.post('/api/providers/:id/reset-pool', async (req, reply) => {
@@ -1783,13 +1830,34 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       description: input.description,
       columns: input.columns,
     });
+    eventBus.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
     return reply.code(201).send({ table });
+  });
+
+  app.patch('/api/tables/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const input = UpdateSharedTableInputSchema.parse(req.body);
+    if (input.columns) {
+      const seen = new Set<string>();
+      for (const col of input.columns) {
+        if (seen.has(col.key)) {
+          return reply.code(400).send({ error: `Duplicate column key: ${col.key}` });
+        }
+        seen.add(col.key);
+      }
+    }
+    const table = store.updateSharedTable(id, input);
+    if (!table) return reply.code(404).send({ error: 'Table not found' });
+    eventBus.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
+    return { table };
   });
 
   app.delete('/api/tables/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const ok = store.deleteSharedTable(id);
-    if (!ok) return reply.code(404).send({ error: 'Table not found' });
+    const table = store.getSharedTable(id);
+    if (!table) return reply.code(404).send({ error: 'Table not found' });
+    store.deleteSharedTable(table.id);
+    eventBus.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
     return { ok: true };
   });
 
@@ -1833,11 +1901,10 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   app.delete('/api/tables/:id/rows/:rowId', async (req, reply) => {
     const { id, rowId } = req.params as { id: string; rowId: string };
     const table = store.getSharedTable(id);
-    const ok = store.deleteSharedRow(id, rowId);
+    if (!table) return reply.code(404).send({ error: 'Table not found' });
+    const ok = store.deleteSharedRow(table.id, rowId);
     if (!ok) return reply.code(404).send({ error: 'Row not found' });
-    if (table) {
-      eventBus.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
-    }
+    eventBus.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
     return { ok: true };
   });
 

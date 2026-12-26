@@ -1,5 +1,6 @@
 import type {
   ModelCatalogEntry,
+  ProviderCliInstallSpec,
   ProviderFamily,
   ProviderKind,
   ReasoningEffort,
@@ -13,6 +14,12 @@ export interface ProviderFamilyMeta {
   cliKind: ProviderKind | null;
   apiKind: ProviderKind | null;
   cliCommand: string | null;
+  cliInstall: {
+    method: 'npm_global' | 'official_script';
+    packageName: string | null;
+    windowsCommand: string;
+    unixCommand: string;
+  } | null;
   installHint: string;
   apiKeyEnv: string | null;
   defaultApiBaseUrl: string | null;
@@ -28,6 +35,12 @@ export const PROVIDER_FAMILIES: ProviderFamilyMeta[] = [
     cliKind: 'google_acp',
     apiKind: 'gemini_api',
     cliCommand: 'agy',
+    cliInstall: {
+      method: 'official_script',
+      packageName: null,
+      windowsCommand: 'irm https://antigravity.google/cli/install.ps1 | iex',
+      unixCommand: 'curl -fsSL https://antigravity.google/cli/install.sh | sh',
+    },
     installHint: 'irm https://antigravity.google/cli/install.ps1 | iex (Windows) or curl -fsSL https://antigravity.google/cli/install.sh | sh (macOS/Linux)',
     apiKeyEnv: 'GEMINI_API_KEY',
     defaultApiBaseUrl: 'https://generativelanguage.googleapis.com',
@@ -96,6 +109,12 @@ export const PROVIDER_FAMILIES: ProviderFamilyMeta[] = [
     cliKind: 'claude_cli',
     apiKind: 'anthropic_api',
     cliCommand: 'claude',
+    cliInstall: {
+      method: 'npm_global',
+      packageName: '@anthropic-ai/claude-code',
+      windowsCommand: 'npm install -g @anthropic-ai/claude-code',
+      unixCommand: 'npm install -g @anthropic-ai/claude-code',
+    },
     installHint: 'npm install -g @anthropic-ai/claude-code (then run: claude auth login)',
     apiKeyEnv: 'ANTHROPIC_API_KEY',
     defaultApiBaseUrl: 'https://api.anthropic.com',
@@ -146,6 +165,12 @@ export const PROVIDER_FAMILIES: ProviderFamilyMeta[] = [
     cliKind: 'codex_cli',
     apiKind: 'openai_api',
     cliCommand: 'codex',
+    cliInstall: {
+      method: 'npm_global',
+      packageName: '@openai/codex',
+      windowsCommand: 'npm install -g @openai/codex',
+      unixCommand: 'npm install -g @openai/codex',
+    },
     installHint: 'npm install -g @openai/codex (then run: codex login)',
     apiKeyEnv: 'OPENAI_API_KEY',
     defaultApiBaseUrl: 'https://api.openai.com/v1',
@@ -196,6 +221,12 @@ export const PROVIDER_FAMILIES: ProviderFamilyMeta[] = [
     cliKind: 'grok_cli',
     apiKind: 'xai_api',
     cliCommand: 'grok',
+    cliInstall: {
+      method: 'npm_global',
+      packageName: '@xai-org/grok-cli',
+      windowsCommand: 'npm install -g @xai-org/grok-cli',
+      unixCommand: 'npm install -g @xai-org/grok-cli',
+    },
     installHint: 'npm install -g @xai-org/grok-cli (then run: grok auth login --device-code)',
     apiKeyEnv: 'XAI_API_KEY',
     defaultApiBaseUrl: 'https://api.x.ai/v1',
@@ -228,6 +259,7 @@ export const PROVIDER_FAMILIES: ProviderFamilyMeta[] = [
     cliKind: null,
     apiKind: 'fireworks_api',
     cliCommand: null,
+    cliInstall: null,
     installHint: 'One API key unlocks all Fireworks serverless models. Generate a key at https://fireworks.ai/account/api-keys and save it in the encrypted Vault.',
     apiKeyEnv: 'FIREWORKS_API_KEY',
     defaultApiBaseUrl: 'https://api.fireworks.ai/inference/v1',
@@ -416,6 +448,7 @@ export const PROVIDER_FAMILIES: ProviderFamilyMeta[] = [
     cliKind: null,
     apiKind: 'openrouter_api',
     cliCommand: null,
+    cliInstall: null,
     installHint: 'One API key unlocks 200+ models across Anthropic, OpenAI, Google, DeepSeek, Meta, and more. Generate a key at https://openrouter.ai/keys and save it in the encrypted Vault.',
     apiKeyEnv: 'OPENROUTER_API_KEY',
     defaultApiBaseUrl: 'https://openrouter.ai/api/v1',
@@ -544,6 +577,7 @@ export const PROVIDER_FAMILIES: ProviderFamilyMeta[] = [
     cliKind: null,
     apiKind: 'openai_compat',
     cliCommand: null,
+    cliInstall: null,
     installHint: 'Run llama-server, Ollama (http://127.0.0.1:11434/v1), LM Studio, or vLLM locally.',
     apiKeyEnv: null,
     defaultApiBaseUrl: 'http://127.0.0.1:8080/v1',
@@ -577,6 +611,21 @@ export function getProviderFamily(kind: ProviderKind): ProviderFamily {
 
 export function getFamilyMeta(family: ProviderFamily): ProviderFamilyMeta {
   return PROVIDER_FAMILIES.find((f) => f.family === family)!;
+}
+
+export function getCliInstallSpec(
+  family: ProviderFamily,
+  platform: NodeJS.Platform = process.platform,
+): ProviderCliInstallSpec | null {
+  const meta = getFamilyMeta(family);
+  if (!meta.cliInstall) return null;
+  return {
+    method: meta.cliInstall.method,
+    packageName: meta.cliInstall.packageName,
+    commandPreview:
+      platform === 'win32' ? meta.cliInstall.windowsCommand : meta.cliInstall.unixCommand,
+    requiresNpm: meta.cliInstall.method === 'npm_global',
+  };
 }
 
 export function isApiProviderKind(kind: ProviderKind): boolean {

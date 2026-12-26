@@ -1366,6 +1366,39 @@ export class CommandCenterStore {
         .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
         .run('migration_feedback_tools_v1', now);
     }
+
+    // One-time backfill adding full shared-table lifecycle tools to existing agents
+    const sharedTableToolsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_shared_table_tools_v1') as unknown as { value: string } | undefined;
+    if (!sharedTableToolsMig) {
+      const tableTools = ['table_create', 'table_update_schema', 'table_delete_row', 'table_delete'];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of tableTools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_shared_table_tools_v1', now);
+    }
   }
 
   private recoverStaleRuns(): void {
@@ -4191,6 +4224,26 @@ export class CommandCenterStore {
       )
       .run(id, input.name, input.slug, input.description, JSON.stringify(input.columns), now, now);
     return this.getSharedTable(id)!;
+  }
+
+  updateSharedTable(
+    idOrSlug: string,
+    patch: { name?: string; description?: string; columns?: TableColumnDef[] },
+  ): SharedTableRecord | null {
+    const existing = this.getSharedTable(idOrSlug);
+    if (!existing) return null;
+    const nextName = patch.name !== undefined ? patch.name : existing.name;
+    const nextDescription = patch.description !== undefined ? patch.description : existing.description;
+    const nextColumns = patch.columns !== undefined ? patch.columns : existing.columns;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE shared_tables
+         SET name = ?, description = ?, columns_json = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(nextName, nextDescription, JSON.stringify(nextColumns), now, existing.id);
+    return this.getSharedTable(existing.id);
   }
 
   deleteSharedTable(id: string): boolean {

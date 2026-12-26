@@ -9,9 +9,21 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.11';
+export const APP_VERSION = '0.15.12';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.12',
+    date: '2026-12-25',
+    title: 'Dedicated Toolkits Tab, Full Shared Table Tools & One-Click Provider CLI Installer',
+    changes: {
+      added: [
+        '**Dedicated Toolkits Tab in Connectors & MCP Hub (`McpHubModal.tsx`, `App.tsx`):** Promoted **TOOLKITS** to a top-level tab with an enabled/connected count badge, `ALL` / `ENABLED` / `CONNECTED` filter pills, search with `CLEAR` & `REFRESH`, quick-filter chips, full-height scrolling without cramped nested clipping, and an `OPEN TOOLKITS →` shortcut from the **COMPOSIO** tab (`fb-7646a875-d7b`).',
+        '**Full Shared Structured Table Lifecycle Tools (`builtinTools.ts`, `database.ts`, `api.ts`, `safetyClassifier.ts`, `verifyPhase4.ts`, `verifyAcpBridge.ts`, `verifyApprovalModes.ts`):** Added `table_create`, `table_update_schema`, `table_delete_row`, and `table_delete` with explicit typed column schemas (`text`, `number`, `status`, `date`), duplicate-key checks, `DESTRUCTIVE` gating for deletes, `table_create` hints on missing-table errors, `PATCH /api/tables/:id` + slug-safe `DELETE` routes, `<shared_tables>` prompt summary, and idempotent `migration_shared_table_tools_v1` backfill for existing agents (`fb-0722a3db-c61`).',
+        '**Universal One-Click Provider CLI Installer (`cliInstallManager.ts`, `processUtils.ts`, `providerCatalog.ts`, `ProvidersModal.tsx`, `verifyProviders.ts`):** Added **`INSTALL CLI`** next to **`SIGN IN`** and **`RECHECK`** on all CLI-backed provider cards (`agy`, `@anthropic-ai/claude-code`, `@openai/codex`, `@xai-org/grok-cli`) with inline command/package confirmation, live ANSI-stripped output streaming, Node.js/npm/curl prerequisite checks, Windows `npm-cli.js` spawn resolution, `%APPDATA%\\npm` PATH fallbacks, cancellation, and automatic post-install `RECHECK` unlocking **`SIGN IN`** immediately (`fb-9334844b-03b`).',
+      ],
+    },
+  },
   {
     version: '0.15.11',
     date: '2026-12-25',

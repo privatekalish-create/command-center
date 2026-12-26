@@ -59,6 +59,8 @@ import type {
   SandboxRegistrySnapshot,
   ModelCatalogEntry,
   ProviderAuthSession,
+  ProviderCliInstallSession,
+  ProviderFamily,
   ProviderFamilyCatalogItem,
   ProviderRecord,
   ProviderTelemetry,
@@ -830,6 +832,24 @@ export const api = {
   installAntigravityCli: () =>
     apiFetch<{ ok: boolean; installed: boolean; path: string | null; version: string | null; output: string }>(
       '/api/providers/install-agy',
+      { method: 'POST' },
+    ),
+  listProviderCliInstalls: () =>
+    apiFetch<{ sessions: ProviderCliInstallSession[] }>('/api/providers/cli-install').then(
+      (r) => r.sessions,
+    ),
+  startProviderCliInstall: (family: ProviderFamily) =>
+    apiFetch<{ session: ProviderCliInstallSession }>(
+      `/api/providers/cli-install/${encodeURIComponent(family)}`,
+      { method: 'POST' },
+    ).then((r) => r.session),
+  getProviderCliInstallStatus: (family: ProviderFamily) =>
+    apiFetch<{ session: ProviderCliInstallSession | null }>(
+      `/api/providers/cli-install/${encodeURIComponent(family)}`,
+    ).then((r) => r.session),
+  cancelProviderCliInstall: (family: ProviderFamily) =>
+    apiFetch<{ cancelled: boolean; session: ProviderCliInstallSession | null }>(
+      `/api/providers/cli-install/${encodeURIComponent(family)}/cancel`,
       { method: 'POST' },
     ),
 

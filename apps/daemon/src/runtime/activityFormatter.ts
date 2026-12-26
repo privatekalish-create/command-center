@@ -52,9 +52,13 @@ const TOOL_LABELS: Record<string, string> = {
   dashboard_upsert_widget: 'Update widget',
   dashboard_delete_widget: 'Remove widget',
   table_query: 'Query table',
+  table_create: 'Create table',
+  table_update_schema: 'Update table schema',
+  table_upsert_row: 'Upsert table row',
+  table_delete_row: 'Delete table row',
   table_insert: 'Insert table row',
   table_update: 'Update table row',
-  table_delete: 'Delete table row',
+  table_delete: 'Delete table',
   report_quiet_exit: 'Quiet exit',
   send_message: 'Send message',
   update_settings: 'Update settings',
@@ -112,6 +116,8 @@ export function summarizeToolTarget(
     args.name,
     args.title,
     args.keys,
+    args.tableSlug,
+    args.dashboardSlug,
     args.slug,
   ];
 

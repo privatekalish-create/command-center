@@ -29,7 +29,9 @@ import { Tier3RemoteProvider } from './env/tier3RemoteProvider.js';
 import { McpHub } from './mcp/mcpHub.js';
 import { AcpToolBridge } from './mcp/acpToolBridge.js';
 import { AuthFlowManager } from './providers/authFlowManager.js';
+import { CliInstallManager } from './providers/cliInstallManager.js';
 import { ModelRouter } from './providers/modelRouter.js';
+import { getFamilyMeta, getProviderFamily } from './providers/providerCatalog.js';
 import { registerApiRoutes } from './routes/api.js';
 import { registerWsRoutes } from './routes/wsRoutes.js';
 import { ContextBuilder } from './runtime/contextBuilder.js';
@@ -47,6 +49,7 @@ export interface DaemonAppHandle {
   store: CommandCenterStore;
   router: ModelRouter;
   authFlowManager: AuthFlowManager;
+  cliInstallManager: CliInstallManager;
   orchestrator: AgentOrchestrator;
   workspaces: WorkspaceManager;
   mcpHub: McpHub;
@@ -157,6 +160,16 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     await router.checkProviderHealth(providerId);
     await router.refreshProviderModels(providerId);
   });
+  const cliInstallManager = new CliInstallManager({
+    onInstallCompleted: async (family) => {
+      const cliKind = getFamilyMeta(family).cliKind;
+      for (const p of store.listProviders()) {
+        if (p.kind === cliKind || getProviderFamily(p.kind) === family) {
+          await router.checkProviderHealth(p.id).catch(() => {});
+        }
+      }
+    },
+  });
   const mcpHub = new McpHub(store, eventBus, vaultService);
   const composioService = new ComposioService(store, vaultService, redactor, eventBus);
   const approvalGate = new ApprovalGate(store, eventBus);
@@ -226,6 +239,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     workspaces,
     router,
     authFlowManager,
+    cliInstallManager,
     orchestrator,
     eventBus,
     approvalGate,
@@ -286,6 +300,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     await browserManager.dispose();
     composioService.dispose();
     await mcpHub.dispose();
+    cliInstallManager.dispose();
     authFlowManager.dispose();
     await router.dispose();
     acpToolBridge.dispose();
@@ -300,6 +315,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     store,
     router,
     authFlowManager,
+    cliInstallManager,
     orchestrator,
     workspaces,
     mcpHub,

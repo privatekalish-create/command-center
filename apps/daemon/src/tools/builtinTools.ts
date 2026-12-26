@@ -8,6 +8,7 @@ import {
   FeedbackKindSchema,
   FeedbackSeveritySchema,
   FeedbackStatusSchema,
+  TableColumnDefSchema,
   normalizeAgentEnvironmentConfig,
   type AgentRecord,
   type AppearanceSettings,
@@ -19,6 +20,7 @@ import {
   type FeedbackStatus,
   type MemoryTier,
   type ReasoningEffort,
+  type TableColumnDef,
 } from '@command-center/shared';
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { BrowserSnapshotResult } from '../browser/snapshotEngine.js';
@@ -80,6 +82,50 @@ function stripScriptTags(html: string): string {
   return html
     .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
     .replace(/<script\b[^>]*\/?>/gi, '');
+}
+
+const TABLE_COLUMNS_JSON_SCHEMA = {
+  type: 'array',
+  minItems: 1,
+  maxItems: 20,
+  description:
+    'Typed column definitions (1–20 columns). Each column requires key (letters/digits/underscore, e.g. "status"), label (header text), and optional type ("text" | "number" | "status" | "date", default "text").',
+  items: {
+    type: 'object',
+    properties: {
+      key: {
+        type: 'string',
+        pattern: '^[a-zA-Z0-9_]+$',
+        description: 'Column key (1–40 chars, letters/digits/underscore only, e.g. "item_name")',
+      },
+      label: {
+        type: 'string',
+        description: 'Human-readable column header (1–60 chars, e.g. "Item Name")',
+      },
+      type: {
+        type: 'string',
+        enum: ['text', 'number', 'status', 'date'],
+        description: 'Column value type: text (default), number, status, or date',
+      },
+    },
+    required: ['key', 'label'],
+    additionalProperties: false,
+  },
+};
+
+function parseTableColumns(raw: unknown): TableColumnDef[] {
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > 20) {
+    throw new Error('columns must be an array of 1 to 20 column definitions ({ key, label, type? })');
+  }
+  const seen = new Set<string>();
+  return raw.map((entry) => {
+    const col = TableColumnDefSchema.parse(entry);
+    if (seen.has(col.key)) {
+      throw new Error(`Duplicate column key: ${col.key}`);
+    }
+    seen.add(col.key);
+    return col;
+  });
 }
 
 export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
@@ -586,6 +632,40 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
     },
   },
   {
+    name: 'table_create',
+    description: 'Create a new shared structured SQLite table with typed columns (readable/editable by agents, users, and dashboard table widgets).',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Table display title (1–100 chars)' },
+        slug: { type: 'string', description: 'Optional lowercase hyphenated slug (^[a-z0-9-]+$). Auto-generated from title if omitted.' },
+        description: { type: 'string', description: 'Optional short description (max 400 chars)' },
+        columns: TABLE_COLUMNS_JSON_SCHEMA,
+      },
+      required: ['title', 'columns'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'table_update_schema',
+    description: 'Update a shared structured table title, description, or column definitions while preserving existing rows.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tableSlug: { type: 'string', description: 'Target table slug or id' },
+        title: { type: 'string', description: 'Optional updated table title (1–100 chars)' },
+        description: { type: 'string', description: 'Optional updated description (max 400 chars)' },
+        columns: TABLE_COLUMNS_JSON_SCHEMA,
+      },
+      required: ['tableSlug'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'table_upsert_row',
     description: 'Insert or update a row inside a shared structured table.',
     riskTier: 'WORKSPACE_WRITE',
@@ -598,6 +678,35 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         data: { type: 'object', description: 'Key/value row data matching table columns' },
       },
       required: ['tableSlug', 'data'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'table_delete_row',
+    description: 'Permanently delete a single row from a shared structured table by rowId.',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tableSlug: { type: 'string', description: 'Target table slug or id' },
+        rowId: { type: 'string', description: 'Row ID to delete' },
+      },
+      required: ['tableSlug', 'rowId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'table_delete',
+    description: 'Permanently delete a shared structured table and all of its rows.',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tableSlug: { type: 'string', description: 'Target table slug or id' },
+      },
+      required: ['tableSlug'],
       additionalProperties: false,
     },
   },
@@ -1571,7 +1680,9 @@ export async function executeBuiltInTool(
       }
       const table = ctx.store.getSharedTable(slug);
       if (!table) {
-        throw new Error(`Shared table not found: ${slug}`);
+        throw new Error(
+          `Shared table not found: ${slug}. Call table_query with no arguments to list existing tables, or table_create to create a new one.`,
+        );
       }
       const rows = ctx.store.listSharedRows(table.id, 100);
       return {
@@ -1581,11 +1692,98 @@ export async function executeBuiltInTool(
       };
     }
 
+    case 'table_create': {
+      const rawTitle = typeof args.title === 'string' ? args.title : typeof args.name === 'string' ? args.name : '';
+      const title = rawTitle.trim();
+      if (!title || title.length > 100) {
+        throw new Error('Table title is required (1–100 characters).');
+      }
+      let slug =
+        typeof args.slug === 'string' && args.slug.trim()
+          ? args.slug
+              .trim()
+              .toLowerCase()
+              .replace(/[^a-z0-9-]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 64)
+          : title
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-')
+              .replace(/^-+|-+$/g, '')
+              .slice(0, 48);
+      if (slug.length < 2) slug = `tbl-${slug || Date.now().toString(36)}`;
+      if (ctx.store.getSharedTable(slug)) {
+        slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
+      }
+      const description = typeof args.description === 'string' ? args.description : '';
+      if (description.length > 400) {
+        throw new Error('Table description must be 400 characters or fewer.');
+      }
+      const columns = parseTableColumns(args.columns);
+      const table = ctx.store.createSharedTable({
+        name: title,
+        slug,
+        description,
+        columns,
+      });
+      ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
+      return {
+        output: JSON.stringify({ ok: true, table }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'table_update_schema': {
+      const slug = String(args.tableSlug ?? '').trim();
+      if (!slug) throw new Error('tableSlug is required.');
+      const table = ctx.store.getSharedTable(slug);
+      if (!table) {
+        throw new Error(
+          `Shared table not found: ${slug}. Call table_create to create it or table_query to list existing tables.`,
+        );
+      }
+      const patch: { name?: string; description?: string; columns?: TableColumnDef[] } = {};
+      const rawTitle = args.title !== undefined ? args.title : args.name;
+      if (rawTitle !== undefined) {
+        const nextTitle = String(rawTitle).trim();
+        if (!nextTitle || nextTitle.length > 100) {
+          throw new Error('Table title must be 1–100 characters.');
+        }
+        patch.name = nextTitle;
+      }
+      if (args.description !== undefined) {
+        const nextDesc = String(args.description);
+        if (nextDesc.length > 400) {
+          throw new Error('Table description must be 400 characters or fewer.');
+        }
+        patch.description = nextDesc;
+      }
+      if (args.columns !== undefined) {
+        patch.columns = parseTableColumns(args.columns);
+      }
+      if (patch.name === undefined && patch.description === undefined && patch.columns === undefined) {
+        throw new Error('Provide at least one of title, description, or columns to update.');
+      }
+      const updated = ctx.store.updateSharedTable(table.id, patch);
+      if (!updated) {
+        throw new Error(`Shared table not found: ${slug}`);
+      }
+      ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: updated.id, tableSlug: updated.slug } });
+      return {
+        output: JSON.stringify({ ok: true, table: updated }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
     case 'table_upsert_row': {
       const slug = String(args.tableSlug ?? '').trim();
       const table = ctx.store.getSharedTable(slug);
       if (!table) {
-        throw new Error(`Shared table not found: ${slug}`);
+        throw new Error(
+          `Shared table not found: ${slug}. Call table_create first to create this shared table with its column schema, or call table_query to inspect existing tables.`,
+        );
       }
       const data = args.data && typeof args.data === 'object' && !Array.isArray(args.data)
         ? (args.data as Record<string, unknown>)
@@ -1599,6 +1797,49 @@ export async function executeBuiltInTool(
       ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
       return {
         output: JSON.stringify({ ok: true, table: table.slug, row }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'table_delete_row': {
+      const slug = String(args.tableSlug ?? '').trim();
+      const rowId = String(args.rowId ?? '').trim();
+      if (!slug || !rowId) throw new Error('tableSlug and rowId are required.');
+      const table = ctx.store.getSharedTable(slug);
+      if (!table) {
+        throw new Error(`Shared table not found: ${slug}. Call table_query to list existing tables.`);
+      }
+      const deleted = ctx.store.deleteSharedRow(table.id, rowId);
+      if (!deleted) {
+        throw new Error(`Row not found in table "${table.slug}": ${rowId}`);
+      }
+      ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
+      return {
+        output: JSON.stringify({ ok: true, tableSlug: table.slug, rowId, deleted: true }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'table_delete': {
+      const slug = String(args.tableSlug ?? '').trim();
+      if (!slug) throw new Error('tableSlug is required.');
+      const table = ctx.store.getSharedTable(slug);
+      if (!table) {
+        throw new Error(`Shared table not found: ${slug}. Call table_query to list existing tables.`);
+      }
+      const deletedRowCount = table.rowCount;
+      ctx.store.deleteSharedTable(table.id);
+      ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
+      return {
+        output: JSON.stringify({
+          ok: true,
+          tableId: table.id,
+          tableSlug: table.slug,
+          deletedRowCount,
+          deleted: true,
+        }),
         tainted: false,
         mutatedBrain: false,
       };

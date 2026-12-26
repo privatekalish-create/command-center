@@ -17,9 +17,11 @@ import type {
 import { Check, Clock, Copy, ExternalLink, KeyRound, Lock, Plug, Plus, RefreshCw, Shield, Trash2, Unplug, X } from 'lucide-react';
 import { api } from '../../lib/api.js';
 
+export type McpHubTab = 'composio' | 'toolkits' | 'servers' | 'allowlists' | 'grants';
+
 interface McpHubModalProps {
   open: boolean;
-  initialTab?: 'composio' | 'servers' | 'allowlists' | 'grants';
+  initialTab?: McpHubTab;
   agents: AgentRecord[];
   selectedAgentId: string | null;
   onClose: () => void;
@@ -41,7 +43,7 @@ const POPULAR_COMPOSIO_TOOLKITS = [
 ];
 
 export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgentId, onClose, onAgentsChanged }: McpHubModalProps) {
-  const [tab, setTab] = useState<'composio' | 'servers' | 'allowlists' | 'grants'>(initialTab);
+  const [tab, setTab] = useState<McpHubTab>(initialTab);
   const [servers, setServers] = useState<McpServerRecord[]>([]);
   const [builtInTools, setBuiltInTools] = useState<BuiltInToolMetadata[]>([]);
   const [grants, setGrants] = useState<ApprovalGrantRecord[]>([]);
@@ -90,6 +92,7 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
     useState<ComposioDefaultAgentAccess>('all_enabled_toolkits');
   const [composioToolkits, setComposioToolkits] = useState<ComposioToolkitRecord[]>([]);
   const [composioSearch, setComposioSearch] = useState('');
+  const [toolkitFilter, setToolkitFilter] = useState<'all' | 'enabled' | 'connected'>('all');
   const [composioBusy, setComposioBusy] = useState(false);
   const [composioConnectingSlug, setComposioConnectingSlug] = useState<string | null>(null);
   const [composioConnectLink, setComposioConnectLink] = useState<ComposioConnectLinkResult | null>(null);
@@ -174,6 +177,7 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
     setError(null);
     setNotice(null);
     setComposioConnectLink(null);
+    setToolkitFilter('all');
     void loadServersRef.current();
     void loadGrantsRef.current();
     void loadComposioRef.current(false);
@@ -557,6 +561,40 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
     setBindings(await api.listAgentMcpBindings(activeAgentId));
   };
 
+  const enabledToolkitSet = new Set(composioStatus?.enabledToolkits ?? []);
+  const connectedToolkitSet = new Set(
+    (composioStatus?.connectedAccounts ?? [])
+      .filter((a) => a.status === 'ACTIVE')
+      .map((a) => a.toolkitSlug),
+  );
+  const toolkitBadgeCount = new Set([...enabledToolkitSet, ...connectedToolkitSet]).size;
+
+  const toolkitMap = new Map<string, { slug: string; name: string; description?: string }>();
+  for (const tk of composioToolkits) {
+    toolkitMap.set(tk.slug, { slug: tk.slug, name: tk.name, description: tk.description });
+  }
+  if (toolkitFilter === 'enabled' || toolkitFilter === 'connected') {
+    const extraSlugs = toolkitFilter === 'enabled' ? enabledToolkitSet : connectedToolkitSet;
+    for (const slug of extraSlugs) {
+      if (!toolkitMap.has(slug)) {
+        toolkitMap.set(slug, { slug, name: slug });
+      }
+    }
+  }
+  const searchTerm = composioSearch.trim().toLowerCase();
+  const filteredToolkits = [...toolkitMap.values()].filter((tk) => {
+    if (toolkitFilter === 'enabled' && !enabledToolkitSet.has(tk.slug)) return false;
+    if (toolkitFilter === 'connected' && !connectedToolkitSet.has(tk.slug)) return false;
+    if (searchTerm && toolkitFilter !== 'all') {
+      return (
+        tk.slug.toLowerCase().includes(searchTerm) ||
+        tk.name.toLowerCase().includes(searchTerm) ||
+        (tk.description ?? '').toLowerCase().includes(searchTerm)
+      );
+    }
+    return true;
+  });
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
       <div
@@ -591,7 +629,7 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
 
         {/* Sub-tabs */}
         <div className="shrink-0 flex border-b px-4 gap-4 overflow-x-auto" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}>
-          {(['composio', 'servers', 'allowlists', 'grants'] as const).map((t) => (
+          {(['composio', 'toolkits', 'servers', 'allowlists', 'grants'] as const).map((t) => (
             <button
               key={t}
               type="button"
@@ -603,12 +641,14 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
               }}
             >
               {t === 'composio'
-                ? `COMPOSIO${composioStatus?.connectedAccountCount ? ` (${composioStatus.connectedAccountCount})` : ''}`
-                : t === 'servers'
-                  ? `MCP SERVERS (${servers.length})`
-                  : t === 'allowlists'
-                    ? 'AGENT ALLOWLISTS'
-                    : `STANDING APPROVALS (${grants.filter((g) => !g.revokedAt).length})`}
+                ? 'COMPOSIO'
+                : t === 'toolkits'
+                  ? `TOOLKITS${toolkitBadgeCount ? ` (${toolkitBadgeCount})` : ''}`
+                  : t === 'servers'
+                    ? `MCP SERVERS (${servers.length})`
+                    : t === 'allowlists'
+                      ? 'AGENT ALLOWLISTS'
+                      : `STANDING APPROVALS (${grants.filter((g) => !g.revokedAt).length})`}
             </button>
           ))}
         </div>
@@ -977,77 +1017,43 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
                 </div>
               </div>
 
-              {composioConnectLink && (
-                <div
-                  className="p-3 border control-radius flex items-center justify-between gap-3 flex-wrap"
-                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--accent-primary)' }}
-                >
-                  <div className="text-[11px]">
-                    <div className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
-                      OAUTH CONNECT LINK READY — {composioConnectLink.toolkitSlug.toUpperCase()}
-                    </div>
-                    <div style={{ color: 'var(--text-secondary)' }}>
-                      Complete sign-in in your browser, then click Refresh Accounts below.
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <a
-                      href={composioConnectLink.redirectUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold"
-                      style={{
-                        backgroundColor: 'var(--accent-bg-strong)',
-                        borderColor: 'var(--accent-primary)',
-                        color: 'var(--accent-primary)',
-                      }}
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      OPEN OAUTH LINK
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void loadComposio(true);
-                        setComposioConnectLink(null);
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] cursor-pointer"
-                      style={{
-                        borderColor: 'var(--status-success-muted)',
-                        backgroundColor: 'var(--status-success-bg)',
-                        color: 'var(--status-success)',
-                      }}
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      I&apos;VE SIGNED IN — REFRESH ACCOUNTS
-                    </button>
-                  </div>
-                </div>
-              )}
-
               {/* Connected Accounts */}
               {composioStatus?.configured && (
                 <div
                   className="p-3 border control-radius space-y-2"
                   style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="font-mono-tech text-[10.5px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
                       CONNECTED ACCOUNTS ({composioStatus.connectedAccounts.length})
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => void loadComposio(true)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
-                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      REFRESH
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setTab('toolkits')}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--accent-bg)',
+                          borderColor: 'var(--border-focus)',
+                          color: 'var(--accent-primary)',
+                        }}
+                      >
+                        OPEN TOOLKITS →
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void loadComposio(true)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        REFRESH
+                      </button>
+                    </div>
                   </div>
                   {composioStatus.connectedAccounts.length === 0 ? (
                     <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      No connected app accounts yet. Click Connect (OAuth) on any toolkit below.
+                      No connected app accounts yet. Open the Toolkits tab to browse and connect apps.
                     </div>
                   ) : (
                     <div className="space-y-1.5">
@@ -1091,9 +1097,82 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
                   )}
                 </div>
               )}
+            </div>
+          ) : tab === 'toolkits' ? (
+            !composioStatus?.configured ? (
+              <div
+                className="p-6 border control-radius text-center space-y-3"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="font-mono-tech text-[11px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+                  COMPOSIO NOT CONFIGURED YET
+                </div>
+                <p className="text-[11px] max-w-md mx-auto" style={{ color: 'var(--text-muted)' }}>
+                  Sign in with 1-click browser login or add a Vault-encrypted API key on the Composio tab to browse and connect 250+ app toolkits.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setTab('composio')}
+                  className="px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--accent-bg)',
+                    borderColor: 'var(--border-focus)',
+                    color: 'var(--accent-primary)',
+                  }}
+                >
+                  GO TO COMPOSIO SETUP
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {composioConnectLink && (
+                  <div
+                    className="p-3 border control-radius flex items-center justify-between gap-3 flex-wrap"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--accent-primary)' }}
+                  >
+                    <div className="text-[11px]">
+                      <div className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                        OAUTH CONNECT LINK READY — {composioConnectLink.toolkitSlug.toUpperCase()}
+                      </div>
+                      <div style={{ color: 'var(--text-secondary)' }}>
+                        Complete sign-in in your browser, then click Refresh Accounts below.
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <a
+                        href={composioConnectLink.redirectUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold"
+                        style={{
+                          backgroundColor: 'var(--accent-bg-strong)',
+                          borderColor: 'var(--accent-primary)',
+                          color: 'var(--accent-primary)',
+                        }}
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        OPEN OAUTH LINK
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void loadComposio(true);
+                          setComposioConnectLink(null);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                        style={{
+                          borderColor: 'var(--status-success-muted)',
+                          backgroundColor: 'var(--status-success-bg)',
+                          color: 'var(--status-success)',
+                        }}
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        I&apos;VE SIGNED IN — REFRESH ACCOUNTS
+                      </button>
+                    </div>
+                  </div>
+                )}
 
-              {/* Toolkits & OAuth Connect */}
-              {composioStatus?.configured && (
                 <div
                   className="p-3 border control-radius space-y-2.5"
                   style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
@@ -1102,156 +1181,212 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
                     <span className="font-mono-tech text-[10.5px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
                       TOOLKITS &amp; OAUTH CONNECT
                     </span>
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void handleComposioSearchToolkits();
-                      }}
-                      className="flex items-center gap-1.5"
-                    >
-                      <input
-                        value={composioSearch}
-                        onChange={(e) => setComposioSearch(e.target.value)}
-                        placeholder="Search toolkits..."
-                        className="px-2 py-1 border font-mono-tech text-[10.5px] outline-none"
-                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-                      />
-                      <button
-                        type="submit"
-                        disabled={composioBusy}
-                        className="px-2.5 py-1 border font-mono-tech text-[10px] cursor-pointer"
-                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}
-                      >
-                        SEARCH
-                      </button>
-                    </form>
-                  </div>
-
-                  <div className="flex flex-wrap gap-1">
-                    {POPULAR_COMPOSIO_TOOLKITS.map((slug) => (
-                      <button
-                        key={slug}
-                        type="button"
-                        onClick={() => void handleComposioSearchToolkits(slug)}
-                        className="px-1.5 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer hover:brightness-115"
-                        style={{
-                          backgroundColor: composioStatus.enabledToolkits.includes(slug) ? 'var(--accent-bg)' : 'var(--bg-input)',
-                          borderColor: composioStatus.enabledToolkits.includes(slug) ? 'var(--border-focus)' : 'var(--border-subtle)',
-                          color: composioStatus.enabledToolkits.includes(slug) ? 'var(--accent-primary)' : 'var(--text-muted)',
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleComposioSearchToolkits();
                         }}
+                        className="flex items-center gap-1.5"
                       >
-                        {slug}
+                        <input
+                          value={composioSearch}
+                          onChange={(e) => setComposioSearch(e.target.value)}
+                          placeholder="Search toolkits..."
+                          className="px-2 py-1 border font-mono-tech text-[10.5px] outline-none"
+                          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                        />
+                        <button
+                          type="submit"
+                          disabled={composioBusy}
+                          className="px-2.5 py-1 border font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
+                          style={{ borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}
+                        >
+                          SEARCH
+                        </button>
+                        {composioSearch.trim() !== '' && (
+                          <button
+                            type="button"
+                            disabled={composioBusy}
+                            onClick={() => void handleComposioSearchToolkits('')}
+                            className="px-2 py-1 border font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
+                            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                          >
+                            CLEAR
+                          </button>
+                        )}
+                      </form>
+                      <button
+                        type="button"
+                        onClick={() => void loadComposio(true)}
+                        className="inline-flex items-center gap-1 px-2 py-1 border font-mono-tech text-[10px] cursor-pointer"
+                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                        title="Refresh connected accounts and toolkit status"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        REFRESH
                       </button>
-                    ))}
+                    </div>
                   </div>
 
-                  <div className="space-y-1.5 max-h-72 overflow-y-auto pr-0.5">
-                    {composioToolkits.length === 0 ? (
-                      <div className="text-[11px] py-2" style={{ color: 'var(--text-muted)' }}>
-                        Search a toolkit name or pick a quick chip above.
-                      </div>
-                    ) : (
-                      composioToolkits.map((tk) => {
-                        const enabled = composioStatus.enabledToolkits.includes(tk.slug);
-                        const connected = composioStatus.connectedAccounts.some(
-                          (a) => a.toolkitSlug === tk.slug && a.status === 'ACTIVE',
-                        );
-                        return (
-                          <div
-                            key={tk.slug}
-                            className="p-2 border space-y-1.5"
-                            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-                          >
-                            <div className="flex items-center justify-between gap-2 flex-wrap">
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-semibold text-[11px]" style={{ color: 'var(--text-primary)' }}>
-                                    {tk.name}
-                                  </span>
-                                  <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                                    {tk.slug}
-                                  </span>
-                                  {connected && (
-                                    <span className="font-mono-tech text-[9px]" style={{ color: 'var(--status-success)' }}>
-                                      CONNECTED
-                                    </span>
-                                  )}
-                                </div>
-                                {tk.description && (
-                                  <div className="text-[10px] truncate max-w-md" style={{ color: 'var(--text-muted)' }}>
-                                    {tk.description}
-                                  </div>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <label className="inline-flex items-center gap-1 font-mono-tech text-[9.5px] cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={enabled}
-                                    onChange={() => void handleComposioToggleToolkit(tk.slug)}
-                                  />
-                                  <span style={{ color: enabled ? 'var(--accent-primary)' : 'var(--text-muted)' }}>
-                                    ENABLE
-                                  </span>
-                                </label>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleComposioInspectTools(tk.slug)}
-                                  className="px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
-                                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                                >
-                                  TOOLS
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={composioConnectingSlug === tk.slug}
-                                  onClick={() => void handleComposioConnect(tk.slug)}
-                                  className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
-                                  style={{
-                                    backgroundColor: 'var(--accent-bg)',
-                                    borderColor: 'var(--border-focus)',
-                                    color: 'var(--accent-primary)',
-                                  }}
-                                >
-                                  {composioConnectingSlug === tk.slug ? '...' : 'CONNECT (OAUTH)'}
-                                </button>
-                              </div>
-                            </div>
-
-                            {inspectedToolkit === tk.slug && (
-                              <div className="pt-1.5 border-t space-y-1 max-h-40 overflow-y-auto" style={{ borderColor: 'var(--border-subtle)' }}>
-                                {inspectedTools.length === 0 ? (
-                                  <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                                    Loading / no tools returned...
-                                  </div>
-                                ) : (
-                                  inspectedTools.map((tool) => (
-                                    <div key={tool.slug} className="font-mono-tech text-[9.5px] flex items-center justify-between gap-2">
-                                      <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
-                                        {tool.slug}
-                                      </span>
-                                      <span
-                                        style={{
-                                          color: HARD_FLOOR.has(tool.inferredRiskTier)
-                                            ? 'var(--status-danger)'
-                                            : 'var(--status-success)',
-                                        }}
-                                      >
-                                        [{tool.inferredRiskTier}]
-                                      </span>
-                                    </div>
-                                  ))
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })
-                    )}
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex flex-wrap gap-1">
+                      {POPULAR_COMPOSIO_TOOLKITS.map((slug) => (
+                        <button
+                          key={slug}
+                          type="button"
+                          onClick={() => {
+                            setToolkitFilter('all');
+                            void handleComposioSearchToolkits(slug);
+                          }}
+                          className="px-1.5 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer hover:brightness-115"
+                          style={{
+                            backgroundColor: enabledToolkitSet.has(slug) ? 'var(--accent-bg)' : 'var(--bg-input)',
+                            borderColor: enabledToolkitSet.has(slug) ? 'var(--border-focus)' : 'var(--border-subtle)',
+                            color: enabledToolkitSet.has(slug) ? 'var(--accent-primary)' : 'var(--text-muted)',
+                          }}
+                        >
+                          {slug}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {(
+                        [
+                          { id: 'all', label: 'ALL' },
+                          { id: 'enabled', label: `ENABLED (${enabledToolkitSet.size})` },
+                          { id: 'connected', label: `CONNECTED (${connectedToolkitSet.size})` },
+                        ] as const
+                      ).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setToolkitFilter(f.id)}
+                          className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor: toolkitFilter === f.id ? 'var(--accent-bg)' : 'var(--bg-input)',
+                            borderColor: toolkitFilter === f.id ? 'var(--border-focus)' : 'var(--border-subtle)',
+                            color: toolkitFilter === f.id ? 'var(--accent-primary)' : 'var(--text-muted)',
+                          }}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
-              )}
-            </div>
+
+                <div className="space-y-1.5">
+                  {filteredToolkits.length === 0 ? (
+                    <div
+                      className="p-4 border text-center text-[11px]"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                    >
+                      {toolkitFilter === 'enabled'
+                        ? 'No enabled toolkits match the current filter.'
+                        : toolkitFilter === 'connected'
+                          ? 'No connected toolkits match the current filter.'
+                          : 'Search a toolkit name or pick a quick chip above.'}
+                    </div>
+                  ) : (
+                    filteredToolkits.map((tk) => {
+                      const enabled = enabledToolkitSet.has(tk.slug);
+                      const connected = connectedToolkitSet.has(tk.slug);
+                      return (
+                        <div
+                          key={tk.slug}
+                          className="p-2.5 border space-y-1.5"
+                          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="font-semibold text-[11]" style={{ color: 'var(--text-primary)' }}>
+                                  {tk.name}
+                                </span>
+                                <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                                  {tk.slug}
+                                </span>
+                                {connected && (
+                                  <span className="font-mono-tech text-[9px]" style={{ color: 'var(--status-success)' }}>
+                                    CONNECTED
+                                  </span>
+                                )}
+                              </div>
+                              {tk.description && (
+                                <div className="text-[10px] truncate max-w-lg" style={{ color: 'var(--text-muted)' }}>
+                                  {tk.description}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <label className="inline-flex items-center gap-1 font-mono-tech text-[9.5px] cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={enabled}
+                                  onChange={() => void handleComposioToggleToolkit(tk.slug)}
+                                />
+                                <span style={{ color: enabled ? 'var(--accent-primary)' : 'var(--text-muted)' }}>
+                                  ENABLE
+                                </span>
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => void handleComposioInspectTools(tk.slug)}
+                                className="px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                              >
+                                TOOLS
+                              </button>
+                              <button
+                                type="button"
+                                disabled={composioConnectingSlug === tk.slug}
+                                onClick={() => void handleComposioConnect(tk.slug)}
+                                className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                                style={{
+                                  backgroundColor: 'var(--accent-bg)',
+                                  borderColor: 'var(--border-focus)',
+                                  color: 'var(--accent-primary)',
+                                }}
+                              >
+                                {composioConnectingSlug === tk.slug ? '...' : 'CONNECT (OAUTH)'}
+                              </button>
+                            </div>
+                          </div>
+
+                          {inspectedToolkit === tk.slug && (
+                            <div className="pt-1.5 border-t space-y-1 max-h-56 overflow-y-auto" style={{ borderColor: 'var(--border-subtle)' }}>
+                              {inspectedTools.length === 0 ? (
+                                <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                                  Loading / no tools returned...
+                                </div>
+                              ) : (
+                                inspectedTools.map((tool) => (
+                                  <div key={tool.slug} className="font-mono-tech text-[9.5px] flex items-center justify-between gap-2">
+                                    <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
+                                      {tool.slug}
+                                    </span>
+                                    <span
+                                      style={{
+                                        color: HARD_FLOOR.has(tool.inferredRiskTier)
+                                          ? 'var(--status-danger)'
+                                          : 'var(--status-success)',
+                                      }}
+                                    >
+                                      [{tool.inferredRiskTier}]
+                                    </span>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )
           ) : tab === 'servers' ? (
             <>
               {!adding ? (

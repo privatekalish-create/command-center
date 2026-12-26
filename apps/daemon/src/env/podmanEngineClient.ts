@@ -121,7 +121,7 @@ export class PodmanEngineClient extends OciHttpEngineClient {
       displayName: 'Podman',
       endpoint: endpoint ?? resolveDefaultPodmanEndpoint(),
       cliBinary: 'podman',
-      defaultUsernsMode: process.platform === 'linux' ? 'keep-id' : undefined,
+      defaultUsernsMode: 'keep-id:uid=1000,gid=1000',
       tryLocalhostImagePrefix: true,
     });
   }

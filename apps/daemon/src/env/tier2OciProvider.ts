@@ -739,6 +739,13 @@ export class Tier2OciSelector {
         }
         return p.transport.captureScreenshot(containerId);
       },
+      async getCgroupCapabilities() {
+        const active = await selector.resolveActiveProvider();
+        if (!active?.transport.getCgroupCapabilities) {
+          return { memory: true, cpu: true, pids: true, rootless: null };
+        }
+        return active.transport.getCgroupCapabilities();
+      },
     };
   }
 }

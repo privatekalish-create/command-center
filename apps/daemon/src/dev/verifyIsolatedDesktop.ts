@@ -15,15 +15,16 @@ import type {
 import { createDaemonApp } from '../index.js';
 import { detectBrowserExecutable } from '../browser/browserManager.js';
 import { evaluateToolCall } from '../safety/policyEngine.js';
-import type {
-  CreateOciContainerOptions,
-  OciContainerInspect,
-  OciContainerSummary,
-  OciEngineTransport,
-  OciExecOptions,
-  OciExecResult,
-  OciImageInfo,
-  WslStatusInfo,
+import {
+  OciHttpEngineClient,
+  type CreateOciContainerOptions,
+  type OciContainerInspect,
+  type OciContainerSummary,
+  type OciEngineTransport,
+  type OciExecOptions,
+  type OciExecResult,
+  type OciImageInfo,
+  type WslStatusInfo,
 } from '../env/ociTransport.js';
 
 const TINY_PNG = Buffer.from(
@@ -1010,7 +1011,328 @@ async function main(): Promise<void> {
     }
     pass('12. Podman cgroup v2 memory.max fallback', 'detected crun memory.max failure, recreated with omitCgroupLimits, started cleanly');
 
-    console.log('\nALL 12/12 ISOLATED DESKTOP VERIFICATION CHECKS PASSED');
+    // Check 13: Stale rootless Podman container without keep-id (or exited with error) is recreated cleanly
+    {
+      const { ContainerDesktopRuntime } = await import('../env/containerDesktopRuntime.js');
+      const { PodmanEngineClient } = await import('../env/podmanEngineClient.js');
+      const { EventBus } = await import('../runtime/eventBus.js');
+      const { SecretRedactor } = await import('../vault/secretRedactor.js');
+
+      const probeClient = new PodmanEngineClient('//./pipe/unused');
+      assert.equal(
+        (probeClient as unknown as { defaultUsernsMode?: string }).defaultUsernsMode,
+        'keep-id:uid=1000,gid=1000',
+      );
+
+      let removedOld = false;
+      let createdNew = false;
+      let stalePresent = true;
+      const usernsMockTransport: OciEngineTransport = {
+        engineKind: 'oci-podman',
+        displayName: 'Podman',
+        endpoint: '//./pipe/mock-podman-userns',
+        isInstalled: () => true,
+        ping: async () => true,
+        getVersion: async () => ({ version: '5.8.11', apiVersion: '1.44' }),
+        getCgroupCapabilities: async () => ({ memory: false, cpu: false, pids: false, rootless: true }),
+        inspectImage: async () => ({
+          id: 'img-userns-1',
+          repoTags: ['command-center-desktop:latest'],
+          created: new Date().toISOString(),
+          size: 100,
+        }),
+        buildImage: async () => ({ exitCode: 0 }),
+        listContainers: async () => [],
+        inspectContainer: async (idOrName) => {
+          if (idOrName.startsWith('cc-desktop-') && stalePresent) {
+            return {
+              id: 'ctr-stale-no-keepid',
+              name: idOrName,
+              imageId: 'img-userns-1',
+              state: { status: 'exited', running: false, startedAt: null, finishedAt: null, exitCode: 1 },
+              ports: {},
+              mounts: [],
+              env: [],
+              hostConfig: {
+                memory: 0,
+                nanoCpus: 0,
+                pidsLimit: 0,
+                capDrop: ['ALL'],
+                securityOpt: ['no-new-privileges:true'],
+                usernsMode: '',
+              },
+            };
+          }
+          if (idOrName === 'ctr-fresh-keepid') {
+            return {
+              id: 'ctr-fresh-keepid',
+              name: 'cc-desktop-fresh',
+              imageId: 'img-userns-1',
+              state: { status: 'running', running: true, startedAt: new Date().toISOString(), finishedAt: null, exitCode: 0 },
+              ports: {},
+              mounts: [],
+              env: [],
+              hostConfig: {
+                memory: 0,
+                nanoCpus: 0,
+                pidsLimit: 0,
+                capDrop: ['ALL'],
+                securityOpt: ['no-new-privileges:true'],
+                usernsMode: 'keep-id:uid=1000,gid=1000',
+              },
+            };
+          }
+          return null;
+        },
+        createContainer: async () => {
+          createdNew = true;
+          return { id: 'ctr-fresh-keepid' };
+        },
+        startContainer: async () => {},
+        stopContainer: async () => {},
+        removeContainer: async (id) => {
+          if (id === 'ctr-stale-no-keepid') {
+            removedOld = true;
+            stalePresent = false;
+          }
+        },
+        execCommand: async () => ({
+          exitCode: 0,
+          stdout: '_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x200001\n',
+          stderr: '',
+          killed: false,
+        }),
+        killExec: async () => {},
+        checkWslStatus: async () => ({ installed: true, version: '2', distros: [] }),
+        getVncProxyTarget: () => null,
+      };
+      const usernsRuntime = new ContainerDesktopRuntime(
+        tempDir,
+        daemon.store,
+        new EventBus(),
+        new SecretRedactor(),
+        usernsMockTransport,
+      );
+      const res = await usernsRuntime.wakeDesktop(alphaSmart);
+      assert.equal(res.status, 'running');
+      assert.equal(removedOld, true, 'Expected stale container without keep-id to be removed');
+      assert.equal(createdNew, true, 'Expected fresh container to be created');
+
+      // Healthy stopped Podman container reporting HostConfig.UsernsMode="private" must be reused (not recreated)
+      let reusedRemoveCount = 0;
+      let reusedCreateCount = 0;
+      let healthyStarted = false;
+      const reuseMockTransport: OciEngineTransport = {
+        ...usernsMockTransport,
+        inspectContainer: async (idOrName) => ({
+          id: 'ctr-healthy-private',
+          name: idOrName,
+          imageId: 'img-userns-1',
+          state: {
+            status: healthyStarted ? 'running' : 'exited',
+            running: healthyStarted,
+            startedAt: healthyStarted ? new Date().toISOString() : null,
+            finishedAt: null,
+            exitCode: 0,
+          },
+          ports: {},
+          mounts: [],
+          env: [],
+          labels: { 'cc.userns': 'keep-id:uid=1000,gid=1000' },
+          hostConfig: {
+            memory: 0,
+            nanoCpus: 0,
+            pidsLimit: 0,
+            capDrop: ['ALL'],
+            securityOpt: ['no-new-privileges:true'],
+            usernsMode: 'private',
+          },
+        }),
+        createContainer: async () => {
+          reusedCreateCount += 1;
+          return { id: 'ctr-should-not-create' };
+        },
+        startContainer: async () => {
+          healthyStarted = true;
+        },
+        removeContainer: async () => {
+          reusedRemoveCount += 1;
+        },
+      };
+      const reuseRuntime = new ContainerDesktopRuntime(
+        tempDir,
+        daemon.store,
+        new EventBus(),
+        new SecretRedactor(),
+        reuseMockTransport,
+      );
+      const reuseRes = await reuseRuntime.wakeDesktop(alphaSmart);
+      assert.equal(reuseRes.status, 'running');
+      assert.equal(reusedRemoveCount, 0, 'Healthy Podman container with usernsMode="private" must NOT be removed');
+      assert.equal(reusedCreateCount, 0, 'Healthy Podman container with usernsMode="private" must NOT be recreated');
+      reuseRuntime.dispose();
+      usernsRuntime.dispose();
+    }
+    pass('13. Rootless Podman keep-id & stale container recreate', 'defaultUsernsMode=keep-id:uid=1000,gid=1000; stale recreated; private reused');
+
+    // ── Check 14: OCI execCommand HTTP 101 Upgrade + Windows named-pipe EOF stall drain ──
+    {
+      const pipePath =
+        process.platform === 'win32'
+          ? `//./pipe/cc-verify-exec-${crypto.randomUUID().slice(0, 8)}`
+          : path.join(os.tmpdir(), `cc-verify-exec-${crypto.randomUUID().slice(0, 8)}.sock`);
+      const frame = (streamType: 1 | 2, text: string): Buffer => {
+        const payload = Buffer.from(text, 'utf-8');
+        const hdr = Buffer.alloc(8);
+        hdr[0] = streamType;
+        hdr.writeUInt32BE(payload.length, 4);
+        return Buffer.concat([hdr, payload]);
+      };
+
+      let stallRunning = true;
+      let stallSocketClosed = false;
+      let nextExecId = 'exec-upgrade-1';
+      let sawUpgradeHeaders = false;
+      const openUpgradeSockets = new Set<net.Socket>();
+
+      const mockSrv = http.createServer((req, res) => {
+        const url = req.url ?? '';
+        req.resume();
+        if (req.method === 'POST' && url.endsWith('/exec')) {
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ Id: nextExecId }));
+          return;
+        }
+        if (req.method === 'GET' && url === '/exec/exec-upgrade-1/json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ Running: false, ExitCode: 0 }));
+          return;
+        }
+        if (req.method === 'GET' && url === '/exec/exec-stall-2/json') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ Running: stallRunning, ExitCode: stallRunning ? 0 : 7 }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      mockSrv.on('upgrade', (req, rawSocket) => {
+        const socket = rawSocket as net.Socket;
+        openUpgradeSockets.add(socket);
+        socket.on('close', () => openUpgradeSockets.delete(socket));
+        const url = req.url ?? '';
+        if (
+          String(req.headers.connection ?? '').toLowerCase().includes('upgrade') &&
+          String(req.headers.upgrade ?? '').toLowerCase() === 'tcp'
+        ) {
+          sawUpgradeHeaders = true;
+        }
+        if (url === '/exec/exec-upgrade-1/start') {
+          socket.write(
+            'HTTP/1.1 101 Switching Protocols\r\n' +
+              'Content-Type: application/vnd.docker.raw-stream\r\n' +
+              'Connection: Upgrade\r\n' +
+              'Upgrade: tcp\r\n\r\n',
+          );
+          socket.write(frame(1, 'HEAD_OUT_'));
+          setTimeout(() => {
+            if (!socket.destroyed) {
+              socket.write(frame(2, 'TAIL_ERR\n'));
+              socket.end();
+            }
+          }, 20);
+          return;
+        }
+        if (url === '/exec/exec-stall-2/start') {
+          socket.on('end', () => {
+            stallSocketClosed = true;
+          });
+          socket.on('close', () => {
+            stallSocketClosed = true;
+          });
+          socket.write(
+            'HTTP/1.1 101 Switching Protocols\r\n' +
+              'Content-Type: application/vnd.docker.raw-stream\r\n' +
+              'Connection: Upgrade\r\n' +
+              'Upgrade: tcp\r\n\r\n',
+          );
+          socket.write(frame(1, 'PART1_'));
+          setTimeout(() => {
+            stallRunning = false;
+          }, 50);
+          setTimeout(() => {
+            if (!socket.destroyed) {
+              socket.write(frame(1, 'PART2_OK\n'));
+            }
+          }, 90);
+          // Intentionally leave socket open forever (simulates Windows win-sshproxy zero-byte CloseWrite).
+          return;
+        }
+        socket.destroy();
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        mockSrv.once('error', reject);
+        mockSrv.listen(pipePath, () => resolve());
+      });
+
+      try {
+        const client = new OciHttpEngineClient({
+          engineKind: 'oci-podman',
+          displayName: 'MockPipe',
+          endpoint: pipePath,
+          cliBinary: 'podman',
+        });
+
+        nextExecId = 'exec-upgrade-1';
+        const t1 = Date.now();
+        const r1 = await client.execCommand('ctr-1', { cmd: ['echo', 'hi'], timeoutMs: 5_000 });
+        const d1 = Date.now() - t1;
+        assert.equal(sawUpgradeHeaders, true, 'execCommand must send Connection: Upgrade and Upgrade: tcp');
+        assert.equal(r1.killed, false);
+        assert.equal(r1.exitCode, 0);
+        assert.equal(r1.stdout, 'HEAD_OUT_');
+        assert.equal(r1.stderr, 'TAIL_ERR\n');
+        assert.ok(d1 < 2_000, `exec-upgrade-1 took too long: ${d1}ms`);
+
+        if (process.platform === 'win32') {
+          nextExecId = 'exec-stall-2';
+          stallRunning = true;
+          stallSocketClosed = false;
+          const t2 = Date.now();
+          const r2 = await client.execCommand('ctr-1', { cmd: ['sh', '-c', 'stall'], timeoutMs: 5_000 });
+          const d2 = Date.now() - t2;
+          assert.equal(r2.killed, false, 'Windows named-pipe EOF stall must NOT hit timeout');
+          assert.equal(r2.exitCode, 7);
+          assert.equal(r2.stdout, 'PART1_PART2_OK\n', 'Post-Running:false drain must preserve trailing output');
+          assert.ok(d2 < 2_000, `exec-stall-2 took too long: ${d2}ms`);
+          await new Promise((r) => setTimeout(r, 80));
+          assert.equal(stallSocketClosed, true, 'Stalled named-pipe socket must be closed to avoid pipe leaks');
+        }
+      } finally {
+        for (const s of openUpgradeSockets) {
+          s.destroy();
+        }
+        mockSrv.closeAllConnections?.();
+        await new Promise<void>((resolve) => mockSrv.close(() => resolve()));
+        if (process.platform !== 'win32') {
+          try {
+            fs.rmSync(pipePath, { force: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    pass(
+      '14. OCI execCommand HTTP 101 Upgrade & Windows pipe EOF drain',
+      process.platform === 'win32'
+        ? '101 upgrade + stalled EOF drained cleanly with zero truncation & zero pipe leak'
+        : '101 upgrade stdout/stderr demux verified',
+    );
+
+    console.log('\nALL 14/14 ISOLATED DESKTOP VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await fixture.close();

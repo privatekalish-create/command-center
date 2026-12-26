@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import type net from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -37,12 +38,14 @@ export interface OciContainerInspect {
   ports: Record<string, Array<{ hostIp: string; hostPort: string }>>;
   mounts: Array<{ source: string; destination: string; rw: boolean }>;
   env: string[];
+  labels?: Record<string, string>;
   hostConfig: {
     memory: number;
     nanoCpus: number;
     pidsLimit: number;
     capDrop: string[];
     securityOpt: string[];
+    usernsMode?: string;
   };
 }
 
@@ -149,6 +152,7 @@ export interface OciEngineTransport {
   getVncProxyTarget(container: OciContainerInspect): string | null;
   captureScreenshot?(containerId: string): Promise<Buffer>;
   getTransportForKind?(kind: OciEngineKind): OciEngineTransport | null;
+  getCgroupCapabilities?(): Promise<{ memory: boolean; cpu: boolean; pids: boolean; rootless?: boolean | null }>;
 }
 
 export function resolveDesktopImageDir(): string {
@@ -208,7 +212,13 @@ export class OciHttpEngineClient implements OciEngineTransport {
   protected readonly cliBinary: string;
   protected readonly defaultUsernsMode?: string;
   protected readonly tryLocalhostImagePrefix: boolean;
-  private cachedCgroupCaps: { memory: boolean; cpu: boolean; pids: boolean; at: number } | null = null;
+  private cachedCgroupCaps: {
+    memory: boolean;
+    cpu: boolean;
+    pids: boolean;
+    rootless: boolean | null;
+    at: number;
+  } | null = null;
 
   constructor(opts: OciHttpEngineClientOptions) {
     this.engineKind = opts.engineKind;
@@ -219,6 +229,13 @@ export class OciHttpEngineClient implements OciEngineTransport {
     this.tryLocalhostImagePrefix = Boolean(opts.tryLocalhostImagePrefix);
   }
 
+  private isWindowsNamedPipe(): boolean {
+    return (
+      process.platform === 'win32' &&
+      (this.endpoint.startsWith('//./pipe/') || this.endpoint.startsWith('\\\\.\\pipe\\'))
+    );
+  }
+
   protected requestJson<T>(
     method: string,
     reqPath: string,
@@ -227,18 +244,21 @@ export class OciHttpEngineClient implements OciEngineTransport {
   ): Promise<{ status: number; data: T }> {
     return new Promise((resolve, reject) => {
       const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf-8') : undefined;
+      const winPipe = this.isWindowsNamedPipe();
+      const headers: http.OutgoingHttpHeaders = {};
+      if (winPipe) headers.Connection = 'close';
+      if (payload) {
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = payload.length;
+      }
       const req = http.request(
         {
           socketPath: this.endpoint,
           path: reqPath,
           method,
           timeout: timeoutMs,
-          headers: payload
-            ? {
-                'Content-Type': 'application/json',
-                'Content-Length': payload.length,
-              }
-            : undefined,
+          ...(winPipe ? { agent: false } : {}),
+          headers: Object.keys(headers).length > 0 ? headers : undefined,
         },
         (res) => {
           const chunks: Buffer[] = [];
@@ -402,13 +422,14 @@ export class OciHttpEngineClient implements OciEngineTransport {
         State: { Status: string; Running: boolean; StartedAt?: string; FinishedAt?: string; ExitCode?: number };
         NetworkSettings?: { Ports?: Record<string, Array<{ HostIp: string; HostPort: string }> | null> };
         Mounts?: Array<{ Source: string; Destination: string; RW: boolean }>;
-        Config?: { Env?: string[] };
+        Config?: { Env?: string[]; Labels?: Record<string, string> };
         HostConfig?: {
           Memory?: number;
           NanoCpus?: number;
           PidsLimit?: number;
           CapDrop?: string[];
           SecurityOpt?: string[];
+          UsernsMode?: string;
         };
       }>('GET', `/containers/${encodeURIComponent(idOrName)}/json`, undefined, 5_000);
       if (res.status !== 200) return null;
@@ -434,12 +455,14 @@ export class OciHttpEngineClient implements OciEngineTransport {
           rw: Boolean(m.RW),
         })),
         env: res.data.Config?.Env ?? [],
+        labels: res.data.Config?.Labels ?? {},
         hostConfig: {
           memory: Number(res.data.HostConfig?.Memory ?? 0),
           nanoCpus: Number(res.data.HostConfig?.NanoCpus ?? 0),
           pidsLimit: Number(res.data.HostConfig?.PidsLimit ?? 0),
           capDrop: res.data.HostConfig?.CapDrop ?? [],
           securityOpt: res.data.HostConfig?.SecurityOpt ?? [],
+          usernsMode: String(res.data.HostConfig?.UsernsMode ?? ''),
         },
       };
     } catch {
@@ -447,32 +470,45 @@ export class OciHttpEngineClient implements OciEngineTransport {
     }
   }
 
-  async getCgroupCapabilities(): Promise<{ memory: boolean; cpu: boolean; pids: boolean }> {
+  async getCgroupCapabilities(): Promise<{
+    memory: boolean;
+    cpu: boolean;
+    pids: boolean;
+    rootless: boolean | null;
+  }> {
     const now = Date.now();
     if (this.cachedCgroupCaps && now - this.cachedCgroupCaps.at < 30_000) {
       return {
         memory: this.cachedCgroupCaps.memory,
         cpu: this.cachedCgroupCaps.cpu,
         pids: this.cachedCgroupCaps.pids,
+        rootless: this.cachedCgroupCaps.rootless,
       };
     }
 
-    let caps = { memory: true, cpu: true, pids: true };
+    let caps: { memory: boolean; cpu: boolean; pids: boolean; rootless: boolean | null } = {
+      memory: true,
+      cpu: true,
+      pids: true,
+      rootless: null,
+    };
     if (this.engineKind === 'oci-podman') {
       for (const infoPath of ['/v5.0.0/libpod/info', '/v4.0.0/libpod/info', '/libpod/info']) {
         try {
-          const res = await this.requestJson<{ host?: { cgroupControllers?: unknown[] } }>(
-            'GET',
-            infoPath,
-            undefined,
-            3_000,
-          );
+          const res = await this.requestJson<{
+            host?: { cgroupControllers?: unknown[]; security?: { rootless?: boolean } };
+          }>('GET', infoPath, undefined, 3_000);
           if (res.status === 200 && Array.isArray(res.data?.host?.cgroupControllers)) {
             const set = new Set(res.data.host.cgroupControllers.map((c) => String(c).toLowerCase()));
+            const rootless =
+              typeof res.data.host.security?.rootless === 'boolean'
+                ? res.data.host.security.rootless
+                : null;
             caps = {
               memory: set.has('memory'),
               cpu: set.has('cpu'),
               pids: set.has('pids'),
+              rootless,
             };
             this.cachedCgroupCaps = { ...caps, at: now };
             return caps;
@@ -494,6 +530,7 @@ export class OciHttpEngineClient implements OciEngineTransport {
           memory: res.data.MemoryLimit !== false,
           cpu: res.data.CpuCfsQuota !== false,
           pids: res.data.PidsLimit !== false,
+          rootless: null,
         };
       }
     } catch {
@@ -527,7 +564,9 @@ export class OciHttpEngineClient implements OciEngineTransport {
       hostConfig.PidsLimit = opts.pidsLimit;
     }
     if (opts.networkMode) hostConfig.NetworkMode = opts.networkMode;
-    if (usernsMode) hostConfig.UsernsMode = usernsMode;
+    if (usernsMode && !(usernsMode.startsWith('keep-id') && caps.rootless === false)) {
+      hostConfig.UsernsMode = usernsMode;
+    }
 
     const body = {
       Image: opts.image,
@@ -548,7 +587,7 @@ export class OciHttpEngineClient implements OciEngineTransport {
       'POST',
       `/containers/create?name=${encodeURIComponent(opts.name)}`,
       body,
-      20_000,
+      120_000,
     );
     if (res.status < 200 || res.status >= 300 || !res.data?.Id) {
       throw new Error(`Failed to create container (${this.displayName}): ${res.data?.message ?? `HTTP ${res.status}`}`);
@@ -603,6 +642,7 @@ export class OciHttpEngineClient implements OciEngineTransport {
       'POST',
       `/containers/${encodeURIComponent(containerId)}/exec`,
       {
+        AttachStdin: false,
         AttachStdout: true,
         AttachStderr: true,
         Tty: false,
@@ -621,39 +661,89 @@ export class OciHttpEngineClient implements OciEngineTransport {
     let stdout = '';
     let stderr = '';
     let killed = false;
+    let inspectedExitCode: number | null = null;
 
+    const winPipe = this.isWindowsNamedPipe();
     const startBody = Buffer.from(JSON.stringify({ Detach: false, Tty: false }), 'utf-8');
     await new Promise<void>((resolve) => {
-      const req = http.request(
-        {
-          socketPath: this.endpoint,
-          path: `/exec/${encodeURIComponent(execId)}/start`,
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': startBody.length,
+      let finished = false;
+      let upgradedSocket: net.Socket | null = null;
+      let pollTimer: ReturnType<typeof setTimeout> | null = null;
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
+      let hardDrainTimer: ReturnType<typeof setTimeout> | null = null;
+      let runningFalseSeenAt: number | null = null;
+      let lastDataAt = Date.now();
+      let pending: Buffer = Buffer.alloc(0);
+      let req: http.ClientRequest | null = null;
+
+      const DRAIN_IDLE_MS = 120;
+      const DRAIN_MAX_MS = 2_000;
+
+      const clearTimers = () => {
+        clearTimeout(timeoutTimer);
+        if (pollTimer) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+        if (drainTimer) {
+          clearTimeout(drainTimer);
+          drainTimer = null;
+        }
+        if (hardDrainTimer) {
+          clearTimeout(hardDrainTimer);
+          hardDrainTimer = null;
+        }
+      };
+
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearTimers();
+        opts.signal?.removeEventListener('abort', abortHandler);
+        if (upgradedSocket && !upgradedSocket.destroyed) {
+          upgradedSocket.destroy();
+        }
+        if (req && !req.destroyed) {
+          req.destroy();
+        }
+        resolve();
+      };
+
+      const scheduleDrain = () => {
+        if (finished) return;
+        if (drainTimer) {
+          clearTimeout(drainTimer);
+          drainTimer = null;
+        }
+        const elapsedSinceExit = runningFalseSeenAt !== null ? Date.now() - runningFalseSeenAt : 0;
+        const remainingCap = Math.max(0, DRAIN_MAX_MS - elapsedSinceExit);
+        if (remainingCap === 0) {
+          finish();
+          return;
+        }
+        drainTimer = setTimeout(() => finish(), Math.min(DRAIN_IDLE_MS, remainingCap));
+        drainTimer.unref?.();
+      };
+
+      const handleChunk = (chunk: Buffer) => {
+        if (!chunk || chunk.length === 0) return;
+        lastDataAt = Date.now();
+        pending = Buffer.concat([pending, chunk]) as Buffer;
+        pending = demuxOciStream(
+          pending,
+          (out) => {
+            if (stdout.length < maxBytes) stdout += out.slice(0, maxBytes - stdout.length);
+            opts.onStdout?.(out);
           },
-        },
-        (res) => {
-          let pending: Buffer = Buffer.alloc(0);
-          res.on('data', (chunk: Buffer) => {
-            pending = Buffer.concat([pending, chunk]) as Buffer;
-            pending = demuxOciStream(
-              pending,
-              (out) => {
-                if (stdout.length < maxBytes) stdout += out.slice(0, maxBytes - stdout.length);
-                opts.onStdout?.(out);
-              },
-              (err) => {
-                if (stderr.length < maxBytes) stderr += err.slice(0, maxBytes - stderr.length);
-                opts.onStderr?.(err);
-              },
-            ) as Buffer;
-          });
-          res.on('end', () => resolve());
-          res.on('error', () => resolve());
-        },
-      );
+          (err) => {
+            if (stderr.length < maxBytes) stderr += err.slice(0, maxBytes - stderr.length);
+            opts.onStderr?.(err);
+          },
+        ) as Buffer;
+        if (runningFalseSeenAt !== null) {
+          scheduleDrain();
+        }
+      };
 
       const abortHandler = () => {
         if (!killed) {
@@ -661,50 +751,143 @@ export class OciHttpEngineClient implements OciEngineTransport {
           if (opts.pidTag) {
             void this.killExec(containerId, opts.pidTag);
           }
-          req.destroy();
-          resolve();
+          finish();
         }
       };
+
       opts.signal?.addEventListener('abort', abortHandler, { once: true });
-      const timer = setTimeout(abortHandler, timeoutMs);
-      timer.unref?.();
+      const timeoutTimer = setTimeout(abortHandler, timeoutMs);
+      timeoutTimer.unref?.();
+
+      req = http.request(
+        {
+          socketPath: this.endpoint,
+          path: `/exec/${encodeURIComponent(execId)}/start`,
+          method: 'POST',
+          agent: false,
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': startBody.length,
+            Connection: 'Upgrade',
+            Upgrade: 'tcp',
+          },
+        },
+        (res) => {
+          res.on('data', (chunk: Buffer) => handleChunk(chunk));
+          res.on('end', () => finish());
+          res.on('close', () => finish());
+          res.on('error', () => finish());
+        },
+      );
+
+      req.on('upgrade', (_res, socket, head) => {
+        upgradedSocket = socket;
+        if (head && head.length > 0) {
+          handleChunk(head);
+        }
+        socket.on('data', (chunk: Buffer) => handleChunk(chunk));
+        socket.on('end', () => finish());
+        socket.on('close', () => finish());
+        socket.on('error', (err) => {
+          if (!killed && !finished) stderr += err.message;
+          finish();
+        });
+      });
 
       req.on('error', (err) => {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener('abort', abortHandler);
-        if (!killed) stderr += err.message;
-        resolve();
+        if (!killed && !finished) stderr += err.message;
+        finish();
       });
-      req.on('close', () => {
-        clearTimeout(timer);
-        opts.signal?.removeEventListener('abort', abortHandler);
-      });
+
+      // On Windows named pipes (Podman win-sshproxy / go-winio), remote EOF is sent as
+      // a zero-byte message that Node.js/libuv ignores, so socket 'end'/'close' never fires.
+      // Poll /exec/:id/json and drain until idle after Running === false (never call socket.end()
+      // on upgrade because that prematurely aborts long-running commands before output arrives).
+      if (winPipe) {
+        const pollDelays = [50, 100, 200];
+        let pollStep = 0;
+        const schedulePoll = () => {
+          if (finished) return;
+          const delay = pollDelays[Math.min(pollStep, pollDelays.length - 1)];
+          pollStep += 1;
+          pollTimer = setTimeout(async () => {
+            pollTimer = null;
+            if (finished) return;
+            try {
+              const inspect = await this.requestJson<{ Running?: boolean; ExitCode?: number }>(
+                'GET',
+                `/exec/${encodeURIComponent(execId)}/json`,
+                undefined,
+                3_000,
+              );
+              if (finished) return;
+              if (inspect.status === 200 && inspect.data && inspect.data.Running === false) {
+                inspectedExitCode = typeof inspect.data.ExitCode === 'number' ? inspect.data.ExitCode : 0;
+                runningFalseSeenAt = Date.now();
+                hardDrainTimer = setTimeout(() => finish(), DRAIN_MAX_MS);
+                hardDrainTimer.unref?.();
+                const quietMs = Date.now() - lastDataAt;
+                if (quietMs >= DRAIN_IDLE_MS) {
+                  finish();
+                } else {
+                  drainTimer = setTimeout(() => finish(), DRAIN_IDLE_MS - quietMs);
+                  drainTimer.unref?.();
+                }
+                return;
+              }
+            } catch {
+              // ignore transient poll error; retry until exec finishes or times out
+            }
+            schedulePoll();
+          }, delay);
+          pollTimer.unref?.();
+        };
+        schedulePoll();
+      }
+
       req.write(startBody);
       req.end();
     });
 
     if (opts.pidTag) {
-      void this.requestJson('POST', `/containers/${encodeURIComponent(containerId)}/exec`, {
+      void this.requestJson<{ Id?: string }>('POST', `/containers/${encodeURIComponent(containerId)}/exec`, {
+        AttachStdin: false,
         AttachStdout: false,
         AttachStderr: false,
         Cmd: ['/bin/rm', '-f', `/tmp/cc-exec-${opts.pidTag}.pid`],
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (res.data?.Id) {
+            return this.requestJson(
+              'POST',
+              `/exec/${encodeURIComponent(res.data.Id)}/start`,
+              { Detach: true, Tty: false },
+              5_000,
+            );
+          }
+          return undefined;
+        })
+        .catch(() => {});
     }
 
     let exitCode: number | null = killed ? null : 0;
     if (!killed) {
-      try {
-        const inspect = await this.requestJson<{ ExitCode?: number }>(
-          'GET',
-          `/exec/${encodeURIComponent(execId)}/json`,
-          undefined,
-          5_000,
-        );
-        if (typeof inspect.data?.ExitCode === 'number') {
-          exitCode = inspect.data.ExitCode;
+      if (typeof inspectedExitCode === 'number') {
+        exitCode = inspectedExitCode;
+      } else {
+        try {
+          const inspect = await this.requestJson<{ ExitCode?: number }>(
+            'GET',
+            `/exec/${encodeURIComponent(execId)}/json`,
+            undefined,
+            5_000,
+          );
+          if (typeof inspect.data?.ExitCode === 'number') {
+            exitCode = inspect.data.ExitCode;
+          }
+        } catch {
+          exitCode = null;
         }
-      } catch {
-        exitCode = null;
       }
     }
 
@@ -729,6 +912,7 @@ export class OciHttpEngineClient implements OciEngineTransport {
 
   async getContainerLogs(containerId: string, tail = 25): Promise<string> {
     const safeTail = Math.max(1, Math.min(200, Math.floor(tail)));
+    const winPipe = this.isWindowsNamedPipe();
     return new Promise((resolve) => {
       const req = http.request(
         {
@@ -736,6 +920,7 @@ export class OciHttpEngineClient implements OciEngineTransport {
           path: `/containers/${encodeURIComponent(containerId)}/logs?stdout=1&stderr=1&tail=${safeTail}`,
           method: 'GET',
           timeout: 5_000,
+          ...(winPipe ? { agent: false, headers: { Connection: 'close' } } : {}),
         },
         (res) => {
           const chunks: Buffer[] = [];

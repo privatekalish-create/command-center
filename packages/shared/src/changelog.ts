@@ -9,9 +9,20 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.13';
+export const APP_VERSION = '0.15.14';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.14',
+    date: '2026-12-26',
+    title: 'Rootless Podman Permission & Windows Named-Pipe Exec Fix',
+    changes: {
+      fixed: [
+        '**Rootless Podman `keep-id:uid=1000,gid=1000` & Stale Container Recovery (`podmanEngineClient.ts`, `ociTransport.ts`, `tier2OciProvider.ts`, `containerDesktopRuntime.ts`, `verifyIsolatedDesktop.ts`):** Enabled `defaultUsernsMode: \'keep-id:uid=1000,gid=1000\'` for rootless Podman across Windows/macOS/Linux (skipping `keep-id` on rootful Podman via `/v5.0.0/libpod/info` `host.security.rootless`), raised `POST /containers/create` timeout to `120s` for first-time overlay UID-shift, labeled containers with `cc.userns`, accepted Podman\'s reported `HostConfig.UsernsMode: "private"`, and automatically recreated stale exited/non-`keep-id` containers while preserving `desktop-home/`—fixing `cp: cannot stat \'/home/agent/.config/tint2/tint2rc\': Permission denied` (`exitCode=1`).',
+        '**Windows Podman Named-Pipe `execCommand()` Hang & Pipe Hygiene (`ociTransport.ts`, `verifyIsolatedDesktop.ts`):** Updated `POST /exec/:id/start` to send `AttachStdin: false`, `agent: false`, and `Connection: Upgrade` / `Upgrade: tcp`, handle `HTTP 101` `upgrade` + `head` buffer, and poll `GET /exec/:id/json` with a `120ms` idle drain (reset on each chunk, capped at `2000ms`) on Windows named pipes so `win-sshproxy`/`go-winio` zero-byte `CloseWrite()` EOF signals never hang `waitForDesktopReady()`, `captureScreenshot()`, `desktop_exec`, or Take Over input; disabled keep-alive pooling (`agent: false`, `Connection: close`) on Windows named pipes in `requestJson()` and `getContainerLogs()`; started `pidTag` cleanup execs detached; and added Check 14 to `verify:desktop-env`.',
+      ],
+    },
+  },
   {
     version: '0.15.13',
     date: '2026-12-26',

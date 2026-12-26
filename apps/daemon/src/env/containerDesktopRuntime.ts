@@ -1234,7 +1234,23 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
           (expectedShared !== null &&
             (!actualShared || actualShared.rw !== expectedShared.rw));
         const imageMismatch = Boolean(inspected.imageId && img.id && inspected.imageId !== img.id);
-        if (sharedMismatch || imageMismatch) {
+        const failedExited =
+          !inspected.state.running &&
+          inspected.state.exitCode !== null &&
+          inspected.state.exitCode !== 0;
+        let usernsMismatch = false;
+        if (activeKind === 'oci-podman' && !inspected.state.running) {
+          const caps = await this.transport.getCgroupCapabilities?.().catch(() => null);
+          const actualUserns = inspected.hostConfig.usernsMode || '';
+          const hasKeepId =
+            actualUserns === 'private' ||
+            actualUserns.startsWith('keep-id') ||
+            inspected.labels?.['cc.userns'] === 'keep-id:uid=1000,gid=1000';
+          if (caps?.rootless === true && !hasKeepId) {
+            usernsMismatch = true;
+          }
+        }
+        if (sharedMismatch || imageMismatch || failedExited || usernsMismatch) {
           await this.transport.removeContainer(inspected.id, true);
           inspected = null;
         }
@@ -1247,6 +1263,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
           'cc.managed': 'true',
           'cc.agentId': agent.id,
           'cc.agentSlug': agent.slug,
+          ...(activeKind === 'oci-podman' ? { 'cc.userns': 'keep-id:uid=1000,gid=1000' } : {}),
         },
         binds,
         // NEVER pass host env vars or Vault secrets into container!

@@ -1,5 +1,6 @@
+import { useEffect, useRef, useState } from 'react';
 import type { ProviderTelemetry, ThemeMode } from '@command-center/shared';
-import { Activity, BarChart3, Bug, Cpu, Download, Eye, FolderOpen, KeyRound, LayoutDashboard, OctagonX, PanelLeft, PanelRight, Plug, Server, ShieldAlert, Clock, Table2 } from 'lucide-react';
+import { Activity, BarChart3, Bug, Cpu, Download, Eye, FolderOpen, KeyRound, LayoutDashboard, OctagonX, PanelLeft, PanelRight, Pause, Play, Plug, Server, Settings, ShieldAlert, Clock, Table2 } from 'lucide-react';
 import { AppLogoIcon } from '../icons/BrandIcons.js';
 import type { DesktopUpdateState } from '../../types/desktop.js';
 
@@ -12,8 +13,12 @@ interface TopStatusBarProps {
   scheduledRoutines: number;
   providers: ProviderTelemetry[];
   themeMode: ThemeMode;
+  localModelsPaused?: boolean;
+  onToggleLocalModelsPaused?: (paused: boolean) => void;
   onCycleTheme: () => void;
   onOpenProviders: () => void;
+  onOpenLocalGpuSettings?: () => void;
+  onOpenLocalServers?: () => void;
   onOpenMcpHub: () => void;
   onOpenApprovals: () => void;
   onOpenAutomation: () => void;
@@ -48,8 +53,12 @@ export function TopStatusBar({
   scheduledRoutines,
   providers,
   themeMode,
+  localModelsPaused = false,
+  onToggleLocalModelsPaused,
   onCycleTheme,
   onOpenProviders,
+  onOpenLocalGpuSettings,
+  onOpenLocalServers,
   onOpenMcpHub,
   onOpenApprovals,
   onOpenAutomation,
@@ -68,12 +77,48 @@ export function TopStatusBar({
   updateState,
   onInstallUpdate,
 }: TopStatusBarProps) {
+  const [gpuPopoverOpen, setGpuPopoverOpen] = useState(false);
+  const [gpuPopoverPos, setGpuPopoverPos] = useState<{ top: number; left: number } | null>(null);
+  const gpuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const gpuPopoverRef = useRef<HTMLDivElement | null>(null);
+
   const localProviders = providers.filter((p) => p.isLocal && p.enabled);
+  const allLocalProviders = providers.filter((p) => p.isLocal);
   const activeSlots = localProviders.reduce((sum, p) => sum + p.activeSlots, 0);
   const maxSlots = localProviders.reduce((sum, p) => sum + p.maxSlots, 0);
   const queued = localProviders.reduce((sum, p) => sum + p.queuedRequests, 0);
   const slotSegments = Math.min(Math.max(maxSlots, 1), 8);
   const filledSegments = maxSlots > 0 ? Math.round((activeSlots / maxSlots) * slotSegments) : 0;
+
+  useEffect(() => {
+    if (!gpuPopoverOpen) return;
+    const updatePos = () => {
+      const rect = gpuBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const width = 320;
+      setGpuPopoverPos({
+        top: rect.bottom + 6,
+        left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
+      });
+    };
+    updatePos();
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (gpuPopoverRef.current?.contains(target) || gpuBtnRef.current?.contains(target)) return;
+      setGpuPopoverOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setGpuPopoverOpen(false);
+    };
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [gpuPopoverOpen]);
 
   return (
     <header
@@ -84,7 +129,7 @@ export function TopStatusBar({
       }}
     >
       {/* Left: Mobile roster button + Brand */}
-      <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-center gap-2.5 shrink-0">
         <button
           type="button"
           onClick={onToggleRoster}
@@ -133,9 +178,9 @@ export function TopStatusBar({
       </div>
 
       {/* Center: Live Telemetry Strip */}
-      <div className="hidden lg:flex items-center gap-1.5 font-mono-tech text-[10.5px] tracking-wider whitespace-nowrap">
+      <div className="hidden lg:flex items-center gap-1.5 font-mono-tech text-[10.5px] tracking-wider whitespace-nowrap min-w-0 flex-1 justify-center overflow-x-auto">
         <div
-          className="flex items-center gap-1.5 px-2 py-1 border control-radius whitespace-nowrap"
+          className="flex items-center gap-1.5 px-2 py-1 border control-radius whitespace-nowrap shrink-0"
           style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
         >
           <Activity className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />
@@ -146,38 +191,225 @@ export function TopStatusBar({
         </div>
 
         <button
+          ref={gpuBtnRef}
           type="button"
-          onClick={onOpenProviders}
-          className="flex items-center gap-1.5 px-2 py-1 border control-radius cursor-pointer hover:brightness-110 whitespace-nowrap"
+          onClick={() => setGpuPopoverOpen((v) => !v)}
+          aria-expanded={gpuPopoverOpen}
+          className="flex items-center gap-1.5 px-2 py-1 border control-radius cursor-pointer hover:brightness-110 whitespace-nowrap shrink-0"
           style={{
-            backgroundColor: 'var(--bg-elevated)',
-            borderColor: queued > 0 ? 'var(--accent-primary)' : 'var(--border-subtle)',
+            backgroundColor: gpuPopoverOpen
+              ? 'var(--accent-bg)'
+              : localModelsPaused
+                ? 'var(--status-danger-bg)'
+                : 'var(--bg-elevated)',
+            borderColor:
+              gpuPopoverOpen || queued > 0
+                ? 'var(--accent-primary)'
+                : localModelsPaused
+                  ? 'var(--status-danger)'
+                  : 'var(--border-subtle)',
           }}
-          title="Local GPU / Model Slot Occupancy"
+          title="Local GPU / Compute Slot Controls"
         >
-          <Cpu className="w-3.5 h-3.5 shrink-0" style={{ color: activeSlots > 0 ? 'var(--status-success)' : 'var(--accent-primary)' }} />
-          <span style={{ color: 'var(--text-muted)' }}>GPU</span>
+          <Cpu
+            className="w-3.5 h-3.5 shrink-0"
+            style={{
+              color: localModelsPaused
+                ? 'var(--status-danger)'
+                : activeSlots > 0
+                  ? 'var(--status-success)'
+                  : 'var(--accent-primary)',
+            }}
+          />
+          <span style={{ color: localModelsPaused ? 'var(--status-danger-text)' : 'var(--text-muted)' }}>GPU</span>
           <span style={{ color: 'var(--text-primary)' }}>
-            {activeSlots}/{maxSlots || 0}
+            {localModelsPaused ? 'PAUSED' : `${activeSlots}/${maxSlots || 0}`}
           </span>
-          <span className="flex items-center gap-0.5" aria-hidden="true">
-            {Array.from({ length: slotSegments }).map((_, i) => (
-              <span
-                key={i}
-                className="w-1.5 h-2.5"
-                style={{
-                  backgroundColor:
-                    i < filledSegments ? 'var(--status-success)' : 'rgba(143,152,166,0.22)',
-                }}
-              />
-            ))}
-          </span>
-          {queued > 0 && (
+          {!localModelsPaused && (
+            <span className="hidden xl:flex items-center gap-0.5" aria-hidden="true">
+              {Array.from({ length: slotSegments }).map((_, i) => (
+                <span
+                  key={i}
+                  className="w-1.5 h-2.5"
+                  style={{
+                    backgroundColor:
+                      i < filledSegments ? 'var(--status-success)' : 'rgba(143,152,166,0.22)',
+                  }}
+                />
+              ))}
+            </span>
+          )}
+          {queued > 0 && !localModelsPaused && (
             <span className="px-1 text-[10px] rounded" style={{ backgroundColor: 'var(--accent-bg)', color: 'var(--accent-primary)' }}>
               +{queued}Q
             </span>
           )}
         </button>
+
+        {gpuPopoverOpen && gpuPopoverPos && (
+          <div
+            ref={gpuPopoverRef}
+            role="dialog"
+            aria-label="Local GPU & Compute Slots"
+            className="fixed z-50 w-80 p-3 border panel-radius shadow-xl space-y-2.5 font-mono-tech text-[10.5px] whitespace-normal"
+            style={{
+              top: gpuPopoverPos.top,
+              left: gpuPopoverPos.left,
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-default)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+                LOCAL GPU &amp; COMPUTE SLOTS
+              </span>
+              <span
+                className="px-1.5 py-0.5 border text-[9px] font-semibold uppercase"
+                style={{
+                  color: localModelsPaused
+                    ? 'var(--status-danger-text)'
+                    : allLocalProviders.length === 0
+                      ? 'var(--text-muted)'
+                      : 'var(--status-success)',
+                  backgroundColor: localModelsPaused
+                    ? 'var(--status-danger-bg)'
+                    : allLocalProviders.length === 0
+                      ? 'var(--bg-elevated)'
+                      : 'var(--status-success-bg)',
+                  borderColor: localModelsPaused
+                    ? 'var(--status-danger)'
+                    : allLocalProviders.length === 0
+                      ? 'var(--border-subtle)'
+                      : 'var(--status-success-muted)',
+                }}
+              >
+                {localModelsPaused ? 'PAUSED' : allLocalProviders.length === 0 ? 'NONE' : 'ACTIVE'}
+              </span>
+            </div>
+
+            <div
+              className="p-2 border control-radius space-y-1.5"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="flex items-center justify-between text-[10px]">
+                <span style={{ color: 'var(--text-muted)' }}>SLOT OCCUPANCY</span>
+                <span style={{ color: 'var(--text-primary)' }}>
+                  {activeSlots}/{maxSlots || 0} active{queued > 0 ? ` · ${queued} queued` : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-1" aria-hidden="true">
+                {Array.from({ length: slotSegments }).map((_, i) => (
+                  <span
+                    key={i}
+                    className="h-2 flex-1"
+                    style={{
+                      backgroundColor: localModelsPaused
+                        ? 'rgba(239,68,68,0.22)'
+                        : i < filledSegments
+                          ? 'var(--status-success)'
+                          : 'rgba(143,152,166,0.2)',
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1.5 max-h-44 overflow-y-auto">
+              {allLocalProviders.length === 0 ? (
+                <div
+                  className="p-2 border text-[10px] font-sans"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                >
+                  No local GPU servers configured yet (Ollama, llama-server, LM Studio, or vLLM).
+                </div>
+              ) : (
+                allLocalProviders.map((lp) => (
+                  <div
+                    key={lp.id}
+                    className="p-2 border control-radius flex items-center justify-between gap-2"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-sans text-[11px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                        {lp.name}
+                      </div>
+                      <div className="text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                        {lp.activeSlots}/{lp.maxSlots} slots
+                        {lp.queuedRequests > 0 ? ` · ${lp.queuedRequests}q` : ''}
+                        {lp.lastLatencyMs !== null ? ` · ${lp.lastLatencyMs}ms` : ''}
+                      </div>
+                    </div>
+                    <span
+                      className="text-[9px] uppercase shrink-0"
+                      style={{
+                        color: !lp.enabled
+                          ? 'var(--text-muted)'
+                          : lp.healthStatus === 'healthy'
+                            ? 'var(--status-success)'
+                            : 'var(--status-danger-text)',
+                      }}
+                    >
+                      {!lp.enabled ? 'disabled' : lp.healthStatus}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {onToggleLocalModelsPaused && (
+              <button
+                type="button"
+                onClick={() => onToggleLocalModelsPaused(!localModelsPaused)}
+                className="w-full py-1.5 px-2.5 border control-radius inline-flex items-center justify-center gap-1.5 text-[10px] font-semibold cursor-pointer hover:brightness-110"
+                style={{
+                  backgroundColor: localModelsPaused ? 'var(--status-success-bg)' : 'var(--status-danger-bg)',
+                  borderColor: localModelsPaused ? 'var(--status-success-muted)' : 'var(--status-danger)',
+                  color: localModelsPaused ? 'var(--status-success)' : 'var(--status-danger-text)',
+                }}
+              >
+                {localModelsPaused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
+                {localModelsPaused ? 'RESUME LOCAL GPU' : 'PAUSE LOCAL GPU (GAMING)'}
+              </button>
+            )}
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setGpuPopoverOpen(false);
+                  if (onOpenLocalGpuSettings) onOpenLocalGpuSettings();
+                  else onOpenProviders();
+                }}
+                className="py-1.5 px-2 border control-radius inline-flex items-center justify-center gap-1 text-[9.5px] font-semibold cursor-pointer hover:brightness-110"
+                style={{
+                  backgroundColor: 'var(--accent-bg)',
+                  borderColor: 'var(--border-focus)',
+                  color: 'var(--accent-primary)',
+                }}
+              >
+                <Settings className="w-3 h-3" />
+                GPU SETTINGS
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGpuPopoverOpen(false);
+                  if (onOpenLocalServers) onOpenLocalServers();
+                  else onOpenProviders();
+                }}
+                className="py-1.5 px-2 border control-radius inline-flex items-center justify-center gap-1 text-[9.5px] font-semibold cursor-pointer hover:brightness-110"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <Server className="w-3 h-3" />
+                LOCAL SERVERS
+              </button>
+            </div>
+          </div>
+        )}
 
         <div
           className="flex items-center gap-1.5 px-2.5 py-1 border control-radius"
@@ -343,14 +575,14 @@ export function TopStatusBar({
             title="Open Local Data Backup Folder"
           >
             <FolderOpen className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">DATA</span>
+            <span className="hidden xl:inline">DATA</span>
           </button>
         )}
 
         <button
           type="button"
           onClick={onOpenAutomation}
-          className="flex items-center gap-1.5 px-2 py-1.5 border control-radius font-mono-tech text-[11px] tracking-wider cursor-pointer hover:brightness-110"
+          className="lg:hidden flex items-center gap-1.5 px-2 py-1.5 border control-radius font-mono-tech text-[11px] tracking-wider cursor-pointer hover:brightness-110"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
@@ -389,7 +621,7 @@ export function TopStatusBar({
           title="Configure MCP Servers & Per-Agent Tool Allowlists"
         >
           <Plug className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">MCP HUB</span>
+          <span className="hidden xl:inline">MCP HUB</span>
         </button>
 
         <button
@@ -404,7 +636,7 @@ export function TopStatusBar({
           title="Configure Model Providers & Local GPU Slots"
         >
           <Server className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">PROVIDERS</span>
+          <span className="hidden xl:inline">PROVIDERS</span>
         </button>
 
         <button
@@ -419,7 +651,7 @@ export function TopStatusBar({
           title="Cycle Theme: Dark / Light / High Contrast"
         >
           <Eye className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-          <span className="hidden sm:inline">{THEME_LABELS[themeMode]}</span>
+          <span className="hidden xl:inline">{THEME_LABELS[themeMode]}</span>
         </button>
 
         {onStopAll && runningJobs > 0 && (

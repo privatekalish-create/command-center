@@ -487,7 +487,29 @@ async function run(): Promise<void> {
     });
     const cardOut = await cardPromise;
     assert.equal(cardOut.decision, 'denied');
-    console.log('[PASS] Check 8: Unrestricted mode auto-runs deletes/tainted/config/shell, isolates Beta, keeps vault_fill_card gated');
+
+    // table_delete (DESTRUCTIVE shared table) STILL MUST pause even in Unrestricted mode!
+    const tblDelPromise = toolReg.executeToolCall({
+      agent: unresA,
+      jobId: jobA.id,
+      channelId: unresA.dmChannelId!,
+      callId: 'c-unres-table-del',
+      qualifiedName: 'table_delete',
+      args: { tableSlug: 'nonexistent-check-tbl' },
+      turnTainted: false,
+      signal: ac.signal,
+    });
+    const tblDelAppr = await waitForPendingApproval(baseUrl, unresA.id, 'table_delete');
+    assert.equal(tblDelAppr.riskCategory, 'DESTRUCTIVE');
+    assert.equal(tblDelAppr.grantHint?.eligible, false);
+    await fetch(`${baseUrl}/api/approvals/${tblDelAppr.id}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'deny' }),
+    });
+    const tblDelOut = await tblDelPromise;
+    assert.equal(tblDelOut.decision, 'denied');
+    console.log('[PASS] Check 8: Unrestricted mode auto-runs deletes/tainted/config/shell, isolates Beta, keeps vault_fill_card & table_delete gated');
 
     // ------------------------------------------------------------------
     // CHECK 9: Enterprise deployment profile rejects/clamps Unrestricted

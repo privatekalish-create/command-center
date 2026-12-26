@@ -453,7 +453,8 @@ async function main(): Promise<void> {
     assert.equal(delRowRes.decision, 'auto_approved');
     assert.equal(daemon.store.listSharedRows(createdQa.table.id).length, 0);
 
-    const delTblRes = await daemon.toolRegistry.executeToolCall({
+    // table_delete ALWAYS pauses for an operator Approval card even in Unrestricted mode
+    const delTblPromise = daemon.toolRegistry.executeToolCall({
       agent: unresEngineer,
       jobId: tblTurn.data.job.id,
       channelId: engDmChannelId,
@@ -463,7 +464,31 @@ async function main(): Promise<void> {
       turnTainted: false,
       signal: ac.signal,
     });
-    assert.equal(delTblRes.decision, 'auto_approved');
+    let tblApproval: ApprovalRecord | null = null;
+    for (let i = 0; i < 60; i++) {
+      const pending = await jsonFetch<{ approvals: ApprovalRecord[] }>(`${daemon.url}/api/approvals?status=pending`);
+      const found = pending.data.approvals.find((a) => a.toolName === 'table_delete');
+      if (found) {
+        tblApproval = found;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(tblApproval, 'Expected table_delete to pause for an operator Approval card even in unrestricted mode');
+    assert.match(tblApproval.scopeSummary, /QA Test Table/);
+    assert.match(tblApproval.scopeSummary, /qa-test-table/);
+    assert.match(tblApproval.scopeSummary, /0 rows/i);
+    assert.equal(tblApproval.payload.tableName, 'QA Test Table');
+    assert.equal(tblApproval.payload.tableSlug, 'qa-test-table');
+    assert.equal(tblApproval.payload.rowCount, 0);
+    assert.match(String(tblApproval.payload.warning ?? ''), /irreversible/i);
+    const resolveRes = await jsonFetch(`${daemon.url}/api/approvals/${tblApproval.id}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(resolveRes.status, 200, `Expected 200 resolving table_delete approval, got ${resolveRes.status}`);
+    const delTblRes = await delTblPromise;
+    assert.equal(delTblRes.decision, 'approved');
     assert.equal(daemon.store.getSharedTable('qa-test-table'), null);
 
     // Also verify REST PATCH /api/tables/:id and DELETE by slug work

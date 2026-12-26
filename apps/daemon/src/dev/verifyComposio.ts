@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type {
   AgentRecord,
   ApprovalRecord,
@@ -16,6 +17,7 @@ import type {
   McpServerRecord,
 } from '@command-center/shared';
 import { createDaemonApp } from '../index.js';
+import { ContextBuilder } from '../runtime/contextBuilder.js';
 import { classifyToolRisk } from '../safety/riskClassifier.js';
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<{ status: number; data: T }> {
@@ -362,7 +364,7 @@ async function main(): Promise<void> {
     cliCodeChallenge: null,
   };
   const mockComposio = await startMockComposioServer(ctrl);
-  const daemon = await createDaemonApp({
+  let daemon = await createDaemonApp({
     dataDir: tempDir,
     host: '127.0.0.1',
     port: 0,
@@ -703,7 +705,55 @@ async function main(): Promise<void> {
     assert.equal(cancelled.data.session.status, 'cancelled');
     pass('8. 1-Click Browser Login flow (PKCE S256 + UAK)', 'cliKey=id, PKCE verified, org/project resolved, zero leaked secret, cancel clean');
 
-    console.log('\nALL 8/8 COMPOSIO CONNECTOR VERIFICATION CHECKS PASSED');
+    // ── Check 9: migration_composio_tools_v1 & ContextBuilder allowlist gating ─
+    const builder = new ContextBuilder(daemon.store, daemon.workspaces, daemon.vaultService, daemon.composioService);
+    const agentNoCompTools = daemon.store.updateAgent(gmailAgent.id, {
+      toolPolicy: {
+        ...daemon.store.getAgent(gmailAgent.id)!.toolPolicy,
+        allowedBuiltInTools: ['workspace_list_files', 'workspace_read_file'],
+      },
+    })!;
+    const promptWithoutTools = builder.buildSystemPrompt(agentNoCompTools);
+    assert.ok(
+      !promptWithoutTools.includes('<composio>'),
+      'ContextBuilder must NOT advertise <composio> when composio_* tools are absent from allowedBuiltInTools',
+    );
+
+    const dbPath = daemon.config.dbPath;
+    await daemon.close();
+    {
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.prepare('DELETE FROM schema_meta WHERE key = ?').run('migration_composio_tools_v1');
+      rawDb.close();
+    }
+    daemon = await createDaemonApp({
+      dataDir: tempDir,
+      host: '127.0.0.1',
+      port: 0,
+      healthCheckIntervalMs: 0,
+      serveWeb: false,
+      autoConnectMcp: false,
+      startScheduler: false,
+    });
+    const restoredAgent = daemon.store.getAgent(gmailAgent.id)!;
+    const restoredTools = new Set((restoredAgent.toolPolicy?.allowedBuiltInTools as string[]) ?? []);
+    for (const toolName of [
+      'composio_list_toolkits',
+      'composio_search_tools',
+      'composio_get_connect_link',
+      'composio_execute_tool',
+    ]) {
+      assert.ok(restoredTools.has(toolName), `Expected migration_composio_tools_v1 to restore ${toolName}`);
+    }
+    const builderAfter = new ContextBuilder(daemon.store, daemon.workspaces, daemon.vaultService, daemon.composioService);
+    const promptWithTools = builderAfter.buildSystemPrompt(restoredAgent);
+    assert.ok(
+      promptWithTools.includes('<composio>'),
+      'ContextBuilder must advertise <composio> after migration restores composio_* tools',
+    );
+    pass('9. migration_composio_tools_v1 & prompt gating', 'restored 4 composio_* tools and gated <composio> on allowlist');
+
+    console.log('\nALL 9/9 COMPOSIO CONNECTOR VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await mockComposio.close();

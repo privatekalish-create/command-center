@@ -53,6 +53,9 @@ export interface OciImageInfo {
   size: number;
 }
 
+export const CGROUP_LIMIT_ERROR_RE =
+  /crun:.*open\s+[`'"]?(?:memory|cpu|pids)\.[a-z_]+[`'"]?|cgroup.*(?:memory\.max|cpu\.max|pids\.max|not delegated|no such file)/i;
+
 export interface CreateOciContainerOptions {
   name: string;
   image: string;
@@ -66,6 +69,7 @@ export interface CreateOciContainerOptions {
   screenHeight: number;
   networkMode?: string;
   usernsMode?: string;
+  omitCgroupLimits?: { memory?: boolean; cpu?: boolean; pids?: boolean };
 }
 
 export interface OciExecOptions {
@@ -204,6 +208,7 @@ export class OciHttpEngineClient implements OciEngineTransport {
   protected readonly cliBinary: string;
   protected readonly defaultUsernsMode?: string;
   protected readonly tryLocalhostImagePrefix: boolean;
+  private cachedCgroupCaps: { memory: boolean; cpu: boolean; pids: boolean; at: number } | null = null;
 
   constructor(opts: OciHttpEngineClientOptions) {
     this.engineKind = opts.engineKind;
@@ -442,22 +447,85 @@ export class OciHttpEngineClient implements OciEngineTransport {
     }
   }
 
+  async getCgroupCapabilities(): Promise<{ memory: boolean; cpu: boolean; pids: boolean }> {
+    const now = Date.now();
+    if (this.cachedCgroupCaps && now - this.cachedCgroupCaps.at < 30_000) {
+      return {
+        memory: this.cachedCgroupCaps.memory,
+        cpu: this.cachedCgroupCaps.cpu,
+        pids: this.cachedCgroupCaps.pids,
+      };
+    }
+
+    let caps = { memory: true, cpu: true, pids: true };
+    if (this.engineKind === 'oci-podman') {
+      for (const infoPath of ['/v5.0.0/libpod/info', '/v4.0.0/libpod/info', '/libpod/info']) {
+        try {
+          const res = await this.requestJson<{ host?: { cgroupControllers?: unknown[] } }>(
+            'GET',
+            infoPath,
+            undefined,
+            3_000,
+          );
+          if (res.status === 200 && Array.isArray(res.data?.host?.cgroupControllers)) {
+            const set = new Set(res.data.host.cgroupControllers.map((c) => String(c).toLowerCase()));
+            caps = {
+              memory: set.has('memory'),
+              cpu: set.has('cpu'),
+              pids: set.has('pids'),
+            };
+            this.cachedCgroupCaps = { ...caps, at: now };
+            return caps;
+          }
+        } catch {
+          // Try next versioned libpod endpoint
+        }
+      }
+    }
+
+    try {
+      const res = await this.requestJson<{
+        MemoryLimit?: boolean;
+        CpuCfsQuota?: boolean;
+        PidsLimit?: boolean;
+      }>('GET', '/info', undefined, 3_000);
+      if (res.status === 200 && res.data && typeof res.data === 'object') {
+        caps = {
+          memory: res.data.MemoryLimit !== false,
+          cpu: res.data.CpuCfsQuota !== false,
+          pids: res.data.PidsLimit !== false,
+        };
+      }
+    } catch {
+      // Keep default true if endpoint unavailable
+    }
+    this.cachedCgroupCaps = { ...caps, at: now };
+    return caps;
+  }
+
   async createContainer(opts: CreateOciContainerOptions): Promise<{ id: string }> {
     const usernsMode = opts.usernsMode ?? this.defaultUsernsMode;
+    const caps = await this.getCgroupCapabilities();
     const hostConfig: Record<string, unknown> = {
       Binds: opts.binds,
       PortBindings: {
         '6901/tcp': [{ HostIp: '127.0.0.1', HostPort: '' }],
         '9222/tcp': [{ HostIp: '127.0.0.1', HostPort: '' }],
       },
-      Memory: opts.memoryBytes,
-      NanoCpus: opts.nanoCpus,
-      PidsLimit: opts.pidsLimit,
       CapDrop: ['ALL'],
       SecurityOpt: ['no-new-privileges:true'],
       ShmSize: 512 * 1024 * 1024,
       RestartPolicy: { Name: 'no' },
     };
+    if (!opts.omitCgroupLimits?.memory && caps.memory && opts.memoryBytes > 0) {
+      hostConfig.Memory = opts.memoryBytes;
+    }
+    if (!opts.omitCgroupLimits?.cpu && caps.cpu && opts.nanoCpus > 0) {
+      hostConfig.NanoCpus = opts.nanoCpus;
+    }
+    if (!opts.omitCgroupLimits?.pids && caps.pids && opts.pidsLimit > 0) {
+      hostConfig.PidsLimit = opts.pidsLimit;
+    }
     if (opts.networkMode) hostConfig.NetworkMode = opts.networkMode;
     if (usernsMode) hostConfig.UsernsMode = usernsMode;
 

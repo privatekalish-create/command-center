@@ -20,6 +20,7 @@ import type { EventBus } from '../runtime/eventBus.js';
 import { SandboxViolationError } from '../runtime/workspaceManager.js';
 import type { SecretRedactor } from '../vault/secretRedactor.js';
 import {
+  CGROUP_LIMIT_ERROR_RE,
   WSL_CONFIG_SNIPPET,
   resolveDesktopImageDir,
   type OciEngineKind,
@@ -1239,32 +1240,56 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         }
       }
 
+      const baseCreateOpts = {
+        name: m.containerName,
+        image: settings.imageName,
+        labels: {
+          'cc.managed': 'true',
+          'cc.agentId': agent.id,
+          'cc.agentSlug': agent.slug,
+        },
+        binds,
+        // NEVER pass host env vars or Vault secrets into container!
+        env: [
+          `CC_AGENT_ID=${agent.id}`,
+          `CC_AGENT_SLUG=${agent.slug}`,
+        ],
+        memoryBytes: memoryLimitMb * 1024 * 1024,
+        nanoCpus: Math.round(cpuCores * 1_000_000_000),
+        pidsLimit: settings.pidsLimit,
+        screenWidth: settings.screenWidth,
+        screenHeight: settings.screenHeight,
+      };
+
       let containerId = inspected?.id ?? null;
       if (!containerId) {
-        const created = await this.transport.createContainer({
-          name: m.containerName,
-          image: settings.imageName,
-          labels: {
-            'cc.managed': 'true',
-            'cc.agentId': agent.id,
-            'cc.agentSlug': agent.slug,
-          },
-          binds,
-          // NEVER pass host env vars or Vault secrets into container!
-          env: [
-            `CC_AGENT_ID=${agent.id}`,
-            `CC_AGENT_SLUG=${agent.slug}`,
-          ],
-          memoryBytes: memoryLimitMb * 1024 * 1024,
-          nanoCpus: Math.round(cpuCores * 1_000_000_000),
-          pidsLimit: settings.pidsLimit,
-          screenWidth: settings.screenWidth,
-          screenHeight: settings.screenHeight,
-        });
+        const created = await this.transport.createContainer(baseCreateOpts);
         containerId = created.id;
       }
 
-      await this.transport.startContainer(containerId);
+      try {
+        await this.transport.startContainer(containerId);
+      } catch (startErr) {
+        const startMsg = startErr instanceof Error ? startErr.message : String(startErr);
+        if (!CGROUP_LIMIT_ERROR_RE.test(startMsg)) {
+          throw startErr;
+        }
+        await this.transport.removeContainer(containerId, true).catch(() => {});
+        const recreated = await this.transport.createContainer({
+          ...baseCreateOpts,
+          omitCgroupLimits: { memory: true, cpu: true, pids: true },
+        });
+        containerId = recreated.id;
+        await this.transport.startContainer(containerId);
+        this.recordActivity({
+          agentId: agent.id,
+          category: 'terminal',
+          title: 'Cgroup v2 limits omitted (rootless WSL2 Podman)',
+          detail:
+            'Cgroup controllers are not delegated by this container runtime; started cleanly without memory/CPU/PID cgroup limits while preserving CapDrop=ALL, no-new-privileges, isolated mounts, and zero host secrets.',
+          status: 'warning',
+        });
+      }
       const runningInfo = await this.transport.inspectContainer(containerId);
       if (!runningInfo || !runningInfo.state.running) {
         const tail = await this.readContainerLogTail(containerId, 25);

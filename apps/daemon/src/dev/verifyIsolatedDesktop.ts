@@ -930,7 +930,87 @@ async function main(): Promise<void> {
     mockOci.online = true;
     pass('11. VM-only desktop_start_engine tool', 'native hidden/denied; desktop_start_docker removed; isolated boot, alreadyRunning, tainted & manual gates verified');
 
-    console.log('\nALL 11/11 ISOLATED DESKTOP VERIFICATION CHECKS PASSED');
+    // Check 12: Podman rootless WSL2 cgroup v2 memory.max fallback
+    {
+      const { ContainerDesktopRuntime } = await import('../env/containerDesktopRuntime.js');
+      const { EventBus } = await import('../runtime/eventBus.js');
+      const { SecretRedactor } = await import('../vault/secretRedactor.js');
+      let createCalls = 0;
+      let startCalls = 0;
+      let lastOmitFlag: { memory?: boolean; cpu?: boolean; pids?: boolean } | undefined;
+      const seenOmitFlags: Array<{ memory?: boolean; cpu?: boolean; pids?: boolean } | undefined> = [];
+      const failedIds = new Set<string>();
+      const cgroupMockTransport: OciEngineTransport = {
+        engineKind: 'oci-podman',
+        displayName: 'Podman',
+        endpoint: '//./pipe/mock-podman',
+        isInstalled: () => true,
+        ping: async () => true,
+        getVersion: async () => ({ version: '5.8.11', apiVersion: '1.44' }),
+        inspectImage: async () => ({ id: 'img-cgroup-1', repoTags: ['command-center-desktop:latest'], created: new Date().toISOString(), size: 100 }),
+        buildImage: async () => ({ exitCode: 0 }),
+        listContainers: async () => [],
+        inspectContainer: async (idOrName) => {
+          if (idOrName.startsWith('cc-desktop-')) return null;
+          return {
+            id: idOrName,
+            name: 'cc-desktop-cgroup-test',
+            imageId: 'img-cgroup-1',
+            state: { status: 'running', running: true, startedAt: new Date().toISOString(), finishedAt: null, exitCode: 0 },
+            ports: {},
+            mounts: [],
+            env: [],
+            hostConfig: { memory: 0, nanoCpus: 0, pidsLimit: 0, capDrop: ['ALL'], securityOpt: ['no-new-privileges:true'] },
+          };
+        },
+        createContainer: async (opts) => {
+          createCalls += 1;
+          lastOmitFlag = opts.omitCgroupLimits;
+          seenOmitFlags.push(opts.omitCgroupLimits);
+          const id = `ctr-cg-${createCalls}`;
+          if (!opts.omitCgroupLimits?.memory) {
+            failedIds.add(id);
+          }
+          return { id };
+        },
+        startContainer: async (id) => {
+          startCalls += 1;
+          if (failedIds.has(id)) {
+            throw new Error(
+              "Failed to start container (Podman): crun: open `memory.max` for writing: No such file or directory: OCI runtime attempted to invoke a command that was not found",
+            );
+          }
+        },
+        stopContainer: async () => {},
+        removeContainer: async () => {},
+        execCommand: async () => ({
+          exitCode: 0,
+          stdout: '_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x200001\n',
+          stderr: '',
+          killed: false,
+        }),
+        killExec: async () => {},
+        checkWslStatus: async () => ({ installed: true, version: '2', distros: [] }),
+        getVncProxyTarget: () => null,
+      };
+      const cgRuntime = new ContainerDesktopRuntime(
+        tempDir,
+        daemon.store,
+        new EventBus(),
+        new SecretRedactor(),
+        cgroupMockTransport,
+      );
+      const wakeRes = await cgRuntime.wakeDesktop(alphaSmart);
+      assert.equal(wakeRes.status, 'running');
+      assert.equal(createCalls, 2, 'Expected retry createContainer after cgroup memory.max failure');
+      assert.equal(startCalls, 2, 'Expected retry startContainer after cgroup recreate');
+      assert.equal(seenOmitFlags[0], undefined);
+      assert.deepEqual(lastOmitFlag, { memory: true, cpu: true, pids: true });
+      cgRuntime.dispose();
+    }
+    pass('12. Podman cgroup v2 memory.max fallback', 'detected crun memory.max failure, recreated with omitCgroupLimits, started cleanly');
+
+    console.log('\nALL 12/12 ISOLATED DESKTOP VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await fixture.close();

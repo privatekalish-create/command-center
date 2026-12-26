@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ModelCatalogEntry,
   ProviderAuthSession,
@@ -29,6 +29,7 @@ interface ProvidersModalProps {
   open: boolean;
   providers: ProviderRecord[];
   focusProviderId?: string | null;
+  focusFamily?: ProviderFamily | null;
   onClose: () => void;
   onRefresh: () => Promise<void>;
 }
@@ -124,9 +125,12 @@ export function ProvidersModal({
   open,
   providers,
   focusProviderId,
+  focusFamily,
   onClose,
   onRefresh,
 }: ProvidersModalProps) {
+  const familyCardRefs = useRef<Partial<Record<ProviderFamily, HTMLDivElement | null>>>({});
+  const scrolledFocusRef = useRef(false);
   const [families, setFamilies] = useState<ProviderFamilyCatalogItem[]>([]);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -178,7 +182,10 @@ export function ProvidersModal({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      scrolledFocusRef.current = false;
+      return;
+    }
     setError(null);
     setNotice(null);
     setAddingCustom(false);
@@ -254,6 +261,21 @@ export function ProvidersModal({
     }, 1000);
     return () => clearInterval(timer);
   }, [activeAuthSession, onRefresh, loadCatalog]);
+
+  useEffect(() => {
+    if (!open || families.length === 0 || scrolledFocusRef.current) return;
+    const targetFam =
+      focusFamily ??
+      (focusProviderId
+        ? families.find((f) => f.providers.some((p) => p.id === focusProviderId))?.family
+        : null);
+    if (!targetFam) return;
+    const el = familyCardRefs.current[targetFam];
+    if (el) {
+      scrolledFocusRef.current = true;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [open, families, focusFamily, focusProviderId]);
 
   if (!open) return null;
 
@@ -668,7 +690,10 @@ export function ProvidersModal({
             <>
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                 {families.map((fam) => {
-                  const isFocused = Boolean(focusProviderId && fam.providers.some((p) => p.id === focusProviderId));
+                  const isFocused = Boolean(
+                    (focusFamily && fam.family === focusFamily) ||
+                      (focusProviderId && fam.providers.some((p) => p.id === focusProviderId)),
+                  );
                   const activeMode =
                     authModeByFamily[fam.family] ??
                     (fam.cliKind ? 'oauth' : 'api_key');
@@ -687,6 +712,10 @@ export function ProvidersModal({
                   return (
                     <div
                       key={fam.family}
+                      ref={(el) => {
+                        familyCardRefs.current[fam.family] = el;
+                      }}
+                      data-provider-family={fam.family}
                       className="p-3.5 border control-radius flex flex-col gap-2.5"
                       style={{
                         backgroundColor: 'var(--bg-elevated)',

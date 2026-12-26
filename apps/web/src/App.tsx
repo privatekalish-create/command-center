@@ -24,6 +24,7 @@ import {
   type MessageActivityStep,
   type MessageRecord,
   type NotificationRecord,
+  type ProviderFamily,
   type ProviderRecord,
   type ProviderTelemetry,
   type ResolveApprovalInput,
@@ -127,6 +128,7 @@ export function App() {
   const [rosterMobileOpen, setRosterMobileOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
   const [focusProviderId, setFocusProviderId] = useState<string | null>(null);
+  const [focusProviderFamily, setFocusProviderFamily] = useState<ProviderFamily | null>(null);
   const [providerAlertByChannel, setProviderAlertByChannel] = useState<
     Record<string, { code: 'auth_expired' | 'rate_limited'; providerId?: string; message: string }>
   >({});
@@ -1071,8 +1073,31 @@ export function App() {
         scheduledRoutines={scheduledRoutines}
         providers={providerTelemetry}
         themeMode={themeMode}
+        localModelsPaused={globalSettings.providers.localModelsPaused}
+        onToggleLocalModelsPaused={(paused) => {
+          void api
+            .patchGlobalSettings({ providers: { localModelsPaused: paused } })
+            .then((res) => {
+              setGlobalSettings(res.settings);
+              setCompactionStatus(res.compactionStatus);
+            })
+            .catch(() => {});
+        }}
         onCycleTheme={cycleTheme}
-        onOpenProviders={() => setProvidersModalOpen(true)}
+        onOpenProviders={() => {
+          setFocusProviderId(null);
+          setFocusProviderFamily(null);
+          setProvidersModalOpen(true);
+        }}
+        onOpenLocalGpuSettings={() => {
+          setSettingsInitialTab('providers');
+          setSettingsModalOpen(true);
+        }}
+        onOpenLocalServers={() => {
+          setFocusProviderId(null);
+          setFocusProviderFamily('local');
+          setProvidersModalOpen(true);
+        }}
         onOpenMcpHub={() => setMcpModalOpen(true)}
         onOpenAutomation={() => setAutomationModalOpen(true)}
         onOpenVault={() => setVaultModalOpen(true)}
@@ -1429,9 +1454,11 @@ export function App() {
         open={providersModalOpen}
         providers={providers}
         focusProviderId={focusProviderId}
+        focusFamily={focusProviderFamily}
         onClose={() => {
           setProvidersModalOpen(false);
           setFocusProviderId(null);
+          setFocusProviderFamily(null);
         }}
         onRefresh={refreshProviders}
       />

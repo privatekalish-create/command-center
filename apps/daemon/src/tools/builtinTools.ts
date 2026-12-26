@@ -5,6 +5,7 @@ import {
   AGENT_ICON_IDS,
   AppearanceSettingsSchema,
   DashboardWidgetInputSchema,
+  parseStrictDashboardWidgetInput,
   FeedbackKindSchema,
   FeedbackSeveritySchema,
   FeedbackStatusSchema,
@@ -127,6 +128,96 @@ function parseTableColumns(raw: unknown): TableColumnDef[] {
     return col;
   });
 }
+
+const DASHBOARD_WIDGET_JSON_SCHEMA = {
+  type: 'object',
+  description:
+    'Declarative widget definition. Required keys per type — kpi: { value, unit?, delta?, trend?, tone?, subtitle? }; bar_chart: { items: [{ label, value, tone? }] } OR { tableSlug, labelKey?, valueKey? }; line_chart: { points: [{ label, value }] } OR { tableSlug, labelKey?, valueKey? }; table: { columns?: string[], rows } OR { tableSlug, limit? }; status_list: { items: [{ label, status: "ok"|"warn"|"error"|"info", detail? }] }; markdown: { markdown: string }. Unrecognized keys (such as data, series, or content) are rejected.',
+  properties: {
+    id: { type: 'string', description: 'Optional stable widget ID (1–80 chars)' },
+    type: {
+      type: 'string',
+      enum: ['kpi', 'bar_chart', 'line_chart', 'table', 'status_list', 'markdown'],
+      description: 'Widget type',
+    },
+    title: { type: 'string', description: 'Widget title (1–120 chars)' },
+    span: {
+      type: 'number',
+      enum: [3, 4, 6, 8, 12],
+      description: 'Optional 12-column grid span (3, 4, 6, 8, or 12)',
+    },
+    value: {
+      oneOf: [{ type: 'string' }, { type: 'number' }],
+      description: 'For kpi: displayed KPI value (string or number)',
+    },
+    unit: { type: 'string', description: 'For kpi, bar_chart, or line_chart: optional unit suffix (max 24 chars)' },
+    delta: { type: 'string', description: 'For kpi: optional change label (e.g. "+12%")' },
+    trend: {
+      type: 'string',
+      enum: ['up', 'down', 'flat'],
+      description: 'For kpi: optional trend direction',
+    },
+    tone: {
+      type: 'string',
+      enum: ['accent', 'success', 'danger', 'neutral'],
+      description: 'For kpi or line_chart: optional visual accent tone',
+    },
+    subtitle: { type: 'string', description: 'For kpi: optional short subtitle (max 160 chars)' },
+    items: {
+      type: 'array',
+      description:
+        'For bar_chart: [{ label, value (number), tone? }]. For status_list: [{ label, status ("ok"|"warn"|"error"|"info"), detail? }].',
+      items: {
+        type: 'object',
+        properties: {
+          label: { type: 'string' },
+          value: { type: 'number' },
+          status: { type: 'string', enum: ['ok', 'warn', 'error', 'info'] },
+          detail: { type: 'string' },
+          tone: { type: 'string', enum: ['accent', 'success', 'danger', 'neutral'] },
+        },
+        required: ['label'],
+      },
+    },
+    points: {
+      type: 'array',
+      description: 'For line_chart: [{ label, value (number) }] (max 80 points)',
+      items: {
+        type: 'object',
+        properties: {
+          label: { type: 'string' },
+          value: { type: 'number' },
+        },
+        required: ['label', 'value'],
+      },
+    },
+    columns: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'For table: optional column header strings',
+    },
+    rows: {
+      type: 'array',
+      items: {
+        type: 'array',
+        items: {
+          oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }],
+        },
+      },
+      description: 'For table: 2D array of cell values (required unless tableSlug is provided)',
+    },
+    tableSlug: {
+      type: 'string',
+      description: 'For bar_chart, line_chart, or table: bind live data from a shared structured table slug',
+    },
+    labelKey: { type: 'string', description: 'For bound bar_chart/line_chart: column key to use as labels' },
+    valueKey: { type: 'string', description: 'For bound bar_chart/line_chart: numeric column key to plot' },
+    limit: { type: 'number', description: 'For bound table: max rows to display (1–200)' },
+    markdown: { type: 'string', description: 'For markdown: markdown body text (max 8000 chars)' },
+  },
+  required: ['type', 'title'],
+  additionalProperties: false,
+};
 
 export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   {
@@ -737,7 +828,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         widgets: {
           type: 'array',
           description: 'Optional initial widget definitions',
-          items: { type: 'object' },
+          items: DASHBOARD_WIDGET_JSON_SCHEMA,
         },
       },
       required: ['title'],
@@ -753,10 +844,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       type: 'object',
       properties: {
         dashboardSlug: { type: 'string', description: 'Target dashboard slug or id' },
-        widget: {
-          type: 'object',
-          description: 'Widget object: { type: kpi|bar_chart|line_chart|table|status_list|markdown, title, span?: 3|4|6|8|12, id?, ... }',
-        },
+        widget: DASHBOARD_WIDGET_JSON_SCHEMA,
       },
       required: ['dashboardSlug', 'widget'],
       additionalProperties: false,
@@ -1897,7 +1985,7 @@ export async function executeBuiltInTool(
         slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
       }
       const rawWidgets = Array.isArray(args.widgets) ? args.widgets : [];
-      const widgets: DashboardWidgetInput[] = rawWidgets.map((w) => DashboardWidgetInputSchema.parse(w));
+      const widgets: DashboardWidgetInput[] = rawWidgets.map((w) => parseStrictDashboardWidgetInput(w));
       const dashboard = ctx.store.createDashboard({
         slug,
         title,
@@ -1917,7 +2005,7 @@ export async function executeBuiltInTool(
     case 'dashboard_upsert_widget': {
       const slug = String(args.dashboardSlug ?? '').trim();
       if (!slug) throw new Error('dashboardSlug is required');
-      const parsedWidget = DashboardWidgetInputSchema.parse(args.widget);
+      const parsedWidget = parseStrictDashboardWidgetInput(args.widget);
       const res = ctx.store.upsertDashboardWidget(slug, parsedWidget, ctx.agent.slug);
       if (!res) {
         throw new Error(`Dashboard not found: ${slug}`);

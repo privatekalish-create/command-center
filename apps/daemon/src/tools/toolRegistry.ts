@@ -529,6 +529,20 @@ export class ToolRegistry {
           scopeSummary = `PAYMENT APPROVAL: ${approvalPayload.cardBrand} •••• ${approvalPayload.cardLast4} on ${approvalPayload.merchant} (${approvalPayload.total})`;
         } else if (isComposioExec && riskTier === 'FINANCIAL') {
           scopeSummary = `PAYMENT / FINANCIAL APPROVAL: Composio ${composioToolSlug} (${composioToolkitSlug}) on ${accountScope ?? 'composio'}`;
+        } else if (source === 'builtin' && rawToolName === 'table_delete') {
+          const slug = typeof args.tableSlug === 'string' ? args.tableSlug.trim() : '';
+          const targetTable = slug ? this.store.getSharedTable(slug) : null;
+          if (targetTable) {
+            approvalPayload = {
+              ...args,
+              tableName: targetTable.name,
+              tableSlug: targetTable.slug,
+              rowCount: targetTable.rowCount,
+              warning:
+                'Irreversible: permanently deletes this shared table and all of its rows across all agents, users, and bound dashboard widgets.',
+            };
+            scopeSummary = `IRREVERSIBLE TABLE DELETE: "${targetTable.name}" (slug: ${targetTable.slug}, ${targetTable.rowCount} row${targetTable.rowCount === 1 ? '' : 's'}) — permanently destroys table across all agents and bound dashboards.`;
+          }
         }
 
         const effectiveDomain =

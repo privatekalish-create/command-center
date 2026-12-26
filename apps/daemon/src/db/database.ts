@@ -1399,6 +1399,44 @@ export class CommandCenterStore {
         .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
         .run('migration_shared_table_tools_v1', now);
     }
+
+    // One-time backfill adding native Composio tools to existing agents
+    const composioToolsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_composio_tools_v1') as unknown as { value: string } | undefined;
+    if (!composioToolsMig) {
+      const composioTools = [
+        'composio_list_toolkits',
+        'composio_search_tools',
+        'composio_get_connect_link',
+        'composio_execute_tool',
+      ];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of composioTools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_composio_tools_v1', now);
+    }
   }
 
   private recoverStaleRuns(): void {

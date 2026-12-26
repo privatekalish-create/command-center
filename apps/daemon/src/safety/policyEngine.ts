@@ -289,7 +289,7 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
     };
   }
 
-  // 3. Unrestricted Mode: auto-run all allowed tools except payment cards / FINANCIAL
+  // 3. Unrestricted Mode: auto-run all allowed tools except payment cards / FINANCIAL & irreversible table_delete
   if (effectiveMode === 'unrestricted') {
     if (input.riskTier === 'FINANCIAL' || input.rawToolName === 'vault_fill_card') {
       const reason = `Payment/Financial action "${input.rawToolName}" always requires Payment Approval even in Unrestricted mode.`;
@@ -297,6 +297,17 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
         action: 'require_approval',
         reason,
         riskCategory: 'PAYMENT_VAULT',
+        riskReason: reason,
+        neverPermanentBypass: true,
+      };
+    }
+    if (input.source === 'builtin' && input.rawToolName === 'table_delete') {
+      const reason =
+        'Permanently deleting a shared structured table and all of its rows always requires explicit operator approval.';
+      return {
+        action: 'require_approval',
+        reason,
+        riskCategory: 'DESTRUCTIVE',
         riskReason: reason,
         neverPermanentBypass: true,
       };
@@ -431,14 +442,16 @@ export function buildScopeSummary(params: {
 }): string {
   const scopePart = params.accountScope ? ` [account: ${params.accountScope}]` : '';
   const targetHint =
-    typeof params.args.name === 'string'
-      ? ` name=${params.args.name}`
-      : typeof params.args.path === 'string'
-        ? ` path=${params.args.path}`
-        : typeof params.args.to === 'string'
-          ? ` to=${params.args.to}`
-          : typeof params.args.amount !== 'undefined'
-            ? ` amount=${String(params.args.amount)}`
-            : '';
+    typeof params.args.tableSlug === 'string'
+      ? ` table=${params.args.tableSlug}`
+      : typeof params.args.name === 'string'
+        ? ` name=${params.args.name}`
+        : typeof params.args.path === 'string'
+          ? ` path=${params.args.path}`
+          : typeof params.args.to === 'string'
+            ? ` to=${params.args.to}`
+            : typeof params.args.amount !== 'undefined'
+              ? ` amount=${String(params.args.amount)}`
+              : '';
   return `${params.source.toUpperCase()} ${params.rawToolName}${scopePart}${targetHint} — ${params.reason}`;
 }

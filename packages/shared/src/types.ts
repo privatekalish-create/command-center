@@ -1777,6 +1777,79 @@ export const DashboardWidgetInputSchema = z.discriminatedUnion('type', [
 ]);
 export type DashboardWidgetInput = z.infer<typeof DashboardWidgetInputSchema>;
 
+const StrictDashboardWidgetInputSchemas = {
+  kpi: KpiWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }).strict(),
+  bar_chart: BarChartWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }).strict(),
+  line_chart: LineChartWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }).strict(),
+  table: TableWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }).strict(),
+  status_list: StatusListWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }).strict(),
+  markdown: MarkdownWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }).strict(),
+} as const;
+
+const WIDGET_SCHEMA_HINTS: Record<keyof typeof StrictDashboardWidgetInputSchemas, string> = {
+  kpi: 'Use "value" (string|number) plus optional "unit", "delta", "trend" ("up"|"down"|"flat"), "tone", "subtitle".',
+  bar_chart: 'Use "items": [{ label, value, tone? }] or bind a shared table via "tableSlug" (+ optional "labelKey", "valueKey").',
+  line_chart: 'Use "points": [{ label, value }] or bind a shared table via "tableSlug" (+ optional "labelKey", "valueKey").',
+  table: 'Use "columns": string[] + "rows": Array<Array<string|number|boolean|null>> or bind a shared table via "tableSlug" (+ optional "limit").',
+  status_list: 'Use "items": [{ label, status: "ok"|"warn"|"error"|"info", detail? }].',
+  markdown: 'Use "markdown": string (not "content").',
+};
+
+/**
+ * Strict validation for agent/tool dashboard widget writes.
+ * Rejects unrecognized keys (e.g. `data`/`series`/`content`) and missing data sources
+ * with actionable hints instead of silently stripping fields.
+ */
+export function parseStrictDashboardWidgetInput(raw: unknown): DashboardWidgetInput {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(
+      'Widget must be an object with "type" (kpi | bar_chart | line_chart | table | status_list | markdown) and "title".',
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  const type = typeof obj.type === 'string' ? obj.type : '';
+  if (!(type in StrictDashboardWidgetInputSchemas)) {
+    throw new Error(
+      `Invalid widget type "${type || '(missing)'}". Expected one of: kpi, bar_chart, line_chart, table, status_list, markdown.`,
+    );
+  }
+  const widgetType = type as keyof typeof StrictDashboardWidgetInputSchemas;
+  const schema = StrictDashboardWidgetInputSchemas[widgetType];
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    const unrecognized = parsed.error.issues
+      .filter((i) => i.code === 'unrecognized_keys')
+      .flatMap((i) => ('keys' in i && Array.isArray(i.keys) ? i.keys.map(String) : []));
+    if (unrecognized.length > 0) {
+      throw new Error(
+        `Unrecognized field(s) for "${widgetType}" widget: ${unrecognized.join(', ')}. ${WIDGET_SCHEMA_HINTS[widgetType]}`,
+      );
+    }
+    const details = parsed.error.issues
+      .map((i) => `${i.path.length > 0 ? `${i.path.join('.')}: ` : ''}${i.message}`)
+      .join('; ');
+    throw new Error(`Invalid "${widgetType}" widget: ${details}. ${WIDGET_SCHEMA_HINTS[widgetType]}`);
+  }
+  const widget = parsed.data;
+  if (widget.type === 'bar_chart') {
+    const hasTable = typeof widget.tableSlug === 'string' && widget.tableSlug.trim().length > 0;
+    if (!hasTable && !Array.isArray(widget.items)) {
+      throw new Error(`Invalid "bar_chart" widget: missing data source. ${WIDGET_SCHEMA_HINTS.bar_chart}`);
+    }
+  } else if (widget.type === 'line_chart') {
+    const hasTable = typeof widget.tableSlug === 'string' && widget.tableSlug.trim().length > 0;
+    if (!hasTable && !Array.isArray(widget.points)) {
+      throw new Error(`Invalid "line_chart" widget: missing data source. ${WIDGET_SCHEMA_HINTS.line_chart}`);
+    }
+  } else if (widget.type === 'table') {
+    const hasTable = typeof widget.tableSlug === 'string' && widget.tableSlug.trim().length > 0;
+    if (!hasTable && !Array.isArray(widget.rows)) {
+      throw new Error(`Invalid "table" widget: missing data source. ${WIDGET_SCHEMA_HINTS.table}`);
+    }
+  }
+  return widget;
+}
+
 export interface DashboardRecord {
   id: string;
   slug: string;

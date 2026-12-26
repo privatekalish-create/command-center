@@ -227,13 +227,103 @@ async function main(): Promise<void> {
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
     });
-    const listBody = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    const listBody = (await listRes.json()) as {
+      result: {
+        tools: Array<{
+          name: string;
+          inputSchema?: { properties?: Record<string, Record<string, unknown>> };
+        }>;
+      };
+    };
     const names = listBody.result.tools.map((t) => t.name);
     for (const needed of ['dashboard_list', 'dashboard_create', 'dashboard_upsert_widget', 'dashboard_delete_widget']) {
       assert.ok(names.includes(needed), `Missing ${needed} in ACP bridge tools/list`);
     }
+    const upsertTool = listBody.result.tools.find((t) => t.name === 'dashboard_upsert_widget')!;
+    const widgetSchema = upsertTool.inputSchema?.properties?.widget as {
+      properties?: Record<string, unknown>;
+    };
+    for (const field of ['items', 'points', 'markdown', 'tableSlug', 'value', 'columns', 'rows']) {
+      assert.ok(field in (widgetSchema?.properties ?? {}), `Expected "${field}" in dashboard_upsert_widget schema`);
+    }
+    const createTool = listBody.result.tools.find((t) => t.name === 'dashboard_create')!;
+    const createWidgetsItems = (
+      createTool.inputSchema?.properties?.widgets as { items?: { properties?: Record<string, unknown> } }
+    )?.items;
+    assert.ok('items' in (createWidgetsItems?.properties ?? {}), 'Expected explicit widget schema on dashboard_create');
     reg.dispose();
-    pass('7. ACP MCP bridge exposes all 4 dashboard_* tools', `${names.length} total tools`);
+
+    // Strict widget payload validation rejects mismatched/empty keys with actionable hints
+    const freshEngineer = daemon.store.getAgent(engineer.id)!;
+    const dashAc = new AbortController();
+    const badBar = await daemon.toolRegistry.executeToolCall({
+      agent: freshEngineer,
+      jobId: jobDel.id,
+      channelId: engineer.dmChannelId,
+      callId: 'c-bad-bar',
+      qualifiedName: 'dashboard_upsert_widget',
+      args: {
+        dashboardSlug: 'release-telemetry',
+        widget: { type: 'bar_chart', title: 'Bad Bar', data: [{ label: 'A', value: 1 }] },
+      },
+      turnTainted: false,
+      signal: dashAc.signal,
+    });
+    assert.equal(badBar.decision, 'error');
+    assert.match(badBar.output, /data/);
+    assert.match(badBar.output, /items/);
+
+    const badLine = await daemon.toolRegistry.executeToolCall({
+      agent: freshEngineer,
+      jobId: jobDel.id,
+      channelId: engineer.dmChannelId,
+      callId: 'c-bad-line',
+      qualifiedName: 'dashboard_upsert_widget',
+      args: {
+        dashboardSlug: 'release-telemetry',
+        widget: { type: 'line_chart', title: 'Bad Line', series: [{ label: 'A', value: 1 }] },
+      },
+      turnTainted: false,
+      signal: dashAc.signal,
+    });
+    assert.equal(badLine.decision, 'error');
+    assert.match(badLine.output, /series/);
+    assert.match(badLine.output, /points/);
+
+    const badMd = await daemon.toolRegistry.executeToolCall({
+      agent: freshEngineer,
+      jobId: jobDel.id,
+      channelId: engineer.dmChannelId,
+      callId: 'c-bad-md',
+      qualifiedName: 'dashboard_upsert_widget',
+      args: {
+        dashboardSlug: 'release-telemetry',
+        widget: { type: 'markdown', title: 'Bad MD', content: 'hello' },
+      },
+      turnTainted: false,
+      signal: dashAc.signal,
+    });
+    assert.equal(badMd.decision, 'error');
+    assert.match(badMd.output, /content/);
+    assert.match(badMd.output, /markdown/);
+
+    const emptyBar = await daemon.toolRegistry.executeToolCall({
+      agent: freshEngineer,
+      jobId: jobDel.id,
+      channelId: engineer.dmChannelId,
+      callId: 'c-empty-bar',
+      qualifiedName: 'dashboard_upsert_widget',
+      args: {
+        dashboardSlug: 'release-telemetry',
+        widget: { type: 'bar_chart', title: 'Empty Bar' },
+      },
+      turnTainted: false,
+      signal: dashAc.signal,
+    });
+    assert.equal(emptyBar.decision, 'error');
+    assert.match(emptyBar.output, /missing data source/i);
+
+    pass('7. ACP MCP bridge exposes all 4 dashboard_* tools & strict widget validation', `${names.length} total tools`);
 
     // Restart daemon & verify persistence
     await daemon.close();

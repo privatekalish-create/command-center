@@ -5,10 +5,12 @@ import type {
   SandboxPolicySettings,
   SandboxProviderId,
 } from '@command-center/shared';
-import type {
-  OciContainerInspect,
-  OciEngineKind,
-  OciEngineTransport,
+import {
+  CGROUP_LIMIT_ERROR_RE,
+  type CreateOciContainerOptions,
+  type OciContainerInspect,
+  type OciEngineKind,
+  type OciEngineTransport,
 } from './ociTransport.js';
 import type {
   SandboxCreateSpec,
@@ -22,6 +24,7 @@ interface Tier2SandboxEntry {
   containerId: string;
   spec: SandboxCreateSpec;
   handle: SandboxHandle;
+  createOpts: CreateOciContainerOptions;
 }
 
 const CAPABILITIES_MAP: Record<OciEngineKind, SandboxCapabilities> = {
@@ -168,7 +171,7 @@ export class Tier2OciProvider implements SandboxProvider {
     const safeSlug = spec.agentSlug.replace(/[^a-z0-9-]/gi, '-').toLowerCase() || spec.agentId;
     const containerName = `cc-oci-${safeSlug}-${crypto.randomUUID().slice(0, 6)}`;
     const networkMode = spec.networkPolicy.mode === 'none' ? 'none' : undefined;
-    const created = await this.transport.createContainer({
+    const createOpts: CreateOciContainerOptions = {
       name: containerName,
       image: spec.image ?? 'command-center-desktop:latest',
       labels: {
@@ -184,7 +187,8 @@ export class Tier2OciProvider implements SandboxProvider {
       screenWidth: 1280,
       screenHeight: 800,
       networkMode,
-    });
+    };
+    const created = await this.transport.createContainer(createOpts);
     const handle: SandboxHandle = {
       sandboxId: created.id,
       agentId: spec.agentId,
@@ -194,14 +198,30 @@ export class Tier2OciProvider implements SandboxProvider {
       vncTarget: null,
       cdpTarget: null,
     };
-    this.sandboxes.set(created.id, { containerId: created.id, spec, handle });
+    this.sandboxes.set(created.id, { containerId: created.id, spec, handle, createOpts });
     return handle;
   }
 
   async start(sandboxId: string): Promise<SandboxHandle> {
     const entry = this.sandboxes.get(sandboxId);
-    await this.transport.startContainer(sandboxId);
-    const insp = await this.transport.inspectContainer(sandboxId);
+    let targetContainerId = entry?.containerId ?? sandboxId;
+    try {
+      await this.transport.startContainer(targetContainerId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!entry || !CGROUP_LIMIT_ERROR_RE.test(msg)) {
+        throw err;
+      }
+      await this.transport.removeContainer(targetContainerId, true).catch(() => {});
+      const recreated = await this.transport.createContainer({
+        ...entry.createOpts,
+        omitCgroupLimits: { memory: true, cpu: true, pids: true },
+      });
+      targetContainerId = recreated.id;
+      entry.containerId = recreated.id;
+      await this.transport.startContainer(targetContainerId);
+    }
+    const insp = await this.transport.inspectContainer(targetContainerId);
     const vncTarget = insp ? this.transport.getVncProxyTarget(insp) : null;
     const cdpPort = insp?.ports['9222/tcp']?.[0]?.hostPort;
     const cdpTarget = cdpPort ? `http://127.0.0.1:${cdpPort}` : null;

@@ -1,6 +1,7 @@
 import type { AgentRecord } from '@command-center/shared';
 import type { ComposioService } from '../connectors/composioService.js';
 import type { CommandCenterStore } from '../db/database.js';
+import { normalizeAgentToolPolicy } from '../safety/policyEngine.js';
 import type { VaultService } from '../vault/vaultService.js';
 import type { WorkspaceManager } from './workspaceManager.js';
 
@@ -160,7 +161,14 @@ export class ContextBuilder {
         '</feedback_reports>',
     );
 
-    if (this.composioService?.isAvailableForAgent(agent)) {
+    const allowedBuiltIns = new Set(normalizeAgentToolPolicy(agent.toolPolicy).allowedBuiltInTools);
+    const hasComposioTools = [
+      'composio_list_toolkits',
+      'composio_search_tools',
+      'composio_get_connect_link',
+      'composio_execute_tool',
+    ].some((t) => allowedBuiltIns.has(t));
+    if (this.composioService?.isAvailableForAgent(agent) && hasComposioTools) {
       const scope = this.composioService.resolveAgentScope(agent);
       const tkLabel =
         scope.allowedToolkits.length > 0 ? scope.allowedToolkits.join(', ') : 'all connected toolkits';

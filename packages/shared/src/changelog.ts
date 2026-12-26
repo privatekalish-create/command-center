@@ -9,9 +9,26 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.15.12';
+export const APP_VERSION = '0.15.13';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.15.13',
+    date: '2026-12-26',
+    title: 'Podman WSL2 Cgroup v2 Fix, Composio Backfill, Strict Dashboard Schemas, Table Delete Gate & Top-Bar Polish',
+    changes: {
+      added: [
+        '**Local GPU & Compute Slots Popover (`TopStatusBar.tsx`, `ProvidersModal.tsx`, `App.tsx`):** Clicking the top-bar **`GPU`** pill now opens a dedicated fixed-position popover showing live slot occupancy, configured local servers, a 1-click **Pause / Resume Local GPU (Gaming Mode)** toggle (`api.patchGlobalSettings`), **`GPU SETTINGS`**, and **`LOCAL SERVERS`** (highlighting and scrolling directly to the **Local Models** card via `focusFamily="local"`) (`#9` — `fb-d411504a-a38`).',
+      ],
+      fixed: [
+        '**Podman WSL2 Cgroup v2 `memory.max` Startup Failure (`ociTransport.ts`, `containerDesktopRuntime.ts`, `tier2OciProvider.ts`, `verifyIsolatedDesktop.ts`):** Added cached proactive versioned Podman endpoint detection (`/v5.0.0/libpod/info`, `/v4.0.0/libpod/info`, `/libpod/info`) so undelegated `Memory` / `NanoCpus` / `PidsLimit` controllers are omitted at container creation (Docker-compat `/info` falsely reports `MemoryLimit: true` on rootless WSL2 Podman 5.8.11), plus reactive `CGROUP_LIMIT_ERROR_RE` remove-and-recreate fallback for pre-existing containers while preserving `CapDrop=ALL`, `no-new-privileges`, and isolated mounts (`#5`, `#11` — `fb-3feed628-ff8`, `fb-a7522146-d43`).',
+        '**Composio Tools Missing from MCP & `POLICY_DENIED` (`database.ts`, `contextBuilder.ts`, `verifyComposio.ts`):** Added idempotent `migration_composio_tools_v1` backfill granting all 4 `composio_*` tools to existing agents and gated the `<composio>` prompt block on `allowedBuiltInTools` so the prompt never advertises unavailable tools (`#6` — `fb-5e919860-4d7`).',
+        '**Dashboard MCP Widget Schemas & Silent Field Stripping (`types.ts`, `builtinTools.ts`, `verifyDashboards.ts`):** Added explicit `DASHBOARD_WIDGET_JSON_SCHEMA` documenting every widget type and shared-table binding field on `dashboard_create` and `dashboard_upsert_widget`, plus `parseStrictDashboardWidgetInput()` rejecting unrecognized keys (`data`, `series`, `content`, etc.) and missing data sources with actionable hints while keeping legacy SQLite reads non-strict (`#8` — `fb-17118130-a13`).',
+        '**`table_delete` Bypassing Operator Approval Card (`policyEngine.ts`, `toolRegistry.ts`, `verifyPhase4.ts`, `verifyApprovalModes.ts`):** Hard-gated `table_delete` behind explicit operator approval even in `unrestricted` mode (`neverPermanentBypass: true`), added `tableSlug` hints to `buildScopeSummary()`, and enriched Approval cards with `tableName`, `tableSlug`, `rowCount`, and an irreversible-deletion warning (`#15` — `fb-407a58c5-802`).',
+        '**Top Header Overlap & Duplicate Cron Button (`TopStatusBar.tsx`):** Marked the left brand block `shrink-0`, updated the center telemetry strip to `min-w-0 flex-1 overflow-x-auto` with the GPU bar `hidden xl:flex`, moved right-bar text labels to `hidden xl:inline` so `AGENTS` never overlaps `COMMAND CENTER`, and hid the duplicate standalone Clock button on desktop (`lg:hidden`) (`#16`, `#10` — `fb-8ab86091-4e9`, `fb-bb7c1c9a-49e`).',
+      ],
+    },
+  },
   {
     version: '0.15.12',
     date: '2026-12-25',

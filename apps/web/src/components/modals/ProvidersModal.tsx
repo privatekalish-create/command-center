@@ -3,10 +3,12 @@ import type {
   ModelCatalogEntry,
   ProviderAuthSession,
   ProviderCliInstallSession,
+  ProviderCliUpdateStatus,
   ProviderFamily,
   ProviderFamilyCatalogItem,
   ProviderKind,
   ProviderRecord,
+  SubscriptionUsageSummary,
 } from '@command-center/shared';
 import {
   Activity,
@@ -143,6 +145,19 @@ export function ProvidersModal({
   const [installSessionsByFamily, setInstallSessionsByFamily] = useState<
     Record<string, ProviderCliInstallSession>
   >({});
+  const [pendingSignInFamily, setPendingSignInFamily] = useState<ProviderFamily | null>(null);
+  const [cliUpdatesByFamily, setCliUpdatesByFamily] = useState<
+    Record<string, ProviderCliUpdateStatus>
+  >({});
+  const [updatesLastCheckedAt, setUpdatesLastCheckedAt] = useState<string | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [forceUpdateWarning, setForceUpdateWarning] = useState<{
+    family: ProviderFamily;
+    message: string;
+  } | null>(null);
+  const [subUsageByFamily, setSubUsageByFamily] = useState<
+    Record<string, SubscriptionUsageSummary[]>
+  >({});
   const [busyFamily, setBusyFamily] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -181,6 +196,70 @@ export function ProvidersModal({
     }
   }, []);
 
+  const loadUpdatesAndUsage = useCallback(async () => {
+    try {
+      const [upd, usage] = await Promise.all([
+        api.getProviderCliUpdates(),
+        api.getSubscriptionUsage(),
+      ]);
+      const uMap: Record<string, ProviderCliUpdateStatus> = {};
+      for (const u of upd.updates) uMap[u.family] = u;
+      setCliUpdatesByFamily(uMap);
+      setUpdatesLastCheckedAt(upd.lastCheckedAt);
+
+      const sMap: Record<string, SubscriptionUsageSummary[]> = {};
+      for (const s of usage.subscriptions) {
+        sMap[s.family] = [...(sMap[s.family] ?? []), s];
+      }
+      setSubUsageByFamily(sMap);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  const handleCheckCliUpdates = async () => {
+    setCheckingUpdates(true);
+    setError(null);
+    try {
+      const res = await api.checkProviderCliUpdates();
+      const uMap: Record<string, ProviderCliUpdateStatus> = {};
+      for (const u of res.updates) uMap[u.family] = u;
+      setCliUpdatesByFamily(uMap);
+      setUpdatesLastCheckedAt(res.lastCheckedAt);
+      setNotice(
+        res.outdatedCount > 0
+          ? `${res.outdatedCount} provider CLI update(s) available.`
+          : 'All npm-managed provider CLIs are up to date.',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const handleApplyCliUpdate = async (family: ProviderFamily, force = false) => {
+    setError(null);
+    setForceUpdateWarning(null);
+    try {
+      const session = await api.applyProviderCliUpdate(family, force);
+      setInstallSessionsByFamily((prev) => ({ ...prev, [family]: session }));
+      if (session.status === 'completed') {
+        setNotice(`Updated ${session.displayName} CLI${session.cliVersion ? ` (${session.cliVersion})` : ''}.`);
+        await loadCatalog();
+        await loadUpdatesAndUsage();
+        await onRefresh();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/active job/i.test(msg)) {
+        setForceUpdateWarning({ family, message: msg });
+      } else {
+        setError(msg);
+      }
+    }
+  };
+
   useEffect(() => {
     if (!open) {
       scrolledFocusRef.current = false;
@@ -191,7 +270,9 @@ export function ProvidersModal({
     setAddingCustom(false);
     setEditingId(null);
     setConfirmInstallFamily(null);
+    setForceUpdateWarning(null);
     void loadCatalog();
+    void loadUpdatesAndUsage();
     void api
       .listProviderCliInstalls()
       .then((sessions) => {
@@ -203,7 +284,7 @@ export function ProvidersModal({
         });
       })
       .catch(() => {});
-  }, [open, loadCatalog]);
+  }, [open, loadCatalog, loadUpdatesAndUsage]);
 
   // Poll active one-click CLI installs until they complete, fail, or are cancelled
   const runningInstallFamilies = Object.values(installSessionsByFamily)
@@ -235,14 +316,26 @@ export function ProvidersModal({
                 `Installed ${sess.displayName} CLI${sess.cliVersion ? ` (${sess.cliVersion})` : ''}. Ready to sign in.`,
               );
               void loadCatalog();
+              void loadUpdatesAndUsage();
               void onRefresh();
+              if (pendingSignInFamily === fam) {
+                setPendingSignInFamily(null);
+                const matchedFam = families.find((f) => f.family === fam);
+                if (matchedFam) {
+                  void handleStartSignIn(matchedFam);
+                }
+              }
+            } else if (sess.status === 'failed' || sess.status === 'cancelled') {
+              if (pendingSignInFamily === fam) {
+                setPendingSignInFamily(null);
+              }
             }
           })
           .catch(() => {});
       }
     }, 750);
     return () => clearInterval(timer);
-  }, [open, runningInstallKey, loadCatalog, onRefresh]);
+  }, [open, runningInstallKey, loadCatalog, loadUpdatesAndUsage, onRefresh, pendingSignInFamily, families]);
 
   // Poll live device-code / OAuth auth flow
   useEffect(() => {
@@ -293,7 +386,7 @@ export function ProvidersModal({
       mode === 'oauth'
         ? {
             command: family.cliCommand ?? '',
-            args: targetKind === 'google_acp' ? ['--acp'] : [],
+            args: targetKind === 'google_acp' ? ['acp'] : [],
             model: defaultModel,
           }
         : {
@@ -329,7 +422,12 @@ export function ProvidersModal({
           `Installed ${session.displayName} CLI${session.cliVersion ? ` (${session.cliVersion})` : ''}. Ready to sign in.`,
         );
         await loadCatalog();
+        await loadUpdatesAndUsage();
         await onRefresh();
+        if (pendingSignInFamily === fam.family) {
+          setPendingSignInFamily(null);
+          await handleStartSignIn(fam);
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -537,18 +635,40 @@ export function ProvidersModal({
               Connect official subscriptions (OAuth / device-code CLIs), Vault-encrypted API keys, or local servers.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             {!showForm && (
-              <button
-                type="button"
-                onClick={() => void loadCatalog()}
-                disabled={loadingCatalog}
-                className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
-                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-              >
-                <RefreshCw className={`w-3 h-3 ${loadingCatalog ? 'animate-spin' : ''}`} />
-                RECHECK
-              </button>
+              <>
+                {updatesLastCheckedAt && (
+                  <span className="hidden sm:inline font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                    Checked {new Date(updatesLastCheckedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  data-testid="providers-check-updates-btn"
+                  onClick={() => void handleCheckCliUpdates()}
+                  disabled={checkingUpdates}
+                  className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}
+                  title="Check npm registry for official provider CLI updates (never auto-upgrades)"
+                >
+                  <Download className={`w-3 h-3 ${checkingUpdates ? 'animate-pulse' : ''}`} />
+                  {checkingUpdates ? 'CHECKING...' : 'CHECK UPDATES'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void loadCatalog();
+                    void loadUpdatesAndUsage();
+                  }}
+                  disabled={loadingCatalog}
+                  className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                >
+                  <RefreshCw className={`w-3 h-3 ${loadingCatalog ? 'animate-spin' : ''}`} />
+                  RECHECK
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -782,6 +902,11 @@ export function ProvidersModal({
                         const installSession = installSessionsByFamily[fam.family] ?? null;
                         const isInstalling = installSession?.status === 'running';
                         const showConfirm = confirmInstallFamily === fam.family && !isInstalling && !fam.cliInstalled;
+                        const upd = cliUpdatesByFamily[fam.family] ?? null;
+                        const famSubUsage = subUsageByFamily[fam.family] ?? [];
+                        const isAutoSignInPending = pendingSignInFamily === fam.family;
+                        const fmtTok = (n: number) =>
+                          n >= 1_000_000 ? `${(n / 1_000_000).toFixed(2)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}k` : String(n);
                         return (
                           <div
                             className="p-2.5 border control-radius space-y-2"
@@ -791,22 +916,96 @@ export function ProvidersModal({
                               <Terminal className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: fam.cliInstalled ? 'var(--status-success)' : 'var(--text-muted)' }} />
                               <div className="min-w-0 flex-1">
                                 {fam.cliInstalled ? (
-                                  <div style={{ color: 'var(--status-success)' }}>
-                                    CLI detected: {fam.cliVersion || fam.cliCommand}
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span style={{ color: 'var(--status-success)' }}>
+                                      CLI detected: {fam.cliVersion || fam.cliCommand}
+                                    </span>
+                                    {upd?.updateAvailable && (
+                                      <span
+                                        data-testid={`cli-update-badge-${fam.family}`}
+                                        className="px-1.5 py-0.5 border text-[9px] font-semibold"
+                                        style={{
+                                          borderColor: '#f59e0b',
+                                          backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                                          color: '#fbbf24',
+                                        }}
+                                      >
+                                        UPDATE AVAILABLE ({upd.currentVersion ?? '?'} → {upd.latestVersion})
+                                      </span>
+                                    )}
+                                    {upd?.status === 'check_unavailable' && (
+                                      <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                                        (script-managed)
+                                      </span>
+                                    )}
                                   </div>
                                 ) : (
                                   <div className="space-y-1">
                                     <div style={{ color: 'var(--text-secondary)' }}>
-                                      Official CLI <code>{fam.cliCommand}</code> not found.
+                                      Official CLI <code>{fam.cliCommand}</code> not found. Click{' '}
+                                      <strong>SIGN IN IN BROWSER</strong> to install and launch OAuth in one step.
                                     </div>
                                     <code className="block text-[9.5px] break-all" style={{ color: 'var(--accent-primary)' }}>
                                       {fam.installHint}
                                     </code>
                                   </div>
                                 )}
+                                {isAutoSignInPending && (
+                                  <div className="mt-1 text-[9.5px]" style={{ color: 'var(--accent-primary)' }}>
+                                    Installing official CLI, then opening browser sign-in...
+                                  </div>
+                                )}
                               </div>
                             </div>
                             <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                data-testid={`signin-browser-btn-${fam.family}`}
+                                disabled={isInstalling || busyFamily === fam.family}
+                                onClick={() => {
+                                  if (fam.cliInstalled) {
+                                    void handleStartSignIn(fam);
+                                  } else if (fam.cliInstallSpec) {
+                                    setPendingSignInFamily(fam.family);
+                                    void handleConfirmInstallCli(fam);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                                style={{
+                                  backgroundColor: 'var(--accent-bg-strong)',
+                                  borderColor: 'var(--border-focus)',
+                                  color: 'var(--accent-primary)',
+                                }}
+                                title={
+                                  fam.cliInstalled
+                                    ? 'Launch official browser OAuth sign-in'
+                                    : 'Auto-install official CLI and immediately launch browser OAuth sign-in'
+                                }
+                              >
+                                <LogIn className="w-3 h-3" />
+                                {isAutoSignInPending
+                                  ? 'PREPARING SIGN IN...'
+                                  : fam.cliInstalled
+                                    ? 'SIGN IN IN BROWSER'
+                                    : 'INSTALL & SIGN IN IN BROWSER'}
+                              </button>
+                              {upd?.updateAvailable && fam.cliInstalled && (
+                                <button
+                                  type="button"
+                                  data-testid={`cli-update-now-btn-${fam.family}`}
+                                  disabled={isInstalling}
+                                  onClick={() => void handleApplyCliUpdate(fam.family, false)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                                  style={{
+                                    borderColor: '#f59e0b',
+                                    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                                    color: '#fbbf24',
+                                  }}
+                                >
+                                  <Download className="w-3 h-3" />
+                                  UPDATE NOW
+                                </button>
+                              )}
                               {!fam.cliInstalled && fam.cliInstallSpec && (
                                 <button
                                   type="button"
@@ -814,10 +1013,10 @@ export function ProvidersModal({
                                   onClick={() =>
                                     setConfirmInstallFamily((prev) => (prev === fam.family ? null : fam.family))
                                   }
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                                  className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
                                   style={{
                                     backgroundColor: 'var(--status-success-bg)',
-                                    borderColor: 'var(--status-success)',
+                                    borderColor: 'var(--status-success-muted)',
                                     color: 'var(--status-success)',
                                   }}
                                 >
@@ -827,21 +1026,10 @@ export function ProvidersModal({
                               )}
                               <button
                                 type="button"
-                                disabled={!fam.cliInstalled || isInstalling || busyFamily === fam.family}
-                                onClick={() => void handleStartSignIn(fam)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
-                                style={{
-                                  backgroundColor: 'var(--accent-bg-strong)',
-                                  borderColor: 'var(--border-focus)',
-                                  color: 'var(--accent-primary)',
+                                onClick={() => {
+                                  void loadCatalog();
+                                  void loadUpdatesAndUsage();
                                 }}
-                              >
-                                <LogIn className="w-3 h-3" />
-                                SIGN IN
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void loadCatalog()}
                                 className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
                                 style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
                               >
@@ -849,6 +1037,101 @@ export function ProvidersModal({
                                 RECHECK
                               </button>
                             </div>
+
+                            {forceUpdateWarning && forceUpdateWarning.family === fam.family && (
+                              <div
+                                className="p-2 border control-radius flex items-center justify-between gap-2 text-[10px]"
+                                style={{
+                                  borderColor: '#f59e0b',
+                                  backgroundColor: 'rgba(245, 158, 11, 0.12)',
+                                  color: '#fbbf24',
+                                }}
+                              >
+                                <span>{forceUpdateWarning.message}</span>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleApplyCliUpdate(fam.family, true)}
+                                    className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                                    style={{ borderColor: '#f59e0b', color: '#fbbf24' }}
+                                  >
+                                    Force Update
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setForceUpdateWarning(null)}
+                                    className="px-1.5 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Subscription Usage Strip (#18) */}
+                            {famSubUsage.length > 0 && (
+                              <div
+                                data-testid={`sub-usage-strip-${fam.family}`}
+                                className="pt-2 mt-1 border-t space-y-1.5 font-mono-tech text-[9.5px]"
+                                style={{ borderColor: 'var(--border-subtle)' }}
+                              >
+                                {famSubUsage.map((sub) => (
+                                  <div key={sub.providerId} className="space-y-1">
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                      <span style={{ color: 'var(--text-muted)' }}>
+                                        USAGE ({sub.providerName})
+                                      </span>
+                                      <span
+                                        className="px-1.5 py-0.5 border text-[8.5px]"
+                                        style={{
+                                          borderColor: 'var(--border-subtle)',
+                                          color: 'var(--text-muted)',
+                                        }}
+                                        title="Aggregated locally from Command Center turn telemetry — distinct from provider-side quota caps"
+                                      >
+                                        LOCAL TELEMETRY
+                                      </span>
+                                    </div>
+                                    {sub.warningLevel !== 'none' && sub.warningMessage && (
+                                      <div
+                                        className="px-2 py-1 border text-[9.5px]"
+                                        style={{
+                                          borderColor: sub.warningLevel === 'red' ? 'var(--status-danger)' : '#f59e0b',
+                                          backgroundColor:
+                                            sub.warningLevel === 'red'
+                                              ? 'var(--status-danger-bg)'
+                                              : 'rgba(245, 158, 11, 0.12)',
+                                          color: sub.warningLevel === 'red' ? 'var(--status-danger-text)' : '#fbbf24',
+                                        }}
+                                      >
+                                        {sub.warningMessage}
+                                      </div>
+                                    )}
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                                      {sub.windows.map((w) => (
+                                        <div
+                                          key={w.window}
+                                          className="p-1.5 border control-radius"
+                                          style={{
+                                            backgroundColor: 'var(--bg-elevated)',
+                                            borderColor: 'var(--border-subtle)',
+                                          }}
+                                        >
+                                          <div style={{ color: 'var(--text-muted)' }}>{w.window.toUpperCase()}</div>
+                                          <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                            {fmtTok(w.totalTokens)} tok
+                                          </div>
+                                          <div className="text-[8.5px]" style={{ color: 'var(--text-muted)' }}>
+                                            {w.requestCount} req · ~${w.estimatedCostUsd.toFixed(2)}
+                                          </div>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
 
                             {showConfirm && fam.cliInstallSpec && (
                               <div

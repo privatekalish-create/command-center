@@ -22,6 +22,7 @@ interface LiveDesktopPanelProps {
   desktopState: DesktopContainerState | null;
   onDesktopStateUpdated: (state: DesktopContainerState) => void;
   onOpenEnvironmentsSettings?: () => void;
+  onTakeOverAutoWiden?: () => void;
   onExpandToggle?: () => void;
   expanded?: boolean;
 }
@@ -34,6 +35,7 @@ export function LiveDesktopPanel({
   desktopState,
   onDesktopStateUpdated,
   onOpenEnvironmentsSettings,
+  onTakeOverAutoWiden,
   onExpandToggle,
   expanded = false,
 }: LiveDesktopPanelProps) {
@@ -252,9 +254,29 @@ export function LiveDesktopPanel({
   };
 
   const handleTakeOver = async () => {
+    onTakeOverAutoWiden?.();
     if (!sendWs({ type: 'takeover' })) {
       const next = await api.takeOverDesktop(agent.id);
       onDesktopStateUpdated(next);
+    }
+  };
+
+  const handleFitVm = async () => {
+    const rect = viewportWrapRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const targetW = Math.max(800, Math.min(2560, Math.round(rect.width)));
+      const targetH = Math.max(500, Math.min(1600, Math.round(rect.height)));
+      const res = await api.resizeDesktop(agent.id, targetW, targetH);
+      if (!res.ok) {
+        setError(res.detail || 'Could not resize desktop viewport.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -484,6 +506,20 @@ export function LiveDesktopPanel({
             >
               <Power className="w-3 h-3" />
               {status === 'waking' ? 'Waking...' : 'Wake'}
+            </button>
+          )}
+
+          {status === 'running' && (
+            <button
+              type="button"
+              disabled={busy}
+              data-testid="desktop-fit-vm-btn"
+              onClick={() => void handleFitVm()}
+              className="px-1.5 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-40"
+              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+              title="Resize VM display to fit panel dimensions"
+            >
+              Fit VM
             </button>
           )}
 

@@ -335,6 +335,11 @@ async function bootstrap(): Promise<void> {
   ipcMain.handle('cc:set-auto-update', (_event, enabled: boolean) =>
     updater ? updater.setAutoUpdateOnLaunch(Boolean(enabled)) : null,
   );
+  ipcMain.handle('cc:set-zoom-factor', (_event, factor: number) => {
+    const safe = Math.max(0.8, Math.min(1.5, Number.isFinite(factor) ? factor : 1));
+    mainWindow?.webContents.setZoomFactor(safe);
+    return safe;
+  });
 
   createTray();
   createWindow();

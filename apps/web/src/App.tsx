@@ -27,6 +27,8 @@ import {
   type ProviderFamily,
   type ProviderRecord,
   type ProviderTelemetry,
+  type QueuedMessageMode,
+  type QueuedMessageRecord,
   type ResolveApprovalInput,
   type SseEvent,
   type TeachRecordingRecord,
@@ -111,6 +113,8 @@ export function App() {
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalRecord[]>([]);
   const [toolActivitiesByChannel, setToolActivitiesByChannel] = useState<Record<string, ToolActivityEvent[]>>({});
+  const [queueByChannel, setQueueByChannel] = useState<Record<string, QueuedMessageRecord[]>>({});
+  const [outdatedCliCount, setOutdatedCliCount] = useState(0);
   const [toasts, setToasts] = useState<NotificationRecord[]>([]);
   const [teachRecordings, setTeachRecordings] = useState<TeachRecordingRecord[]>([]);
   const [scheduledRoutines, setScheduledRoutines] = useState(0);
@@ -174,13 +178,30 @@ export function App() {
     return () => mq.removeEventListener?.('change', onChange);
   }, [globalSettings.appearance]);
 
-  // Keyboard shortcut: Ctrl+, / Cmd+, opens Global Settings
+  // Keyboard shortcuts: Ctrl+, opens Settings; Ctrl+/-/0 adjusts Global UI Scale
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key === ',') {
         e.preventDefault();
         setSettingsInitialTab('appearance');
         setSettingsModalOpen(true);
+        return;
+      }
+      if (e.key === '=' || e.key === '+' || e.key === '-' || e.key === '_' || e.key === '0') {
+        e.preventDefault();
+        setGlobalSettings((prev) => {
+          const current = prev.appearance.uiScale ?? 100;
+          const next =
+            e.key === '0'
+              ? 100
+              : e.key === '-' || e.key === '_'
+                ? Math.max(80, current - 10)
+                : Math.min(150, current + 10);
+          if (next === current) return prev;
+          void api.patchGlobalSettings({ appearance: { uiScale: next } }).catch(() => {});
+          return { ...prev, appearance: { ...prev.appearance, uiScale: next } };
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -375,6 +396,10 @@ export function App() {
       .catch(() => {
         // Keep bundled fallback changelog if offline
       });
+    void api
+      .getProviderCliUpdates()
+      .then((res) => setOutdatedCliCount(res.outdatedCount))
+      .catch(() => {});
     return subscribeSettingsWs((next) => {
       setGlobalSettings(next);
     });
@@ -417,6 +442,10 @@ export function App() {
   useEffect(() => {
     if (!activeChannelId) return;
     void refreshMessages(activeChannelId);
+    void api
+      .listChannelQueue(activeChannelId)
+      .then((res) => setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.items })))
+      .catch(() => {});
   }, [activeChannelId, refreshMessages]);
 
   // Real-time SSE stream
@@ -891,6 +920,13 @@ export function App() {
           void refreshMessages(ev.data.channelId);
           break;
 
+        case 'channel_queue_updated':
+          setQueueByChannel((prev) => ({ ...prev, [ev.data.channelId]: ev.data.items }));
+          break;
+
+        case 'turn_steered':
+          break;
+
         case 'feedback_created':
           setFeedbackReports((prev) => [ev.data, ...prev.filter((r) => r.id !== ev.data.id)]);
           break;
@@ -992,9 +1028,12 @@ export function App() {
     : [];
   const activeToolActivities = activeChannelId ? toolActivitiesByChannel[activeChannelId] ?? [] : [];
   const activeStream = streaming && streaming.channelId === activeChannelId ? streaming : null;
+  const activeQueuedMessages = activeChannelId ? queueByChannel[activeChannelId] ?? [] : [];
   const activeJob = activeChannelId
     ? jobs.find((j) => j.channelId === activeChannelId && (j.status === 'running' || j.status === 'awaiting_approval')) ?? null
     : null;
+  const activeFleetJobs = jobs.filter((j) => j.status === 'running' || j.status === 'awaiting_approval');
+  const recentFleetJobs = jobs.filter((j) => j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled');
   const runningJobsCount = jobs.filter((j) => j.status === 'running' || j.status === 'queued' || j.status === 'awaiting_approval').length;
   const onlineAgentsCount = agents.filter((a) => a.status !== 'offline').length;
 
@@ -1112,6 +1151,15 @@ export function App() {
         onlineAgents={onlineAgentsCount}
         totalAgents={agents.length}
         runningJobs={runningJobsCount}
+        activeJobs={activeFleetJobs}
+        recentJobs={recentFleetJobs}
+        outdatedCliCount={outdatedCliCount}
+        onJumpToAgent={(aId) => {
+          setSelectedDashboardId(null);
+          setSelectedRoomId(null);
+          setSelectedAgentId(aId);
+        }}
+        onCancelJob={handleCancelJob}
         pendingApprovals={pendingApprovals.length}
         pendingApprovalItems={pendingApprovals}
         agents={agents}
@@ -1245,6 +1293,22 @@ export function App() {
             activeJob={activeJob}
             sending={sending}
             activeTeachRecording={activeTeachRecording}
+            queuedMessages={activeQueuedMessages}
+            onQueueOrSteer={async (content, attachmentIds, mode: QueuedMessageMode) => {
+              if (!activeChannelId) return;
+              const res = await api.enqueueOrSteerMessage(activeChannelId, content, attachmentIds, mode);
+              setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.queue }));
+            }}
+            onUpdateQueuedMessage={async (queuedId, patch) => {
+              if (!activeChannelId) return;
+              const res = await api.updateQueuedMessage(activeChannelId, queuedId, patch);
+              setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.items }));
+            }}
+            onRemoveQueuedMessage={async (queuedId) => {
+              if (!activeChannelId) return;
+              const res = await api.removeQueuedMessage(activeChannelId, queuedId);
+              setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.items }));
+            }}
             onSendMessage={handleSendMessage}
             onCancelJob={handleCancelJob}
             onResolveApproval={handleResolveApproval}
@@ -1509,6 +1573,10 @@ export function App() {
           setProvidersModalOpen(false);
           setFocusProviderId(null);
           setFocusProviderFamily(null);
+          void api
+            .getProviderCliUpdates()
+            .then((res) => setOutdatedCliCount(res.outdatedCount))
+            .catch(() => {});
         }}
         onRefresh={refreshProviders}
       />

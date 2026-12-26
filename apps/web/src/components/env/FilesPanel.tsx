@@ -39,7 +39,7 @@ function fileToBase64(file: File): Promise<string> {
 }
 
 export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
-  const [scope, setScope] = useState<'workspace' | 'shared'>('workspace');
+  const [scope, setScope] = useState<'workspace' | 'shared' | 'agent_workspace'>('workspace');
   const [currentDir, setCurrentDir] = useState<string>('');
   const [files, setFiles] = useState<EnvironmentFileEntry[]>([]);
   const [loading, setLoading] = useState(false);
@@ -152,7 +152,7 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
       return;
     }
     try {
-      const data = await api.getEnvFileContent(agent.id, entry.scope, entry.path);
+      const data = await api.getEnvFileContent(agent.id, scope, entry.path);
       setPreview({ entry, content: data.content, mimeType: data.mimeType, isImage: false });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -177,7 +177,7 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
   const handleDelete = async (entry: EnvironmentFileEntry) => {
     setError(null);
     try {
-      await api.deleteEnvFile(agent.id, entry.scope, entry.path);
+      await api.deleteEnvFile(agent.id, scope, entry.path);
       if (preview?.entry.path === entry.path && preview?.entry.scope === entry.scope) {
         setPreview(null);
       }
@@ -188,11 +188,18 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
   };
 
   const downloadUrl = (entry: EnvironmentFileEntry) =>
-    `/api/env/${encodeURIComponent(agent.id)}/files/content?scope=${entry.scope}&path=${encodeURIComponent(entry.path)}&download=1`;
+    `/api/env/${encodeURIComponent(agent.id)}/files/content?scope=${scope}&path=${encodeURIComponent(entry.path)}&download=1`;
 
   const isIsolated = agent.environment?.mode === 'isolated_desktop';
   const sharedMode = agent.environment?.mountSharedFolder ?? 'none';
-  const rootLabel = scope === 'workspace' ? (isIsolated ? '/home/agent' : 'files') : 'Shared';
+  const rootLabel =
+    scope === 'workspace'
+      ? isIsolated
+        ? '/home/agent'
+        : 'files'
+      : scope === 'agent_workspace'
+        ? 'workspace/files'
+        : 'Shared';
 
   return (
     <div className="flex flex-col h-full gap-2.5 text-xs">
@@ -209,8 +216,12 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
 
       {/* Scope Switch + Actions */}
       <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1" role="tablist" aria-label="File scope">
-          {(['workspace', 'shared'] as const)
+        <div className="flex items-center gap-1 flex-wrap" role="tablist" aria-label="File scope">
+          {([
+            'workspace',
+            ...(isIsolated ? (['agent_workspace'] as const) : []),
+            'shared',
+          ] as const)
             .filter((sc) => !(isIsolated && sc === 'shared' && sharedMode === 'none'))
             .map((sc) => {
               const active = scope === sc;
@@ -234,10 +245,12 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
                 >
                   {sc === 'workspace'
                     ? isIsolated
-                      ? 'DESKTOP HOME (/home/agent)'
+                      ? 'DESKTOP HOME'
                       : 'PRIVATE (files/)'
-                    : isIsolated && sharedMode === 'read-only'
-                      ? 'SHARED (RO)'
+                    : sc === 'agent_workspace'
+                      ? 'WORKSPACE'
+                      : isIsolated && sharedMode === 'read-only'
+                        ? 'SHARED (RO)'
                       : 'SHARED FOLDER'}
                 </button>
               );

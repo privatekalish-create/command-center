@@ -7,6 +7,7 @@ import type {
   ApprovalRecord,
   AuditLogRecord,
   BackgroundAssetRecord,
+  BillingMode,
   BrowserInteractInput,
   BrowserProfileRecord,
   BuiltInToolMetadata,
@@ -60,10 +61,13 @@ import type {
   ModelCatalogEntry,
   ProviderAuthSession,
   ProviderCliInstallSession,
+  ProviderCliUpdateStatus,
   ProviderFamily,
   ProviderFamilyCatalogItem,
   ProviderRecord,
   ProviderTelemetry,
+  QueuedMessageMode,
+  QueuedMessageRecord,
   RemoteAccessSettings,
   ResolveApprovalInput,
   RoutineRecord,
@@ -73,6 +77,7 @@ import type {
   SkillFile,
   SseEvent,
   StartTeachInput,
+  SubscriptionUsageSummary,
   TeachRecordingRecord,
   TelemetryAnalytics,
   AgentApprovalMode,
@@ -353,20 +358,20 @@ export const api = {
       `/api/env/${encodeURIComponent(agentId)}/terminal/kill`,
       { method: 'POST' },
     ),
-  listEnvFiles: (agentId: string, scope: 'workspace' | 'shared' | 'all' = 'all') =>
+  listEnvFiles: (agentId: string, scope: 'workspace' | 'shared' | 'agent_workspace' | 'all' = 'all') =>
     apiFetch<{ files: EnvironmentFileEntry[]; sharedDir: string }>(
       `/api/env/${encodeURIComponent(agentId)}/files?scope=${scope}`,
     ),
-  getEnvFileContent: (agentId: string, scope: 'workspace' | 'shared', filePath: string) =>
-    apiFetch<{ scope: 'workspace' | 'shared'; path: string; name: string; size: number; mimeType: string; content: string }>(
+  getEnvFileContent: (agentId: string, scope: 'workspace' | 'shared' | 'agent_workspace', filePath: string) =>
+    apiFetch<{ scope: string; path: string; name: string; size: number; mimeType: string; content: string }>(
       `/api/env/${encodeURIComponent(agentId)}/files/content?scope=${scope}&path=${encodeURIComponent(filePath)}`,
     ),
-  uploadEnvFile: (agentId: string, input: { scope: 'workspace' | 'shared'; path: string; dataBase64?: string; content?: string }) =>
+  uploadEnvFile: (agentId: string, input: { scope: 'workspace' | 'shared' | 'agent_workspace'; path: string; dataBase64?: string; content?: string }) =>
     apiFetch<{ file: EnvironmentFileEntry }>(`/api/env/${encodeURIComponent(agentId)}/files/upload`, {
       method: 'POST',
       body: JSON.stringify(input),
     }).then((r) => r.file),
-  deleteEnvFile: (agentId: string, scope: 'workspace' | 'shared', filePath: string) =>
+  deleteEnvFile: (agentId: string, scope: 'workspace' | 'shared' | 'agent_workspace', filePath: string) =>
     apiFetch<{ ok: boolean; deleted: boolean }>(
       `/api/env/${encodeURIComponent(agentId)}/files?scope=${scope}&path=${encodeURIComponent(filePath)}`,
       { method: 'DELETE' },
@@ -649,7 +654,48 @@ export const api = {
     }),
 
   // Telemetry Analytics & Remote Access
-  getAnalytics: () => apiFetch<TelemetryAnalytics>('/api/telemetry/analytics'),
+  getAnalytics: (params?: { range?: '24h' | '7d' | '30d' | 'all'; billing?: 'all' | BillingMode }) => {
+    const qs = new URLSearchParams();
+    if (params?.range) qs.set('range', params.range);
+    if (params?.billing) qs.set('billing', params.billing);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch<TelemetryAnalytics>(`/api/telemetry/analytics${suffix}`);
+  },
+  // Channel Queue & Mid-Run Steering
+  listChannelQueue: (channelId: string) =>
+    apiFetch<{ items: QueuedMessageRecord[]; activeTurn: boolean }>(
+      `/api/channels/${encodeURIComponent(channelId)}/queue`,
+    ),
+  enqueueOrSteerMessage: (
+    channelId: string,
+    content: string,
+    attachmentIds: string[] = [],
+    mode: QueuedMessageMode = 'queue',
+  ) =>
+    apiFetch<{ queued: boolean; item?: QueuedMessageRecord; queue: QueuedMessageRecord[] }>(
+      `/api/channels/${encodeURIComponent(channelId)}/queue`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ content, attachmentIds, mode }),
+      },
+    ),
+  updateQueuedMessage: (
+    channelId: string,
+    queuedId: string,
+    patch: { content?: string; mode?: QueuedMessageMode; direction?: 'up' | 'down' },
+  ) =>
+    apiFetch<{ items: QueuedMessageRecord[] }>(
+      `/api/channels/${encodeURIComponent(channelId)}/queue/${encodeURIComponent(queuedId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ),
+  removeQueuedMessage: (channelId: string, queuedId: string) =>
+    apiFetch<{ items: QueuedMessageRecord[] }>(
+      `/api/channels/${encodeURIComponent(channelId)}/queue/${encodeURIComponent(queuedId)}`,
+      { method: 'DELETE' },
+    ),
   getRemoteAccess: () =>
     apiFetch<{ settings: RemoteAccessSettings }>('/api/settings/remote-access').then((r) => r.settings),
   updateRemoteAccess: (input: UpdateRemoteAccessInput) =>
@@ -815,6 +861,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  resizeDesktop: (agentId: string, width: number, height: number) =>
+    apiFetch<{ ok: boolean; width: number; height: number; detail?: string }>(
+      `/api/desktops/${encodeURIComponent(agentId)}/resize`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ width, height }),
+      },
+    ),
   stopAllDesktops: () =>
     apiFetch<{ ok: boolean; stopped: number }>('/api/desktops/stop-all', { method: 'POST' }),
   getDesktopImageStatus: () => apiFetch<DesktopImageBuildStatus>('/api/desktops/image/status'),
@@ -852,6 +906,30 @@ export const api = {
       `/api/providers/cli-install/${encodeURIComponent(family)}/cancel`,
       { method: 'POST' },
     ),
+  getSubscriptionUsage: () =>
+    apiFetch<{ subscriptions: SubscriptionUsageSummary[]; dataSource: 'local_telemetry' }>(
+      '/api/providers/subscription-usage',
+    ),
+  getProviderCliUpdates: () =>
+    apiFetch<{ updates: ProviderCliUpdateStatus[]; outdatedCount: number; lastCheckedAt: string | null }>(
+      '/api/providers/cli-updates',
+    ),
+  checkProviderCliUpdates: (family?: ProviderFamily) =>
+    apiFetch<{ updates: ProviderCliUpdateStatus[]; outdatedCount: number; lastCheckedAt: string | null }>(
+      '/api/providers/cli-updates/check',
+      {
+        method: 'POST',
+        body: JSON.stringify(family ? { family } : {}),
+      },
+    ),
+  applyProviderCliUpdate: (family: ProviderFamily, force = false) =>
+    apiFetch<{ session: ProviderCliInstallSession }>(
+      `/api/providers/cli-updates/${encodeURIComponent(family)}/apply`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ force }),
+      },
+    ).then((r) => r.session),
 
   // Native Composio Connector
   getComposioStatus: (refresh = false) =>
@@ -1014,6 +1092,8 @@ const SSE_EVENT_TYPE_MAP: Record<SseEvent['type'], true> = {
   desktop_takeover_requested: true,
   settings_updated: true,
   session_changed: true,
+  channel_queue_updated: true,
+  turn_steered: true,
   feedback_created: true,
   feedback_updated: true,
   feedback_deleted: true,

@@ -37,7 +37,6 @@ import { ActivityPanel } from '../env/ActivityPanel.js';
 import { FilesPanel } from '../env/FilesPanel.js';
 import { LiveDesktopPanel } from '../env/LiveDesktopPanel.js';
 import { TerminalPanel } from '../env/TerminalPanel.js';
-import { MemoryIcon, SoulIcon } from '../icons/BrandIcons.js';
 import { BrowserPanel } from './BrowserPanel.js';
 
 export type IntelTab = 'desktop' | 'browser' | 'terminal' | 'files' | 'activity' | 'soul' | 'memory' | 'orders' | 'ops';
@@ -130,7 +129,69 @@ export function IntelDrawer({
 
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [drawerWidthMode, setDrawerWidthMode] = useState<'normal' | 'wide' | 'fullscreen'>('normal');
+  const [splitPct, setSplitPct] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('cc_workspace_split_pct'));
+      if (Number.isFinite(saved) && saved >= 24 && saved <= 75) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 40;
+  });
+  const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [opsScope, setOpsScope] = useState<'agent' | 'all'>('agent');
+
+  const applySplitPreset = (preset: 'chat' | 'half' | 'stage' | 'full') => {
+    if (preset === 'full') {
+      setDrawerWidthMode('fullscreen');
+      return;
+    }
+    setDrawerWidthMode('normal');
+    const next = preset === 'chat' ? 30 : preset === 'half' ? 50 : 62;
+    setSplitPct(next);
+    try {
+      localStorage.setItem('cc_workspace_split_pct', String(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (!isDraggingSplit) return;
+    const onMove = (e: MouseEvent) => {
+      const pct = Math.max(24, Math.min(75, ((window.innerWidth - e.clientX) / window.innerWidth) * 100));
+      setSplitPct(Math.round(pct * 10) / 10);
+      setDrawerWidthMode('normal');
+    };
+    const onUp = () => {
+      setIsDraggingSplit(false);
+      try {
+        localStorage.setItem('cc_workspace_split_pct', String(splitPct));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [isDraggingSplit, splitPct]);
+
+  useEffect(() => {
+    if (activeTab === 'desktop' || activeTab === 'browser') {
+      setSplitPct((cur) => {
+        if (cur >= 45) return cur;
+        try {
+          if (localStorage.getItem('cc_workspace_split_pct')) return cur;
+        } catch {
+          // ignore
+        }
+        return 50;
+      });
+    }
+  }, [activeTab]);
 
   useEffect(() => {
     setSoulDraft(brain?.soulMd ?? '');
@@ -243,29 +304,34 @@ export function IntelDrawer({
   const activeSkill = brain?.skills.find((s) => s.filename === selectedSkill) ?? null;
 
   const isIsolatedDesktop = agent?.environment?.mode === 'isolated_desktop';
-  const tabs: Array<{ id: IntelTab; label: string; icon: React.ReactNode; badge?: boolean }> = [
+  const tabs: Array<{ id: IntelTab; label: string; title: string; icon: React.ReactNode; badge?: boolean }> = [
     ...(isIsolatedDesktop
       ? [
           {
             id: 'desktop' as const,
             label: 'DESKTOP',
+            title: 'Isolated Linux desktop container viewport',
             icon: <Monitor className="w-3.5 h-3.5" />,
             badge: Boolean(desktopState?.takeoverRequested),
           },
         ]
       : []),
-    { id: 'browser', label: 'BROWSER', icon: <Globe className="w-3.5 h-3.5" />, badge: Boolean(browserProfile?.takeoverRequested) },
-    { id: 'terminal', label: 'TERM', icon: <TerminalSquare className="w-3.5 h-3.5" />, badge: Boolean(terminalState?.runningCommand) },
-    { id: 'files', label: 'FILES', icon: <FolderOpen className="w-3.5 h-3.5" /> },
-    { id: 'activity', label: 'ACT', icon: <History className="w-3.5 h-3.5" /> },
-    { id: 'soul', label: 'SOUL', icon: <SoulIcon className="w-3.5 h-3.5" />, badge: soulDirty },
-    { id: 'memory', label: 'MEM', icon: <MemoryIcon className="w-3.5 h-3.5" />, badge: memoryMdDirty },
-    { id: 'orders', label: 'ORD', icon: <FileCode2 className="w-3.5 h-3.5" />, badge: agentsDirty },
-    { id: 'ops', label: 'OPS', icon: <Activity className="w-3.5 h-3.5" />, badge: pendingApprovals.length > 0 },
+    { id: 'browser', label: 'BROWSER', title: 'Persistent agent browser & tabs', icon: <Globe className="w-3.5 h-3.5" />, badge: Boolean(browserProfile?.takeoverRequested) },
+    { id: 'terminal', label: 'TERM', title: 'Live terminal session', icon: <TerminalSquare className="w-3.5 h-3.5" />, badge: Boolean(terminalState?.runningCommand) },
+    { id: 'files', label: 'FILES', title: 'Browse workspace, desktop home, and shared files', icon: <FolderOpen className="w-3.5 h-3.5" /> },
+    { id: 'activity', label: 'ACT', title: 'Environment tool & file activity feed', icon: <History className="w-3.5 h-3.5" /> },
+    { id: 'orders', label: 'RULES', title: 'Agent instructions (AGENTS.md), skills & workspace files', icon: <FileCode2 className="w-3.5 h-3.5" />, badge: agentsDirty },
+    { id: 'ops', label: 'OPS', title: 'Pending approvals, running jobs & audit log', icon: <Activity className="w-3.5 h-3.5" />, badge: pendingApprovals.length > 0 },
   ];
 
   const cycleWidthMode = () => {
     setDrawerWidthMode((m) => (m === 'normal' ? 'wide' : m === 'wide' ? 'fullscreen' : 'normal'));
+  };
+
+  const formatFileSize = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   };
 
   const widthClass =
@@ -273,12 +339,21 @@ export function IntelDrawer({
       ? 'w-full'
       : drawerWidthMode === 'wide'
         ? 'w-full xl:w-[50vw] xl:min-w-[520px] xl:max-w-[920px]'
-        : 'w-full sm:w-[370px] xl:w-[400px]';
+        : 'w-full xl:w-[var(--cc-drawer-w)] xl:min-w-[320px]';
+
+  const drawerStyle =
+    drawerWidthMode === 'normal'
+      ? ({
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-subtle)',
+          '--cc-drawer-w': `${splitPct}vw`,
+        } as React.CSSProperties)
+      : { backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' };
 
   const drawerBody = (
     <aside
       className={`h-full ${widthClass} shrink-0 flex flex-col border-l`}
-      style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
+      style={drawerStyle}
     >
       {/* Tab Header */}
       <div
@@ -292,6 +367,7 @@ export function IntelDrawer({
               <button
                 key={tab.id}
                 type="button"
+                title={tab.title}
                 onClick={() => onTabChange(tab.id)}
                 className="relative flex items-center gap-1.5 px-2.5 py-2.5 font-mono-tech text-[10px] font-semibold tracking-[0.12em] cursor-pointer whitespace-nowrap border-b-2"
                 style={{
@@ -310,6 +386,34 @@ export function IntelDrawer({
               </button>
             );
           })}
+        </div>
+        <div className="hidden xl:flex items-center gap-0.5 mr-1 shrink-0" data-testid="drawer-layout-presets">
+          {([
+            { id: 'chat', label: 'Chat', title: 'Prioritize chat (30% drawer)' },
+            { id: 'half', label: '50/50', title: 'Balanced split (50% drawer)' },
+            { id: 'stage', label: 'Stage', title: 'Wide stage (62% drawer)' },
+            { id: 'full', label: 'Full', title: 'Fullscreen drawer' },
+          ] as const).map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              title={p.title}
+              onClick={() => applySplitPreset(p.id)}
+              className="px-1.5 py-0.5 font-mono-tech text-[8.5px] border cursor-pointer hover:brightness-125"
+              style={{
+                borderColor:
+                  (p.id === 'full' && drawerWidthMode === 'fullscreen') ||
+                  (p.id === 'half' && drawerWidthMode === 'normal' && Math.abs(splitPct - 50) < 3) ||
+                  (p.id === 'chat' && drawerWidthMode === 'normal' && Math.abs(splitPct - 30) < 3) ||
+                  (p.id === 'stage' && drawerWidthMode === 'normal' && Math.abs(splitPct - 62) < 3)
+                    ? 'var(--accent-primary)'
+                    : 'var(--border-subtle)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              {p.label}
+            </button>
+          ))}
         </div>
         <button
           type="button"
@@ -705,9 +809,9 @@ export function IntelDrawer({
               {brain?.files.length ? (
                 <ul className="space-y-1 text-xs font-mono-tech" style={{ color: 'var(--text-secondary)' }}>
                   {brain.files.map((f) => (
-                    <li key={f.path} className="flex justify-between">
+                    <li key={f.path} className="flex justify-between gap-2">
                       <span className="truncate">{f.path}</span>
-                      <span style={{ color: 'var(--text-muted)' }}>{f.size}B</span>
+                      <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>{formatFileSize(f.size)}</span>
                     </li>
                   ))}
                 </ul>
@@ -725,6 +829,11 @@ export function IntelDrawer({
               desktopState={desktopState}
               onDesktopStateUpdated={(st) => onDesktopStateUpdated?.(st)}
               onOpenEnvironmentsSettings={onOpenEnvironmentsSettings}
+              onTakeOverAutoWiden={() => {
+                if (drawerWidthMode === 'normal' && splitPct < 55) {
+                  applySplitPreset('stage');
+                }
+              }}
               expanded={drawerWidthMode === 'fullscreen'}
               onExpandToggle={() => setDrawerWidthMode((m) => (m === 'fullscreen' ? 'normal' : 'fullscreen'))}
             />
@@ -970,7 +1079,19 @@ export function IntelDrawer({
             onClick={onClose}
             aria-label="Close intel drawer backdrop"
           />
-          <div className="h-full w-[94vw] max-w-[440px] shadow-2xl xl:w-auto xl:max-w-none xl:shadow-none">
+          <div className="h-full w-[94vw] max-w-[440px] shadow-2xl xl:w-auto xl:max-w-none xl:shadow-none xl:flex xl:flex-row">
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              title="Drag to resize panel"
+              data-testid="drawer-splitter"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setIsDraggingSplit(true);
+              }}
+              className="hidden xl:block w-1.5 h-full shrink-0 cursor-col-resize hover:opacity-100 opacity-30 transition-opacity"
+              style={{ backgroundColor: isDraggingSplit ? 'var(--accent-primary)' : 'var(--border-default)' }}
+            />
             {drawerBody}
           </div>
         </div>

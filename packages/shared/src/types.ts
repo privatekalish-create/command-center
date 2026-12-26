@@ -1899,7 +1899,106 @@ export interface TelemetryAnalytics {
   totalMemories: number;
   activeProviders: number;
   totalProviders: number;
+  tokenAnalytics?: TokenAnalyticsSummary;
   generatedAt: string;
+}
+
+export type BillingMode = 'subscription' | 'api' | 'local' | 'unknown';
+
+export interface TokenUsageWindowStats {
+  window: '5h' | '24h' | '7d' | '30d';
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  requestCount: number;
+  providerReportedCount: number;
+  estimatedCount: number;
+}
+
+export interface SubscriptionUsageSummary {
+  providerId: string;
+  providerName: string;
+  providerKind: ProviderKind;
+  family: ProviderFamily;
+  healthStatus: HealthStatus;
+  rateLimitResetAt: string | null;
+  warningLevel: 'none' | 'amber' | 'red';
+  warningMessage: string | null;
+  windows: TokenUsageWindowStats[];
+  dataSource: 'local_telemetry';
+}
+
+export interface TokenAnalyticsBreakdownRow {
+  key: string;
+  label: string;
+  sublabel?: string;
+  billingMode: BillingMode;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  requestCount: number;
+  providerReportedCount: number;
+  estimatedCount: number;
+}
+
+export interface TokenAnalyticsDailyPoint {
+  date: string;
+  subscriptionTokens: number;
+  apiTokens: number;
+  localTokens: number;
+  estimatedCostUsd: number;
+  requestCount: number;
+}
+
+export interface TokenAnalyticsSummary {
+  range: '24h' | '7d' | '30d' | 'all';
+  billingFilter: 'all' | BillingMode;
+  totals: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    requestCount: number;
+    providerReportedCount: number;
+    estimatedCount: number;
+  };
+  byAgent: TokenAnalyticsBreakdownRow[];
+  byProvider: TokenAnalyticsBreakdownRow[];
+  byModel: TokenAnalyticsBreakdownRow[];
+  dailySeries: TokenAnalyticsDailyPoint[];
+  pricingUpdatedAt: string;
+}
+
+export interface ProviderCliUpdateStatus {
+  family: ProviderFamily;
+  displayName: string;
+  cliCommand: string;
+  packageName: string | null;
+  method: 'npm_global' | 'official_script';
+  installed: boolean;
+  currentVersion: string | null;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  status: 'up_to_date' | 'update_available' | 'not_installed' | 'check_unavailable' | 'checking' | 'updating' | 'error';
+  detail: string | null;
+  checkedAt: string | null;
+}
+
+export type QueuedMessageMode = 'queue' | 'steer';
+
+export interface QueuedMessageRecord {
+  id: string;
+  channelId: string;
+  agentId: string;
+  content: string;
+  attachmentIds: string[];
+  mode: QueuedMessageMode;
+  createdAt: string;
 }
 
 export interface RemoteAccessSettings {
@@ -2037,6 +2136,22 @@ export type SseEvent =
         action: 'fresh' | 'compact' | 'activate' | 'delete';
       };
     }
+  | {
+      type: 'channel_queue_updated';
+      data: {
+        channelId: string;
+        items: QueuedMessageRecord[];
+      };
+    }
+  | {
+      type: 'turn_steered';
+      data: {
+        channelId: string;
+        jobId: string;
+        queuedId: string;
+        content: string;
+      };
+    }
   | { type: 'feedback_created'; data: FeedbackReportRecord }
   | { type: 'feedback_updated'; data: FeedbackReportRecord }
   | { type: 'feedback_deleted'; data: { id: string } }
@@ -2096,6 +2211,8 @@ export const AppearanceSettingsSchema = z.object({
   avatarMotion: AvatarMotionSchema.default('full'),
   chatDensity: ChatDensitySchema.default('comfortable'),
   verboseActivityMode: z.boolean().default(false),
+  uiScale: z.number().int().min(80).max(150).default(100),
+  textScale: z.number().int().min(85).max(150).default(100),
 });
 export type AppearanceSettings = z.infer<typeof AppearanceSettingsSchema>;
 

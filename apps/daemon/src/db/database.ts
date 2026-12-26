@@ -64,10 +64,22 @@ import {
   TeachRecordingRecord,
   TeachRecordingStatus,
   TelemetryAnalytics,
+  type BillingMode,
+  type SubscriptionUsageSummary,
+  type TokenAnalyticsBreakdownRow,
+  type TokenAnalyticsDailyPoint,
+  type TokenAnalyticsSummary,
+  type TokenUsageWindowStats,
   VaultHandleRecord,
   VaultKind,
   WebhookRecord,
 } from '@command-center/shared';
+import {
+  classifyBillingMode,
+  computeEstimatedCostUsd,
+  PRICING_CATALOG_UPDATED_AT,
+} from '../providers/pricingCatalog.js';
+import { getProviderFamily } from '../providers/providerCatalog.js';
 import { domainMatchesScope, normalizeHost } from '../vault/vaultService.js';
 
 function nowIso(): string {
@@ -786,6 +798,26 @@ export class CommandCenterStore {
       );
       CREATE INDEX IF NOT EXISTS idx_feedback_reports_created ON feedback_reports(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_feedback_reports_kind_status ON feedback_reports(kind, status);
+
+      CREATE TABLE IF NOT EXISTS token_usage_ledger (
+        id TEXT PRIMARY KEY,
+        job_id TEXT,
+        agent_id TEXT NOT NULL,
+        channel_id TEXT,
+        provider_id TEXT,
+        provider_kind TEXT,
+        model_id TEXT,
+        billing_mode TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0,
+        usage_source TEXT NOT NULL DEFAULT 'estimated',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage_ledger(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_token_usage_provider_created ON token_usage_ledger(provider_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_token_usage_agent_created ON token_usage_ledger(agent_id, created_at DESC);
     `);
 
     // Idempotent column upgrades for pre-Phase-2 SQLite databases
@@ -4591,10 +4623,342 @@ export class CommandCenterStore {
   }
 
   // -------------------------------------------------------------------------
+  // Token Usage Ledger & Subscription Summaries
+  // -------------------------------------------------------------------------
+
+  recordTokenUsage(entry: {
+    jobId?: string | null;
+    agentId: string;
+    channelId?: string | null;
+    providerId?: string | null;
+    providerKind?: ProviderKind | string | null;
+    modelId?: string | null;
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens?: number;
+    usageSource: 'provider' | 'estimated';
+    createdAt?: string;
+  }): void {
+    const inputTokens = Math.max(0, Math.round(entry.inputTokens));
+    const outputTokens = Math.max(0, Math.round(entry.outputTokens));
+    const cachedTokens = Math.max(0, Math.min(inputTokens, Math.round(entry.cachedTokens ?? 0)));
+    if (inputTokens === 0 && outputTokens === 0) return;
+
+    const billingMode = classifyBillingMode(entry.providerKind);
+    const estimatedCostUsd = computeEstimatedCostUsd({
+      modelId: entry.modelId,
+      billingMode,
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+    });
+
+    this.db
+      .prepare(
+        `INSERT INTO token_usage_ledger
+          (id, job_id, agent_id, channel_id, provider_id, provider_kind, model_id, billing_mode,
+           input_tokens, output_tokens, cached_tokens, estimated_cost_usd, usage_source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        genId('tok'),
+        entry.jobId ?? null,
+        entry.agentId,
+        entry.channelId ?? null,
+        entry.providerId ?? null,
+        entry.providerKind ?? null,
+        entry.modelId ?? null,
+        billingMode,
+        inputTokens,
+        outputTokens,
+        cachedTokens,
+        estimatedCostUsd,
+        entry.usageSource,
+        entry.createdAt ?? nowIso(),
+      );
+  }
+
+  getTokenAnalytics(options?: {
+    range?: '24h' | '7d' | '30d' | 'all';
+    billing?: 'all' | BillingMode;
+  }): TokenAnalyticsSummary {
+    const range = options?.range ?? '30d';
+    const billingFilter = options?.billing ?? 'all';
+
+    const nowMs = Date.now();
+    const cutoffMs =
+      range === '24h'
+        ? nowMs - 24 * 60 * 60 * 1000
+        : range === '7d'
+          ? nowMs - 7 * 24 * 60 * 60 * 1000
+          : range === '30d'
+            ? nowMs - 30 * 24 * 60 * 60 * 1000
+            : 0;
+    const cutoffIso = cutoffMs > 0 ? new Date(cutoffMs).toISOString() : null;
+
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (cutoffIso) {
+      where.push('l.created_at >= ?');
+      params.push(cutoffIso);
+    }
+    if (billingFilter !== 'all') {
+      where.push('l.billing_mode = ?');
+      params.push(billingFilter);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+
+    const rows = this.db
+      .prepare(
+        `SELECT l.agent_id, a.name AS agent_name, l.provider_id, p.name AS provider_name,
+                l.provider_kind, l.model_id, l.billing_mode, l.input_tokens, l.output_tokens,
+                l.cached_tokens, l.estimated_cost_usd, l.usage_source, l.created_at
+         FROM token_usage_ledger l
+         LEFT JOIN agents a ON a.id = l.agent_id
+         LEFT JOIN providers p ON p.id = l.provider_id
+         ${whereSql}
+         ORDER BY l.created_at ASC`,
+      )
+      .all(...params) as unknown as Array<{
+      agent_id: string;
+      agent_name: string | null;
+      provider_id: string | null;
+      provider_name: string | null;
+      provider_kind: string | null;
+      model_id: string | null;
+      billing_mode: BillingMode;
+      input_tokens: number;
+      output_tokens: number;
+      cached_tokens: number;
+      estimated_cost_usd: number;
+      usage_source: string;
+      created_at: string;
+    }>;
+
+    const totals = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      requestCount: 0,
+      providerReportedCount: 0,
+      estimatedCount: 0,
+    };
+
+    const byAgentMap = new Map<string, TokenAnalyticsBreakdownRow>();
+    const byProviderMap = new Map<string, TokenAnalyticsBreakdownRow>();
+    const byModelMap = new Map<string, TokenAnalyticsBreakdownRow>();
+    const dailyMap = new Map<string, TokenAnalyticsDailyPoint>();
+
+    const addRow = (
+      map: Map<string, TokenAnalyticsBreakdownRow>,
+      key: string,
+      label: string,
+      sublabel: string | undefined,
+      billingMode: BillingMode,
+      r: (typeof rows)[number],
+    ) => {
+      let cur = map.get(key);
+      if (!cur) {
+        cur = {
+          key,
+          label,
+          sublabel,
+          billingMode,
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          totalTokens: 0,
+          estimatedCostUsd: 0,
+          requestCount: 0,
+          providerReportedCount: 0,
+          estimatedCount: 0,
+        };
+        map.set(key, cur);
+      }
+      const inp = Number(r.input_tokens) || 0;
+      const out = Number(r.output_tokens) || 0;
+      const cac = Number(r.cached_tokens) || 0;
+      const usd = Number(r.estimated_cost_usd) || 0;
+      cur.inputTokens += inp;
+      cur.outputTokens += out;
+      cur.cachedTokens += cac;
+      cur.totalTokens += inp + out;
+      cur.estimatedCostUsd += usd;
+      cur.requestCount += 1;
+      if (r.usage_source === 'provider') cur.providerReportedCount += 1;
+      else cur.estimatedCount += 1;
+    };
+
+    for (const r of rows) {
+      const inp = Number(r.input_tokens) || 0;
+      const out = Number(r.output_tokens) || 0;
+      const cac = Number(r.cached_tokens) || 0;
+      const usd = Number(r.estimated_cost_usd) || 0;
+      const mode: BillingMode = r.billing_mode || 'unknown';
+
+      totals.inputTokens += inp;
+      totals.outputTokens += out;
+      totals.cachedTokens += cac;
+      totals.totalTokens += inp + out;
+      totals.estimatedCostUsd += usd;
+      totals.requestCount += 1;
+      if (r.usage_source === 'provider') totals.providerReportedCount += 1;
+      else totals.estimatedCount += 1;
+
+      addRow(byAgentMap, r.agent_id, r.agent_name ?? r.agent_id, r.provider_name ?? r.model_id ?? undefined, mode, r);
+      const pKey = r.provider_id ?? 'unknown-provider';
+      addRow(byProviderMap, pKey, r.provider_name ?? pKey, r.provider_kind ?? undefined, mode, r);
+      const mKey = `${r.model_id ?? 'unknown-model'}::${mode}`;
+      addRow(byModelMap, mKey, r.model_id ?? 'unknown-model', r.provider_name ?? undefined, mode, r);
+
+      const dateKey = r.created_at.slice(0, 10);
+      let day = dailyMap.get(dateKey);
+      if (!day) {
+        day = {
+          date: dateKey,
+          subscriptionTokens: 0,
+          apiTokens: 0,
+          localTokens: 0,
+          estimatedCostUsd: 0,
+          requestCount: 0,
+        };
+        dailyMap.set(dateKey, day);
+      }
+      if (mode === 'subscription') day.subscriptionTokens += inp + out;
+      else if (mode === 'api') day.apiTokens += inp + out;
+      else day.localTokens += inp + out;
+      day.estimatedCostUsd += usd;
+      day.requestCount += 1;
+    }
+
+    const roundUsd = (n: number) => Math.round(n * 10000) / 10000;
+    totals.estimatedCostUsd = roundUsd(totals.estimatedCostUsd);
+
+    const finalizeRows = (map: Map<string, TokenAnalyticsBreakdownRow>) =>
+      Array.from(map.values())
+        .map((row) => ({ ...row, estimatedCostUsd: roundUsd(row.estimatedCostUsd) }))
+        .sort((a, b) => b.totalTokens - a.totalTokens);
+
+    return {
+      range,
+      billingFilter,
+      totals,
+      byAgent: finalizeRows(byAgentMap),
+      byProvider: finalizeRows(byProviderMap),
+      byModel: finalizeRows(byModelMap),
+      dailySeries: Array.from(dailyMap.values())
+        .map((d) => ({ ...d, estimatedCostUsd: roundUsd(d.estimatedCostUsd) }))
+        .sort((a, b) => a.date.localeCompare(b.date)),
+      pricingUpdatedAt: PRICING_CATALOG_UPDATED_AT,
+    };
+  }
+
+  getSubscriptionUsageSummaries(): SubscriptionUsageSummary[] {
+    const subscriptionKinds = new Set<ProviderKind>(['google_acp', 'claude_cli', 'codex_cli', 'grok_cli']);
+    const providers = this.listProviders().filter((p) => p.enabled && subscriptionKinds.has(p.kind));
+    if (providers.length === 0) return [];
+
+    const nowMs = Date.now();
+    const cutoff30d = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT provider_id, input_tokens, output_tokens, cached_tokens, estimated_cost_usd, usage_source, created_at
+         FROM token_usage_ledger
+         WHERE created_at >= ? AND billing_mode = 'subscription'`,
+      )
+      .all(cutoff30d) as unknown as Array<{
+      provider_id: string | null;
+      input_tokens: number;
+      output_tokens: number;
+      cached_tokens: number;
+      estimated_cost_usd: number;
+      usage_source: string;
+      created_at: string;
+    }>;
+
+    const windowDefs: Array<{ window: TokenUsageWindowStats['window']; ms: number }> = [
+      { window: '5h', ms: 5 * 60 * 60 * 1000 },
+      { window: '24h', ms: 24 * 60 * 60 * 1000 },
+      { window: '7d', ms: 7 * 24 * 60 * 60 * 1000 },
+      { window: '30d', ms: 30 * 24 * 60 * 60 * 1000 },
+    ];
+
+    return providers.map((p) => {
+      const pRows = rows.filter((r) => r.provider_id === p.id);
+      const windows: TokenUsageWindowStats[] = windowDefs.map(({ window, ms }) => {
+        const minMs = nowMs - ms;
+        let inputTokens = 0;
+        let outputTokens = 0;
+        let cachedTokens = 0;
+        let estimatedCostUsd = 0;
+        let requestCount = 0;
+        let providerReportedCount = 0;
+        let estimatedCount = 0;
+        for (const r of pRows) {
+          if (new Date(r.created_at).getTime() < minMs) continue;
+          inputTokens += Number(r.input_tokens) || 0;
+          outputTokens += Number(r.output_tokens) || 0;
+          cachedTokens += Number(r.cached_tokens) || 0;
+          estimatedCostUsd += Number(r.estimated_cost_usd) || 0;
+          requestCount += 1;
+          if (r.usage_source === 'provider') providerReportedCount += 1;
+          else estimatedCount += 1;
+        }
+        return {
+          window,
+          inputTokens,
+          outputTokens,
+          cachedTokens,
+          totalTokens: inputTokens + outputTokens,
+          estimatedCostUsd: Math.round(estimatedCostUsd * 10000) / 10000,
+          requestCount,
+          providerReportedCount,
+          estimatedCount,
+        };
+      });
+
+      const w5h = windows[0];
+      const w24h = windows[1];
+      let warningLevel: SubscriptionUsageSummary['warningLevel'] = 'none';
+      let warningMessage: string | null = null;
+      if (p.healthStatus === 'rate_limited') {
+        warningLevel = 'red';
+        warningMessage = p.rateLimitResetAt
+          ? `Rate limited until ${new Date(p.rateLimitResetAt).toLocaleTimeString()}`
+          : 'Provider reported a rate limit.';
+      } else if (w5h.totalTokens >= 2_000_000 || w24h.totalTokens >= 8_000_000) {
+        warningLevel = 'amber';
+        warningMessage =
+          w5h.totalTokens >= 2_000_000
+            ? 'High 5h usage (local telemetry >= 2M tokens).'
+            : 'High 24h usage (local telemetry >= 8M tokens).';
+      }
+
+      return {
+        providerId: p.id,
+        providerName: p.name,
+        providerKind: p.kind,
+        family: getProviderFamily(p.kind),
+        healthStatus: p.healthStatus,
+        rateLimitResetAt: p.rateLimitResetAt ?? null,
+        warningLevel,
+        warningMessage,
+        windows,
+        dataSource: 'local_telemetry',
+      };
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // Telemetry Analytics
   // -------------------------------------------------------------------------
 
-  getTelemetryAnalytics(): TelemetryAnalytics {
+  getTelemetryAnalytics(options?: {
+    range?: '24h' | '7d' | '30d' | 'all';
+    billing?: 'all' | BillingMode;
+  }): TelemetryAnalytics {
     const jobsByStatus = (
       this.db.prepare('SELECT status, COUNT(*) AS count FROM jobs GROUP BY status ORDER BY count DESC').all() as unknown as Array<{
         status: string;
@@ -4658,6 +5022,7 @@ export class CommandCenterStore {
       totalMemories,
       activeProviders: providers.filter((p) => p.healthStatus === 'healthy' && p.enabled).length,
       totalProviders: providers.length,
+      tokenAnalytics: this.getTokenAnalytics(options),
       generatedAt: nowIso(),
     };
   }

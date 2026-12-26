@@ -18,6 +18,8 @@ import {
   type MessageAttachmentRecord,
   type MessageRecord,
   type ProviderRecord,
+  type QueuedMessageMode,
+  type QueuedMessageRecord,
   type ReasoningEffort,
   type ResolveApprovalInput,
   type TeachDraftCardPayload,
@@ -26,9 +28,12 @@ import {
 } from '@command-center/shared';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   Check,
   ChevronDown,
+  Clock,
   Download,
   Eye,
   FileText,
@@ -38,6 +43,7 @@ import {
   Lock,
   MessageSquarePlus,
   Minimize2,
+  Pencil,
   RefreshCw,
   Send,
   Server,
@@ -46,6 +52,7 @@ import {
   Trash2,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
 import { api } from '../../lib/api.js';
 import { AgentAvatarIcon } from '../icons/AgentAvatarIcon.js';
@@ -102,6 +109,10 @@ interface OperationsConsoleProps {
   activeJob: JobRecord | null;
   sending: boolean;
   activeTeachRecording: TeachRecordingRecord | null;
+  queuedMessages?: QueuedMessageRecord[];
+  onQueueOrSteer?: (content: string, attachmentIds: string[], mode: QueuedMessageMode) => Promise<void>;
+  onUpdateQueuedMessage?: (queuedId: string, patch: { content?: string; mode?: QueuedMessageMode; direction?: 'up' | 'down' }) => Promise<void>;
+  onRemoveQueuedMessage?: (queuedId: string) => Promise<void>;
   onSendMessage: (content: string, attachmentIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => void;
   onResolveApproval: (approvalId: string, input: ResolveApprovalInput) => Promise<void>;
@@ -195,6 +206,10 @@ export function OperationsConsole({
   activeJob,
   sending,
   activeTeachRecording,
+  queuedMessages = [],
+  onQueueOrSteer,
+  onUpdateQueuedMessage,
+  onRemoveQueuedMessage,
   onSendMessage,
   onCancelJob,
   onResolveApproval,
@@ -238,6 +253,8 @@ export function OperationsConsole({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelMenuSearch, setModelMenuSearch] = useState('');
   const [modelMenuBusy, setModelMenuBusy] = useState(false);
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [editingQueueDraft, setEditingQueueDraft] = useState('');
   const [modelMenuRefreshing, setModelMenuRefreshing] = useState(false);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const freshMenuRef = useRef<HTMLDivElement>(null);
@@ -420,9 +437,10 @@ export function OperationsConsole({
     .map((i) => i.uploaded!);
   const hasPendingImages = pendingItems.some((i) => i.kind === 'image' && i.status !== 'error');
   const showNonVisionNotice = hasPendingImages && provider && provider.supportsVision === false;
+  const turnActive = Boolean(activeJob || streaming);
   const canSend = !sending && !hasUploading && (draft.trim().length > 0 || readyAttachments.length > 0);
 
-  const handleSubmit = async () => {
+  const handleSubmit = async (queueMode?: QueuedMessageMode) => {
     if (!canSend) return;
     const text = draft.trim();
     const attachmentIds = readyAttachments.map((a) => a.id);
@@ -433,7 +451,11 @@ export function OperationsConsole({
     setAttachError(null);
     isNearBottomRef.current = true;
     try {
-      await onSendMessage(text, attachmentIds);
+      if (turnActive && onQueueOrSteer) {
+        await onQueueOrSteer(text, attachmentIds, queueMode ?? 'queue');
+      } else {
+        await onSendMessage(text, attachmentIds);
+      }
       for (const item of snapshot) {
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       }
@@ -1366,6 +1388,20 @@ export function OperationsConsole({
                   )}
                   {msg.modelUsed && !isUser ? ` · ${msg.modelUsed}` : ''}
                   {msg.metadata?.usedFallback ? ' [FALLBACK]' : ''}
+                  {isUser && msg.metadata?.steered === true && (
+                    <span
+                      data-testid="message-steered-badge"
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 border text-[8.5px] font-semibold uppercase"
+                      style={{
+                        borderColor: '#f59e0b',
+                        backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                        color: '#fbbf24',
+                      }}
+                    >
+                      <Zap className="w-2.5 h-2.5" />
+                      STEERED
+                    </span>
+                  )}
                 </span>
                 <span style={{ color: 'var(--text-muted)' }}>{formatTime(msg.createdAt)}</span>
               </div>
@@ -1841,6 +1877,152 @@ export function OperationsConsole({
           </div>
         )}
 
+        {/* Pending Queue Tray (#19) */}
+        {queuedMessages.length > 0 && (
+          <div
+            data-testid="pending-queue-tray"
+            className="p-2 border control-radius space-y-1.5"
+            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-default)' }}
+          >
+            <div className="flex items-center justify-between gap-2 font-mono-tech text-[9.5px]">
+              <span style={{ color: 'var(--accent-primary)' }}>
+                PENDING QUEUE ({queuedMessages.length})
+              </span>
+              <span style={{ color: 'var(--text-muted)' }}>
+                STEER injects before next tool step, or runs next with priority on native-loop providers
+              </span>
+            </div>
+            <div className="space-y-1 max-h-36 overflow-y-auto">
+              {queuedMessages.map((q, idx) => {
+                const isEditing = editingQueueId === q.id;
+                const isSteer = q.mode === 'steer';
+                return (
+                  <div
+                    key={q.id}
+                    className="flex items-center gap-2 px-2 py-1.5 border control-radius text-[11px]"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: isSteer ? '#f59e0b' : 'var(--border-subtle)',
+                    }}
+                  >
+                    <span
+                      className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 border font-mono-tech text-[8.5px] font-semibold uppercase"
+                      style={{
+                        borderColor: isSteer ? '#f59e0b' : 'var(--border-subtle)',
+                        color: isSteer ? '#fbbf24' : 'var(--text-muted)',
+                      }}
+                    >
+                      {isSteer ? <Zap className="w-2.5 h-2.5" /> : <Clock className="w-2.5 h-2.5" />}
+                      {isSteer ? 'STEER' : 'QUEUE'}
+                    </span>
+                    {isEditing ? (
+                      <input
+                        value={editingQueueDraft}
+                        onChange={(e) => setEditingQueueDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && editingQueueDraft.trim()) {
+                            void onUpdateQueuedMessage?.(q.id, { content: editingQueueDraft.trim() });
+                            setEditingQueueId(null);
+                          } else if (e.key === 'Escape') {
+                            setEditingQueueId(null);
+                          }
+                        }}
+                        className="flex-1 min-w-0 px-1.5 py-0.5 border bg-transparent outline-none text-[11px]"
+                        style={{ borderColor: 'var(--accent-primary)', color: 'var(--text-primary)' }}
+                        autoFocus
+                      />
+                    ) : (
+                      <span className="flex-1 min-w-0 truncate" style={{ color: 'var(--text-primary)' }}>
+                        {q.content}
+                      </span>
+                    )}
+                    <div className="shrink-0 flex items-center gap-0.5">
+                      {isEditing ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (editingQueueDraft.trim()) {
+                              void onUpdateQueuedMessage?.(q.id, { content: editingQueueDraft.trim() });
+                            }
+                            setEditingQueueId(null);
+                          }}
+                          className="p-1 cursor-pointer"
+                          style={{ color: 'var(--status-success)' }}
+                          title="Save edit"
+                        >
+                          <Check className="w-3 h-3" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingQueueId(q.id);
+                            setEditingQueueDraft(q.content);
+                          }}
+                          className="p-1 cursor-pointer"
+                          style={{ color: 'var(--text-muted)' }}
+                          title="Edit queued message"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                      )}
+                      {onUpdateQueuedMessage && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => void onUpdateQueuedMessage(q.id, { direction: 'up' })}
+                            className="p-1 cursor-pointer disabled:opacity-30"
+                            style={{ color: 'var(--text-muted)' }}
+                            title="Move up"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === queuedMessages.length - 1}
+                            onClick={() => void onUpdateQueuedMessage(q.id, { direction: 'down' })}
+                            className="p-1 cursor-pointer disabled:opacity-30"
+                            style={{ color: 'var(--text-muted)' }}
+                            title="Move down"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onUpdateQueuedMessage(q.id, { mode: isSteer ? 'queue' : 'steer' })
+                            }
+                            className="px-1.5 py-0.5 border font-mono-tech text-[8.5px] cursor-pointer"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              color: isSteer ? 'var(--text-muted)' : '#fbbf24',
+                            }}
+                            title={isSteer ? 'Demote to queue' : 'Promote to mid-run steer'}
+                          >
+                            {isSteer ? 'Demote' : 'Steer'}
+                          </button>
+                        </>
+                      )}
+                      {onRemoveQueuedMessage && (
+                        <button
+                          type="button"
+                          onClick={() => void onRemoveQueuedMessage(q.id)}
+                          className="p-1 cursor-pointer"
+                          style={{ color: 'var(--status-danger)' }}
+                          title="Remove from queue"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Composer Input Bar */}
         <div
           className="flex items-end gap-2 border control-radius p-2"
@@ -1857,17 +2039,24 @@ export function OperationsConsole({
             onChange={(e) => setDraft(e.target.value)}
             onPaste={handlePaste}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
                 e.preventDefault();
-                void handleSubmit();
+                void handleSubmit(turnActive ? 'queue' : undefined);
+              } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                void handleSubmit(turnActive ? 'steer' : undefined);
               }
             }}
             rows={2}
-            placeholder={`Message ${agent.name}... (Enter to send, Shift+Enter for newline)`}
+            placeholder={
+              turnActive
+                ? `${agent.name} is working… Enter to Queue, Ctrl+Enter to Steer`
+                : `Message ${agent.name}... (Enter to send, Shift+Enter for newline)`
+            }
             className="flex-1 min-w-0 bg-transparent resize-none outline-none text-sm leading-relaxed px-1.5 py-1"
             style={{ color: 'var(--text-primary)' }}
           />
-          {activeJob && !draft.trim() && pendingItems.length === 0 ? (
+          {turnActive && draft.trim().length === 0 && pendingItems.length === 0 && activeJob ? (
             <button
               type="button"
               onClick={() => onCancelJob(activeJob.id)}
@@ -1881,6 +2070,56 @@ export function OperationsConsole({
               <Square className="w-3.5 h-3.5 fill-current" />
               STOP
             </button>
+          ) : turnActive && onQueueOrSteer ? (
+            <div className="shrink-0 flex items-center gap-1.5">
+              {activeJob && (
+                <button
+                  type="button"
+                  onClick={() => onCancelJob(activeJob.id)}
+                  className="p-2 border control-radius cursor-pointer hover:brightness-115"
+                  style={{
+                    backgroundColor: 'var(--status-danger-bg)',
+                    borderColor: 'var(--status-danger)',
+                    color: 'var(--status-danger)',
+                  }}
+                  title="Stop current run"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="composer-queue-btn"
+                onClick={() => void handleSubmit('queue')}
+                disabled={!canSend}
+                className="flex items-center gap-1 px-3 py-2 border control-radius font-mono-tech text-[11px] font-semibold tracking-wider cursor-pointer disabled:opacity-40 hover:brightness-115"
+                style={{
+                  backgroundColor: 'var(--accent-bg-strong)',
+                  borderColor: 'var(--border-focus)',
+                  color: 'var(--accent-primary)',
+                }}
+                title="Queue message to run after the current turn completes"
+              >
+                <Clock className="w-3 h-3" />
+                QUEUE
+              </button>
+              <button
+                type="button"
+                data-testid="composer-steer-btn"
+                onClick={() => void handleSubmit('steer')}
+                disabled={!canSend}
+                className="flex items-center gap-1 px-3 py-2 border control-radius font-mono-tech text-[11px] font-semibold tracking-wider cursor-pointer disabled:opacity-40 hover:brightness-115"
+                style={{
+                  backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                  borderColor: '#f59e0b',
+                  color: '#fbbf24',
+                }}
+                title="Inject before next tool step, or run next with priority on native-loop providers"
+              >
+                <Zap className="w-3 h-3" />
+                STEER
+              </button>
+            </div>
           ) : (
             <button
               type="button"

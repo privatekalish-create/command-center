@@ -55,7 +55,9 @@ import {
   UpsertSharedRowInputSchema,
   type AgentBrainSnapshot,
   type AgentCompactionStatus,
+  type BillingMode,
   type DiskUsageBreakdown,
+  type QueuedMessageMode,
   type RemoteAccessSettings,
   type SseEvent,
 } from '@command-center/shared';
@@ -80,6 +82,7 @@ import { PolicyLockedError, type SandboxRegistry } from '../env/sandboxRegistry.
 import type { McpHub } from '../mcp/mcpHub.js';
 import type { AuthFlowManager } from '../providers/authFlowManager.js';
 import type { CliInstallManager } from '../providers/cliInstallManager.js';
+import type { CliUpdateChecker } from '../providers/cliUpdateChecker.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
 import { getFamilyMeta, getProviderFamily, providerVaultHandle } from '../providers/providerCatalog.js';
 import { probeCliRuntime } from '../providers/processUtils.js';
@@ -130,6 +133,7 @@ export interface ApiDependencies {
   router: ModelRouter;
   authFlowManager?: AuthFlowManager;
   cliInstallManager?: CliInstallManager;
+  cliUpdateChecker?: CliUpdateChecker;
   orchestrator: AgentOrchestrator;
   eventBus: EventBus;
   approvalGate: ApprovalGate;
@@ -152,6 +156,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     router,
     authFlowManager,
     cliInstallManager,
+    cliUpdateChecker,
     orchestrator,
     eventBus,
     approvalGate,
@@ -509,6 +514,76 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       cancelled: cliInstallManager?.cancelInstall(parsed.data) ?? false,
       session: cliInstallManager?.getSession(parsed.data) ?? null,
     };
+  });
+
+  app.get('/api/providers/subscription-usage', async () => ({
+    subscriptions: store.getSubscriptionUsageSummaries(),
+    dataSource: 'local_telemetry' as const,
+  }));
+
+  app.get('/api/providers/cli-updates', async () => ({
+    updates: cliUpdateChecker?.getStatuses() ?? [],
+    outdatedCount: cliUpdateChecker?.getOutdatedCount() ?? 0,
+    lastCheckedAt: cliUpdateChecker?.getLastCheckedAt() ?? null,
+  }));
+
+  app.post('/api/providers/cli-updates/check', async (req) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { family?: string };
+    if (!cliUpdateChecker) {
+      return { updates: [], outdatedCount: 0, lastCheckedAt: null };
+    }
+    if (body.family) {
+      const parsed = ProviderFamilySchema.safeParse(body.family);
+      if (parsed.success) {
+        await cliUpdateChecker.checkFamily(parsed.data);
+      }
+    } else {
+      await cliUpdateChecker.checkAll();
+    }
+    return {
+      updates: cliUpdateChecker.getStatuses(),
+      outdatedCount: cliUpdateChecker.getOutdatedCount(),
+      lastCheckedAt: cliUpdateChecker.getLastCheckedAt(),
+    };
+  });
+
+  app.post('/api/providers/cli-updates/:family/apply', async (req, reply) => {
+    const { family } = req.params as { family: string };
+    const parsed = ProviderFamilySchema.safeParse(family);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: `Invalid provider family: ${family}` });
+    }
+    if (!cliInstallManager) {
+      return reply.code(503).send({ error: 'CliInstallManager unavailable' });
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { force?: boolean };
+    const famProviders = new Set(
+      store
+        .listProviders()
+        .filter((p) => getProviderFamily(p.kind) === parsed.data)
+        .map((p) => p.id),
+    );
+    const activeMatchingJobs = store
+      .listJobs(50)
+      .filter(
+        (j) =>
+          (j.status === 'running' || j.status === 'awaiting_approval') &&
+          j.providerId &&
+          famProviders.has(j.providerId),
+      );
+    if (activeMatchingJobs.length > 0 && !body.force) {
+      return reply.code(409).send({
+        error: `${activeMatchingJobs.length} active job(s) are currently using this provider family. Pass force: true to update anyway.`,
+        activeJobCount: activeMatchingJobs.length,
+      });
+    }
+    cliUpdateChecker?.markUpdating(parsed.data);
+    try {
+      const session = cliInstallManager.startInstall(parsed.data);
+      return { session };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   app.post('/api/providers/:id/reset-pool', async (req, reply) => {
@@ -1058,6 +1133,56 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return reply.code(202).send(result);
   });
 
+  app.get('/api/channels/:channelId/queue', async (req, reply) => {
+    const { channelId } = req.params as { channelId: string };
+    const channel = store.getChannel(channelId);
+    if (!channel) return reply.code(404).send({ error: 'Channel not found' });
+    return {
+      items: orchestrator.listChannelQueue(channelId),
+      activeTurn: orchestrator.hasActiveTurnForChannel(channelId),
+    };
+  });
+
+  app.post('/api/channels/:channelId/queue', async (req, reply) => {
+    const { channelId } = req.params as { channelId: string };
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      content?: string;
+      attachmentIds?: string[];
+      mode?: string;
+    };
+    const { content, attachmentIds } = SendMessageInputSchema.parse({
+      content: body.content ?? '',
+      attachmentIds: Array.isArray(body.attachmentIds) ? body.attachmentIds : [],
+    });
+    const mode: QueuedMessageMode = body.mode === 'steer' ? 'steer' : 'queue';
+    const result = orchestrator.enqueueOrSteerChannelMessage(channelId, content, attachmentIds, mode);
+    return reply.code(202).send(result);
+  });
+
+  app.patch('/api/channels/:channelId/queue/:queuedId', async (req, reply) => {
+    const { channelId, queuedId } = req.params as { channelId: string; queuedId: string };
+    const channel = store.getChannel(channelId);
+    if (!channel) return reply.code(404).send({ error: 'Channel not found' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      content?: string;
+      mode?: string;
+      direction?: string;
+    };
+    const items = orchestrator.updateQueuedMessage(channelId, queuedId, {
+      content: typeof body.content === 'string' ? body.content : undefined,
+      mode: body.mode === 'steer' ? 'steer' : body.mode === 'queue' ? 'queue' : undefined,
+      direction: body.direction === 'up' ? 'up' : body.direction === 'down' ? 'down' : undefined,
+    });
+    return { items };
+  });
+
+  app.delete('/api/channels/:channelId/queue/:queuedId', async (req, reply) => {
+    const { channelId, queuedId } = req.params as { channelId: string; queuedId: string };
+    const channel = store.getChannel(channelId);
+    if (!channel) return reply.code(404).send({ error: 'Channel not found' });
+    return { items: orchestrator.removeQueuedMessage(channelId, queuedId) };
+  });
+
   app.get('/api/messages/:messageId/steps', async (req, reply) => {
     const { messageId } = req.params as { messageId: string };
     const message = store.getMessage(messageId);
@@ -1222,6 +1347,17 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
     if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
     const q = (req.query ?? {}) as { scope?: string };
+    if (q.scope === 'agent_workspace') {
+      const wsFiles = workspaces.listFiles(agent.workspacePath).map((f) => ({
+        scope: 'workspace' as const,
+        path: f.path,
+        name: f.name,
+        size: f.size,
+        isDirectory: f.isDirectory,
+        updatedAt: f.updatedAt,
+      }));
+      return { files: wsFiles, sharedDir: environmentRuntime.sharedDir };
+    }
     const scope = q.scope === 'workspace' || q.scope === 'shared' ? q.scope : 'all';
     return {
       files: environmentRuntime.listFiles(agent, scope),
@@ -1235,9 +1371,49 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
     if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
     const q = (req.query ?? {}) as { scope?: string; path?: string; download?: string };
-    const scope: 'workspace' | 'shared' = q.scope === 'shared' ? 'shared' : 'workspace';
     const relPath = String(q.path ?? '');
     if (!relPath) return reply.code(400).send({ error: 'path query param is required' });
+    if (q.scope === 'agent_workspace') {
+      const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+      const full = workspaces.resolveSafePath(agent.workspacePath, `files/${norm}`);
+      if (!fs.existsSync(full)) return reply.code(404).send({ error: `File not found: ${relPath}` });
+      const stat = fs.statSync(full);
+      if (stat.isDirectory()) return reply.code(400).send({ error: `Path is a directory: ${relPath}` });
+      if (stat.size > 15 * 1024 * 1024) return reply.code(413).send({ error: 'File exceeds 15 MB download limit' });
+      const bytes = fs.readFileSync(full);
+      const ext = path.extname(full).toLowerCase();
+      const mimeMap: Record<string, string> = {
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.webp': 'image/webp',
+        '.gif': 'image/gif',
+        '.svg': 'image/svg+xml',
+        '.pdf': 'application/pdf',
+        '.json': 'application/json',
+        '.md': 'text/markdown; charset=utf-8',
+        '.txt': 'text/plain; charset=utf-8',
+      };
+      const mimeType = mimeMap[ext] ?? 'text/plain; charset=utf-8';
+      const isBinary = mimeType.startsWith('image/') || mimeType === 'application/pdf' || bytes.subarray(0, 512).includes(0);
+      if (q.download === '1' || isBinary) {
+        reply.header('Content-Type', mimeType);
+        reply.header('X-Content-Type-Options', 'nosniff');
+        if (q.download === '1') {
+          reply.header('Content-Disposition', `attachment; filename="${path.basename(full).replace(/"/g, '')}"`);
+        }
+        return reply.send(bytes);
+      }
+      return {
+        scope: 'agent_workspace',
+        path: norm,
+        name: path.basename(full),
+        size: stat.size,
+        mimeType,
+        content: bytes.subarray(0, 512 * 1024).toString('utf-8'),
+      };
+    }
+    const scope: 'workspace' | 'shared' = q.scope === 'shared' ? 'shared' : 'workspace';
     const file = environmentRuntime.readFile(agent, scope, relPath);
     if (q.download === '1' || file.isBinary) {
       reply.header('Content-Type', file.mimeType);
@@ -1263,7 +1439,6 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
     if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
     const body = (req.body ?? {}) as { scope?: string; path?: string; dataBase64?: string; content?: string };
-    const scope: 'workspace' | 'shared' = body.scope === 'shared' ? 'shared' : 'workspace';
     const relPath = String(body.path ?? '').trim();
     if (!relPath) return reply.code(400).send({ error: 'path is required' });
     const bytes =
@@ -1273,6 +1448,24 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (bytes.length > 20 * 1024 * 1024) {
       return reply.code(413).send({ error: 'File exceeds 20 MB upload limit' });
     }
+    if (body.scope === 'agent_workspace') {
+      const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+      const full = workspaces.resolveSafePath(agent.workspacePath, `files/${norm}`);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, bytes);
+      const stat = fs.statSync(full);
+      return reply.code(201).send({
+        file: {
+          scope: 'workspace' as const,
+          path: norm,
+          name: path.basename(full),
+          size: stat.size,
+          isDirectory: false,
+          updatedAt: stat.mtime.toISOString(),
+        },
+      });
+    }
+    const scope: 'workspace' | 'shared' = body.scope === 'shared' ? 'shared' : 'workspace';
     const entry = environmentRuntime.writeFile(agent, scope, relPath, bytes);
     return reply.code(201).send({ file: entry });
   });
@@ -1283,9 +1476,16 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
     if (!environmentRuntime) return reply.code(503).send({ error: 'EnvironmentRuntime unavailable' });
     const q = (req.query ?? {}) as { scope?: string; path?: string };
-    const scope: 'workspace' | 'shared' = q.scope === 'shared' ? 'shared' : 'workspace';
     const relPath = String(q.path ?? '');
     if (!relPath) return reply.code(400).send({ error: 'path query param is required' });
+    if (q.scope === 'agent_workspace') {
+      const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+      const full = workspaces.resolveSafePath(agent.workspacePath, `files/${norm}`);
+      if (!fs.existsSync(full)) return { ok: true, deleted: false };
+      fs.rmSync(full, { recursive: true, force: true });
+      return { ok: true, deleted: true };
+    }
+    const scope: 'workspace' | 'shared' = q.scope === 'shared' ? 'shared' : 'workspace';
     const deleted = environmentRuntime.deleteFile(agent, scope, relPath);
     return { ok: true, deleted };
   });
@@ -1978,7 +2178,16 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   // Telemetry Analytics & Remote / Tailscale Settings (Phase 4)
   // -------------------------------------------------------------------------
 
-  app.get('/api/telemetry/analytics', async () => store.getTelemetryAnalytics());
+  app.get('/api/telemetry/analytics', async (req) => {
+    const q = (req.query ?? {}) as { range?: string; billing?: string };
+    const range: '24h' | '7d' | '30d' | 'all' =
+      q.range === '24h' || q.range === '7d' || q.range === '30d' || q.range === 'all' ? q.range : '30d';
+    const billing: 'all' | BillingMode =
+      q.billing === 'subscription' || q.billing === 'api' || q.billing === 'local' || q.billing === 'unknown'
+        ? q.billing
+        : 'all';
+    return store.getTelemetryAnalytics({ range, billing });
+  });
 
   app.get('/api/settings/remote-access', async () => {
     const settings: RemoteAccessSettings = {
@@ -2420,6 +2629,22 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!agent || !desktopRuntime) return reply.code(404).send({ error: 'Agent not found' });
     const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const result = await desktopRuntime.forwardHumanInput(agent, payload);
+    return result;
+  });
+
+  app.post('/api/desktops/:agentId/resize', async (req, reply) => {
+    const { agentId } = req.params as { agentId: string };
+    const agent = store.getAgent(agentId);
+    if (!agent || !desktopRuntime) return reply.code(404).send({ error: 'Agent not found' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      width?: number;
+      height?: number;
+    };
+    const result = await desktopRuntime.resizeDesktopViewport(
+      agent,
+      Number(body.width ?? 1280),
+      Number(body.height ?? 800),
+    );
     return result;
   });
 

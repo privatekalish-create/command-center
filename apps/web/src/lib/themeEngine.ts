@@ -124,6 +124,17 @@ export function applyAppearanceSettings(appearance: AppearanceSettings): { effec
   root.setAttribute('data-avatar-motion', appearance.avatarMotion);
   root.setAttribute('data-chat-density', appearance.chatDensity);
 
+  // Global UI scale (80-150%) and chat/markdown text scale (85-150%)
+  const uiScale = Math.max(80, Math.min(150, Math.round(appearance.uiScale ?? 100)));
+  const textScale = Math.max(85, Math.min(150, Math.round(appearance.textScale ?? 100)));
+  root.style.setProperty('--cc-text-scale', String(textScale / 100));
+  if (typeof window !== 'undefined' && typeof window.commandCenterDesktop?.setZoomFactor === 'function') {
+    root.style.removeProperty('font-size');
+    void window.commandCenterDesktop.setZoomFactor(uiScale / 100).catch(() => {});
+  } else {
+    root.style.fontSize = uiScale === 100 ? '' : `${uiScale}%`;
+  }
+
   const hasBg =
     appearance.backgroundSource === 'preset' ||
     (appearance.backgroundSource === 'image' && Boolean(appearance.backgroundImageId)) ||

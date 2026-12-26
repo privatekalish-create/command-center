@@ -31,6 +31,7 @@ export interface CommandCenterDesktopBridge {
   checkForUpdates?: () => Promise<DesktopUpdateState | null>;
   installUpdate?: () => Promise<boolean>;
   setAutoUpdateOnLaunch?: (enabled: boolean) => Promise<DesktopUpdateState | null>;
+  setZoomFactor?: (factor: number) => Promise<number>;
   onUpdateState?: (cb: (state: DesktopUpdateState) => void) => () => void;
 }
 

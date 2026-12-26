@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AgentRecord, ApprovalRecord, ProviderTelemetry, ResolveApprovalInput, ThemeMode } from '@command-center/shared';
-import { Activity, BarChart3, Bug, Cpu, Download, Eye, FolderOpen, KeyRound, LayoutDashboard, OctagonX, PanelLeft, PanelRight, Pause, Play, Plug, Server, Settings, ShieldAlert, Clock, Table2 } from 'lucide-react';
+import type { AgentRecord, ApprovalRecord, JobRecord, ProviderTelemetry, ResolveApprovalInput, ThemeMode } from '@command-center/shared';
+import { Activity, BarChart3, Bug, Cpu, Download, Eye, FolderOpen, KeyRound, LayoutDashboard, OctagonX, PanelLeft, PanelRight, Pause, Play, Plug, Server, Settings, ShieldAlert, Square, Clock, Table2 } from 'lucide-react';
 import { ApprovalCard } from '../console/ApprovalCard.js';
 import { AppLogoIcon } from '../icons/BrandIcons.js';
 import type { DesktopUpdateState } from '../../types/desktop.js';
@@ -10,6 +10,11 @@ interface TopStatusBarProps {
   onlineAgents: number;
   totalAgents: number;
   runningJobs: number;
+  activeJobs?: JobRecord[];
+  recentJobs?: JobRecord[];
+  onJumpToAgent?: (agentId: string) => void;
+  onCancelJob?: (jobId: string) => void;
+  outdatedCliCount?: number;
   pendingApprovals: number;
   pendingApprovalItems?: ApprovalRecord[];
   agents?: AgentRecord[];
@@ -54,6 +59,11 @@ export function TopStatusBar({
   onlineAgents,
   totalAgents,
   runningJobs,
+  activeJobs = [],
+  recentJobs = [],
+  onJumpToAgent,
+  onCancelJob,
+  outdatedCliCount = 0,
   pendingApprovals,
   pendingApprovalItems = [],
   agents = [],
@@ -96,6 +106,14 @@ export function TopStatusBar({
   const authBtnRef = useRef<HTMLButtonElement | null>(null);
   const authPopoverRef = useRef<HTMLDivElement | null>(null);
 
+  const [opsPopoverOpen, setOpsPopoverOpen] = useState(false);
+  const [opsPopoverPos, setOpsPopoverPos] = useState<{ top: number; left: number } | null>(null);
+  const [showRecentOps, setShowRecentOps] = useState(false);
+  const opsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const opsPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const hasRateLimitedProvider = providers.some((p) => p.enabled && p.healthStatus === 'rate_limited');
+
   const localProviders = providers.filter((p) => p.isLocal && p.enabled);
   const allLocalProviders = providers.filter((p) => p.isLocal);
   const activeSlots = localProviders.reduce((sum, p) => sum + p.activeSlots, 0);
@@ -127,7 +145,37 @@ export function TopStatusBar({
     window.addEventListener('resize', updatePos);
     window.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
+    useEffect(() => {
+    if (!opsPopoverOpen) return;
+    const updatePos = () => {
+      const rect = opsBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const width = 360;
+      setOpsPopoverPos({
+        top: rect.bottom + 6,
+        left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
+      });
+    };
+    updatePos();
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (opsPopoverRef.current?.contains(target) || opsBtnRef.current?.contains(target)) return;
+      setOpsPopoverOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpsPopoverOpen(false);
+    };
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [opsPopoverOpen]);
+
+  return () => {
       window.removeEventListener('resize', updatePos);
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
@@ -157,12 +205,72 @@ export function TopStatusBar({
     window.addEventListener('resize', updatePos);
     window.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
+    useEffect(() => {
+    if (!opsPopoverOpen) return;
+    const updatePos = () => {
+      const rect = opsBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const width = 360;
+      setOpsPopoverPos({
+        top: rect.bottom + 6,
+        left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
+      });
+    };
+    updatePos();
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (opsPopoverRef.current?.contains(target) || opsBtnRef.current?.contains(target)) return;
+      setOpsPopoverOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpsPopoverOpen(false);
+    };
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('resize', updatePos);
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
+  }, [opsPopoverOpen]);
+
+  return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
   }, [authPopoverOpen]);
+
+  useEffect(() => {
+    if (!opsPopoverOpen) return;
+    const updatePos = () => {
+      const rect = opsBtnRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const width = 360;
+      setOpsPopoverPos({
+        top: rect.bottom + 6,
+        left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
+      });
+    };
+    updatePos();
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (opsPopoverRef.current?.contains(target) || opsBtnRef.current?.contains(target)) return;
+      setOpsPopoverOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpsPopoverOpen(false);
+    };
+    window.addEventListener('resize', updatePos);
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [opsPopoverOpen]);
 
   return (
     <header
@@ -455,9 +563,22 @@ export function TopStatusBar({
           </div>
         )}
 
-        <div
-          className="flex items-center gap-1.5 px-2.5 py-1 border control-radius"
-          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+        <button
+          ref={opsBtnRef}
+          type="button"
+          data-testid="top-ops-pill"
+          onClick={() => {
+            setGpuPopoverOpen(false);
+            setAuthPopoverOpen(false);
+            setOpsPopoverOpen((v) => !v);
+          }}
+          aria-expanded={opsPopoverOpen}
+          className="flex items-center gap-1.5 px-2.5 py-1 border control-radius cursor-pointer hover:brightness-125"
+          style={{
+            backgroundColor: opsPopoverOpen ? 'var(--accent-bg)' : 'var(--bg-elevated)',
+            borderColor: opsPopoverOpen ? 'var(--accent-primary)' : runningJobs > 0 ? 'var(--status-success-muted)' : 'var(--border-subtle)',
+          }}
+          title="View Active Agents & Running Operations"
         >
           <span
             className={`w-2 h-2 rounded-full ${runningJobs > 0 ? 'pip-executing' : 'pip-idle'}`}
@@ -466,7 +587,133 @@ export function TopStatusBar({
           <span style={{ color: runningJobs > 0 ? 'var(--status-success)' : 'var(--text-primary)' }}>
             {runningJobs}
           </span>
-        </div>
+        </button>
+
+        {opsPopoverOpen && opsPopoverPos && (
+          <div
+            ref={opsPopoverRef}
+            role="dialog"
+            aria-label="Active Agents"
+            data-testid="ops-active-agents-popover"
+            className="fixed z-50 w-[360px] max-w-[92vw] p-3 border panel-radius shadow-xl space-y-2.5 font-mono-tech text-[10.5px] whitespace-normal"
+            style={{
+              top: opsPopoverPos.top,
+              left: opsPopoverPos.left,
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-default)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+                ACTIVE AGENTS ({activeJobs.length})
+              </span>
+              <span
+                className="px-1.5 py-0.5 border text-[9px] font-semibold uppercase"
+                style={{
+                  color: activeJobs.length > 0 ? 'var(--status-success)' : 'var(--text-muted)',
+                  backgroundColor: activeJobs.length > 0 ? 'var(--status-success-bg)' : 'var(--bg-elevated)',
+                  borderColor: activeJobs.length > 0 ? 'var(--status-success-muted)' : 'var(--border-subtle)',
+                }}
+              >
+                {activeJobs.length > 0 ? 'RUNNING' : 'IDLE'}
+              </span>
+            </div>
+
+            <div className="max-h-60 overflow-y-auto space-y-1.5">
+              {activeJobs.length === 0 ? (
+                <div
+                  className="p-3 border text-[11px] font-sans text-center"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                >
+                  No agents are currently running.
+                </div>
+              ) : (
+                activeJobs.map((job) => {
+                  const ag = agents.find((a) => a.id === job.agentId);
+                  return (
+                    <div
+                      key={job.id}
+                      className="p-2 border control-radius flex items-center justify-between gap-2"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpsPopoverOpen(false);
+                          onJumpToAgent?.(job.agentId);
+                        }}
+                        className="min-w-0 flex-1 text-left cursor-pointer hover:opacity-85"
+                        title="Jump to agent chat"
+                      >
+                        <div className="font-sans text-[11px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                          {ag?.name ?? job.agentId}
+                        </div>
+                        <div className="text-[9.5px] truncate" style={{ color: 'var(--text-muted)' }}>
+                          {job.status.replace('_', ' ')} · {job.modelUsed || job.providerId || 'default'} · {job.stepCount} step{job.stepCount === 1 ? '' : 's'}
+                        </div>
+                      </button>
+                      {onCancelJob && (
+                        <button
+                          type="button"
+                          onClick={() => onCancelJob(job.id)}
+                          className="shrink-0 inline-flex items-center gap-1 px-2 py-1 border control-radius text-[9.5px] font-semibold cursor-pointer hover:brightness-115"
+                          style={{
+                            borderColor: 'var(--status-danger)',
+                            backgroundColor: 'var(--status-danger-bg)',
+                            color: 'var(--status-danger)',
+                          }}
+                          title="Stop this job"
+                        >
+                          <Square className="w-2.5 h-2.5 fill-current" />
+                          Stop
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {recentJobs.length > 0 && (
+              <div className="pt-1 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                <button
+                  type="button"
+                  onClick={() => setShowRecentOps((v) => !v)}
+                  className="w-full text-left text-[9.5px] tracking-wider cursor-pointer hover:opacity-85"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {showRecentOps ? '▾' : '▸'} RECENT COMPLETED RUNS ({Math.min(5, recentJobs.length)})
+                </button>
+                {showRecentOps && (
+                  <div className="space-y-1 max-h-36 overflow-y-auto">
+                    {recentJobs.slice(0, 5).map((job) => {
+                      const ag = agents.find((a) => a.id === job.agentId);
+                      return (
+                        <button
+                          key={job.id}
+                          type="button"
+                          onClick={() => {
+                            setOpsPopoverOpen(false);
+                            onJumpToAgent?.(job.agentId);
+                          }}
+                          className="w-full px-2 py-1 border control-radius flex items-center justify-between gap-2 text-left cursor-pointer hover:brightness-110"
+                          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+                        >
+                          <span className="truncate font-sans text-[10.5px]" style={{ color: 'var(--text-secondary)' }}>
+                            {ag?.name ?? job.agentId}
+                          </span>
+                          <span className="text-[9px] uppercase shrink-0" style={{ color: job.status === 'failed' ? 'var(--status-danger)' : 'var(--text-muted)' }}>
+                            {job.status}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         <button
           ref={authBtnRef}
@@ -770,16 +1017,35 @@ export function TopStatusBar({
         <button
           type="button"
           onClick={onOpenProviders}
-          className="flex items-center gap-1.5 px-2.5 py-1.5 border control-radius font-mono-tech text-[11px] tracking-wider cursor-pointer hover:brightness-110"
+          className="relative flex items-center gap-1.5 px-2.5 py-1.5 border control-radius font-mono-tech text-[11px] tracking-wider cursor-pointer hover:brightness-110"
           style={{
             backgroundColor: 'var(--bg-elevated)',
-            borderColor: 'var(--border-subtle)',
+            borderColor: hasRateLimitedProvider
+              ? 'var(--status-danger)'
+              : outdatedCliCount > 0
+                ? 'var(--accent-primary)'
+                : 'var(--border-subtle)',
             color: 'var(--accent-primary)',
           }}
-          title="Configure Model Providers & Local GPU Slots"
+          title={
+            hasRateLimitedProvider
+              ? 'One or more providers are rate limited — click to inspect usage'
+              : outdatedCliCount > 0
+                ? `${outdatedCliCount} provider CLI update(s) available`
+                : 'Configure Model Providers & Local GPU Slots'
+          }
         >
           <Server className="w-3.5 h-3.5" />
           <span className="hidden xl:inline">PROVIDERS</span>
+          {(hasRateLimitedProvider || outdatedCliCount > 0) && (
+            <span
+              data-testid="providers-status-dot"
+              className="w-2 h-2 rounded-full"
+              style={{
+                backgroundColor: hasRateLimitedProvider ? 'var(--status-danger)' : '#f59e0b',
+              }}
+            />
+          )}
         </button>
 
         <button

@@ -1941,6 +1941,35 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     return pinned.captureScreenshot(state.containerId);
   }
 
+  async resizeDesktopViewport(
+    agent: AgentRecord,
+    width: number,
+    height: number,
+  ): Promise<{ ok: boolean; width: number; height: number; detail?: string }> {
+    const clampEven = (val: number, min: number, max: number) => {
+      const clamped = Math.max(min, Math.min(max, Math.round(val)));
+      return Math.max(min, Math.floor(clamped / 4) * 4);
+    };
+    const safeW = clampEven(Number.isFinite(width) ? width : 1280, 800, 2560);
+    const safeH = clampEven(Number.isFinite(height) ? height : 800, 500, 1600);
+    const m = this.ensureMeta(agent);
+    if (m.status !== 'running' || !m.containerId) {
+      return { ok: false, width: safeW, height: safeH, detail: 'Desktop container is not running.' };
+    }
+    this.touch(agent.id);
+    const pinned = this.getPinnedTransportForAgent(agent.id);
+    const res = await pinned.execCommand(m.containerId, {
+      cmd: ['/bin/sh', '-c', `xrandr --fb ${safeW}x${safeH} 2>&1 || true`],
+      env: ['DISPLAY=:1'],
+      timeoutMs: 6_000,
+    });
+    if (res.exitCode !== 0) {
+      return { ok: false, width: safeW, height: safeH, detail: (res.stderr || res.stdout || 'xrandr failed').trim() };
+    }
+    this.scheduleImmediateFrame(agent);
+    return { ok: true, width: safeW, height: safeH, detail: res.stdout.trim() || undefined };
+  }
+
   async desktopOpenFile(agent: AgentRecord, relPath: string): Promise<{ ok: boolean; containerPath: string }> {
     const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
     if (!normalized || normalized.includes('..') || /^[a-zA-Z]:/.test(normalized)) {

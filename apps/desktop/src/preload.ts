@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('commandCenterDesktop', {
   checkForUpdates: () => ipcRenderer.invoke('cc:check-for-updates'),
   installUpdate: () => ipcRenderer.invoke('cc:install-update'),
   setAutoUpdateOnLaunch: (enabled: boolean) => ipcRenderer.invoke('cc:set-auto-update', enabled),
+  setZoomFactor: (factor: number): Promise<number> => ipcRenderer.invoke('cc:set-zoom-factor', factor),
   onUpdateState: (cb: (state: unknown) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, state: unknown) => cb(state);
     ipcRenderer.on('cc:update-state', handler);

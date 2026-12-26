@@ -867,6 +867,70 @@ export function GlobalSettingsModal({
                     </select>
                   </label>
                 </section>
+
+                <section className="space-y-3 pt-3 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-mono-tech text-[11px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+                      DISPLAY &amp; TEXT SCALING
+                    </h3>
+                    <button
+                      type="button"
+                      data-testid="settings-reset-scale"
+                      onClick={() => updateSection('appearance', { uiScale: 100, textScale: 100 })}
+                      className="font-mono-tech text-[10px] px-2 py-0.5 border hover:opacity-85 cursor-pointer"
+                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                    >
+                      RESET 100%
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <label className="space-y-1.5">
+                      <div className="flex items-center justify-between font-mono-tech text-[10px]">
+                        <span style={{ color: 'var(--text-muted)' }}>GLOBAL UI SCALE (CTRL +/-/0)</span>
+                        <span style={{ color: 'var(--text-primary)' }}>{draft.appearance.uiScale ?? 100}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Global UI Scale"
+                        data-testid="settings-ui-scale-slider"
+                        min={80}
+                        max={150}
+                        step={5}
+                        value={draft.appearance.uiScale ?? 100}
+                        onChange={(e) => updateSection('appearance', { uiScale: Number(e.target.value) })}
+                        className="w-full"
+                      />
+                    </label>
+                    <label className="space-y-1.5">
+                      <div className="flex items-center justify-between font-mono-tech text-[10px]">
+                        <span style={{ color: 'var(--text-muted)' }}>CHAT &amp; MARKDOWN TEXT SCALE</span>
+                        <span style={{ color: 'var(--text-primary)' }}>{draft.appearance.textScale ?? 100}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        aria-label="Text Scale"
+                        data-testid="settings-text-scale-slider"
+                        min={85}
+                        max={150}
+                        step={5}
+                        value={draft.appearance.textScale ?? 100}
+                        onChange={(e) => updateSection('appearance', { textScale: Number(e.target.value) })}
+                        className="w-full"
+                      />
+                    </label>
+                  </div>
+                  <div
+                    className="p-2.5 border text-[12px]"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-panel)',
+                      color: 'var(--text-secondary)',
+                      fontSize: `calc(0.92rem * ${(draft.appearance.textScale ?? 100) / 100})`,
+                    }}
+                  >
+                    Live preview: readable text, tables, and controls scale smoothly.
+                  </div>
+                </section>
               </div>
             )}
 

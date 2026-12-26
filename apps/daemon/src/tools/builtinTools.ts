@@ -901,6 +901,8 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         chatReadabilityShield: { type: 'boolean' },
         avatarMotion: { type: 'string', enum: ['full', 'subtle', 'static'] },
         chatDensity: { type: 'string', enum: ['comfortable', 'compact'] },
+        uiScale: { type: 'number', minimum: 80, maximum: 150, description: 'Global UI zoom percentage (80-150)' },
+        textScale: { type: 'number', minimum: 85, maximum: 150, description: 'Chat/markdown text scale percentage (85-150)' },
         resetToDefaults: { type: 'boolean', description: 'Reset appearance settings to factory defaults first' },
       },
       additionalProperties: false,
@@ -2102,6 +2104,8 @@ export async function executeBuiltInTool(
       if (typeof args.chatReadabilityShield === 'boolean') patch.chatReadabilityShield = args.chatReadabilityShield;
       if (typeof args.avatarMotion === 'string') patch.avatarMotion = args.avatarMotion as AppearanceSettings['avatarMotion'];
       if (typeof args.chatDensity === 'string') patch.chatDensity = args.chatDensity as AppearanceSettings['chatDensity'];
+      if (typeof args.uiScale === 'number') patch.uiScale = Math.max(80, Math.min(150, Math.round(args.uiScale)));
+      if (typeof args.textScale === 'number') patch.textScale = Math.max(85, Math.min(150, Math.round(args.textScale)));
 
       if (typeof args.workspaceImagePath === 'string' && args.workspaceImagePath.trim()) {
         if (!ctx.dataDir) {

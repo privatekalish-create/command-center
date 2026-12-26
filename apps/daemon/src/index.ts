@@ -30,6 +30,7 @@ import { McpHub } from './mcp/mcpHub.js';
 import { AcpToolBridge } from './mcp/acpToolBridge.js';
 import { AuthFlowManager } from './providers/authFlowManager.js';
 import { CliInstallManager } from './providers/cliInstallManager.js';
+import { CliUpdateChecker } from './providers/cliUpdateChecker.js';
 import { ModelRouter } from './providers/modelRouter.js';
 import { getFamilyMeta, getProviderFamily } from './providers/providerCatalog.js';
 import { registerApiRoutes } from './routes/api.js';
@@ -50,6 +51,7 @@ export interface DaemonAppHandle {
   router: ModelRouter;
   authFlowManager: AuthFlowManager;
   cliInstallManager: CliInstallManager;
+  cliUpdateChecker: CliUpdateChecker;
   orchestrator: AgentOrchestrator;
   workspaces: WorkspaceManager;
   mcpHub: McpHub;
@@ -160,6 +162,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     await router.checkProviderHealth(providerId);
     await router.refreshProviderModels(providerId);
   });
+  const cliUpdateChecker = new CliUpdateChecker();
   const cliInstallManager = new CliInstallManager({
     onInstallCompleted: async (family) => {
       const cliKind = getFamilyMeta(family).cliKind;
@@ -168,6 +171,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
           await router.checkProviderHealth(p.id).catch(() => {});
         }
       }
+      await cliUpdateChecker.checkFamily(family).catch(() => {});
     },
   });
   const mcpHub = new McpHub(store, eventBus, vaultService);
@@ -240,6 +244,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     router,
     authFlowManager,
     cliInstallManager,
+    cliUpdateChecker,
     orchestrator,
     eventBus,
     approvalGate,
@@ -285,6 +290,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
   }
   if (config.healthCheckIntervalMs > 0) {
     void desktopRuntime.maybeAutoBuildImage().catch(() => {});
+    cliUpdateChecker.startDailySchedule();
   }
 
   let closed = false;
@@ -300,6 +306,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     await browserManager.dispose();
     composioService.dispose();
     await mcpHub.dispose();
+    cliUpdateChecker.dispose();
     cliInstallManager.dispose();
     authFlowManager.dispose();
     await router.dispose();
@@ -316,6 +323,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     router,
     authFlowManager,
     cliInstallManager,
+    cliUpdateChecker,
     orchestrator,
     workspaces,
     mcpHub,

@@ -11,6 +11,8 @@ import {
   type MessageActivitySummary,
   type MessageAttachmentRecord,
   type MessageRecord,
+  type QueuedMessageMode,
+  type QueuedMessageRecord,
   type RiskCategory,
   type TelemetrySnapshot,
 } from '@command-center/shared';
@@ -77,6 +79,10 @@ interface TurnOptions {
 
 export class AgentOrchestrator {
   private activeJobs = new Map<string, AbortController>();
+  private activeChannelJobs = new Map<string, string>();
+  private channelQueues = new Map<string, QueuedMessageRecord[]>();
+  private pendingSteers = new Map<string, QueuedMessageRecord[]>();
+  private abortingAll = false;
 
   constructor(
     private readonly store: CommandCenterStore,
@@ -231,6 +237,7 @@ export class AgentOrchestrator {
 
     const controller = new AbortController();
     this.activeJobs.set(job.id, controller);
+    this.activeChannelJobs.set(channelId, job.id);
 
     void this.runTurn(job.id, channelId, agent.id, controller.signal, {
       triggerType: 'chat',
@@ -244,6 +251,146 @@ export class AgentOrchestrator {
     });
 
     return { userMessage, job };
+  }
+
+  hasActiveTurnForChannel(channelId: string): boolean {
+    const jobId = this.activeChannelJobs.get(channelId);
+    return Boolean(jobId && this.activeJobs.has(jobId));
+  }
+
+  listChannelQueue(channelId: string): QueuedMessageRecord[] {
+    return (this.channelQueues.get(channelId) ?? []).map((item) => ({ ...item }));
+  }
+
+  private emitQueueUpdated(channelId: string): void {
+    this.eventBus.emitEvent({
+      type: 'channel_queue_updated',
+      data: { channelId, items: this.listChannelQueue(channelId) },
+    });
+  }
+
+  enqueueOrSteerChannelMessage(
+    channelId: string,
+    contentMd: string,
+    attachmentIds: string[] = [],
+    mode: QueuedMessageMode = 'queue',
+  ): { queued: boolean; item?: QueuedMessageRecord; dispatched?: { userMessage: MessageRecord; job: JobRecord }; queue: QueuedMessageRecord[] } {
+    const channel = this.store.getChannelWithMembers(channelId);
+    if (!channel) {
+      const err = new Error(`Channel not found: ${channelId}`) as Error & { statusCode?: number };
+      err.statusCode = 404;
+      throw err;
+    }
+    const agent = this.resolveTargetAgentForUserMessage(channelId, contentMd);
+    if (!this.hasActiveTurnForChannel(channelId)) {
+      const dispatched = this.startUserTurn(channelId, contentMd, attachmentIds);
+      return { queued: false, dispatched, queue: this.listChannelQueue(channelId) };
+    }
+    const item: QueuedMessageRecord = {
+      id: `qmsg-${crypto.randomUUID().slice(0, 10)}`,
+      channelId,
+      agentId: agent.id,
+      content: contentMd,
+      attachmentIds: Array.from(new Set(attachmentIds.filter(Boolean))),
+      mode,
+      createdAt: new Date().toISOString(),
+    };
+    const existing = this.channelQueues.get(channelId) ?? [];
+    existing.push(item);
+    this.channelQueues.set(channelId, existing);
+    if (mode === 'steer') {
+      const steers = this.pendingSteers.get(channelId) ?? [];
+      steers.push(item);
+      this.pendingSteers.set(channelId, steers);
+    }
+    this.emitQueueUpdated(channelId);
+    return { queued: true, item: { ...item }, queue: this.listChannelQueue(channelId) };
+  }
+
+  updateQueuedMessage(
+    channelId: string,
+    queuedId: string,
+    patch: { content?: string; mode?: QueuedMessageMode; direction?: 'up' | 'down' },
+  ): QueuedMessageRecord[] {
+    const list = this.channelQueues.get(channelId) ?? [];
+    const idx = list.findIndex((i) => i.id === queuedId);
+    if (idx === -1) return this.listChannelQueue(channelId);
+    const current = list[idx];
+    if (typeof patch.content === 'string' && patch.content.trim().length > 0) {
+      current.content = patch.content;
+    }
+    if (patch.mode && patch.mode !== current.mode) {
+      current.mode = patch.mode;
+      const steers = (this.pendingSteers.get(channelId) ?? []).filter((s) => s.id !== current.id);
+      if (patch.mode === 'steer') {
+        steers.push(current);
+      }
+      this.pendingSteers.set(channelId, steers);
+    }
+    if (patch.direction === 'up' && idx > 0) {
+      list.splice(idx, 1);
+      list.splice(idx - 1, 0, current);
+    } else if (patch.direction === 'down' && idx < list.length - 1) {
+      list.splice(idx, 1);
+      list.splice(idx + 1, 0, current);
+    }
+    this.channelQueues.set(channelId, list);
+    this.emitQueueUpdated(channelId);
+    return this.listChannelQueue(channelId);
+  }
+
+  removeQueuedMessage(channelId: string, queuedId: string): QueuedMessageRecord[] {
+    const list = (this.channelQueues.get(channelId) ?? []).filter((i) => i.id !== queuedId);
+    this.channelQueues.set(channelId, list);
+    const steers = (this.pendingSteers.get(channelId) ?? []).filter((s) => s.id !== queuedId);
+    this.pendingSteers.set(channelId, steers);
+    this.emitQueueUpdated(channelId);
+    return this.listChannelQueue(channelId);
+  }
+
+  private drainPendingSteersForChannel(channelId: string, jobId: string): QueuedMessageRecord[] {
+    const steers = this.pendingSteers.get(channelId) ?? [];
+    if (steers.length === 0) return [];
+    this.pendingSteers.set(channelId, []);
+    const steerIds = new Set(steers.map((s) => s.id));
+    const remaining = (this.channelQueues.get(channelId) ?? []).filter((i) => !steerIds.has(i.id));
+    this.channelQueues.set(channelId, remaining);
+    this.emitQueueUpdated(channelId);
+
+    for (const s of steers) {
+      const msg = this.store.createMessage({
+        channelId,
+        jobId,
+        senderType: 'user',
+        contentMd: s.content,
+        metadata: { steered: true, queuedId: s.id },
+      });
+      this.eventBus.emitEvent({ type: 'message_created', data: msg });
+      this.eventBus.emitEvent({
+        type: 'turn_steered',
+        data: { channelId, jobId, queuedId: s.id, content: s.content },
+      });
+    }
+    return steers;
+  }
+
+  private dispatchNextQueuedForChannel(channelId: string): void {
+    if (this.abortingAll) return;
+    if (this.hasActiveTurnForChannel(channelId)) return;
+    const list = this.channelQueues.get(channelId) ?? [];
+    if (list.length === 0) return;
+    // Prioritize any pending 'steer' item submitted during a single-step native-loop turn
+    const steerIdx = list.findIndex((i) => i.mode === 'steer');
+    const [next] = list.splice(steerIdx >= 0 ? steerIdx : 0, 1);
+    this.channelQueues.set(channelId, list);
+    const steers = (this.pendingSteers.get(channelId) ?? []).filter((s) => s.id !== next.id);
+    this.pendingSteers.set(channelId, steers);
+    this.emitQueueUpdated(channelId);
+    try {
+      this.startUserTurn(channelId, next.content, next.attachmentIds);
+    } catch {
+      // Ignore dispatch error if channel/agent was deleted
+    }
   }
 
   startAutomatedTurn(params: {
@@ -958,6 +1105,15 @@ export class AgentOrchestrator {
       emitStatus('thinking', `Waiting on ${selection.provider.name}…`);
 
       for (let step = 0; step < maxSteps; step += 1) {
+        if (step > 0 && !isAutomated && !signal.aborted) {
+          const steers = this.drainPendingSteersForChannel(channelId, jobId);
+          for (const steer of steers) {
+            loopMessages.push({
+              role: 'user',
+              content: `[OPERATOR STEER — incorporate immediately]: ${steer.content}`,
+            });
+          }
+        }
         let stepText = '';
         const pendingToolCalls: ToolCallRef[] = [];
 
@@ -1542,6 +1698,20 @@ export class AgentOrchestrator {
 
         const job = this.store.updateJob(jobId, { status: 'cancelled', stepCount });
         if (job) this.eventBus.emitEvent({ type: 'job_updated', data: job });
+        if (hasUsage && (turnInputTokens > 0 || turnOutputTokens > 0)) {
+          this.store.recordTokenUsage({
+            jobId,
+            agentId,
+            channelId,
+            providerId: providerIdUsed,
+            providerKind: providerIdUsed ? this.store.getProvider(providerIdUsed)?.kind ?? null : null,
+            modelId: modelUsed,
+            inputTokens: turnInputTokens,
+            outputTokens: turnOutputTokens,
+            cachedTokens: turnCachedTokens,
+            usageSource: 'provider',
+          });
+        }
         this.updateRoutineStatus(opts.routineId, 'cancelled');
         const audit = this.store.logAudit({
           jobId,
@@ -1623,6 +1793,24 @@ export class AgentOrchestrator {
           outputTokens: turnOutputTokens,
           cachedTokens: turnCachedTokens,
           source: 'provider',
+        });
+      }
+      {
+        const promptChars = loopMessages.reduce((acc, m) => acc + (typeof m.content === 'string' ? m.content.length : 0), 0);
+        const estIn = Math.max(1, Math.ceil((systemPrompt.length + promptChars) / 4));
+        const estOut = Math.max(1, Math.ceil((finalContent.length + accumulatedReasoning.length) / 4));
+        const usedProvider = hasUsage && (turnInputTokens > 0 || turnOutputTokens > 0);
+        this.store.recordTokenUsage({
+          jobId,
+          agentId,
+          channelId,
+          providerId: providerIdUsed,
+          providerKind: selection.provider.kind,
+          modelId: modelUsed,
+          inputTokens: usedProvider ? turnInputTokens : estIn,
+          outputTokens: usedProvider ? turnOutputTokens : estOut,
+          cachedTokens: usedProvider ? turnCachedTokens : 0,
+          usageSource: usedProvider ? 'provider' : 'estimated',
         });
       }
       if (!isAutomated) {
@@ -1763,10 +1951,16 @@ export class AgentOrchestrator {
       return { text: `ERROR: ${message}`, tainted: turnTainted };
     } finally {
       this.activeJobs.delete(jobId);
+      if (this.activeChannelJobs.get(channelId) === jobId) {
+        this.activeChannelJobs.delete(channelId);
+      }
       const stillRunning = this.store
         .listJobs(30)
         .some((j) => j.agentId === agentId && (j.status === 'running' || j.status === 'awaiting_approval'));
       this.setAgentStatus(agentId, stillRunning ? 'executing' : 'idle');
+      if (!signal.aborted && !isAutomated && !isHandoffChild) {
+        this.dispatchNextQueuedForChannel(channelId);
+      }
     }
   }
 
@@ -1790,34 +1984,45 @@ export class AgentOrchestrator {
   }
 
   cancelAllJobs(): { cancelledJobs: number; killedTerminals: number } {
-    this.browserManager?.abortAllActions();
-    this.desktopRuntime?.abortAllTakeovers();
-    const killedTerminals = this.environmentRuntime?.killAll() ?? 0;
-    let cancelledJobs = 0;
-    for (const [jobId, controller] of Array.from(this.activeJobs.entries())) {
-      controller.abort();
-      cancelledJobs += 1;
-      const updated = this.store.updateJob(jobId, { status: 'cancelled' });
-      if (updated) this.eventBus.emitEvent({ type: 'job_updated', data: updated });
-    }
-    for (const job of this.store.listJobs(100)) {
-      if (job.status === 'running' || job.status === 'queued' || job.status === 'awaiting_approval') {
-        const updated = this.store.updateJob(job.id, { status: 'cancelled' });
-        if (updated) {
-          this.eventBus.emitEvent({ type: 'job_updated', data: updated });
-          cancelledJobs += 1;
+    this.abortingAll = true;
+    try {
+      this.channelQueues.clear();
+      this.pendingSteers.clear();
+      this.browserManager?.abortAllActions();
+      this.desktopRuntime?.abortAllTakeovers();
+      const killedTerminals = this.environmentRuntime?.killAll() ?? 0;
+      let cancelledJobs = 0;
+      for (const [jobId, controller] of Array.from(this.activeJobs.entries())) {
+        controller.abort();
+        cancelledJobs += 1;
+        const updated = this.store.updateJob(jobId, { status: 'cancelled' });
+        if (updated) this.eventBus.emitEvent({ type: 'job_updated', data: updated });
+      }
+      for (const job of this.store.listJobs(100)) {
+        if (job.status === 'running' || job.status === 'queued' || job.status === 'awaiting_approval') {
+          const updated = this.store.updateJob(job.id, { status: 'cancelled' });
+          if (updated) {
+            this.eventBus.emitEvent({ type: 'job_updated', data: updated });
+            cancelledJobs += 1;
+          }
         }
       }
-    }
-    for (const agent of this.store.listAgents()) {
-      if (agent.status === 'executing' || agent.status === 'awaiting_auth') {
-        this.setAgentStatus(agent.id, 'idle');
+      for (const agent of this.store.listAgents()) {
+        if (agent.status === 'executing' || agent.status === 'awaiting_auth') {
+          this.setAgentStatus(agent.id, 'idle');
+        }
       }
+      return { cancelledJobs, killedTerminals };
+    } finally {
+      this.abortingAll = false;
     }
-    return { cancelledJobs, killedTerminals };
   }
 
   abortAll(): void {
+    this.abortingAll = true;
+    this.channelQueues.clear();
+    this.pendingSteers.clear();
+    this.activeChannelJobs.clear();
     this.browserManager?.abortAllActions();
     this.desktopRuntime?.abortAllTakeovers();
     this.environmentRuntime?.killAll();
@@ -1825,5 +2030,6 @@ export class AgentOrchestrator {
       controller.abort();
     }
     this.activeJobs.clear();
+    this.abortingAll = false;
   }
 }

@@ -130,7 +130,6 @@ export class ModelRouter {
     const existing = this.adapters.get(id);
     const prevSig = this.providerSignatures.get(id);
     const prevCatalog = this.modelCatalogs.get(id);
-    const prevAvailable = this.availableModels.get(id);
     if (existing) {
       void existing.dispose?.();
       this.adapters.delete(id);
@@ -149,12 +148,11 @@ export class ModelRouter {
       this.adapters.set(record.id, adapter);
       this.providerSignatures.set(record.id, nextSig);
       const baseCatalog = adapter.getModelCatalog?.() ?? [];
-      if (prevSig && prevSig === nextSig && prevCatalog && prevCatalog.length > baseCatalog.length) {
+      if (prevSig && prevSig === nextSig && prevCatalog && prevCatalog.length > 0) {
         adapter.seedModelCatalog?.(prevCatalog);
-        this.modelCatalogs.set(record.id, prevCatalog);
-        if (prevAvailable && prevAvailable.length > 0) {
-          this.availableModels.set(record.id, prevAvailable);
-        }
+        const mergedCatalog = adapter.getModelCatalog?.() ?? prevCatalog;
+        this.modelCatalogs.set(record.id, mergedCatalog);
+        this.availableModels.set(record.id, mergedCatalog.map((m) => m.id));
       } else {
         if (adapter.getModelCatalog) {
           this.modelCatalogs.set(record.id, baseCatalog);

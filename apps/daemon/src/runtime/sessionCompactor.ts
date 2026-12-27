@@ -15,7 +15,42 @@ import { normalizeAgentToolPolicy } from '../safety/policyEngine.js';
 import type { EventBus } from './eventBus.js';
 
 const MAX_SUMMARY_CHARS = 3_500;
-const PATH_EXTRACT_RE = /([a-zA-Z0-9_.-]+[\\/][a-zA-Z0-9_./\\-]{2,80})/g;
+const PATH_EXTRACT_RE = /(?<![a-zA-Z0-9:/])((?:\.{1,2}[\\/]|[a-zA-Z]:[\\/]|\/)?[a-zA-Z0-9_.-]+(?:[\\/][a-zA-Z0-9_.-]+)+)/g;
+const KNOWN_FILE_EXT_RE = /\.(ts|tsx|js|jsx|mjs|cjs|json|jsonc|md|txt|css|scss|html|py|go|rs|java|c|cpp|h|cs|sql|yml|yaml|toml|xml|sh|ps1|bat|cmd|png|jpe?g|webp|gif|svg|pdf|db|sqlite|env|lock|log|csv|tsv|zip|exe)$/i;
+const PROSE_SLASH_PAIRS = new Set([
+  '50/50',
+  'off/on',
+  'on/off',
+  'vnc/novnc',
+  'novnc/vnc',
+  'cut/copy/paste',
+  'read/write',
+  'true/false',
+  'in/out',
+  'yes/no',
+  'and/or',
+  'up/down',
+  'left/right',
+  'dark/light',
+  'http/https',
+  'stdout/stderr',
+  'ui/ux',
+  'qa/dev',
+  'input/output',
+]);
+
+function isLikelyFilePath(raw: string): boolean {
+  const cleaned = raw.replace(/[),.;:`'"]+$/, '').trim();
+  if (cleaned.length < 4) return false;
+  if (/^https?:\/\//i.test(cleaned) || cleaned.startsWith('//')) return false;
+  if (/^\d+(?:\/\d+)+$/.test(cleaned)) return false;
+  if (PROSE_SLASH_PAIRS.has(cleaned.toLowerCase())) return false;
+  if (KNOWN_FILE_EXT_RE.test(cleaned)) return true;
+  if (/^(?:\.{1,2}[\\/]|[a-zA-Z]:[\\/])/.test(cleaned)) return true;
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  if (parts.length >= 3 && parts.every((p) => !/^\d+$/.test(p))) return true;
+  return false;
+}
 const IMAGE_EST_TOKENS = 1_600;
 const TOOL_STEP_FALLBACK_CHARS = 350;
 const TOOL_SCHEMA_TOKENS_EACH = 140;
@@ -127,8 +162,14 @@ export function buildStructuredCompactionSummary(params: {
   }
 
   if (params.priorSummary?.trim()) {
-    const condensedPrior = truncateLine(params.priorSummary, 900);
-    sections.push(`### Prior Compacted Context\n${condensedPrior}`);
+    // Strip any previously nested "### Prior Compacted Context" headers so summaries stay flat
+    const flattenedPrior = params.priorSummary
+      .replace(/(?:^|\n)#{1,4}\s*Prior Compacted Context\s*\n?/gi, '\n')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (flattenedPrior) {
+      sections.push(`### Prior Compacted Context\n${truncateLine(flattenedPrior, 900)}`);
+    }
   }
 
   const userMsgs = params.messages.filter((m) => m.senderType === 'user');
@@ -149,7 +190,7 @@ export function buildStructuredCompactionSummary(params: {
     const text = m.contentMd ?? '';
     for (const match of text.matchAll(PATH_EXTRACT_RE)) {
       const candidate = match[1].replace(/[),.;:`'"]+$/, '');
-      if (candidate.length >= 4 && !candidate.startsWith('http') && !candidate.startsWith('//')) {
+      if (isLikelyFilePath(candidate)) {
         paths.add(candidate);
         if (paths.size >= 15) break;
       }
@@ -168,6 +209,7 @@ export function buildStructuredCompactionSummary(params: {
 export function resolveAgentContextWindow(
   store: CommandCenterStore,
   agent: AgentRecord,
+  router?: ModelRouter,
 ): { isLocal: boolean; maxContextTokens: number } {
   const provider = agent.primaryProviderId ? store.getProvider(agent.primaryProviderId) : null;
   const isLocal = provider?.kind === 'openai_compat';
@@ -175,14 +217,38 @@ export function resolveAgentContextWindow(
     agent.modelOverride ||
     (typeof provider?.config?.model === 'string' ? provider.config.model : '')
   ).trim();
+  const customModels = Array.isArray(provider?.config?.customModels)
+    ? (provider.config.customModels as Array<{ id?: unknown; contextWindow?: unknown }>)
+    : [];
+  const customMatch = activeModelId
+    ? customModels.find(
+        (m) =>
+          typeof m?.id === 'string' &&
+          m.id.trim().toLowerCase() === activeModelId.toLowerCase() &&
+          typeof m.contextWindow === 'number' &&
+          Number.isFinite(m.contextWindow) &&
+          m.contextWindow > 0,
+      )
+    : undefined;
+  const liveEntry =
+    provider && activeModelId
+      ? router
+          ?.getAdapter(provider.id)
+          ?.getModelCatalog?.()
+          .find((m) => m.id.toLowerCase() === activeModelId.toLowerCase())
+      : undefined;
   const catalogCtx =
     provider && activeModelId
       ? findCatalogModel(getProviderFamily(provider.kind), activeModelId)?.contextWindow
       : undefined;
   const cfgCtx =
-    typeof provider?.config?.contextWindow === 'number' && provider.config.contextWindow > 0
-      ? provider.config.contextWindow
-      : catalogCtx ?? (isLocal ? 16_384 : 128_000);
+    typeof customMatch?.contextWindow === 'number' && customMatch.contextWindow > 0
+      ? customMatch.contextWindow
+      : typeof liveEntry?.contextWindow === 'number' && liveEntry.contextWindow > 0
+        ? liveEntry.contextWindow
+        : typeof provider?.config?.contextWindow === 'number' && provider.config.contextWindow > 0
+          ? provider.config.contextWindow
+          : catalogCtx ?? (isLocal ? 16_384 : 128_000);
   return { isLocal, maxContextTokens: cfgCtx };
 }
 
@@ -190,9 +256,10 @@ export function computeAgentContextUsage(
   store: CommandCenterStore,
   agent: AgentRecord,
   sessionOverride?: AgentSessionRecord,
+  router?: ModelRouter,
 ): AgentContextUsage {
   const settings = store.getGlobalSettings();
-  const { isLocal, maxContextTokens: providerCtx } = resolveAgentContextWindow(store, agent);
+  const { isLocal, maxContextTokens: providerCtx } = resolveAgentContextWindow(store, agent, router);
   const effective = resolveEffectiveCompactionPolicy(agent, settings, isLocal);
   const session = sessionOverride ?? store.ensureActiveSessionForAgent(agent.id);
   const allMessages = store.listMessagesForSession(session.channelId, session.id, 500);
@@ -206,8 +273,12 @@ export function computeAgentContextUsage(
     ? store.listMessageStepsByMessageIds(uncompacted.map((m) => m.id))
     : new Map<string, MessageActivityStep[]>();
   const systemBaselineTokens = hasContext ? estimateAgentSystemBaselineTokens(store, agent) : 0;
+  const compactedSummaryTokens = session.compactedSummary ? Math.ceil(session.compactedSummary.length / 4) : 0;
+  const messagesAndMediaTokens = hasContext
+    ? estimateSessionTokens(uncompacted, null, { stepsByMessageId, systemBaselineTokens: 0 })
+    : 0;
   const estimatedTokens = hasContext
-    ? estimateSessionTokens(uncompacted, session.compactedSummary, { stepsByMessageId, systemBaselineTokens })
+    ? systemBaselineTokens + compactedSummaryTokens + messagesAndMediaTokens
     : 0;
 
   let currentTokens = estimatedTokens;
@@ -266,6 +337,11 @@ export function computeAgentContextUsage(
     providerInputTokens: session.lastProviderInputTokens ?? null,
     providerOutputTokens: session.lastProviderOutputTokens ?? null,
     providerCachedTokens: session.lastProviderCachedTokens ?? null,
+    breakdown: {
+      systemBaselineTokens,
+      compactedSummaryTokens,
+      messagesAndMediaTokens,
+    },
   };
 }
 
@@ -283,7 +359,7 @@ export async function compactActiveSession(params: {
   if (!agent) throw new Error(`Agent not found: ${agentId}`);
 
   const settings = store.getGlobalSettings();
-  const { isLocal } = resolveAgentContextWindow(store, agent);
+  const { isLocal } = resolveAgentContextWindow(store, agent, router);
   const effective = resolveEffectiveCompactionPolicy(agent, settings, isLocal);
   const session = store.ensureActiveSessionForAgent(agent.id);
   const allMessages = store.listMessagesForSession(session.channelId, session.id, 500);
@@ -301,7 +377,7 @@ export async function compactActiveSession(params: {
       : defaultKeep;
 
   if (uncompacted.length < 2 || uncompacted.length <= keepCount) {
-    const usage = computeAgentContextUsage(store, agent, session);
+    const usage = computeAgentContextUsage(store, agent, session, router);
     return {
       compacted: false,
       session,
@@ -376,6 +452,6 @@ export async function compactActiveSession(params: {
     beforeTokens,
     afterTokens,
     summary,
-    contextUsage: computeAgentContextUsage(store, agent, updatedSession),
+    contextUsage: computeAgentContextUsage(store, agent, updatedSession, router),
   };
 }

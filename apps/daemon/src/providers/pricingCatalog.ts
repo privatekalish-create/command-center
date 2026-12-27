@@ -99,21 +99,36 @@ export function computeEstimatedCostUsd(input: {
   modelId: string | null | undefined;
   billingMode: BillingMode;
   inputTokens: number;
+  uncachedInputTokens?: number;
   outputTokens: number;
   cachedTokens?: number;
+  reasoningTokens?: number;
+  cachedIncludedInInput?: boolean;
 }): number {
   if (input.billingMode === 'local') return 0;
   const rate = resolveModelPricing(input.modelId, input.billingMode);
   const safeInput = Math.max(0, Number.isFinite(input.inputTokens) ? input.inputTokens : 0);
   const safeOutput = Math.max(0, Number.isFinite(input.outputTokens) ? input.outputTokens : 0);
-  const safeCached = Math.max(
-    0,
-    Math.min(safeInput, Number.isFinite(input.cachedTokens ?? 0) ? (input.cachedTokens ?? 0) : 0),
-  );
-  const uncachedInput = Math.max(0, safeInput - safeCached);
+  const safeReasoning = Math.max(0, Number.isFinite(input.reasoningTokens ?? 0) ? (input.reasoningTokens ?? 0) : 0);
+  const rawCached = Math.max(0, Number.isFinite(input.cachedTokens ?? 0) ? (input.cachedTokens ?? 0) : 0);
+
+  let uncachedInput: number;
+  let safeCached: number;
+  if (input.uncachedInputTokens !== undefined && Number.isFinite(input.uncachedInputTokens)) {
+    uncachedInput = Math.max(0, input.uncachedInputTokens);
+    safeCached = rawCached;
+  } else if (input.cachedIncludedInInput === false) {
+    uncachedInput = safeInput;
+    safeCached = rawCached;
+  } else {
+    const totalInput = Math.max(safeInput, rawCached);
+    safeCached = Math.min(totalInput, rawCached);
+    uncachedInput = Math.max(0, totalInput - safeCached);
+  }
+
   const usd =
     (uncachedInput / 1_000_000) * rate.inputPerMillionUsd +
     (safeCached / 1_000_000) * rate.cachedInputPerMillionUsd +
-    (safeOutput / 1_000_000) * rate.outputPerMillionUsd;
+    ((safeOutput + safeReasoning) / 1_000_000) * rate.outputPerMillionUsd;
   return Math.round(usd * 1_000_000) / 1_000_000;
 }

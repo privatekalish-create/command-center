@@ -45,6 +45,7 @@ import {
   Minimize2,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Send,
   Server,
   Settings2,
@@ -113,6 +114,8 @@ interface OperationsConsoleProps {
   onQueueOrSteer?: (content: string, attachmentIds: string[], mode: QueuedMessageMode) => Promise<void>;
   onUpdateQueuedMessage?: (queuedId: string, patch: { content?: string; mode?: QueuedMessageMode; direction?: 'up' | 'down' }) => Promise<void>;
   onRemoveQueuedMessage?: (queuedId: string) => Promise<void>;
+  onResendMessage?: (messageId: string, mode?: QueuedMessageMode) => Promise<void>;
+  spellCheckEnabled?: boolean;
   onSendMessage: (content: string, attachmentIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => void;
   onResolveApproval: (approvalId: string, input: ResolveApprovalInput) => Promise<void>;
@@ -210,6 +213,8 @@ export function OperationsConsole({
   onQueueOrSteer,
   onUpdateQueuedMessage,
   onRemoveQueuedMessage,
+  onResendMessage,
+  spellCheckEnabled = true,
   onSendMessage,
   onCancelJob,
   onResolveApproval,
@@ -255,6 +260,7 @@ export function OperationsConsole({
   const [modelMenuBusy, setModelMenuBusy] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueDraft, setEditingQueueDraft] = useState('');
+  const [resendingMsgId, setResendingMsgId] = useState<string | null>(null);
   const [modelMenuRefreshing, setModelMenuRefreshing] = useState(false);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const freshMenuRef = useRef<HTMLDivElement>(null);
@@ -436,7 +442,18 @@ export function OperationsConsole({
     .filter((i) => i.status === 'ready' && i.uploaded)
     .map((i) => i.uploaded!);
   const hasPendingImages = pendingItems.some((i) => i.kind === 'image' && i.status !== 'error');
-  const showNonVisionNotice = hasPendingImages && provider && provider.supportsVision === false;
+  const defaultProviderModelId =
+    typeof provider?.config?.model === 'string' && provider.config.model.trim()
+      ? provider.config.model.trim()
+      : '';
+  const rawModelId = agent.modelOverride || defaultProviderModelId;
+  const matchedCatalogEntry = provider?.modelCatalog?.find(
+    (m) => m.id.toLowerCase() === rawModelId.toLowerCase(),
+  );
+  const activeSupportsVision = matchedCatalogEntry
+    ? matchedCatalogEntry.supportsVision
+    : provider?.supportsVision;
+  const showNonVisionNotice = hasPendingImages && provider && activeSupportsVision === false;
   const turnActive = Boolean(activeJob || streaming);
   const canSend = !sending && !hasUploading && (draft.trim().length > 0 || readyAttachments.length > 0);
 
@@ -521,14 +538,6 @@ export function OperationsConsole({
   };
 
   const providerOnline = provider?.healthStatus === 'healthy';
-  const defaultProviderModelId =
-    typeof provider?.config?.model === 'string' && provider.config.model.trim()
-      ? provider.config.model.trim()
-      : '';
-  const rawModelId = agent.modelOverride || defaultProviderModelId;
-  const matchedCatalogEntry = provider?.modelCatalog?.find(
-    (m) => m.id.toLowerCase() === rawModelId.toLowerCase(),
-  );
   const modelLabel =
     matchedCatalogEntry?.label ||
     rawModelId.replace(/^accounts\/[^/]+\/models\//, '') ||
@@ -803,12 +812,16 @@ export function OperationsConsole({
                         </button>
                       </div>
 
-                      {totalCount > 10 && (
+                      {(totalCount > 10 || provider.kind === 'fireworks_api' || provider.kind === 'openrouter_api') && (
                         <input
                           type="search"
                           value={modelMenuSearch}
                           onChange={(e) => setModelMenuSearch(e.target.value)}
-                          placeholder={`Filter ${totalCount} models...`}
+                          placeholder={
+                            provider.kind === 'fireworks_api' || provider.kind === 'openrouter_api'
+                              ? 'Filter models or paste custom model ID...'
+                              : `Filter ${totalCount} models...`
+                          }
                           className="w-full px-2 py-1 border outline-none font-mono-tech text-[10.5px]"
                           style={{
                             backgroundColor: 'var(--bg-input)',
@@ -842,7 +855,9 @@ export function OperationsConsole({
 
                         {filteredCatalog.map((m) => {
                           const isSelected = agent.modelOverride === m.id;
+                          const isAccountModel = !m.isCustom && /^accounts\/(?!fireworks\/)[^/]+\/models\//i.test(m.id);
                           const tags = [
+                            m.isCustom ? 'Custom' : isAccountModel ? 'Account' : null,
                             m.contextWindow ? formatCtxShort(m.contextWindow) : null,
                             m.supportsVision ? 'Vision' : null,
                             m.supportsReasoningEffort ? 'Reasoning' : null,
@@ -898,6 +913,34 @@ export function OperationsConsole({
                             </button>
                           );
                         })}
+
+                        {(() => {
+                          const trimmedQuery = modelMenuSearch.trim();
+                          if (!trimmedQuery) return null;
+                          const exactMatch =
+                            catalog.some((m) => m.id.toLowerCase() === trimmedQuery.toLowerCase()) ||
+                            extras.some((id) => id.toLowerCase() === trimmedQuery.toLowerCase());
+                          if (exactMatch) return null;
+                          return (
+                            <button
+                              type="button"
+                              data-testid="use-custom-model-id-btn"
+                              disabled={modelMenuBusy}
+                              onClick={() => void handleQuickModelSelect(trimmedQuery)}
+                              className="w-full flex items-center justify-between gap-2 px-2 py-1.5 border control-radius text-left cursor-pointer hover:brightness-115 disabled:opacity-50"
+                              style={{
+                                backgroundColor: 'var(--accent-bg)',
+                                borderColor: 'var(--border-default)',
+                                color: 'var(--accent-primary)',
+                              }}
+                              title={trimmedQuery}
+                            >
+                              <span className="text-[10.5px] font-mono-tech truncate">
+                                Use custom model ID: &quot;{trimmedQuery}&quot;
+                              </span>
+                            </button>
+                          );
+                        })()}
                       </div>
 
                       {activeSupportsReasoning && (
@@ -1403,7 +1446,78 @@ export function OperationsConsole({
                     </span>
                   )}
                 </span>
-                <span style={{ color: 'var(--text-muted)' }}>{formatTime(msg.createdAt)}</span>
+                <span className="inline-flex items-center gap-1.5 shrink-0">
+                  {isUser && onResendMessage && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid={`resend-msg-btn-${msg.id}`}
+                        disabled={resendingMsgId === msg.id}
+                        onClick={() => {
+                          setResendingMsgId(msg.id);
+                          void onResendMessage(msg.id, turnActive ? 'queue' : undefined).finally(() => {
+                            setResendingMsgId((cur) => (cur === msg.id ? null : cur));
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 border font-mono-tech text-[9px] cursor-pointer hover:brightness-125 disabled:opacity-40"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          backgroundColor: 'var(--bg-elevated)',
+                          color: 'var(--text-secondary)',
+                        }}
+                        title={
+                          turnActive
+                            ? 'Queue this message (preserving text & attachments)'
+                            : 'Resend this message (preserving text & attachments)'
+                        }
+                      >
+                        {resendingMsgId === msg.id ? (
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-2.5 h-2.5" />
+                        )}
+                        {turnActive ? 'Queue again' : 'Resend'}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`edit-resend-btn-${msg.id}`}
+                        onClick={() => {
+                          setDraft(msg.contentMd ?? '');
+                          const existingAtts = Array.isArray(msg.metadata?.attachments)
+                            ? (msg.metadata.attachments as MessageAttachmentRecord[])
+                            : [];
+                          if (existingAtts.length > 0) {
+                            setPendingItems(
+                              existingAtts.map((att) => ({
+                                localId: `reuse-${att.id}-${Date.now()}`,
+                                kind: att.kind,
+                                filename: att.filename,
+                                mimeType: att.mimeType,
+                                sizeBytes: att.sizeBytes,
+                                previewUrl:
+                                  att.kind === 'image'
+                                    ? `/api/attachments/${encodeURIComponent(att.id)}/content`
+                                    : undefined,
+                                status: 'ready',
+                                uploaded: att,
+                              })),
+                            );
+                          }
+                        }}
+                        className="p-0.5 border cursor-pointer hover:brightness-125"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          backgroundColor: 'var(--bg-elevated)',
+                          color: 'var(--text-muted)',
+                        }}
+                        title="Edit & Resend (loads text & attachments into composer)"
+                      >
+                        <Pencil className="w-2.5 h-2.5" />
+                      </button>
+                    </>
+                  )}
+                  <span style={{ color: 'var(--text-muted)' }}>{formatTime(msg.createdAt)}</span>
+                </span>
               </div>
 
               {imageAttachments.length > 0 && (
@@ -2038,6 +2152,7 @@ export function OperationsConsole({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onPaste={handlePaste}
+            spellCheck={spellCheckEnabled}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
                 e.preventDefault();

@@ -12,6 +12,9 @@ contextBridge.exposeInMainWorld('commandCenterDesktop', {
   installUpdate: () => ipcRenderer.invoke('cc:install-update'),
   setAutoUpdateOnLaunch: (enabled: boolean) => ipcRenderer.invoke('cc:set-auto-update', enabled),
   setZoomFactor: (factor: number): Promise<number> => ipcRenderer.invoke('cc:set-zoom-factor', factor),
+  setSpellCheck: (enabled: boolean, languages?: string[]): Promise<{ enabled: boolean }> =>
+    ipcRenderer.invoke('cc:set-spellcheck', enabled, languages ?? []),
+  getSpellCheckLanguages: (): Promise<string[]> => ipcRenderer.invoke('cc:get-spellcheck-languages'),
   onUpdateState: (cb: (state: unknown) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, state: unknown) => cb(state);
     ipcRenderer.on('cc:update-state', handler);

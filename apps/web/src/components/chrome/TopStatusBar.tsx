@@ -145,37 +145,7 @@ export function TopStatusBar({
     window.addEventListener('resize', updatePos);
     window.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
-    useEffect(() => {
-    if (!opsPopoverOpen) return;
-    const updatePos = () => {
-      const rect = opsBtnRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const width = 360;
-      setOpsPopoverPos({
-        top: rect.bottom + 6,
-        left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
-      });
-    };
-    updatePos();
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (opsPopoverRef.current?.contains(target) || opsBtnRef.current?.contains(target)) return;
-      setOpsPopoverOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpsPopoverOpen(false);
-    };
-    window.addEventListener('resize', updatePos);
-    window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('resize', updatePos);
-      window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [opsPopoverOpen]);
-
-  return () => {
       window.removeEventListener('resize', updatePos);
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
@@ -205,37 +175,7 @@ export function TopStatusBar({
     window.addEventListener('resize', updatePos);
     window.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
-    useEffect(() => {
-    if (!opsPopoverOpen) return;
-    const updatePos = () => {
-      const rect = opsBtnRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const width = 360;
-      setOpsPopoverPos({
-        top: rect.bottom + 6,
-        left: Math.max(12, Math.min(rect.left, window.innerWidth - width - 12)),
-      });
-    };
-    updatePos();
-    const onPointerDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (opsPopoverRef.current?.contains(target) || opsBtnRef.current?.contains(target)) return;
-      setOpsPopoverOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpsPopoverOpen(false);
-    };
-    window.addEventListener('resize', updatePos);
-    window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
     return () => {
-      window.removeEventListener('resize', updatePos);
-      window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [opsPopoverOpen]);
-
-  return () => {
       window.removeEventListener('resize', updatePos);
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
@@ -345,7 +285,11 @@ export function TopStatusBar({
         <button
           ref={gpuBtnRef}
           type="button"
-          onClick={() => setGpuPopoverOpen((v) => !v)}
+          onClick={() => {
+            setOpsPopoverOpen(false);
+            setAuthPopoverOpen(false);
+            setGpuPopoverOpen((v) => !v);
+          }}
           aria-expanded={gpuPopoverOpen}
           className="flex items-center gap-1.5 px-2 py-1 border control-radius cursor-pointer hover:brightness-110 whitespace-nowrap shrink-0"
           style={{
@@ -720,6 +664,7 @@ export function TopStatusBar({
           type="button"
           onClick={() => {
             setGpuPopoverOpen(false);
+            setOpsPopoverOpen(false);
             setAuthPopoverOpen((v) => !v);
           }}
           aria-expanded={authPopoverOpen}

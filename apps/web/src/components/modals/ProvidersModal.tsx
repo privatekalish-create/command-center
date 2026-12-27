@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  CustomModelEntry,
   ModelCatalogEntry,
   ProviderAuthSession,
   ProviderCliInstallSession,
@@ -75,12 +76,23 @@ function getProviderModelOptions(
 }
 
 function formatModelOptionLabel(m: ModelCatalogEntry): string {
+  const isAccountModel = !m.isCustom && /^accounts\/(?!fireworks\/)[^/]+\/models\//i.test(m.id);
   const tags = [
+    m.isCustom ? 'Custom' : isAccountModel ? 'Account' : null,
     m.contextWindow ? formatContextShort(m.contextWindow) : null,
     m.supportsVision ? 'Vision' : null,
     m.supportsReasoningEffort ? 'Reasoning' : null,
   ].filter(Boolean);
   return `${m.label || m.id}${tags.length > 0 ? ` (${tags.join(' · ')})` : ''}`;
+}
+
+function readProviderCustomModels(p: ProviderRecord): CustomModelEntry[] {
+  const raw = p.config?.customModels;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (entry): entry is CustomModelEntry =>
+      Boolean(entry) && typeof entry === 'object' && typeof (entry as CustomModelEntry).id === 'string' && Boolean((entry as CustomModelEntry).id.trim()),
+  );
 }
 
 function statusBadgeMeta(status: string): { label: string; color: string; bg: string; border: string } {
@@ -138,6 +150,16 @@ export function ProvidersModal({
   const [testingId, setTestingId] = useState<string | null>(null);
   const [refreshingModelsId, setRefreshingModelsId] = useState<string | null>(null);
   const [savingModelId, setSavingModelId] = useState<string | null>(null);
+  const [customModelsOpenById, setCustomModelsOpenById] = useState<Record<string, boolean>>({});
+  const [customEditorProviderId, setCustomEditorProviderId] = useState<string | null>(null);
+  const [customModelId, setCustomModelId] = useState('');
+  const [customModelLabel, setCustomModelLabel] = useState('');
+  const [customModelCtxPreset, setCustomModelCtxPreset] = useState('256000');
+  const [customModelCtxCustom, setCustomModelCtxCustom] = useState('1000000');
+  const [customModelVision, setCustomModelVision] = useState(true);
+  const [customModelTools, setCustomModelTools] = useState(true);
+  const [customModelReasoning, setCustomModelReasoning] = useState(true);
+  const [savingCustomModel, setSavingCustomModel] = useState(false);
   const [authModeByFamily, setAuthModeByFamily] = useState<Record<string, 'oauth' | 'api_key'>>({});
   const [apiKeyDraftByFamily, setApiKeyDraftByFamily] = useState<Record<string, string>>({});
   const [activeAuthSession, setActiveAuthSession] = useState<ProviderAuthSession | null>(null);
@@ -533,6 +555,86 @@ export function ProvidersModal({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingModelId(null);
+    }
+  };
+
+  const openCustomModelEditor = (providerId: string) => {
+    setCustomModelsOpenById((prev) => ({ ...prev, [providerId]: true }));
+    setCustomEditorProviderId(providerId);
+    setCustomModelId('');
+    setCustomModelLabel('');
+    setCustomModelCtxPreset('256000');
+    setCustomModelCtxCustom('1000000');
+    setCustomModelVision(true);
+    setCustomModelTools(true);
+    setCustomModelReasoning(true);
+    setError(null);
+  };
+
+  const handleAddCustomModel = async (p: ProviderRecord, setAsDefault: boolean) => {
+    const trimmedId = customModelId.trim();
+    if (!trimmedId) {
+      setError('Enter a custom Fireworks model ID (e.g. accounts/<account>/models/<model-id>).');
+      return;
+    }
+    const rawCtx =
+      customModelCtxPreset === 'custom' ? Number(customModelCtxCustom) : Number(customModelCtxPreset);
+    const ctxWindow = Number.isFinite(rawCtx)
+      ? Math.max(1_024, Math.min(10_000_000, Math.round(rawCtx)))
+      : 256_000;
+    const entry: CustomModelEntry = {
+      id: trimmedId,
+      ...(customModelLabel.trim() ? { label: customModelLabel.trim() } : {}),
+      contextWindow: ctxWindow,
+      supportsVision: customModelVision,
+      supportsTools: customModelTools,
+      supportsReasoningEffort: customModelReasoning,
+      ...(customModelReasoning ? { reasoningLevels: ['low', 'medium', 'high'] } : {}),
+    };
+    const existing = readProviderCustomModels(p);
+    const idx = existing.findIndex((m) => m.id.toLowerCase() === trimmedId.toLowerCase());
+    const nextCustomModels =
+      idx >= 0 ? existing.map((m, i) => (i === idx ? entry : m)) : [...existing, entry];
+    setSavingCustomModel(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.updateProvider(p.id, {
+        config: {
+          customModels: nextCustomModels,
+          ...(setAsDefault ? { model: entry.id } : {}),
+        },
+      });
+      setCustomEditorProviderId(null);
+      setCustomModelId('');
+      setCustomModelLabel('');
+      setNotice(
+        `${idx >= 0 ? 'Updated' : 'Added'} custom model ${entry.label || entry.id.replace(/^accounts\/[^/]+\/models\//, '')}${setAsDefault ? ' and set as default' : ''}.`,
+      );
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingCustomModel(false);
+    }
+  };
+
+  const handleRemoveCustomModel = async (p: ProviderRecord, modelIdToRemove: string) => {
+    const existing = readProviderCustomModels(p);
+    const nextCustomModels = existing.filter((m) => m.id.toLowerCase() !== modelIdToRemove.toLowerCase());
+    setSavingCustomModel(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.updateProvider(p.id, { config: { customModels: nextCustomModels } });
+      setNotice(`Removed custom model ${modelIdToRemove.replace(/^accounts\/[^/]+\/models\//, '')}.`);
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingCustomModel(false);
     }
   };
 
@@ -1431,38 +1533,333 @@ export function ProvidersModal({
                                   const isCustomCurrent =
                                     Boolean(currentModel) &&
                                     !modelOptions.some((m) => m.id.toLowerCase() === currentModel.toLowerCase());
+                                  const isFireworks = p.kind === 'fireworks_api';
+                                  const savedCustomModels = isFireworks ? readProviderCustomModels(p) : [];
+                                  const showCustomPanel = Boolean(customModelsOpenById[p.id]) || customEditorProviderId === p.id;
+                                  const isAddingHere = customEditorProviderId === p.id;
                                   return (
-                                    <label className="flex items-center gap-2 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
-                                      <span
-                                        className="shrink-0 font-mono-tech text-[9px] tracking-wider"
-                                        style={{ color: 'var(--text-muted)' }}
-                                      >
-                                        DEFAULT MODEL
-                                      </span>
-                                      <select
-                                        aria-label={`Default model for ${p.name}`}
-                                        value={currentModel || modelOptions[0]?.id || ''}
-                                        disabled={savingModelId === p.id}
-                                        onChange={(e) => void handleQuickDefaultModelChange(p, e.target.value)}
-                                        className="flex-1 min-w-0 px-1.5 py-0.5 border outline-none font-mono-tech text-[10px] disabled:opacity-50"
-                                        style={{
-                                          backgroundColor: 'var(--bg-panel)',
-                                          borderColor: 'var(--border-subtle)',
-                                          color: 'var(--text-primary)',
-                                        }}
-                                      >
-                                        {isCustomCurrent && (
-                                          <option value={currentModel}>
-                                            {currentModel.replace(/^accounts\/[^/]+\/models\//, '')} (Custom)
-                                          </option>
-                                        )}
-                                        {modelOptions.map((m) => (
-                                          <option key={m.id} value={m.id}>
-                                            {formatModelOptionLabel(m)}
-                                          </option>
-                                        ))}
-                                      </select>
-                                    </label>
+                                    <div className="space-y-1.5 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                                      <label className="flex items-center gap-2">
+                                        <span
+                                          className="shrink-0 font-mono-tech text-[9px] tracking-wider"
+                                          style={{ color: 'var(--text-muted)' }}
+                                        >
+                                          DEFAULT MODEL
+                                        </span>
+                                        <select
+                                          aria-label={`Default model for ${p.name}`}
+                                          value={currentModel || modelOptions[0]?.id || ''}
+                                          disabled={savingModelId === p.id}
+                                          onChange={(e) => {
+                                            const val = e.target.value;
+                                            if (val === '__add_custom__') {
+                                              openCustomModelEditor(p.id);
+                                              return;
+                                            }
+                                            void handleQuickDefaultModelChange(p, val);
+                                          }}
+                                          className="flex-1 min-w-0 px-1.5 py-0.5 border outline-none font-mono-tech text-[10px] disabled:opacity-50"
+                                          style={{
+                                            backgroundColor: 'var(--bg-panel)',
+                                            borderColor: 'var(--border-subtle)',
+                                            color: 'var(--text-primary)',
+                                          }}
+                                        >
+                                          {isCustomCurrent && (
+                                            <option value={currentModel}>
+                                              {currentModel.replace(/^accounts\/[^/]+\/models\//, '')} (Custom)
+                                            </option>
+                                          )}
+                                          {modelOptions.map((m) => (
+                                            <option key={m.id} value={m.id}>
+                                              {formatModelOptionLabel(m)}
+                                            </option>
+                                          ))}
+                                          {isFireworks && (
+                                            <option value="__add_custom__">+ Add custom model...</option>
+                                          )}
+                                        </select>
+                                      </label>
+
+                                      {isFireworks && (
+                                        <div className="space-y-1.5">
+                                          <div className="flex items-center justify-between gap-2">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setCustomModelsOpenById((prev) => ({
+                                                  ...prev,
+                                                  [p.id]: !showCustomPanel,
+                                                }))
+                                              }
+                                              className="font-mono-tech text-[9.5px] tracking-wider cursor-pointer hover:brightness-125"
+                                              style={{ color: 'var(--text-secondary)' }}
+                                            >
+                                              {showCustomPanel ? '▾' : '▸'} CUSTOM MODELS ({savedCustomModels.length})
+                                            </button>
+                                            <button
+                                              type="button"
+                                              data-testid={`add-custom-model-btn-${p.id}`}
+                                              onClick={() =>
+                                                isAddingHere
+                                                  ? setCustomEditorProviderId(null)
+                                                  : openCustomModelEditor(p.id)
+                                              }
+                                              className="inline-flex items-center gap-1 px-1.5 py-0.5 border font-mono-tech text-[9px] cursor-pointer"
+                                              style={{
+                                                borderColor: 'var(--border-subtle)',
+                                                backgroundColor: 'var(--bg-panel)',
+                                                color: 'var(--accent-primary)',
+                                              }}
+                                            >
+                                              <Plus className="w-2.5 h-2.5" />
+                                              {isAddingHere ? 'CLOSE' : 'ADD CUSTOM MODEL'}
+                                            </button>
+                                          </div>
+
+                                          {showCustomPanel && (
+                                            <div
+                                              className="p-2 border control-radius space-y-2"
+                                              style={{
+                                                backgroundColor: 'var(--bg-panel)',
+                                                borderColor: 'var(--border-subtle)',
+                                              }}
+                                            >
+                                              {savedCustomModels.length === 0 && !isAddingHere && (
+                                                <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                                  No custom models registered yet. Add any private or fine-tuned Fireworks model ID with its context window and capabilities.
+                                                </div>
+                                              )}
+
+                                              {savedCustomModels.length > 0 && (
+                                                <div className="space-y-1">
+                                                  {savedCustomModels.map((cm) => {
+                                                    const isDefault = currentModel.toLowerCase() === cm.id.toLowerCase();
+                                                    const badges = [
+                                                      formatContextShort(cm.contextWindow ?? 256_000),
+                                                      cm.supportsVision ? 'Vision' : null,
+                                                      cm.supportsTools !== false ? 'Tools' : null,
+                                                      cm.supportsReasoningEffort ? 'Reasoning' : null,
+                                                    ].filter(Boolean);
+                                                    return (
+                                                      <div
+                                                        key={cm.id}
+                                                        className="flex items-center justify-between gap-2 px-2 py-1.5 border control-radius"
+                                                        style={{
+                                                          backgroundColor: 'var(--bg-input)',
+                                                          borderColor: isDefault
+                                                            ? 'var(--border-focus)'
+                                                            : 'var(--border-subtle)',
+                                                        }}
+                                                      >
+                                                        <div className="min-w-0">
+                                                          <div className="text-[10.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                                                            {cm.label || cm.id.replace(/^accounts\/[^/]+\/models\//, '')}
+                                                          </div>
+                                                          <div className="font-mono-tech text-[9px] truncate" style={{ color: 'var(--text-muted)' }} title={cm.id}>
+                                                            {cm.id}
+                                                          </div>
+                                                          <div className="font-mono-tech text-[8.5px]" style={{ color: 'var(--text-secondary)' }}>
+                                                            {badges.join(' · ')}
+                                                          </div>
+                                                        </div>
+                                                        <div className="flex items-center gap-1 shrink-0">
+                                                          {isDefault ? (
+                                                            <span
+                                                              className="px-1.5 py-0.5 border font-mono-tech text-[8.5px]"
+                                                              style={{
+                                                                borderColor: 'var(--status-success-muted)',
+                                                                color: 'var(--status-success)',
+                                                                backgroundColor: 'var(--status-success-bg)',
+                                                              }}
+                                                            >
+                                                              DEFAULT
+                                                            </span>
+                                                          ) : (
+                                                            <button
+                                                              type="button"
+                                                              disabled={savingModelId === p.id}
+                                                              onClick={() => void handleQuickDefaultModelChange(p, cm.id)}
+                                                              className="px-1.5 py-0.5 border font-mono-tech text-[9px] cursor-pointer disabled:opacity-40"
+                                                              style={{
+                                                                borderColor: 'var(--border-subtle)',
+                                                                color: 'var(--accent-primary)',
+                                                              }}
+                                                            >
+                                                              USE
+                                                            </button>
+                                                          )}
+                                                          <button
+                                                            type="button"
+                                                            disabled={savingCustomModel}
+                                                            onClick={() => void handleRemoveCustomModel(p, cm.id)}
+                                                            className="p-0.5 border cursor-pointer disabled:opacity-40"
+                                                            style={{
+                                                              borderColor: 'var(--border-subtle)',
+                                                              color: 'var(--text-muted)',
+                                                            }}
+                                                            title={`Remove ${cm.id}`}
+                                                          >
+                                                            <Trash2 className="w-3 h-3" />
+                                                          </button>
+                                                        </div>
+                                                      </div>
+                                                    );
+                                                  })}
+                                                </div>
+                                              )}
+
+                                              {isAddingHere && (
+                                                <div className="space-y-2 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                                    <label className="space-y-0.5 sm:col-span-2">
+                                                      <span className="font-mono-tech text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                                                        MODEL ID *
+                                                      </span>
+                                                      <input
+                                                        data-testid="custom-model-id-input"
+                                                        value={customModelId}
+                                                        onChange={(e) => setCustomModelId(e.target.value)}
+                                                        placeholder="accounts/<account>/models/<model-id>"
+                                                        className="w-full px-2 py-1 border outline-none font-mono-tech text-[10px]"
+                                                        style={{
+                                                          backgroundColor: 'var(--bg-input)',
+                                                          borderColor: 'var(--border-subtle)',
+                                                          color: 'var(--text-primary)',
+                                                        }}
+                                                      />
+                                                    </label>
+                                                    <label className="space-y-0.5">
+                                                      <span className="font-mono-tech text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                                                        DISPLAY LABEL
+                                                      </span>
+                                                      <input
+                                                        value={customModelLabel}
+                                                        onChange={(e) => setCustomModelLabel(e.target.value)}
+                                                        placeholder="Optional display name"
+                                                        className="w-full px-2 py-1 border outline-none font-mono-tech text-[10px]"
+                                                        style={{
+                                                          backgroundColor: 'var(--bg-input)',
+                                                          borderColor: 'var(--border-subtle)',
+                                                          color: 'var(--text-primary)',
+                                                        }}
+                                                      />
+                                                    </label>
+                                                    <label className="space-y-0.5">
+                                                      <span className="font-mono-tech text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                                                        CONTEXT WINDOW
+                                                      </span>
+                                                      <select
+                                                        value={customModelCtxPreset}
+                                                        onChange={(e) => setCustomModelCtxPreset(e.target.value)}
+                                                        className="w-full px-1.5 py-1 border outline-none font-mono-tech text-[10px]"
+                                                        style={{
+                                                          backgroundColor: 'var(--bg-input)',
+                                                          borderColor: 'var(--border-subtle)',
+                                                          color: 'var(--text-primary)',
+                                                        }}
+                                                      >
+                                                        <option value="131072">128K (131,072)</option>
+                                                        <option value="200000">200K (200,000)</option>
+                                                        <option value="256000">256K (256,000)</option>
+                                                        <option value="512000">512K (512,000)</option>
+                                                        <option value="1000000">1M (1,000,000)</option>
+                                                        <option value="custom">Custom...</option>
+                                                      </select>
+                                                    </label>
+                                                    {customModelCtxPreset === 'custom' && (
+                                                      <label className="space-y-0.5 sm:col-span-2">
+                                                        <span className="font-mono-tech text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                                                          CUSTOM CONTEXT TOKENS
+                                                        </span>
+                                                        <input
+                                                          type="number"
+                                                          min={1024}
+                                                          max={10000000}
+                                                          value={customModelCtxCustom}
+                                                          onChange={(e) => setCustomModelCtxCustom(e.target.value)}
+                                                          className="w-full px-2 py-1 border outline-none font-mono-tech text-[10px]"
+                                                          style={{
+                                                            backgroundColor: 'var(--bg-input)',
+                                                            borderColor: 'var(--border-subtle)',
+                                                            color: 'var(--text-primary)',
+                                                          }}
+                                                        />
+                                                      </label>
+                                                    )}
+                                                  </div>
+                                                  <div className="flex flex-wrap items-center gap-3 font-mono-tech text-[9.5px]" style={{ color: 'var(--text-secondary)' }}>
+                                                    <label className="inline-flex items-center gap-1 cursor-pointer">
+                                                      <input
+                                                        type="checkbox"
+                                                        checked={customModelTools}
+                                                        onChange={(e) => setCustomModelTools(e.target.checked)}
+                                                      />
+                                                      Tools
+                                                    </label>
+                                                    <label className="inline-flex items-center gap-1 cursor-pointer">
+                                                      <input
+                                                        type="checkbox"
+                                                        checked={customModelVision}
+                                                        onChange={(e) => setCustomModelVision(e.target.checked)}
+                                                      />
+                                                      Vision
+                                                    </label>
+                                                    <label className="inline-flex items-center gap-1 cursor-pointer">
+                                                      <input
+                                                        type="checkbox"
+                                                        checked={customModelReasoning}
+                                                        onChange={(e) => setCustomModelReasoning(e.target.checked)}
+                                                      />
+                                                      Reasoning
+                                                    </label>
+                                                  </div>
+                                                  <div className="flex flex-wrap items-center gap-1.5">
+                                                    <button
+                                                      type="button"
+                                                      disabled={savingCustomModel}
+                                                      onClick={() => void handleAddCustomModel(p, false)}
+                                                      className="px-2 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                                                      style={{
+                                                        borderColor: 'var(--border-subtle)',
+                                                        backgroundColor: 'var(--bg-elevated)',
+                                                        color: 'var(--text-primary)',
+                                                      }}
+                                                    >
+                                                      ADD
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      disabled={savingCustomModel}
+                                                      onClick={() => void handleAddCustomModel(p, true)}
+                                                      className="px-2 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                                                      style={{
+                                                        borderColor: 'var(--status-success-muted)',
+                                                        backgroundColor: 'var(--status-success-bg)',
+                                                        color: 'var(--status-success)',
+                                                      }}
+                                                    >
+                                                      ADD &amp; SET DEFAULT
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => setCustomEditorProviderId(null)}
+                                                      className="px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer"
+                                                      style={{
+                                                        borderColor: 'var(--border-subtle)',
+                                                        color: 'var(--text-muted)',
+                                                      }}
+                                                    >
+                                                      CANCEL
+                                                    </button>
+                                                  </div>
+                                                </div>
+                                              )}
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
                                   );
                                 })()}
                               </div>
@@ -1730,7 +2127,7 @@ export function ProvidersModal({
                             onChange={(e) => setModel(e.target.value)}
                             placeholder={
                               kind === 'fireworks_api'
-                                ? 'accounts/fireworks/models/deepseek-v4p1-flash'
+                                ? 'accounts/<account>/models/<model-id>'
                                 : kind === 'openrouter_api'
                                   ? 'openrouter/auto or anthropic/claude-sonnet-5.5'
                                   : 'Enter official model ID...'

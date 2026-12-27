@@ -94,6 +94,47 @@ function startMultiApiMockServer(ctrl: MockControl): Promise<{ url: string; clos
         }
       }
 
+      // Fireworks control-plane account & fine-tuned model discovery endpoints
+      if (req.method === 'GET' && urlPath === '/fireworks/v1/accounts') {
+        ctrl.capturedFireworksAuth = req.headers.authorization ?? null;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            accounts: [
+              { name: 'accounts/sample-org', state: 'READY' },
+              { name: 'accounts/fireworks', state: 'READY' },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.method === 'GET' && urlPath.split('?')[0] === '/fireworks/v1/accounts/sample-org/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            models: [
+              {
+                name: 'accounts/sample-org/models/finetuned-lora-r64',
+                displayName: 'Finetuned LoRA r64',
+                kind: 'HF_PEFT_ADDON',
+                state: 'READY',
+                peftDetails: { baseModel: 'accounts/fireworks/models/deepseek-v4p1-flash-1214' },
+              },
+              {
+                name: 'accounts/sample-org/models/deleted-old-model',
+                state: 'DELETED',
+              },
+              {
+                name: 'accounts/sample-org/models/org-embed-v1',
+                kind: 'EMBEDDING',
+                state: 'READY',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
       // Model list endpoints
       if (req.method === 'GET' && urlPath.endsWith('/models')) {
         if (urlPath.startsWith('/anthropic')) {
@@ -153,6 +194,19 @@ function startMultiApiMockServer(ctrl: MockControl): Promise<{ url: string; clos
                   id: 'accounts/fireworks/models/deepseek-v4p1-flash',
                   context_length: 256000,
                   supports_image_input: false,
+                  supports_tools: true,
+                },
+                {
+                  id: 'accounts/fireworks/models/deepseek-v4p1-flash-1214',
+                  context_length: 1000000,
+                  supports_image_input: true,
+                  supports_tools: true,
+                },
+                {
+                  id: 'accounts/sample-org/models/inference-peft-chat',
+                  kind: 'HF_PEFT_ADDON',
+                  context_length: 256000,
+                  supports_image_input: true,
                   supports_tools: true,
                 },
                 {
@@ -1250,7 +1304,16 @@ async function main(): Promise<void> {
     const fwDbText = fs.readFileSync(path.join(tempDir, 'command-center.db')).toString('latin1');
     assert.ok(!fwDbText.includes(fakeFireworksKey), 'Fireworks API key must never appear plaintext in SQLite');
 
-    const refreshRes = await jsonFetch<{ models: Array<{ id: string; label: string; supportsVision: boolean; contextWindow: number }> }>(
+    const refreshRes = await jsonFetch<{
+      models: Array<{
+        id: string;
+        label: string;
+        supportsVision: boolean;
+        supportsTools: boolean;
+        supportsReasoningEffort: boolean;
+        contextWindow: number;
+      }>;
+    }>(
       `${daemon.url}/api/providers/fireworks-api-test/refresh-models`,
       { method: 'POST' },
     );
@@ -1261,9 +1324,25 @@ async function main(): Promise<void> {
     assert.ok(ids.includes('accounts/fireworks/models/qwen3-coder-480b-a35b-instruct'));
     assert.ok(ids.includes('accounts/fireworks/models/llama4-maverick-instruct-basic'));
     assert.ok(ids.includes('accounts/fireworks/models/custom-vl-model'));
+    assert.ok(ids.includes('accounts/sample-org/models/finetuned-lora-r64'), 'Auto-discovered account PEFT/LoRA model must be included');
+    assert.ok(ids.includes('accounts/sample-org/models/inference-peft-chat'), 'HF_PEFT_ADDON chat model from /inference/v1/models must NOT be filtered out');
+    assert.ok(!ids.includes('accounts/sample-org/models/deleted-old-model'), 'DELETED account model must be filtered out');
+    assert.ok(!ids.includes('accounts/sample-org/models/org-embed-v1'), 'EMBEDDING account model must be filtered out');
     assert.ok(!ids.some((id) => /flux|embed|some-non-chat-endpoint/i.test(id)), 'Non-chat models (flux/embed/supports_chat=false) must be filtered out');
+
+    const loraIdx = ids.indexOf('accounts/sample-org/models/finetuned-lora-r64');
+    const infPeftIdx = ids.indexOf('accounts/sample-org/models/inference-peft-chat');
+    const curatedFirstIdx = ids.indexOf('accounts/fireworks/models/deepseek-v4p1-flash');
+    assert.ok(loraIdx < curatedFirstIdx && infPeftIdx < curatedFirstIdx, 'Account models must appear ahead of curated models');
+    const loraEntry = refreshRes.data.models[loraIdx]!;
+    assert.equal(loraEntry.label, 'Finetuned LoRA r64');
+    assert.equal(loraEntry.contextWindow, 1_000_000, 'Account PEFT model must inherit 1M contextWindow from peftDetails.baseModel');
+    assert.equal(loraEntry.supportsVision, true, 'Account PEFT model must inherit supportsVision from peftDetails.baseModel');
+    assert.equal(loraEntry.supportsTools, true, 'Account PEFT model must inherit supportsTools from peftDetails.baseModel');
+    assert.equal(loraEntry.supportsReasoningEffort, true, 'Account PEFT model must inherit supportsReasoningEffort from peftDetails.baseModel');
+
     const customIdx = ids.indexOf('accounts/fireworks/models/custom-vl-model');
-    assert.ok(customIdx > ids.indexOf('accounts/fireworks/models/deepseek-v4p1-flash'), 'Curated models must stay ahead of extra discovered models');
+    assert.ok(customIdx > curatedFirstIdx, 'Curated models must stay ahead of extra discovered models');
     assert.ok(customIdx > ids.indexOf('accounts/fireworks/models/llama4-maverick-instruct-basic'), 'All curated models must precede extra discovered models');
     const customVl = refreshRes.data.models[customIdx]!;
     assert.equal(customVl.label, 'custom-vl-model');
@@ -1319,10 +1398,148 @@ async function main(): Promise<void> {
     assert.equal(switchKimi.data.agent.modelOverride, 'accounts/fireworks/models/kimi-k3p1-pro');
     assert.equal(switchKimi.data.agent.reasoningEffort, 'high');
 
+    // Auto-discovered account PEFT model resolves 1M context from live catalog
+    const switchLora = await jsonFetch<{ agent: AgentRecord }>(`${daemon.url}/api/agents/${agent.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        primaryProviderId: 'fireworks-api-test',
+        modelOverride: 'accounts/sample-org/models/finetuned-lora-r64',
+        reasoningEffort: 'high',
+      }),
+    });
+    assert.equal(switchLora.status, 200);
+    const loraSessions = await jsonFetch<{ contextUsage: { maxContextTokens: number } }>(
+      `${daemon.url}/api/agents/${agent.id}/sessions`,
+    );
+    assert.equal(loraSessions.status, 200);
+    assert.equal(
+      loraSessions.data.contextUsage.maxContextTokens,
+      1_000_000,
+      'Auto-discovered Fireworks account PEFT model must resolve 1,000,000 context window from live catalog',
+    );
+
     await jsonFetch(`${daemon.url}/api/agents/${agent.id}`, {
       method: 'PATCH',
       body: JSON.stringify(prevAgent),
     });
+
+    // Custom Fireworks model registration, persistence across /models refresh, 1M context resolution, vision/tools/reasoning & removal
+    const customFwId = 'accounts/custom-org/models/custom-1m-vl-r1';
+    const addCustomRes = await jsonFetch<{ provider: ProviderRecord }>(
+      `${daemon.url}/api/providers/fireworks-api-test`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          config: {
+            customModels: [
+              {
+                id: customFwId,
+                label: 'Custom 1M VL',
+                contextWindow: 1_000_000,
+                supportsVision: true,
+                supportsTools: true,
+                supportsReasoningEffort: true,
+              },
+            ],
+          },
+        }),
+      },
+    );
+    assert.equal(addCustomRes.status, 200);
+    const addedCatalog = addCustomRes.data.provider.modelCatalog ?? [];
+    assert.equal(addedCatalog[0]?.id, customFwId, 'Custom Fireworks model must appear at index 0');
+    assert.equal(addedCatalog[0]?.isCustom, true);
+    assert.equal(addedCatalog[0]?.label, 'Custom 1M VL');
+    assert.equal(addedCatalog[0]?.contextWindow, 1_000_000);
+    assert.equal(addedCatalog[0]?.supportsVision, true);
+    assert.equal(addedCatalog[0]?.supportsTools, true);
+    assert.equal(addedCatalog[0]?.supportsReasoningEffort, true);
+
+    const refreshWithCustom = await jsonFetch<{
+      models: Array<{ id: string; isCustom?: boolean; contextWindow: number; supportsVision: boolean; supportsReasoningEffort: boolean }>;
+    }>(`${daemon.url}/api/providers/fireworks-api-test/refresh-models`, { method: 'POST' });
+    assert.equal(refreshWithCustom.status, 200);
+    const refreshedIds = refreshWithCustom.data.models.map((m) => m.id);
+    assert.equal(refreshedIds[0], customFwId, 'Custom model must survive live /models refresh at index 0');
+    assert.equal(refreshWithCustom.data.models[0]?.isCustom, true);
+    assert.equal(refreshWithCustom.data.models[0]?.contextWindow, 1_000_000);
+    assert.equal(refreshWithCustom.data.models[0]?.supportsVision, true);
+    assert.ok(
+      refreshedIds.indexOf('accounts/fireworks/models/custom-vl-model') >
+        refreshedIds.indexOf('accounts/fireworks/models/llama4-maverick-instruct-basic'),
+      'Curated models must still precede extra live discovered models after adding a custom model',
+    );
+
+    const switchCustomFw = await jsonFetch<{ agent: AgentRecord }>(`${daemon.url}/api/agents/${agent.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        primaryProviderId: 'fireworks-api-test',
+        modelOverride: customFwId,
+        reasoningEffort: 'high',
+      }),
+    });
+    assert.equal(switchCustomFw.status, 200);
+    const customSessions = await jsonFetch<{ contextUsage: { maxContextTokens: number } }>(
+      `${daemon.url}/api/agents/${agent.id}/sessions`,
+    );
+    assert.equal(customSessions.status, 200);
+    assert.equal(customSessions.data.contextUsage.maxContextTokens, 1_000_000, 'Custom Fireworks 1M model must resolve 1,000,000 context window');
+
+    const fwCustomAdapter = new FireworksApiAdapter(
+      'fireworks-api-test',
+      'Fireworks AI Test',
+      addCustomRes.data.provider.config,
+      2,
+      undefined,
+      daemon.vaultService,
+    );
+    ctrl.capturedFireworksBody = null;
+    const fwCustomEvents = await collectEvents(
+      fwCustomAdapter.executeTurn({
+        runId: 'j-fw-custom',
+        agentId: 'a1',
+        channelId: 'c1',
+        workspaceDir: tempDir,
+        systemPrompt: 'sys',
+        messages: [{ role: 'user', content: 'Inspect image', images: [imgAttachment] }],
+        tools,
+        reasoningEffort: 'high',
+        modelOverride: customFwId,
+        signal: new AbortController().signal,
+        onToolAuthorization: noopAuth,
+      }),
+    );
+    assert.equal(fwCustomEvents.filter((e) => e.type === 'text_delta').map((e) => e.text).join(''), 'Fireworks API OK');
+    const capturedCustom = ctrl.capturedFireworksBody as Record<string, unknown> | null;
+    assert.ok(capturedCustom, 'Expected captured Fireworks request body for custom model');
+    assert.equal(capturedCustom.model, customFwId);
+    assert.ok(JSON.stringify(capturedCustom).includes('image_url'), 'Custom vision model must send image_url');
+    assert.ok(Array.isArray(capturedCustom.tools) && capturedCustom.tools.length > 0, 'Custom tools model must send tools');
+    assert.equal(capturedCustom.reasoning_effort, 'high', 'Custom reasoning model must send reasoning_effort');
+
+    await jsonFetch(`${daemon.url}/api/agents/${agent.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(prevAgent),
+    });
+
+    const removeCustomRes = await jsonFetch<{ provider: ProviderRecord }>(
+      `${daemon.url}/api/providers/fireworks-api-test`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ config: { customModels: [] } }),
+      },
+    );
+    assert.equal(removeCustomRes.status, 200);
+    const afterRemoveCatalog = removeCustomRes.data.provider.modelCatalog ?? [];
+    assert.ok(!afterRemoveCatalog.some((m) => m.id === customFwId), 'Removed custom model must be cleared from modelCatalog');
+    assert.ok(
+      afterRemoveCatalog.some((m) => m.id === 'accounts/sample-org/models/finetuned-lora-r64'),
+      'Removing custom model must preserve auto-discovered Fireworks account models',
+    );
+    assert.ok(
+      afterRemoveCatalog.some((m) => m.id === 'accounts/fireworks/models/custom-vl-model'),
+      'Removing custom model must preserve live-discovered Fireworks catalog entries',
+    );
 
     const fwAdapter = new FireworksApiAdapter(
       'fireworks-api-test',

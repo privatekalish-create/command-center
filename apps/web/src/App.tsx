@@ -1309,6 +1309,14 @@ export function App() {
               const res = await api.removeQueuedMessage(activeChannelId, queuedId);
               setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.items }));
             }}
+            onResendMessage={async (messageId, mode) => {
+              if (!activeChannelId) return;
+              const res = await api.resendMessage(activeChannelId, messageId, mode);
+              if (res.queue) {
+                setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.queue }));
+              }
+            }}
+            spellCheckEnabled={globalSettings.appearance.spellCheckEnabled ?? true}
             onSendMessage={handleSendMessage}
             onCancelJob={handleCancelJob}
             onResolveApproval={handleResolveApproval}
@@ -1451,6 +1459,7 @@ export function App() {
           brain={brain}
           browserProfile={selectedBrowserProfile}
           browserProfiles={browserProfiles}
+          spellCheckEnabled={globalSettings.appearance.spellCheckEnabled ?? true}
           onBrowserProfileUpdated={(profile) => {
             setBrowserProfiles((prev) =>
               prev.some((p) => p.id === profile.id)

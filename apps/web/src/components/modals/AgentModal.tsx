@@ -699,7 +699,9 @@ export function AgentModal({
                     >
                       <option value="">{defaultModelLabel}</option>
                       {filteredCatalog.map((m) => {
+                        const isAccountModel = !m.isCustom && /^accounts\/(?!fireworks\/)[^/]+\/models\//i.test(m.id);
                         const tags = [
+                          m.isCustom ? 'Custom' : isAccountModel ? 'Account' : null,
                           m.contextWindow ? formatContextWindow(m.contextWindow) : null,
                           m.supportsVision ? 'Vision' : null,
                           m.supportsReasoningEffort ? 'Reasoning' : null,
@@ -775,7 +777,7 @@ export function AgentModal({
                       }}
                       placeholder={
                         selectedProv?.kind === 'fireworks_api'
-                          ? 'e.g. accounts/fireworks/models/deepseek-v4p1-flash'
+                          ? 'e.g. accounts/<account>/models/<model-id>'
                           : selectedProv?.kind === 'openrouter_api'
                             ? 'e.g. openrouter/auto, anthropic/claude-sonnet-5.5, deepseek/deepseek-v4.1-flash'
                             : 'e.g. gemini-helium, claude-sonnet-5-6, gpt-6.2-sol, grok-4.7, openrouter/auto'

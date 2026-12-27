@@ -41,6 +41,7 @@ import {
   buildStructuredCompactionSummary,
   computeAgentContextUsage,
   estimateSessionTokens,
+  resolveAgentContextWindow,
   sliceUncompactedMessages,
 } from './sessionCompactor.js';
 import type { EventBus } from './eventBus.js';
@@ -348,6 +349,31 @@ export class AgentOrchestrator {
     return this.listChannelQueue(channelId);
   }
 
+  resendUserMessage(
+    channelId: string,
+    messageId: string,
+    mode: QueuedMessageMode = 'queue',
+  ): { queued: boolean; item?: QueuedMessageRecord; dispatched?: { userMessage: MessageRecord; job: JobRecord }; queue: QueuedMessageRecord[] } {
+    const msg = this.store.getMessage(messageId);
+    if (!msg || msg.channelId !== channelId) {
+      const err = new Error(`Message not found in channel: ${messageId}`) as Error & { statusCode?: number };
+      err.statusCode = 404;
+      throw err;
+    }
+    if (msg.senderType !== 'user') {
+      const err = new Error('Only user messages can be resent.') as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    const rawAttachments = Array.isArray(msg.metadata?.attachments)
+      ? (msg.metadata.attachments as Array<{ id?: string }>)
+      : [];
+    const attachmentIds = rawAttachments
+      .map((a) => (typeof a?.id === 'string' ? a.id : ''))
+      .filter(Boolean);
+    return this.enqueueOrSteerChannelMessage(channelId, msg.contentMd ?? '', attachmentIds, mode);
+  }
+
   private drainPendingSteersForChannel(channelId: string, jobId: string): QueuedMessageRecord[] {
     const steers = this.pendingSteers.get(channelId) ?? [];
     if (steers.length === 0) return [];
@@ -616,10 +642,15 @@ export class AgentOrchestrator {
     let providerIdUsed: string | null = null;
     let modelUsed: string | null = null;
     let stepCount = 0;
-    let turnInputTokens = 0;
+    let turnUncachedInputTokens = 0;
     let turnOutputTokens = 0;
     let turnCachedTokens = 0;
-    let hasUsage = false;
+    let turnReasoningTokens = 0;
+    let lastStepContextTokens = 0;
+    let hasTurnUsage = false;
+    let hasContextWindowUsage = false;
+    let modelRounds = 0;
+    let hitMaxToolSteps = false;
     let activeDmSessionId: string | null = null;
     let emittedWritingPhase = false;
     let turnTainted = opts.initialTainted;
@@ -835,7 +866,14 @@ export class AgentOrchestrator {
       const selection = await this.router.selectProvider(agent);
       providerIdUsed = selection.provider.id;
       const cfgModel = typeof selection.provider.config.model === 'string' ? selection.provider.config.model : '';
-      modelUsed = agent.modelOverride || cfgModel || selection.provider.name;
+      const activeModelId = (agent.modelOverride || cfgModel).trim();
+      modelUsed = activeModelId || selection.provider.name;
+      const activeModelEntry = activeModelId
+        ? selection.adapter.getModelCatalog?.().find((m) => m.id.toLowerCase() === activeModelId.toLowerCase())
+        : undefined;
+      const activeSupportsVision = activeModelEntry
+        ? activeModelEntry.supportsVision
+        : selection.adapter.capabilities.supportsVision;
 
       const updatedRunning = this.store.updateJob(jobId, {
         providerId: providerIdUsed,
@@ -889,12 +927,13 @@ export class AgentOrchestrator {
 
         if (effectiveCompact.autoCompactEnabled && userAndAgent.length > effectiveCompact.keepRecentTurns) {
           const estTokens = activeDmSession
-            ? computeAgentContextUsage(this.store, agent, activeDmSession).currentTokens
+            ? computeAgentContextUsage(this.store, agent, activeDmSession, this.router).currentTokens
             : estimateSessionTokens(userAndAgent, null);
           const cfgCtx =
-            typeof selection.provider.config.contextWindow === 'number'
-              ? selection.provider.config.contextWindow
-              : selection.adapter.capabilities.maxContextTokens ?? 32_768;
+            activeModelEntry?.contextWindow ??
+            resolveAgentContextWindow(this.store, agent, this.router).maxContextTokens ??
+            selection.adapter.capabilities.maxContextTokens ??
+            32_768;
           const maxCtx = effectiveCompact.maxContextTokens ?? cfgCtx;
           const thresholdTokens =
             effectiveCompact.compactThresholdTokens ?? Math.round((maxCtx * effectiveCompact.compactThresholdPercent) / 100);
@@ -1005,7 +1044,7 @@ export class AgentOrchestrator {
                 }
               }
               if (
-                selection.adapter.capabilities.supportsVision &&
+                activeSupportsVision &&
                 imageUserMsgIds.has(m.id) &&
                 remainingImages > 0 &&
                 fs.existsSync(fullPath)
@@ -1028,7 +1067,7 @@ export class AgentOrchestrator {
               }
             }
             if (nonVisionNotes.length > 0) {
-              const label = selection.adapter.capabilities.supportsVision
+              const label = activeSupportsVision
                 ? 'Attached images'
                 : 'Attached images (current model does not support direct vision input)';
               extraBlocks.push(`<attached_images>\n${label}:\n${nonVisionNotes.join('\n')}\n</attached_images>`);
@@ -1105,6 +1144,7 @@ export class AgentOrchestrator {
       emitStatus('thinking', `Waiting on ${selection.provider.name}…`);
 
       for (let step = 0; step < maxSteps; step += 1) {
+        modelRounds += 1;
         if (step > 0 && !isAutomated && !signal.aborted) {
           const steers = this.drainPendingSteersForChannel(channelId, jobId);
           for (const steer of steers) {
@@ -1115,6 +1155,7 @@ export class AgentOrchestrator {
           }
         }
         let stepText = '';
+        let stepInsertedSeparator = false;
         const pendingToolCalls: ToolCallRef[] = [];
 
         const turnStream = selection.adapter.executeTurn({
@@ -1392,7 +1433,17 @@ export class AgentOrchestrator {
           if (ev.type === 'text_delta') {
             const safeDelta = this.scrub(ev.text);
             stepText += safeDelta;
-            accumulatedText += safeDelta;
+            let emitText = safeDelta;
+            if (step > 0 && !stepInsertedSeparator && safeDelta.trim().length > 0 && accumulatedText.length > 0) {
+              stepInsertedSeparator = true;
+              if (!accumulatedText.endsWith('\n\n')) {
+                const sep = accumulatedText.endsWith('\n') ? '\n' : '\n\n';
+                emitText = `${sep}${safeDelta}`;
+              }
+            } else if (safeDelta.trim().length > 0) {
+              stepInsertedSeparator = true;
+            }
+            accumulatedText += emitText;
             if (!isAutomated) {
               closeActiveReasoningStep('success');
               if (!emittedWritingPhase) {
@@ -1401,7 +1452,7 @@ export class AgentOrchestrator {
               }
               this.eventBus.emitEvent({
                 type: 'message_delta',
-                data: { channelId, messageId: assistantMsgId, jobId, delta: safeDelta, kind: 'text' },
+                data: { channelId, messageId: assistantMsgId, jobId, delta: emitText, kind: 'text' },
               });
             }
           } else if (ev.type === 'reasoning_delta') {
@@ -1446,16 +1497,44 @@ export class AgentOrchestrator {
               });
             }
           } else if (ev.type === 'usage') {
-            if (typeof ev.inputTokens === 'number') {
-              turnInputTokens = ev.inputTokens;
-              hasUsage = true;
-            }
-            if (typeof ev.outputTokens === 'number') {
-              turnOutputTokens += ev.outputTokens;
-              hasUsage = true;
-            }
-            if (typeof ev.cachedTokens === 'number') {
-              turnCachedTokens = Math.max(turnCachedTokens, ev.cachedTokens);
+            const rawIn = typeof ev.inputTokens === 'number' && Number.isFinite(ev.inputTokens) ? Math.max(0, Math.round(ev.inputTokens)) : 0;
+            const rawOut = typeof ev.outputTokens === 'number' && Number.isFinite(ev.outputTokens) ? Math.max(0, Math.round(ev.outputTokens)) : 0;
+            const rawCache = typeof ev.cachedTokens === 'number' && Number.isFinite(ev.cachedTokens) ? Math.max(0, Math.round(ev.cachedTokens)) : 0;
+            const rawReas = typeof ev.reasoningTokens === 'number' && Number.isFinite(ev.reasoningTokens) ? Math.max(0, Math.round(ev.reasoningTokens)) : 0;
+            const separateCache = ev.cachedIncludedInInput === false;
+            const normUncached = separateCache ? rawIn : Math.max(0, rawIn - rawCache);
+            const normCached = separateCache ? rawCache : Math.min(rawIn, rawCache);
+            const normTotalIn = normUncached + normCached;
+
+            if (ev.scope === 'context_window') {
+              if (normTotalIn > 0) {
+                lastStepContextTokens = normTotalIn;
+                hasContextWindowUsage = true;
+              }
+            } else if (ev.scope === 'turn_total') {
+              // Authoritative cumulative turn total: replace earlier incremental step sums to prevent double counting
+              turnUncachedInputTokens = normUncached;
+              turnCachedTokens = normCached;
+              turnOutputTokens = rawOut;
+              turnReasoningTokens = rawReas;
+              hasTurnUsage = normTotalIn > 0 || rawOut > 0 || rawReas > 0;
+              if (!hasContextWindowUsage && toolSteps.length === 0 && normTotalIn > 0) {
+                lastStepContextTokens = normTotalIn;
+                hasContextWindowUsage = true;
+              }
+            } else {
+              // Per-step usage event
+              if (normTotalIn > 0 || rawOut > 0 || rawReas > 0) {
+                turnUncachedInputTokens += normUncached;
+                turnCachedTokens += normCached;
+                turnOutputTokens += rawOut;
+                turnReasoningTokens += rawReas;
+                hasTurnUsage = true;
+              }
+              if (normTotalIn > 0) {
+                lastStepContextTokens = normTotalIn;
+                hasContextWindowUsage = true;
+              }
             }
             if (ev.model) modelUsed = ev.model;
           } else if (ev.type === 'tool_call_requested') {
@@ -1628,7 +1707,66 @@ export class AgentOrchestrator {
         }
 
         if (step === maxSteps - 1) {
-          const limitMsg = `\n\n*[Reached maxToolSteps (${maxSteps}) safety bound]*`;
+          hitMaxToolSteps = true;
+          if (!signal.aborted && !opts.quietExitEnabled) {
+            loopMessages.push({
+              role: 'user',
+              content:
+                `[Tool step budget reached (${maxSteps} rounds). Do NOT call any more tools. Provide a concise final summary of what you completed, key findings, and any remaining steps.]`,
+            });
+            try {
+              let wrapSepDone = false;
+              const wrapStream = selection.adapter.executeTurn({
+                runId: `${jobId}-wrap`,
+                agentId: agent.id,
+                channelId,
+                sessionEphemeral: isAutomated || isHandoffChild,
+                toolSignature: '',
+                workspaceDir: agent.workspacePath,
+                systemPrompt,
+                messages: loopMessages,
+                tools: [],
+                modelOverride: agent.modelOverride ?? undefined,
+                reasoningEffort: agent.reasoningEffort ?? undefined,
+                signal,
+                onToolAuthorization: async () => ({ allowed: false, reason: 'Tool budget reached — wrap-up only' }),
+              });
+              for await (const wev of wrapStream) {
+                if (signal.aborted) break;
+                if (wev.type === 'text_delta' && wev.text) {
+                  const safeWrap = this.scrub(wev.text);
+                  let emitWrap = safeWrap;
+                  if (!wrapSepDone && safeWrap.trim().length > 0 && accumulatedText.length > 0) {
+                    wrapSepDone = true;
+                    if (!accumulatedText.endsWith('\n\n')) {
+                      emitWrap = `${accumulatedText.endsWith('\n') ? '\n' : '\n\n'}${safeWrap}`;
+                    }
+                  }
+                  accumulatedText += emitWrap;
+                  if (!isAutomated) {
+                    this.eventBus.emitEvent({
+                      type: 'message_delta',
+                      data: { channelId, messageId: assistantMsgId, jobId, delta: emitWrap, kind: 'text' },
+                    });
+                  }
+                } else if (wev.type === 'usage') {
+                  const wIn = typeof wev.inputTokens === 'number' ? Math.max(0, Math.round(wev.inputTokens)) : 0;
+                  const wOut = typeof wev.outputTokens === 'number' ? Math.max(0, Math.round(wev.outputTokens)) : 0;
+                  const wCache = typeof wev.cachedTokens === 'number' ? Math.max(0, Math.round(wev.cachedTokens)) : 0;
+                  const wReas = typeof wev.reasoningTokens === 'number' ? Math.max(0, Math.round(wev.reasoningTokens)) : 0;
+                  const sep = wev.cachedIncludedInInput === false;
+                  turnUncachedInputTokens += sep ? wIn : Math.max(0, wIn - wCache);
+                  turnCachedTokens += sep ? wCache : Math.min(wIn, wCache);
+                  turnOutputTokens += wOut;
+                  turnReasoningTokens += wReas;
+                  if (wIn > 0 || wOut > 0 || wReas > 0) hasTurnUsage = true;
+                }
+              }
+            } catch {
+              // Fall through to limit notice below
+            }
+          }
+          const limitMsg = `\n\n*[Reached maxToolSteps (${maxSteps}) safety bound — summary above]*`;
           accumulatedText += limitMsg;
           if (!isAutomated) {
             this.eventBus.emitEvent({
@@ -1654,9 +1792,12 @@ export class AgentOrchestrator {
           status: 'stopped',
           durationMs,
           stepCount: activitySteps.length,
+          modelRounds,
+          maxToolSteps: maxSteps,
           modelUsed,
-          inputTokens: hasUsage ? turnInputTokens : null,
-          outputTokens: hasUsage ? turnOutputTokens : null,
+          inputTokens: hasTurnUsage ? turnUncachedInputTokens + turnCachedTokens : null,
+          outputTokens: hasTurnUsage ? turnOutputTokens : null,
+          reasoningTokens: turnReasoningTokens > 0 ? turnReasoningTokens : null,
         };
         const finalMsg = !isAutomated
           ? this.store.createMessage({
@@ -1698,7 +1839,7 @@ export class AgentOrchestrator {
 
         const job = this.store.updateJob(jobId, { status: 'cancelled', stepCount });
         if (job) this.eventBus.emitEvent({ type: 'job_updated', data: job });
-        if (hasUsage && (turnInputTokens > 0 || turnOutputTokens > 0)) {
+        if (hasTurnUsage && (turnUncachedInputTokens > 0 || turnCachedTokens > 0 || turnOutputTokens > 0 || turnReasoningTokens > 0)) {
           this.store.recordTokenUsage({
             jobId,
             agentId,
@@ -1706,9 +1847,11 @@ export class AgentOrchestrator {
             providerId: providerIdUsed,
             providerKind: providerIdUsed ? this.store.getProvider(providerIdUsed)?.kind ?? null : null,
             modelId: modelUsed,
-            inputTokens: turnInputTokens,
-            outputTokens: turnOutputTokens,
+            inputTokens: turnUncachedInputTokens,
             cachedTokens: turnCachedTokens,
+            cachedIncludedInInput: false,
+            outputTokens: turnOutputTokens,
+            reasoningTokens: turnReasoningTokens,
             usageSource: 'provider',
           });
         }
@@ -1755,12 +1898,15 @@ export class AgentOrchestrator {
       closeOpenSteps('success');
       const totalDurationMs = Date.now() - startedAt;
       const activitySummary: MessageActivitySummary = {
-        status: 'completed',
+        status: hitMaxToolSteps ? 'limit_reached' : 'completed',
         durationMs: totalDurationMs,
         stepCount: activitySteps.length,
+        modelRounds,
+        maxToolSteps: maxSteps,
         modelUsed,
-        inputTokens: hasUsage ? turnInputTokens : null,
-        outputTokens: hasUsage ? turnOutputTokens : null,
+        inputTokens: hasTurnUsage ? turnUncachedInputTokens + turnCachedTokens : null,
+        outputTokens: hasTurnUsage ? turnOutputTokens : null,
+        reasoningTokens: turnReasoningTokens > 0 ? turnReasoningTokens : null,
       };
       const finalContent = this.scrub(accumulatedText.trim() ? accumulatedText : '*(Empty response)*');
       const assistantMsg = this.store.createMessage({
@@ -1787,9 +1933,9 @@ export class AgentOrchestrator {
       });
       this.store.saveMessageSteps(assistantMsg.id, channelId, jobId, activitySteps);
       assistantMsg.metadata = { ...assistantMsg.metadata, activitySteps };
-      if (activeDmSessionId && hasUsage && turnInputTokens > 0) {
+      if (activeDmSessionId && hasContextWindowUsage && lastStepContextTokens > 0) {
         this.store.recordSessionUsage(activeDmSessionId, {
-          inputTokens: turnInputTokens,
+          inputTokens: lastStepContextTokens,
           outputTokens: turnOutputTokens,
           cachedTokens: turnCachedTokens,
           source: 'provider',
@@ -1799,7 +1945,9 @@ export class AgentOrchestrator {
         const promptChars = loopMessages.reduce((acc, m) => acc + (typeof m.content === 'string' ? m.content.length : 0), 0);
         const estIn = Math.max(1, Math.ceil((systemPrompt.length + promptChars) / 4));
         const estOut = Math.max(1, Math.ceil((finalContent.length + accumulatedReasoning.length) / 4));
-        const usedProvider = hasUsage && (turnInputTokens > 0 || turnOutputTokens > 0);
+        const usedProvider =
+          hasTurnUsage &&
+          (turnUncachedInputTokens > 0 || turnCachedTokens > 0 || turnOutputTokens > 0 || turnReasoningTokens > 0);
         this.store.recordTokenUsage({
           jobId,
           agentId,
@@ -1807,9 +1955,11 @@ export class AgentOrchestrator {
           providerId: providerIdUsed,
           providerKind: selection.provider.kind,
           modelId: modelUsed,
-          inputTokens: usedProvider ? turnInputTokens : estIn,
-          outputTokens: usedProvider ? turnOutputTokens : estOut,
+          inputTokens: usedProvider ? turnUncachedInputTokens : estIn,
           cachedTokens: usedProvider ? turnCachedTokens : 0,
+          cachedIncludedInInput: false,
+          outputTokens: usedProvider ? turnOutputTokens : estOut,
+          reasoningTokens: usedProvider ? turnReasoningTokens : 0,
           usageSource: usedProvider ? 'provider' : 'estimated',
         });
       }
@@ -1867,8 +2017,9 @@ export class AgentOrchestrator {
               durationMs: errDurationMs,
               stepCount: activitySteps.length,
               modelUsed,
-              inputTokens: hasUsage ? turnInputTokens : null,
-              outputTokens: hasUsage ? turnOutputTokens : null,
+              inputTokens: hasTurnUsage ? turnUncachedInputTokens + turnCachedTokens : null,
+              outputTokens: hasTurnUsage ? turnOutputTokens : null,
+              reasoningTokens: turnReasoningTokens > 0 ? turnReasoningTokens : null,
             },
             steps: activitySteps,
           },

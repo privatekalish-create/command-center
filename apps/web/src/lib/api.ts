@@ -679,6 +679,14 @@ export const api = {
         body: JSON.stringify({ content, attachmentIds, mode }),
       },
     ),
+  resendMessage: (channelId: string, messageId: string, mode: QueuedMessageMode = 'queue') =>
+    apiFetch<{ queued: boolean; item?: QueuedMessageRecord; queue: QueuedMessageRecord[] }>(
+      `/api/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}/resend`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ mode }),
+      },
+    ),
   updateQueuedMessage: (
     channelId: string,
     queuedId: string,

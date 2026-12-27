@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   AgentBrainSnapshot,
   AgentRecord,
@@ -15,12 +15,11 @@ import type {
 } from '@command-center/shared';
 import {
   Activity,
+  ChevronDown,
   FileCode2,
   FolderOpen,
   Globe,
   History,
-  Maximize2,
-  Minimize2,
   Monitor,
   Pin,
   Plus,
@@ -51,6 +50,7 @@ interface IntelDrawerProps {
   brain: AgentBrainSnapshot | null;
   browserProfile: BrowserProfileRecord | null;
   browserProfiles?: BrowserProfileRecord[];
+  spellCheckEnabled?: boolean;
   onBrowserProfileUpdated: (profile: BrowserProfileRecord) => void;
   onBrowserProfilesChanged?: () => Promise<void>;
   terminalState?: TerminalSessionState | null;
@@ -96,6 +96,7 @@ export function IntelDrawer({
   brain,
   browserProfile,
   browserProfiles = [],
+  spellCheckEnabled = true,
   onBrowserProfileUpdated,
   onBrowserProfilesChanged,
   terminalState = null,
@@ -140,6 +141,26 @@ export function IntelDrawer({
   });
   const [isDraggingSplit, setIsDraggingSplit] = useState(false);
   const [opsScope, setOpsScope] = useState<'agent' | 'all'>('agent');
+  const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
+  const layoutMenuRef = useRef<HTMLDivElement | null>(null);
+  const tabStripRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!layoutMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (layoutMenuRef.current?.contains(e.target as Node)) return;
+      setLayoutMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLayoutMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [layoutMenuOpen]);
 
   const applySplitPreset = (preset: 'chat' | 'half' | 'stage' | 'full') => {
     if (preset === 'full') {
@@ -324,10 +345,6 @@ export function IntelDrawer({
     { id: 'ops', label: 'OPS', title: 'Pending approvals, running jobs & audit log', icon: <Activity className="w-3.5 h-3.5" />, badge: pendingApprovals.length > 0 },
   ];
 
-  const cycleWidthMode = () => {
-    setDrawerWidthMode((m) => (m === 'normal' ? 'wide' : m === 'wide' ? 'fullscreen' : 'normal'));
-  };
-
   const formatFileSize = (bytes: number): string => {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -357,10 +374,17 @@ export function IntelDrawer({
     >
       {/* Tab Header */}
       <div
-        className="shrink-0 flex items-center border-b px-1.5"
+        className="shrink-0 flex items-center gap-1 border-b px-1.5"
         style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
       >
-        <div className="flex-1 flex items-center overflow-x-auto">
+        <div
+          ref={tabStripRef}
+          onWheel={(e) => {
+            if (!tabStripRef.current || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+            tabStripRef.current.scrollLeft += e.deltaY;
+          }}
+          className="min-w-0 flex-1 flex items-center overflow-x-auto cc-no-scrollbar"
+        >
           {tabs.map((tab) => {
             const active = activeTab === tab.id;
             return (
@@ -369,7 +393,7 @@ export function IntelDrawer({
                 type="button"
                 title={tab.title}
                 onClick={() => onTabChange(tab.id)}
-                className="relative flex items-center gap-1.5 px-2.5 py-2.5 font-mono-tech text-[10px] font-semibold tracking-[0.12em] cursor-pointer whitespace-nowrap border-b-2"
+                className="relative shrink-0 flex items-center gap-1.5 px-2.5 py-2.5 font-mono-tech text-[10px] font-semibold tracking-[0.12em] cursor-pointer whitespace-nowrap border-b-2"
                 style={{
                   borderColor: active ? 'var(--accent-primary)' : 'transparent',
                   color: active ? 'var(--accent-primary)' : 'var(--text-muted)',
@@ -387,53 +411,99 @@ export function IntelDrawer({
             );
           })}
         </div>
-        <div className="hidden xl:flex items-center gap-0.5 mr-1 shrink-0" data-testid="drawer-layout-presets">
-          {([
-            { id: 'chat', label: 'Chat', title: 'Prioritize chat (30% drawer)' },
-            { id: 'half', label: '50/50', title: 'Balanced split (50% drawer)' },
-            { id: 'stage', label: 'Stage', title: 'Wide stage (62% drawer)' },
-            { id: 'full', label: 'Full', title: 'Fullscreen drawer' },
-          ] as const).map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              title={p.title}
-              onClick={() => applySplitPreset(p.id)}
-              className="px-1.5 py-0.5 font-mono-tech text-[8.5px] border cursor-pointer hover:brightness-125"
-              style={{
-                borderColor:
+
+        {/* Right controls: divider + responsive presets (inline when wide, compact menu when narrow) + close */}
+        <div
+          className="shrink-0 flex items-center gap-1 pl-1.5 border-l"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          {drawerWidthMode === 'fullscreen' || splitPct >= 46 ? (
+            <div className="hidden xl:flex items-center gap-0.5 shrink-0" data-testid="drawer-layout-presets">
+              {([
+                { id: 'chat', label: 'Chat', title: 'Prioritize chat (30% drawer)' },
+                { id: 'half', label: '50/50', title: 'Balanced split (50% drawer)' },
+                { id: 'stage', label: 'Stage', title: 'Wide stage (62% drawer)' },
+                { id: 'full', label: 'Full', title: 'Fullscreen drawer' },
+              ] as const).map((p) => {
+                const isActive =
                   (p.id === 'full' && drawerWidthMode === 'fullscreen') ||
                   (p.id === 'half' && drawerWidthMode === 'normal' && Math.abs(splitPct - 50) < 3) ||
                   (p.id === 'chat' && drawerWidthMode === 'normal' && Math.abs(splitPct - 30) < 3) ||
-                  (p.id === 'stage' && drawerWidthMode === 'normal' && Math.abs(splitPct - 62) < 3)
-                    ? 'var(--accent-primary)'
-                    : 'var(--border-subtle)',
-                color: 'var(--text-muted)',
-              }}
-            >
-              {p.label}
-            </button>
-          ))}
+                  (p.id === 'stage' && drawerWidthMode === 'normal' && Math.abs(splitPct - 62) < 3);
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    title={p.title}
+                    onClick={() => applySplitPreset(p.id)}
+                    className="px-1.5 py-0.5 font-mono-tech text-[8.5px] border cursor-pointer hover:brightness-125 whitespace-nowrap"
+                    style={{
+                      borderColor: isActive ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                      backgroundColor: isActive ? 'var(--accent-bg)' : 'transparent',
+                      color: isActive ? 'var(--accent-primary)' : 'var(--text-muted)',
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="relative hidden xl:block shrink-0" ref={layoutMenuRef} data-testid="drawer-layout-presets">
+              <button
+                type="button"
+                onClick={() => setLayoutMenuOpen((v) => !v)}
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 font-mono-tech text-[9px] border cursor-pointer hover:brightness-125 whitespace-nowrap"
+                style={{
+                  borderColor: layoutMenuOpen ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                  backgroundColor: layoutMenuOpen ? 'var(--accent-bg)' : 'var(--bg-elevated)',
+                  color: layoutMenuOpen ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                }}
+                title="Change workspace split layout"
+              >
+                {Math.round(splitPct)}%
+                <ChevronDown className="w-2.5 h-2.5" />
+              </button>
+              {layoutMenuOpen && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-1 w-32 border control-radius shadow-xl z-40 py-1 font-mono-tech text-[9.5px]"
+                  style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+                >
+                  {([
+                    { id: 'chat', label: 'Chat (30%)' },
+                    { id: 'half', label: '50/50 (50%)' },
+                    { id: 'stage', label: 'Stage (62%)' },
+                    { id: 'full', label: 'Full (100%)' },
+                  ] as const).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setLayoutMenuOpen(false);
+                        applySplitPreset(p.id);
+                      }}
+                      className="w-full text-left px-2.5 py-1.5 cursor-pointer hover:brightness-125"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded hover:brightness-125 cursor-pointer shrink-0"
+            style={{ color: 'var(--text-muted)' }}
+            title="Close drawer"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={cycleWidthMode}
-          className="hidden xl:inline-flex p-1.5 rounded hover:brightness-125 cursor-pointer"
-          style={{ color: drawerWidthMode === 'normal' ? 'var(--text-muted)' : 'var(--accent-primary)' }}
-          title={`Split width: ${drawerWidthMode} (click to cycle)`}
-          aria-label="Cycle environment drawer width"
-        >
-          {drawerWidthMode === 'fullscreen' ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-        </button>
-        <button
-          type="button"
-          onClick={onClose}
-          className="p-1.5 rounded hover:brightness-125 cursor-pointer"
-          style={{ color: 'var(--text-muted)' }}
-          title="Close drawer"
-        >
-          <X className="w-4 h-4" />
-        </button>
       </div>
 
       {saveNotice && (
@@ -502,6 +572,7 @@ export function IntelDrawer({
             <textarea
               value={soulDraft}
               onChange={(e) => setSoulDraft(e.target.value)}
+              spellCheck={spellCheckEnabled}
               onKeyDown={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
                   e.preventDefault();
@@ -565,6 +636,7 @@ export function IntelDrawer({
                 <textarea
                   value={memoryMdDraft}
                   onChange={(e) => setMemoryMdDraft(e.target.value)}
+                  spellCheck={spellCheckEnabled}
                   className="w-full min-h-[380px] p-3 border control-radius outline-none font-mono-tech text-[12px] leading-relaxed resize-y"
                   style={{
                     backgroundColor: 'var(--bg-input)',
@@ -598,6 +670,7 @@ export function IntelDrawer({
                   <textarea
                     value={newMemContent}
                     onChange={(e) => setNewMemContent(e.target.value)}
+                    spellCheck={spellCheckEnabled}
                     rows={2}
                     placeholder="Record durable fact, preference, or project decision..."
                     className="w-full bg-transparent outline-none text-xs leading-relaxed resize-none"
@@ -745,6 +818,7 @@ export function IntelDrawer({
               <textarea
                 value={agentsDraft}
                 onChange={(e) => setAgentsDraft(e.target.value)}
+                spellCheck={spellCheckEnabled}
                 rows={10}
                 className="w-full p-2.5 border control-radius outline-none font-mono-tech text-[11.5px] leading-relaxed resize-y"
                 style={{

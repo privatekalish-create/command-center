@@ -384,7 +384,9 @@ export function AgentActivityBox({
         ? `Stopped after ${formatElapsed(elapsedMs)}${stepCount > 0 ? ` • ${stepText}` : ''}`
         : summary?.status === 'error'
           ? `Failed after ${formatElapsed(elapsedMs)}${stepCount > 0 ? ` • ${stepText}` : ''}`
-          : `Completed in ${formatElapsed(elapsedMs)}${stepCount > 0 ? ` • ${stepText}` : ''}`;
+          : summary?.status === 'limit_reached'
+            ? `Limit reached (${summary.modelRounds ?? '?'}/${summary.maxToolSteps ?? '?'} rounds${stepCount > 0 ? ` • ${stepText}` : ''}) in ${formatElapsed(elapsedMs)}`
+            : `Completed in ${formatElapsed(elapsedMs)}${stepCount > 0 ? ` • ${stepText}` : ''}`;
 
   const displayModel = summary?.modelUsed ?? modelUsed ?? null;
   const hasTokens = summary?.inputTokens != null || summary?.outputTokens != null;
@@ -423,14 +425,23 @@ export function AgentActivityBox({
                     ? 'var(--text-muted)'
                     : summary?.status === 'error'
                       ? 'var(--status-danger)'
-                      : 'var(--status-success)',
+                      : summary?.status === 'limit_reached'
+                        ? '#f59e0b'
+                        : 'var(--status-success)',
               }}
             />
           )}
           <span
             data-testid="activity-status-label"
             className="text-[11px] font-medium truncate"
-            style={{ color: mode === 'live' ? liveColor : 'var(--text-secondary)' }}
+            style={{
+              color:
+                mode === 'live'
+                  ? liveColor
+                  : summary?.status === 'limit_reached'
+                    ? '#fbbf24'
+                    : 'var(--text-secondary)',
+            }}
           >
             {resolvedLabel}
           </span>

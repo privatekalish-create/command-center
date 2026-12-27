@@ -805,7 +805,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const agent = store.getAgent(agentId);
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
     const { activeSession, archivedSessions } = store.listAgentSessions(agentId, q);
-    const contextUsage = computeAgentContextUsage(store, agent, activeSession);
+    const contextUsage = computeAgentContextUsage(store, agent, activeSession, router);
     return { activeSession, archivedSessions, contextUsage };
   });
 
@@ -863,7 +863,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         action: 'fresh',
       },
     });
-    const contextUsage = computeAgentContextUsage(store, agent, activeSession);
+    const contextUsage = computeAgentContextUsage(store, agent, activeSession, router);
     return { activeSession, archivedSession, contextUsage };
   });
 
@@ -912,7 +912,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         action: 'activate',
       },
     });
-    const contextUsage = computeAgentContextUsage(store, agent, activeSession);
+    const contextUsage = computeAgentContextUsage(store, agent, activeSession, router);
     return { activeSession, contextUsage };
   });
 
@@ -941,7 +941,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         action: 'delete',
       },
     });
-    const contextUsage = computeAgentContextUsage(store, agent, activeSession);
+    const contextUsage = computeAgentContextUsage(store, agent, activeSession, router);
     return { ok: true, deleted: true, activeSession, contextUsage };
   });
 
@@ -1130,6 +1130,14 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const { id } = req.params as { id: string };
     const { content, attachmentIds } = SendMessageInputSchema.parse(req.body);
     const result = orchestrator.startUserTurn(id, content, attachmentIds);
+    return reply.code(202).send(result);
+  });
+
+  app.post('/api/channels/:channelId/messages/:messageId/resend', async (req, reply) => {
+    const { channelId, messageId } = req.params as { channelId: string; messageId: string };
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { mode?: string };
+    const mode: QueuedMessageMode = body.mode === 'steer' ? 'steer' : 'queue';
+    const result = orchestrator.resendUserMessage(channelId, messageId, mode);
     return reply.code(202).send(result);
   });
 

@@ -418,6 +418,15 @@ body,
   color: var(--text-secondary);
 }
 
+/* Clean utility to hide horizontal scrollbars on narrow tab strips */
+.cc-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.cc-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Clean subtle scrollbars */
 ::-webkit-scrollbar {
   width: 7px;

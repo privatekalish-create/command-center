@@ -862,16 +862,25 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
         const content = update.content as { type?: string; text?: string } | undefined;
         const activeModel = req.modelOverride || this.defaultModel || this.command;
 
-        const extractUsage = (raw: unknown): { inputTokens?: number; outputTokens?: number; cachedTokens?: number } | null => {
+        const extractUsage = (
+          raw: unknown,
+        ): {
+          inputTokens?: number;
+          outputTokens?: number;
+          cachedTokens?: number;
+          reasoningTokens?: number;
+          hasContextUsedOnly?: boolean;
+        } | null => {
           if (!raw || typeof raw !== 'object') return null;
           const u = raw as Record<string, unknown>;
           const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined);
-          const inputTokens =
+          const explicitInput =
             num(u.inputTokens) ??
             num(u.promptTokens) ??
             num(u.input_tokens) ??
-            num(u.prompt_tokens) ??
-            num(u.used);
+            num(u.prompt_tokens);
+          const usedOnly = explicitInput === undefined ? num(u.used) : undefined;
+          const inputTokens = explicitInput ?? usedOnly;
           const outputTokens =
             num(u.outputTokens) ??
             num(u.completionTokens) ??
@@ -882,8 +891,30 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
             num(u.cachedTokens) ??
             num(u.cached_read_tokens) ??
             num(u.cached_tokens);
-          if (inputTokens === undefined && outputTokens === undefined && cachedTokens === undefined) return null;
-          return { inputTokens, outputTokens, cachedTokens };
+          const reasoningTokens =
+            num(u.thoughtTokens) ??
+            num(u.thoughtsTokenCount) ??
+            num(u.reasoningTokens) ??
+            num(u.reasoning_tokens);
+          if (
+            inputTokens === undefined &&
+            outputTokens === undefined &&
+            cachedTokens === undefined &&
+            reasoningTokens === undefined
+          ) {
+            return null;
+          }
+          return {
+            inputTokens,
+            outputTokens,
+            cachedTokens,
+            reasoningTokens,
+            hasContextUsedOnly:
+              usedOnly !== undefined &&
+              outputTokens === undefined &&
+              cachedTokens === undefined &&
+              reasoningTokens === undefined,
+          };
         };
 
         if (kind === 'agent_message_chunk' && content?.type === 'text' && typeof content.text === 'string') {
@@ -951,14 +982,42 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
         } else if (kind === 'usage_update') {
           const parsedUsage = extractUsage(update.usage ?? update);
           if (parsedUsage) {
-            sink.events.push({ type: 'usage', ...parsedUsage, model: activeModel });
+            if (parsedUsage.hasContextUsedOnly) {
+              sink.events.push({
+                type: 'usage',
+                inputTokens: parsedUsage.inputTokens,
+                scope: 'context_window',
+                cachedIncludedInInput: true,
+                model: activeModel,
+              });
+            } else {
+              sink.events.push({
+                type: 'usage',
+                inputTokens: parsedUsage.inputTokens,
+                outputTokens: parsedUsage.outputTokens,
+                cachedTokens: parsedUsage.cachedTokens,
+                reasoningTokens: parsedUsage.reasoningTokens,
+                cachedIncludedInInput: false,
+                scope: 'step',
+                model: activeModel,
+              });
+            }
           }
         }
 
         if (kind !== 'usage_update' && update.usage) {
           const parsedUsage = extractUsage(update.usage);
           if (parsedUsage) {
-            sink.events.push({ type: 'usage', ...parsedUsage, model: activeModel });
+            sink.events.push({
+              type: 'usage',
+              inputTokens: parsedUsage.inputTokens,
+              outputTokens: parsedUsage.outputTokens,
+              cachedTokens: parsedUsage.cachedTokens,
+              reasoningTokens: parsedUsage.reasoningTokens,
+              cachedIncludedInInput: parsedUsage.hasContextUsedOnly ? true : false,
+              scope: parsedUsage.hasContextUsedOnly ? 'context_window' : 'step',
+              model: activeModel,
+            });
           }
         }
         return;
@@ -1257,8 +1316,27 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
             num(u.outputTokens) ?? num(u.completionTokens) ?? num(u.output_tokens) ?? num(u.completion_tokens);
           const cachedTokens =
             num(u.cachedReadTokens) ?? num(u.cachedTokens) ?? num(u.cached_read_tokens) ?? num(u.cached_tokens);
-          if (inputTokens !== undefined || outputTokens !== undefined || cachedTokens !== undefined) {
-            events.push({ type: 'usage', inputTokens, outputTokens, cachedTokens, model: activeModel });
+          const reasoningTokens =
+            num(u.thoughtTokens) ??
+            num(u.thoughtsTokenCount) ??
+            num(u.reasoningTokens) ??
+            num(u.reasoning_tokens);
+          if (
+            inputTokens !== undefined ||
+            outputTokens !== undefined ||
+            cachedTokens !== undefined ||
+            reasoningTokens !== undefined
+          ) {
+            events.push({
+              type: 'usage',
+              inputTokens,
+              outputTokens,
+              cachedTokens,
+              reasoningTokens,
+              cachedIncludedInInput: false,
+              scope: 'turn_total',
+              model: activeModel,
+            });
           }
         }
 

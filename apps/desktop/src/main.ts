@@ -173,6 +173,19 @@ function handleUpdateStateChange(state: DesktopUpdateState): void {
   }
 }
 
+function applySpellCheckSettings(win: BrowserWindow | null, enabled: boolean, languages: string[] = []): void {
+  if (!win) return;
+  const sess = win.webContents.session;
+  sess.setSpellCheckerEnabled(enabled);
+  if (enabled && Array.isArray(languages) && languages.length > 0) {
+    const available = new Set(sess.availableSpellCheckerLanguages);
+    const filtered = languages.filter((l) => available.has(l));
+    if (filtered.length > 0) {
+      sess.setSpellCheckerLanguages(filtered);
+    }
+  }
+}
+
 async function syncDesktopAuthCookie(win: BrowserWindow): Promise<void> {
   try {
     const remoteAccess =
@@ -214,7 +227,54 @@ function createWindow(): void {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      spellcheck: true,
     },
+  });
+
+  // Apply persisted spell-check preference (strictly offline built-in Electron dictionaries)
+  try {
+    const appearance = daemonHandle?.store.getGlobalSettings().appearance;
+    const enabled = appearance?.spellCheckEnabled ?? true;
+    const langs = appearance?.spellCheckLanguages ?? [];
+    applySpellCheckSettings(mainWindow, enabled, langs);
+  } catch {
+    // ignore if settings unavailable during early boot
+  }
+
+  mainWindow.webContents.on('context-menu', (_event, params) => {
+    const template: Electron.MenuItemConstructorOptions[] = [];
+    if (params.misspelledWord) {
+      for (const suggestion of params.dictionarySuggestions.slice(0, 6)) {
+        template.push({
+          label: suggestion,
+          click: () => mainWindow?.webContents.replaceMisspelling(suggestion),
+        });
+      }
+      if (params.dictionarySuggestions.length > 0) {
+        template.push({ type: 'separator' });
+      }
+      template.push({
+        label: `Add "${params.misspelledWord}" to dictionary`,
+        click: () => mainWindow?.webContents.session.addWordToSpellCheckerDictionary(params.misspelledWord),
+      });
+      if (params.isEditable || params.selectionText) {
+        template.push({ type: 'separator' });
+      }
+    }
+    if (params.isEditable) {
+      template.push(
+        { role: 'cut', enabled: params.editFlags.canCut },
+        { role: 'copy', enabled: params.editFlags.canCopy },
+        { role: 'paste', enabled: params.editFlags.canPaste },
+        { type: 'separator' },
+        { role: 'selectAll', enabled: params.editFlags.canSelectAll },
+      );
+    } else if (params.selectionText) {
+      template.push({ role: 'copy', enabled: params.editFlags.canCopy });
+    }
+    if (template.length > 0 && mainWindow) {
+      Menu.buildFromTemplate(template).popup({ window: mainWindow });
+    }
   });
 
   mainWindow.once('ready-to-show', () => {
@@ -339,6 +399,13 @@ async function bootstrap(): Promise<void> {
     const safe = Math.max(0.8, Math.min(1.5, Number.isFinite(factor) ? factor : 1));
     mainWindow?.webContents.setZoomFactor(safe);
     return safe;
+  });
+  ipcMain.handle('cc:set-spellcheck', (_event, enabled: boolean, languages?: string[]) => {
+    applySpellCheckSettings(mainWindow, Boolean(enabled), Array.isArray(languages) ? languages : []);
+    return { enabled: Boolean(enabled) };
+  });
+  ipcMain.handle('cc:get-spellcheck-languages', () => {
+    return mainWindow?.webContents.session.availableSpellCheckerLanguages ?? [];
   });
 
   createTray();

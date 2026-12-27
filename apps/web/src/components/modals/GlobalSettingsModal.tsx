@@ -145,6 +145,7 @@ export function GlobalSettingsModal({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [contrastWarning, setContrastWarning] = useState<string | null>(null);
+  const [spellCheckLangs, setSpellCheckLangs] = useState<string[]>([]);
   const bgFileRef = useRef<HTMLInputElement>(null);
   const importFileRef = useRef<HTMLInputElement>(null);
   const dirtyRef = useRef(dirty);
@@ -165,6 +166,9 @@ export function GlobalSettingsModal({
     void api.listDesktops().then(setDesktopsList).catch(() => {});
     void api.getDesktopImageStatus().then(setImageBuild).catch(() => {});
     void api.getComposioStatus(false).then(setComposioStatus).catch(() => setComposioStatus(null));
+    void window.commandCenterDesktop?.getSpellCheckLanguages?.().then((langs) => {
+      if (Array.isArray(langs)) setSpellCheckLangs(langs);
+    }).catch(() => {});
     let cancelled = false;
     void api
       .getGlobalSettings()
@@ -929,6 +933,62 @@ export function GlobalSettingsModal({
                     }}
                   >
                     Live preview: readable text, tables, and controls scale smoothly.
+                  </div>
+                </section>
+
+                <section className="space-y-3 pt-3 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-mono-tech text-[11px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+                      SPELL CHECK (OFFLINE DICTIONARY)
+                    </h3>
+                    <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                      Local only · Respects Privacy Strict
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        data-testid="settings-spellcheck-toggle"
+                        checked={draft.appearance.spellCheckEnabled ?? true}
+                        onChange={(e) => updateSection('appearance', { spellCheckEnabled: e.target.checked })}
+                      />
+                      <span className="text-[11.5px]" style={{ color: 'var(--text-primary)' }}>
+                        Enable built-in spell check &amp; right-click suggestions
+                      </span>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                        DICTIONARY LANGUAGE
+                      </span>
+                      <select
+                        aria-label="Spell Check Language"
+                        data-testid="settings-spellcheck-lang"
+                        disabled={!(draft.appearance.spellCheckEnabled ?? true)}
+                        value={(draft.appearance.spellCheckLanguages ?? [])[0] ?? ''}
+                        onChange={(e) =>
+                          updateSection('appearance', {
+                            spellCheckLanguages: e.target.value ? [e.target.value] : [],
+                          })
+                        }
+                        className="w-full px-2 py-1.5 border outline-none disabled:opacity-45"
+                        style={{
+                          backgroundColor: 'var(--bg-input)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                        }}
+                      >
+                        <option value="">System Default Locale</option>
+                        {(spellCheckLangs.length > 0
+                          ? spellCheckLangs
+                          : ['en-US', 'en-GB', 'es-ES', 'fr-FR', 'de-DE']
+                        ).map((lang) => (
+                          <option key={lang} value={lang}>
+                            {lang}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
                   </div>
                 </section>
               </div>

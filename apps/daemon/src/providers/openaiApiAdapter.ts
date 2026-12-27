@@ -375,12 +375,23 @@ export class OpenAIApiAdapter implements ModelProviderAdapter {
                 yield { type: 'tool_call_requested', callId: item.call_id || item.id || `call_${Date.now()}`, name: item.name, args };
               }
             } else if (ev.type === 'response.completed') {
-              const resp = ev.response as { usage?: { input_tokens?: number; output_tokens?: number } } | undefined;
+              const resp = ev.response as {
+                usage?: {
+                  input_tokens?: number;
+                  output_tokens?: number;
+                  input_tokens_details?: { cached_tokens?: number };
+                  output_tokens_details?: { reasoning_tokens?: number };
+                };
+              } | undefined;
               if (resp?.usage) {
                 yield {
                   type: 'usage',
                   inputTokens: resp.usage.input_tokens,
                   outputTokens: resp.usage.output_tokens,
+                  cachedTokens: resp.usage.input_tokens_details?.cached_tokens,
+                  reasoningTokens: resp.usage.output_tokens_details?.reasoning_tokens,
+                  cachedIncludedInInput: true,
+                  scope: 'step',
                   model,
                 };
               }

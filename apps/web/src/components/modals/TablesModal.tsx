@@ -74,10 +74,30 @@ export function TablesModal({ open, onClose }: TablesModalProps) {
   const handleAddRow = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeTable) return;
-    await api.upsertTableRow(activeTable.id, { data: { ...rowDraft }, createdBy: 'operator' });
-    setRowDraft({});
-    await loadRows(activeTable.id);
-    await loadTables();
+    setError(null);
+    const payload: Record<string, unknown> = {};
+    for (const col of activeTable.columns) {
+      const raw = rowDraft[col.key] ?? '';
+      if (raw.trim() === '') continue;
+      if (col.type === 'number') {
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed)) {
+          setError(`Column "${col.label}" must be a valid finite number.`);
+          return;
+        }
+        payload[col.key] = parsed;
+      } else {
+        payload[col.key] = raw;
+      }
+    }
+    try {
+      await api.upsertTableRow(activeTable.id, { data: payload, createdBy: 'operator' });
+      setRowDraft({});
+      await loadRows(activeTable.id);
+      await loadTables();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -162,13 +182,20 @@ export function TablesModal({ open, onClose }: TablesModalProps) {
                 </div>
 
                 {/* Add Row Form */}
+                {error && (
+                  <div className="px-2.5 py-1.5 border text-[11px]" style={{ borderColor: 'var(--status-danger)', backgroundColor: 'var(--status-danger-bg)', color: 'var(--status-danger-text)' }}>
+                    {error}
+                  </div>
+                )}
                 <form onSubmit={(e) => void handleAddRow(e)} className="flex flex-wrap gap-2 items-center p-2 border" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}>
                   {activeTable.columns.map((col) => (
                     <input
                       key={col.key}
+                      type={col.type === 'number' ? 'number' : col.type === 'date' ? 'date' : 'text'}
+                      step={col.type === 'number' ? 'any' : undefined}
                       value={rowDraft[col.key] ?? ''}
                       onChange={(e) => setRowDraft((prev) => ({ ...prev, [col.key]: e.target.value }))}
-                      placeholder={col.label}
+                      placeholder={`${col.label} (${col.type})`}
                       className="flex-1 min-w-[110px] px-2 py-1 border outline-none text-[11px]"
                       style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
                     />

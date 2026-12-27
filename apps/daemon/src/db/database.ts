@@ -61,6 +61,7 @@ import {
   SharedRowRecord,
   SharedTableRecord,
   TableColumnDef,
+  validateSharedRowData,
   TeachRecordingRecord,
   TeachRecordingStatus,
   TelemetryAnalytics,
@@ -809,8 +810,10 @@ export class CommandCenterStore {
         model_id TEXT,
         billing_mode TEXT NOT NULL,
         input_tokens INTEGER NOT NULL DEFAULT 0,
+        uncached_input_tokens INTEGER NOT NULL DEFAULT 0,
         output_tokens INTEGER NOT NULL DEFAULT 0,
         cached_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
         estimated_cost_usd REAL NOT NULL DEFAULT 0,
         usage_source TEXT NOT NULL DEFAULT 'estimated',
         created_at TEXT NOT NULL
@@ -963,6 +966,18 @@ export class CommandCenterStore {
     }
     if (!sessionCols.has('usage_source')) {
       this.db.exec('ALTER TABLE agent_sessions ADD COLUMN usage_source TEXT;');
+    }
+
+    const tokenCols = new Set(
+      (this.db.prepare('PRAGMA table_info(token_usage_ledger)').all() as unknown as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!tokenCols.has('uncached_input_tokens')) {
+      this.db.exec('ALTER TABLE token_usage_ledger ADD COLUMN uncached_input_tokens INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!tokenCols.has('reasoning_tokens')) {
+      this.db.exec('ALTER TABLE token_usage_ledger ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0;');
     }
 
     // One-time backfill granting dashboard_* built-in tools to existing agents
@@ -2470,7 +2485,7 @@ export class CommandCenterStore {
     const stmt = this.db.prepare(
       `UPDATE message_attachments
        SET message_id = ?
-       WHERE id = ? AND agent_id = ? AND channel_id = ?`,
+       WHERE id = ? AND agent_id = ? AND channel_id = ? AND message_id IS NULL`,
     );
     for (const id of ids) {
       stmt.run(messageId, id, agentId, channelId);
@@ -4408,13 +4423,24 @@ export class CommandCenterStore {
     data: Record<string, unknown>;
     createdBy: string;
   }): SharedRowRecord {
+    const tbl = this.db
+      .prepare('SELECT columns_json FROM shared_tables WHERE id = ?')
+      .get(input.tableId) as unknown as { columns_json: string } | undefined;
+    if (!tbl) {
+      const err = new Error(`Shared table not found: ${input.tableId}`) as Error & { statusCode?: number };
+      err.statusCode = 404;
+      throw err;
+    }
+    const columns = safeJsonParse<TableColumnDef[]>(tbl.columns_json, []);
+    const validatedData = validateSharedRowData(columns, input.data);
+
     const now = nowIso();
     if (input.rowId) {
       const existing = this.db
         .prepare('SELECT * FROM shared_rows WHERE id = ? AND table_id = ?')
         .get(input.rowId, input.tableId) as unknown as RawSharedRowRecord | undefined;
       if (existing) {
-        const merged = { ...safeJsonParse<Record<string, unknown>>(existing.data_json, {}), ...input.data };
+        const merged = { ...safeJsonParse<Record<string, unknown>>(existing.data_json, {}), ...validatedData };
         this.db
           .prepare('UPDATE shared_rows SET data_json = ?, updated_at = ? WHERE id = ?')
           .run(JSON.stringify(merged), now, input.rowId);
@@ -4428,7 +4454,7 @@ export class CommandCenterStore {
         `INSERT INTO shared_rows (id, table_id, data_json, created_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, input.tableId, JSON.stringify(input.data), input.createdBy, now, now);
+      .run(id, input.tableId, JSON.stringify(validatedData), input.createdBy, now, now);
     const row = this.db.prepare('SELECT * FROM shared_rows WHERE id = ?').get(id) as unknown as RawSharedRowRecord;
     return this.mapSharedRow(row);
   }
@@ -4634,31 +4660,56 @@ export class CommandCenterStore {
     providerKind?: ProviderKind | string | null;
     modelId?: string | null;
     inputTokens: number;
+    uncachedInputTokens?: number;
     outputTokens: number;
     cachedTokens?: number;
+    reasoningTokens?: number;
+    cachedIncludedInInput?: boolean;
     usageSource: 'provider' | 'estimated';
     createdAt?: string;
   }): void {
-    const inputTokens = Math.max(0, Math.round(entry.inputTokens));
+    const rawInput = Math.max(0, Math.round(entry.inputTokens));
     const outputTokens = Math.max(0, Math.round(entry.outputTokens));
-    const cachedTokens = Math.max(0, Math.min(inputTokens, Math.round(entry.cachedTokens ?? 0)));
-    if (inputTokens === 0 && outputTokens === 0) return;
+    const rawCached = Math.max(0, Math.round(entry.cachedTokens ?? 0));
+    const reasoningTokens = Math.max(0, Math.round(entry.reasoningTokens ?? 0));
+
+    let uncachedInput: number;
+    let cachedTokens: number;
+    let totalInput: number;
+    if (entry.uncachedInputTokens !== undefined && Number.isFinite(entry.uncachedInputTokens)) {
+      uncachedInput = Math.max(0, Math.round(entry.uncachedInputTokens));
+      cachedTokens = rawCached;
+      totalInput = uncachedInput + cachedTokens;
+    } else if (entry.cachedIncludedInInput === false) {
+      uncachedInput = rawInput;
+      cachedTokens = rawCached;
+      totalInput = uncachedInput + cachedTokens;
+    } else {
+      totalInput = Math.max(rawInput, rawCached);
+      cachedTokens = Math.min(totalInput, rawCached);
+      uncachedInput = Math.max(0, totalInput - cachedTokens);
+    }
+
+    if (totalInput === 0 && outputTokens === 0 && reasoningTokens === 0) return;
 
     const billingMode = classifyBillingMode(entry.providerKind);
     const estimatedCostUsd = computeEstimatedCostUsd({
       modelId: entry.modelId,
       billingMode,
-      inputTokens,
+      inputTokens: totalInput,
+      uncachedInputTokens: uncachedInput,
       outputTokens,
       cachedTokens,
+      reasoningTokens,
     });
 
     this.db
       .prepare(
         `INSERT INTO token_usage_ledger
           (id, job_id, agent_id, channel_id, provider_id, provider_kind, model_id, billing_mode,
-           input_tokens, output_tokens, cached_tokens, estimated_cost_usd, usage_source, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           input_tokens, uncached_input_tokens, output_tokens, cached_tokens, reasoning_tokens,
+           estimated_cost_usd, usage_source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         genId('tok'),
@@ -4669,9 +4720,11 @@ export class CommandCenterStore {
         entry.providerKind ?? null,
         entry.modelId ?? null,
         billingMode,
-        inputTokens,
+        totalInput,
+        uncachedInput,
         outputTokens,
         cachedTokens,
+        reasoningTokens,
         estimatedCostUsd,
         entry.usageSource,
         entry.createdAt ?? nowIso(),
@@ -4712,7 +4765,7 @@ export class CommandCenterStore {
       .prepare(
         `SELECT l.agent_id, a.name AS agent_name, l.provider_id, p.name AS provider_name,
                 l.provider_kind, l.model_id, l.billing_mode, l.input_tokens, l.output_tokens,
-                l.cached_tokens, l.estimated_cost_usd, l.usage_source, l.created_at
+                l.cached_tokens, l.reasoning_tokens, l.estimated_cost_usd, l.usage_source, l.created_at
          FROM token_usage_ledger l
          LEFT JOIN agents a ON a.id = l.agent_id
          LEFT JOIN providers p ON p.id = l.provider_id
@@ -4730,6 +4783,7 @@ export class CommandCenterStore {
       input_tokens: number;
       output_tokens: number;
       cached_tokens: number;
+      reasoning_tokens: number;
       estimated_cost_usd: number;
       usage_source: string;
       created_at: string;
@@ -4739,6 +4793,7 @@ export class CommandCenterStore {
       inputTokens: 0,
       outputTokens: 0,
       cachedTokens: 0,
+      reasoningTokens: 0,
       totalTokens: 0,
       estimatedCostUsd: 0,
       requestCount: 0,
@@ -4769,6 +4824,7 @@ export class CommandCenterStore {
           inputTokens: 0,
           outputTokens: 0,
           cachedTokens: 0,
+          reasoningTokens: 0,
           totalTokens: 0,
           estimatedCostUsd: 0,
           requestCount: 0,
@@ -4780,11 +4836,13 @@ export class CommandCenterStore {
       const inp = Number(r.input_tokens) || 0;
       const out = Number(r.output_tokens) || 0;
       const cac = Number(r.cached_tokens) || 0;
+      const reas = Number(r.reasoning_tokens) || 0;
       const usd = Number(r.estimated_cost_usd) || 0;
       cur.inputTokens += inp;
       cur.outputTokens += out;
       cur.cachedTokens += cac;
-      cur.totalTokens += inp + out;
+      cur.reasoningTokens = (cur.reasoningTokens ?? 0) + reas;
+      cur.totalTokens += inp + out + reas;
       cur.estimatedCostUsd += usd;
       cur.requestCount += 1;
       if (r.usage_source === 'provider') cur.providerReportedCount += 1;
@@ -4795,13 +4853,15 @@ export class CommandCenterStore {
       const inp = Number(r.input_tokens) || 0;
       const out = Number(r.output_tokens) || 0;
       const cac = Number(r.cached_tokens) || 0;
+      const reas = Number(r.reasoning_tokens) || 0;
       const usd = Number(r.estimated_cost_usd) || 0;
       const mode: BillingMode = r.billing_mode || 'unknown';
 
       totals.inputTokens += inp;
       totals.outputTokens += out;
       totals.cachedTokens += cac;
-      totals.totalTokens += inp + out;
+      totals.reasoningTokens += reas;
+      totals.totalTokens += inp + out + reas;
       totals.estimatedCostUsd += usd;
       totals.requestCount += 1;
       if (r.usage_source === 'provider') totals.providerReportedCount += 1;
@@ -4826,9 +4886,9 @@ export class CommandCenterStore {
         };
         dailyMap.set(dateKey, day);
       }
-      if (mode === 'subscription') day.subscriptionTokens += inp + out;
-      else if (mode === 'api') day.apiTokens += inp + out;
-      else day.localTokens += inp + out;
+      if (mode === 'subscription') day.subscriptionTokens += inp + out + reas;
+      else if (mode === 'api') day.apiTokens += inp + out + reas;
+      else day.localTokens += inp + out + reas;
       day.estimatedCostUsd += usd;
       day.requestCount += 1;
     }

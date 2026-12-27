@@ -219,10 +219,10 @@ export function SessionHistoryModal({
 
           {/* Active Session + Context Meter + Manual Compact */}
           <section className="p-3 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
-            <div className="flex items-start justify-between gap-2 flex-wrap">
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="px-1.5 py-0.5 border font-mono-tech text-[9px] font-semibold" style={{ borderColor: 'var(--status-success)', color: 'var(--status-success)', backgroundColor: 'var(--status-success-bg)' }}>
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="shrink-0 px-1.5 py-0.5 border font-mono-tech text-[9px] font-semibold" style={{ borderColor: 'var(--status-success)', color: 'var(--status-success)', backgroundColor: 'var(--status-success-bg)' }}>
                     ACTIVE
                   </span>
                   <span className="font-semibold truncate">{activeSession.title}</span>
@@ -231,11 +231,20 @@ export function SessionHistoryModal({
                   {contextUsage.conversationalMessageCount ?? activeSession.messageCount} messages · {contextUsage.uncompactedMessageCount} uncompacted · {contextUsage.compactedMessageCount ?? contextUsage.compactedTurnCount} compacted
                   {(contextUsage.systemMessageCount ?? 0) > 0 ? ` · ${contextUsage.systemMessageCount} system` : ''} · Policy: {contextUsage.policySource.toUpperCase()}
                 </div>
+                {contextUsage.breakdown && (
+                  <div className="font-mono-tech text-[9.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                    Est. breakdown: System/Tools ~{formatTokens(contextUsage.breakdown.systemBaselineTokens)}
+                    {contextUsage.breakdown.compactedSummaryTokens > 0
+                      ? ` · Summary ~${formatTokens(contextUsage.breakdown.compactedSummaryTokens)}`
+                      : ''}
+                    {` · Uncompacted ~${formatTokens(contextUsage.breakdown.messagesAndMediaTokens)}`}
+                  </div>
+                )}
               </div>
-              <div className="text-right font-mono-tech text-[10.5px]">
+              <div className="shrink-0 text-right font-mono-tech text-[10.5px] whitespace-nowrap">
                 <div className="flex items-center justify-end gap-1.5" style={{ color: meterColor, fontWeight: 600 }}>
                   <span
-                    className="px-1 py-0.5 border text-[8.5px] font-semibold uppercase"
+                    className="shrink-0 px-1 py-0.5 border text-[8.5px] font-semibold uppercase"
                     style={{
                       borderColor: contextUsage.usageSource === 'provider' ? 'var(--status-success-muted)' : 'var(--border-subtle)',
                       color: contextUsage.usageSource === 'provider' ? 'var(--status-success)' : 'var(--text-muted)',

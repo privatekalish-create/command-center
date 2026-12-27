@@ -279,6 +279,26 @@ export class GeminiApiAdapter implements ModelProviderAdapter {
       let fcIdx = 0;
       for await (const chunk of stream) {
         if (req.signal.aborted) break;
+        const meta = (chunk as {
+          usageMetadata?: {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            cachedContentTokenCount?: number;
+            thoughtsTokenCount?: number;
+          };
+        }).usageMetadata;
+        if (meta) {
+          yield {
+            type: 'usage',
+            inputTokens: typeof meta.promptTokenCount === 'number' ? meta.promptTokenCount : undefined,
+            outputTokens: typeof meta.candidatesTokenCount === 'number' ? meta.candidatesTokenCount : undefined,
+            cachedTokens: typeof meta.cachedContentTokenCount === 'number' ? meta.cachedContentTokenCount : undefined,
+            reasoningTokens: typeof meta.thoughtsTokenCount === 'number' ? meta.thoughtsTokenCount : undefined,
+            cachedIncludedInInput: true,
+            scope: 'step',
+            model,
+          };
+        }
         const text = chunk.text;
         if (text) {
           yield { type: 'text_delta', text };

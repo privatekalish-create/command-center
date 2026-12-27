@@ -339,7 +339,12 @@ export class XaiApiAdapter implements ModelProviderAdapter {
                   tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>;
                 };
               }>;
-              usage?: { prompt_tokens?: number; completion_tokens?: number };
+              usage?: {
+                prompt_tokens?: number;
+                completion_tokens?: number;
+                prompt_tokens_details?: { cached_tokens?: number };
+                completion_tokens_details?: { reasoning_tokens?: number };
+              };
               model?: string;
             };
             const choice = parsed.choices?.[0];
@@ -364,6 +369,10 @@ export class XaiApiAdapter implements ModelProviderAdapter {
                 type: 'usage',
                 inputTokens: parsed.usage.prompt_tokens,
                 outputTokens: parsed.usage.completion_tokens,
+                cachedTokens: parsed.usage.prompt_tokens_details?.cached_tokens,
+                reasoningTokens: parsed.usage.completion_tokens_details?.reasoning_tokens,
+                cachedIncludedInInput: true,
+                scope: 'step',
                 model: parsed.model ?? model,
               };
             }

@@ -10,6 +10,7 @@ import {
   FeedbackSeveritySchema,
   FeedbackStatusSchema,
   TableColumnDefSchema,
+  validateSharedRowData,
   normalizeAgentEnvironmentConfig,
   type AgentRecord,
   type AppearanceSettings,
@@ -107,6 +108,11 @@ const TABLE_COLUMNS_JSON_SCHEMA = {
         type: 'string',
         enum: ['text', 'number', 'status', 'date'],
         description: 'Column value type: text (default), number, status, or date',
+      },
+      options: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Optional allowed values list for status columns (when omitted, standard status tokens like open, pending, in_progress, pass, fail, done, blocked, resolved, verified, low, medium, high, critical are enforced).',
       },
     },
     required: ['key', 'label'],
@@ -758,7 +764,8 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   },
   {
     name: 'table_upsert_row',
-    description: 'Insert or update a row inside a shared structured table.',
+    description:
+      'Insert or update a row inside a shared structured table. Strict validation is enforced: undeclared column keys are rejected, number columns require finite numbers, date columns require valid ISO-8601 dates (YYYY-MM-DD or timestamp), text columns require strings, and status columns require valid status tokens (or the column options enum). Null is allowed for empty optional cells.',
     riskTier: 'WORKSPACE_WRITE',
     tainted: false,
     inputSchema: {
@@ -1875,13 +1882,14 @@ export async function executeBuiltInTool(
           `Shared table not found: ${slug}. Call table_create first to create this shared table with its column schema, or call table_query to inspect existing tables.`,
         );
       }
-      const data = args.data && typeof args.data === 'object' && !Array.isArray(args.data)
-        ? (args.data as Record<string, unknown>)
-        : {};
+      if (!args.data || typeof args.data !== 'object' || Array.isArray(args.data)) {
+        throw new Error('data must be a plain JSON object matching the table columns.');
+      }
+      const validatedData = validateSharedRowData(table.columns, args.data as Record<string, unknown>);
       const row = ctx.store.upsertSharedRow({
         tableId: table.id,
         rowId: typeof args.rowId === 'string' ? args.rowId : undefined,
-        data,
+        data: validatedData,
         createdBy: ctx.agent.slug,
       });
       ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });

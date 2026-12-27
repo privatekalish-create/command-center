@@ -134,6 +134,11 @@ export function applyAppearanceSettings(appearance: AppearanceSettings): { effec
   } else {
     root.style.fontSize = uiScale === 100 ? '' : `${uiScale}%`;
   }
+  if (typeof window !== 'undefined' && typeof window.commandCenterDesktop?.setSpellCheck === 'function') {
+    void window.commandCenterDesktop
+      .setSpellCheck(appearance.spellCheckEnabled ?? true, appearance.spellCheckLanguages ?? [])
+      .catch(() => {});
+  }
 
   const hasBg =
     appearance.backgroundSource === 'preset' ||

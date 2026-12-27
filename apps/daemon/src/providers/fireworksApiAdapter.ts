@@ -26,15 +26,30 @@ interface FireworksModelRaw {
   serverless?: boolean;
 }
 
+interface FireworksAccountModelRaw {
+  name?: string;
+  displayName?: string;
+  kind?: string;
+  state?: string;
+  contextLength?: number;
+  supportsImageInput?: boolean;
+  supportsTools?: boolean;
+  peftDetails?: { baseModel?: string };
+}
+
 const NON_CHAT_MODEL_RE = /(embed|whisper|flux|stable-diffusion|sdxl|sd3|rerank|tts|audio|speech|imagen|kokoro|orpheus|playground|moderation|guard)/i;
-const NON_CHAT_KIND_RE = /(image|audio|embed|rerank|peft|addon|lora|tts|stt|whisper)/i;
+const NON_CHAT_KIND_RE = /(image|audio|embed|rerank|tts|stt|whisper)/i;
 const VISION_MODEL_RE = /(vl|vision|kimi|llama4|llama-4|deepseek-v4|minimax-m4|pixtral)/i;
 const REASONING_MODEL_RE = /(deepseek|kimi|glm-5|minimax|gpt-oss|qwq|qwen3-235b|r1|reasoning|thinking)/i;
+
+function isPublicFireworksModelId(id: string): boolean {
+  return id.toLowerCase().startsWith('accounts/fireworks/');
+}
 
 function mapFireworksModelEntry(m: FireworksModelRaw): ModelCatalogEntry | null {
   const id = m.id?.trim();
   if (!id) return null;
-  if (m.supports_chat === false) return null;
+  if (m.supports_chat === false && isPublicFireworksModelId(id)) return null;
   if (typeof m.kind === 'string' && NON_CHAT_KIND_RE.test(m.kind)) return null;
   if (NON_CHAT_MODEL_RE.test(id)) return null;
   const known = findCatalogModel('fireworks', id);
@@ -72,6 +87,9 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
   private readonly rawConfig: { apiKey?: string; vaultKeyHandle?: string; apiKeyEnv?: string };
   private readonly baseUrl: string;
   private readonly semaphore: SlotSemaphore;
+  private readonly customModels: ModelCatalogEntry[];
+  private accountModels = new Map<string, ModelCatalogEntry>();
+  private liveModels = new Map<string, ModelCatalogEntry>();
   private cachedModels: ModelCatalogEntry[] = [];
 
   constructor(
@@ -89,18 +107,98 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
     this.apiKeyEnv = cfg.apiKeyEnv;
     this.rawConfig = cfg;
     this.baseUrl = cfg.baseUrl.replace(/\/+$/, '');
-    this.cachedModels = getFamilyMeta('fireworks').defaultModels;
-    const meta = findCatalogModel('fireworks', this.defaultModel);
+    this.customModels = [];
+    const seenCustom = new Set<string>();
+    for (const entry of cfg.customModels) {
+      const key = entry.id.toLowerCase();
+      if (seenCustom.has(key)) continue;
+      seenCustom.add(key);
+      this.customModels.push({
+        id: entry.id,
+        label: entry.label?.trim() || entry.id.replace(/^accounts\/[^/]+\/models\//, ''),
+        contextWindow: entry.contextWindow,
+        supportsVision: entry.supportsVision,
+        supportsTools: entry.supportsTools,
+        supportsReasoningEffort: entry.supportsReasoningEffort,
+        reasoningLevels: entry.supportsReasoningEffort
+          ? entry.reasoningLevels?.length
+            ? entry.reasoningLevels
+            : ['low', 'medium', 'high']
+          : undefined,
+        isCustom: true,
+      });
+    }
+    this.rebuildCachedModels();
+    const meta =
+      this.cachedModels.find((m) => m.id.toLowerCase() === this.defaultModel.toLowerCase()) ??
+      findCatalogModel('fireworks', this.defaultModel);
     this.capabilities = {
       streaming: true,
       nativeToolLoop: false,
       supportsVision: meta?.supportsVision ?? VISION_MODEL_RE.test(this.defaultModel),
-      supportsTools: true,
+      supportsTools: meta?.supportsTools ?? true,
       supportsReasoningEffort: meta?.supportsReasoningEffort ?? REASONING_MODEL_RE.test(this.defaultModel),
       maxContextTokens: meta?.contextWindow ?? 131_072,
       isLocal: false,
     };
     this.semaphore = new SlotSemaphore(maxSlots, onSlotChange);
+  }
+
+  private rebuildCachedModels(): void {
+    const out: ModelCatalogEntry[] = [];
+    const seen = new Set<string>();
+
+    for (const entry of this.customModels) {
+      const key = entry.id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(entry);
+    }
+
+    const accountEntries: ModelCatalogEntry[] = [];
+    for (const [key, entry] of this.accountModels.entries()) {
+      if (!seen.has(key)) {
+        seen.add(key);
+        accountEntries.push(entry);
+      }
+    }
+    accountEntries.sort((a, b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase()));
+    out.push(...accountEntries);
+
+    const curated = getFamilyMeta('fireworks').defaultModels;
+    for (const entry of curated) {
+      const key = entry.id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(this.liveModels.get(key) ?? entry);
+    }
+
+    const extras: ModelCatalogEntry[] = [];
+    for (const [key, entry] of this.liveModels.entries()) {
+      if (!seen.has(key)) {
+        seen.add(key);
+        extras.push(entry);
+      }
+    }
+    extras.sort((a, b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase()));
+    out.push(...extras);
+
+    const trimmedDefault = this.defaultModel.trim();
+    if (trimmedDefault && !seen.has(trimmedDefault.toLowerCase())) {
+      const supportsReasoningEffort = REASONING_MODEL_RE.test(trimmedDefault);
+      out.unshift({
+        id: trimmedDefault,
+        label: trimmedDefault.replace(/^accounts\/[^/]+\/models\//, ''),
+        contextWindow: 131_072,
+        supportsVision: VISION_MODEL_RE.test(trimmedDefault),
+        supportsTools: true,
+        supportsReasoningEffort,
+        reasoningLevels: supportsReasoningEffort ? ['low', 'medium', 'high'] : undefined,
+        isCustom: true,
+      });
+    }
+
+    this.cachedModels = out;
   }
 
   getSlotMetrics(): SlotMetrics {
@@ -112,9 +210,26 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
   }
 
   seedModelCatalog(models: ModelCatalogEntry[]): void {
-    if (models.length > 0) {
-      this.cachedModels = models;
+    const nextAccount = new Map<string, ModelCatalogEntry>();
+    const nextLive = new Map<string, ModelCatalogEntry>();
+    for (const m of models) {
+      if (m.isCustom) continue;
+      const key = m.id.toLowerCase();
+      if (!isPublicFireworksModelId(m.id)) {
+        if (!nextAccount.has(key)) {
+          nextAccount.set(key, m);
+        }
+      } else if (!nextLive.has(key)) {
+        nextLive.set(key, m);
+      }
     }
+    if (nextAccount.size > 0) {
+      this.accountModels = nextAccount;
+    }
+    if (nextLive.size > 0) {
+      this.liveModels = nextLive;
+    }
+    this.rebuildCachedModels();
   }
 
   private getApiKey(): string {
@@ -136,32 +251,141 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
     };
   }
 
+  private getControlPlaneBaseUrl(): string | null {
+    if (/\/inference\/v1$/i.test(this.baseUrl)) {
+      return this.baseUrl.replace(/\/inference\/v1$/i, '/v1');
+    }
+    if (/\/v1$/i.test(this.baseUrl)) {
+      return this.baseUrl;
+    }
+    return null;
+  }
+
   private ingestModelsPayload(body: { data?: FireworksModelRaw[] }): void {
     if (!Array.isArray(body.data) || body.data.length === 0) return;
-    const curated = getFamilyMeta('fireworks').defaultModels;
-    const curatedMap = new Map<string, ModelCatalogEntry>(
-      curated.map((entry) => [entry.id.toLowerCase(), entry]),
-    );
+    const nextAccount = new Map<string, ModelCatalogEntry>();
     const liveByKey = new Map<string, ModelCatalogEntry>();
     for (const raw of body.data) {
       const mapped = mapFireworksModelEntry(raw);
       if (!mapped) continue;
       const key = mapped.id.toLowerCase();
-      if (!liveByKey.has(key)) {
+      if (!isPublicFireworksModelId(mapped.id)) {
+        if (!nextAccount.has(key)) {
+          nextAccount.set(key, mapped);
+        }
+      } else if (!liveByKey.has(key)) {
         liveByKey.set(key, mapped);
       }
     }
-    if (liveByKey.size === 0) return;
+    if (liveByKey.size === 0 && nextAccount.size === 0) return;
 
-    const curatedMerged = curated.map((entry) => liveByKey.get(entry.id.toLowerCase()) ?? entry);
-    const extras: ModelCatalogEntry[] = [];
-    for (const [key, entry] of liveByKey.entries()) {
-      if (!curatedMap.has(key)) {
-        extras.push(entry);
+    this.liveModels = liveByKey;
+    this.accountModels = nextAccount;
+    this.rebuildCachedModels();
+  }
+
+  private async fetchAccountModels(key: string): Promise<void> {
+    const cpBase = this.getControlPlaneBaseUrl();
+    if (!cpBase) return;
+    try {
+      const accRes = await fetch(`${cpBase}/accounts`, {
+        headers: { Authorization: `Bearer ${key}` },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!accRes.ok) return;
+      const accBody = (await accRes.json()) as {
+        accounts?: Array<{ name?: string; state?: string }>;
+      };
+      const accounts = Array.isArray(accBody.accounts)
+        ? accBody.accounts
+            .filter(
+              (a) =>
+                typeof a?.name === 'string' &&
+                /^accounts\/[^/]+$/i.test(a.name.trim()) &&
+                a.name.trim().toLowerCase() !== 'accounts/fireworks' &&
+                a.state !== 'DELETED',
+            )
+            .slice(0, 10)
+        : [];
+      if (accounts.length === 0) return;
+
+      let changed = false;
+      for (const acc of accounts) {
+        const accountName = acc.name!.trim();
+        let pageToken = '';
+        for (let page = 0; page < 3; page++) {
+          const url = `${cpBase}/${accountName}/models?pageSize=100${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+          let modRes: Response;
+          try {
+            modRes = await fetch(url, {
+              headers: { Authorization: `Bearer ${key}` },
+              signal: AbortSignal.timeout(4000),
+            });
+          } catch {
+            break;
+          }
+          if (!modRes.ok) break;
+          let modBody: { models?: FireworksAccountModelRaw[]; nextPageToken?: string };
+          try {
+            modBody = (await modRes.json()) as { models?: FireworksAccountModelRaw[]; nextPageToken?: string };
+          } catch {
+            break;
+          }
+          const models = Array.isArray(modBody.models) ? modBody.models : [];
+          for (const raw of models) {
+            const id = raw.name?.trim();
+            if (!id) continue;
+            if (raw.state && /^(DELETED|FAILED|CREATING|UPLOADING)$/i.test(raw.state)) continue;
+            if (typeof raw.kind === 'string' && NON_CHAT_KIND_RE.test(raw.kind)) continue;
+            if (NON_CHAT_MODEL_RE.test(id)) continue;
+
+            const keyLower = id.toLowerCase();
+            const baseId = raw.peftDetails?.baseModel?.trim() || '';
+            const baseMeta = baseId
+              ? (this.liveModels.get(baseId.toLowerCase()) ?? findCatalogModel('fireworks', baseId))
+              : undefined;
+            const existingLive = this.accountModels.get(keyLower) ?? this.liveModels.get(keyLower);
+
+            const supportsReasoningEffort =
+              existingLive?.supportsReasoningEffort ??
+              baseMeta?.supportsReasoningEffort ??
+              (REASONING_MODEL_RE.test(id) || (baseId ? REASONING_MODEL_RE.test(baseId) : false));
+
+            const mapped: ModelCatalogEntry = {
+              id,
+              label: raw.displayName?.trim() || id.replace(/^accounts\/[^/]+\/models\//, ''),
+              contextWindow:
+                typeof raw.contextLength === 'number' && raw.contextLength > 0
+                  ? raw.contextLength
+                  : (existingLive?.contextWindow ?? baseMeta?.contextWindow ?? 131_072),
+              supportsVision:
+                typeof raw.supportsImageInput === 'boolean'
+                  ? raw.supportsImageInput
+                  : (existingLive?.supportsVision ??
+                    baseMeta?.supportsVision ??
+                    (VISION_MODEL_RE.test(id) || (baseId ? VISION_MODEL_RE.test(baseId) : false))),
+              supportsTools:
+                typeof raw.supportsTools === 'boolean'
+                  ? raw.supportsTools
+                  : (existingLive?.supportsTools ?? baseMeta?.supportsTools ?? true),
+              supportsReasoningEffort,
+              reasoningLevels: supportsReasoningEffort
+                ? (baseMeta?.reasoningLevels ?? ['low', 'medium', 'high'])
+                : undefined,
+            };
+            this.accountModels.set(keyLower, mapped);
+            changed = true;
+          }
+          pageToken = typeof modBody.nextPageToken === 'string' ? modBody.nextPageToken.trim() : '';
+          if (!pageToken) break;
+        }
       }
+      if (changed) {
+        this.rebuildCachedModels();
+      }
+    } catch {
+      // best-effort discovery; keep existing catalog
     }
-    extras.sort((a, b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase()));
-    this.cachedModels = [...curatedMerged, ...extras];
   }
 
   async refreshModels(): Promise<ModelCatalogEntry[]> {
@@ -174,6 +398,7 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
       if (!res.ok) return this.cachedModels;
       const body = (await res.json()) as { data?: FireworksModelRaw[] };
       this.ingestModelsPayload(body);
+      await this.fetchAccountModels(key);
     } catch {
       // keep cached catalog
     }
@@ -235,6 +460,7 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
       } catch {
         // ignore JSON parse issues if health returned empty body
       }
+      await this.fetchAccountModels(key);
 
       const meta =
         this.cachedModels.find((m) => m.id.toLowerCase() === this.defaultModel.toLowerCase()) ??
@@ -266,6 +492,14 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
       findCatalogModel('fireworks', model);
     if (known) return known.supportsReasoningEffort;
     return REASONING_MODEL_RE.test(model);
+  }
+
+  private modelSupportsTools(model: string): boolean {
+    const known =
+      this.cachedModels.find((m) => m.id.toLowerCase() === model.toLowerCase()) ??
+      findCatalogModel('fireworks', model);
+    if (known) return known.supportsTools;
+    return true;
   }
 
   async *executeTurn(req: AgentTurnRequest): AsyncGenerator<TurnEvent> {
@@ -333,7 +567,7 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
               : req.reasoningEffort;
       }
 
-      if (req.tools.length > 0) {
+      if (req.tools.length > 0 && this.modelSupportsTools(model)) {
         requestBody.tools = req.tools.map((t) => ({
           type: 'function',
           function: { name: t.name, description: t.description, parameters: t.inputSchema },
@@ -386,7 +620,12 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
                   tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>;
                 };
               }>;
-              usage?: { prompt_tokens?: number; completion_tokens?: number };
+              usage?: {
+                prompt_tokens?: number;
+                completion_tokens?: number;
+                prompt_tokens_details?: { cached_tokens?: number };
+                completion_tokens_details?: { reasoning_tokens?: number };
+              };
               model?: string;
             };
             const choice = parsed.choices?.[0];
@@ -415,6 +654,10 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
                 type: 'usage',
                 inputTokens: parsed.usage.prompt_tokens,
                 outputTokens: parsed.usage.completion_tokens,
+                cachedTokens: parsed.usage.prompt_tokens_details?.cached_tokens,
+                reasoningTokens: parsed.usage.completion_tokens_details?.reasoning_tokens,
+                cachedIncludedInInput: true,
+                scope: 'step',
                 model: parsed.model ?? model,
               };
             }

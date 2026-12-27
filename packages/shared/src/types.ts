@@ -79,7 +79,19 @@ export interface ModelCatalogEntry {
   supportsTools: boolean;
   supportsReasoningEffort: boolean;
   reasoningLevels?: ReasoningEffort[];
+  isCustom?: boolean;
 }
+
+export const CustomModelEntrySchema = z.object({
+  id: z.string().trim().min(1).max(240),
+  label: z.string().trim().max(120).optional(),
+  contextWindow: z.number().int().min(1_024).max(10_000_000).default(256_000),
+  supportsVision: z.boolean().default(false),
+  supportsTools: z.boolean().default(true),
+  supportsReasoningEffort: z.boolean().default(false),
+  reasoningLevels: z.array(ReasoningEffortSchema).optional(),
+});
+export type CustomModelEntry = z.infer<typeof CustomModelEntrySchema>;
 
 export interface ProviderRuntimeProbe {
   family: ProviderFamily;
@@ -221,6 +233,7 @@ export const FireworksApiConfigSchema = z.object({
   apiKey: z.string().default(''),
   vaultKeyHandle: z.string().default(''),
   baseUrl: z.string().default('https://api.fireworks.ai/inference/v1'),
+  customModels: z.array(CustomModelEntrySchema).max(100).default([]),
 });
 export type FireworksApiConfig = z.infer<typeof FireworksApiConfigSchema>;
 
@@ -887,6 +900,7 @@ export type AgentActivityPhase =
   | 'waiting_approval'
   | 'writing'
   | 'completed'
+  | 'limit_reached'
   | 'stopped'
   | 'error';
 
@@ -925,12 +939,15 @@ export interface MessageActivityStep {
 }
 
 export interface MessageActivitySummary {
-  status: 'completed' | 'stopped' | 'error';
+  status: 'completed' | 'limit_reached' | 'stopped' | 'error';
   durationMs: number;
   stepCount: number;
+  modelRounds?: number | null;
+  maxToolSteps?: number | null;
   modelUsed?: string | null;
   inputTokens?: number | null;
   outputTokens?: number | null;
+  reasoningTokens?: number | null;
 }
 
 export const MessageAttachmentKindSchema = z.enum(['image', 'file']);
@@ -1130,7 +1147,7 @@ export const AgentToolPolicySchema = z.object({
   ]),
   autoApproveWorkspaceWrites: z.boolean().default(false),
   autoApproveBenignBrowserClicks: z.boolean().default(false),
-  maxToolSteps: z.number().int().min(1).max(20).default(8),
+  maxToolSteps: z.number().int().min(1).max(50).default(20),
   contextCompaction: AgentContextCompactionPolicySchema.optional(),
   environment: AgentEnvironmentConfigSchema.optional(),
 });
@@ -1606,8 +1623,173 @@ export const TableColumnDefSchema = z.object({
   key: z.string().min(1).max(40).regex(/^[a-zA-Z0-9_]+$/),
   label: z.string().min(1).max(60),
   type: z.enum(['text', 'number', 'status', 'date']).default('text'),
+  options: z.array(z.string().min(1).max(60)).max(40).optional(),
 });
 export type TableColumnDef = z.infer<typeof TableColumnDefSchema>;
+
+export const DEFAULT_SHARED_TABLE_STATUS_VALUES: ReadonlySet<string> = new Set([
+  'open',
+  'closed',
+  'pending',
+  'todo',
+  'to_do',
+  'backlog',
+  'queued',
+  'new',
+  'draft',
+  'in_progress',
+  'running',
+  'active',
+  'working',
+  'review',
+  'in_review',
+  'blocked',
+  'on_hold',
+  'paused',
+  'waiting',
+  'pass',
+  'passed',
+  'ok',
+  'healthy',
+  'done',
+  'complete',
+  'completed',
+  'resolved',
+  'verified',
+  'approved',
+  'fixed',
+  'shipped',
+  'fail',
+  'failed',
+  'error',
+  'denied',
+  'rejected',
+  'cancelled',
+  'canceled',
+  'dismissed',
+  'skipped',
+  'warn',
+  'warning',
+  'degraded',
+  'unknown',
+  'low',
+  'medium',
+  'high',
+  'critical',
+  'p0',
+  'p1',
+  'p2',
+  'p3',
+]);
+
+const ISO_DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)$/;
+
+function isValidIsoDateString(raw: string): boolean {
+  const trimmed = raw.trim();
+  const match = ISO_DATE_ONLY_RE.exec(trimmed) ?? ISO_DATETIME_RE.exec(trimmed);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!Number.isInteger(year) || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const utcCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    utcCheck.getUTCFullYear() !== year ||
+    utcCheck.getUTCMonth() !== month - 1 ||
+    utcCheck.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  const parsed = Date.parse(trimmed.includes(' ') && !trimmed.includes('T') ? trimmed.replace(' ', 'T') : trimmed);
+  return Number.isFinite(parsed);
+}
+
+/**
+ * Strict schema validation for shared structured table rows.
+ * Rejects undeclared column keys and invalid column value types with actionable HTTP 400 errors.
+ */
+export function validateSharedRowData(
+  columns: TableColumnDef[],
+  data: Record<string, unknown>,
+): Record<string, unknown> {
+  const makeError = (msg: string): Error & { statusCode: number } => {
+    const err = new Error(msg) as Error & { statusCode: number };
+    err.statusCode = 400;
+    return err;
+  };
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw makeError('Row data must be a plain JSON object matching the table columns.');
+  }
+  const keys = Object.keys(data);
+  if (keys.length === 0) {
+    throw makeError('Row data cannot be empty. Provide at least one declared column value.');
+  }
+  const colMap = new Map(columns.map((c) => [c.key, c]));
+  const schemaHint = columns.map((c) => `${c.key} (${c.type}${c.options?.length ? `: ${c.options.join('|')}` : ''})`).join(', ');
+
+  const unknownKeys = keys.filter((k) => !colMap.has(k));
+  if (unknownKeys.length > 0) {
+    throw makeError(
+      `Unknown column key(s): ${unknownKeys.join(', ')}. Valid columns for this table are: ${schemaHint}.`,
+    );
+  }
+
+  const normalized: Record<string, unknown> = {};
+  for (const key of keys) {
+    const col = colMap.get(key)!;
+    const val = data[key];
+    if (val === undefined || val === null) {
+      normalized[key] = null;
+      continue;
+    }
+    if (col.type === 'text') {
+      if (typeof val !== 'string') {
+        throw makeError(`Column "${key}" (text) expected a string or null, got ${typeof val}.`);
+      }
+      normalized[key] = val;
+    } else if (col.type === 'number') {
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        throw makeError(
+          `Column "${key}" (number) expected a finite number or null, got ${JSON.stringify(val)}.`,
+        );
+      }
+      normalized[key] = val;
+    } else if (col.type === 'date') {
+      if (typeof val !== 'string' || !isValidIsoDateString(val)) {
+        throw makeError(
+          `Column "${key}" (date) expected a valid ISO date/datetime string (e.g. "2026-12-27" or ISO-8601) or null, got ${JSON.stringify(val)}.`,
+        );
+      }
+      normalized[key] = val.trim();
+    } else if (col.type === 'status') {
+      if (typeof val !== 'string' || val.trim().length === 0) {
+        throw makeError(
+          `Column "${key}" (status) expected a non-empty status string or null, got ${JSON.stringify(val)}.`,
+        );
+      }
+      const trimmed = val.trim();
+      if (col.options && col.options.length > 0) {
+        const matched = col.options.find((opt) => opt.toLowerCase() === trimmed.toLowerCase());
+        if (!matched) {
+          throw makeError(
+            `Column "${key}" (status) received invalid value ${JSON.stringify(val)}. Allowed options: ${col.options.join(', ')}.`,
+          );
+        }
+        normalized[key] = matched;
+      } else {
+        const token = trimmed.toLowerCase().replace(/[\s-]+/g, '_');
+        if (!DEFAULT_SHARED_TABLE_STATUS_VALUES.has(token)) {
+          throw makeError(
+            `Column "${key}" (status) received invalid status ${JSON.stringify(val)}. Use a standard status token (e.g. open, pending, in_progress, pass, fail, done, blocked, resolved, verified, low, medium, high, critical) or define custom column options via table_update_schema.`,
+          );
+        }
+        normalized[key] = trimmed;
+      }
+    }
+  }
+  return normalized;
+}
 
 export interface SharedTableRecord {
   id: string;
@@ -1938,6 +2120,7 @@ export interface TokenAnalyticsBreakdownRow {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
+  reasoningTokens?: number;
   totalTokens: number;
   estimatedCostUsd: number;
   requestCount: number;
@@ -1961,6 +2144,7 @@ export interface TokenAnalyticsSummary {
     inputTokens: number;
     outputTokens: number;
     cachedTokens: number;
+    reasoningTokens?: number;
     totalTokens: number;
     estimatedCostUsd: number;
     requestCount: number;
@@ -2213,6 +2397,8 @@ export const AppearanceSettingsSchema = z.object({
   verboseActivityMode: z.boolean().default(false),
   uiScale: z.number().int().min(80).max(150).default(100),
   textScale: z.number().int().min(85).max(150).default(100),
+  spellCheckEnabled: z.boolean().default(true),
+  spellCheckLanguages: z.array(z.string().min(2).max(20)).max(5).default([]),
 });
 export type AppearanceSettings = z.infer<typeof AppearanceSettingsSchema>;
 
@@ -2664,6 +2850,11 @@ export interface AgentContextUsage {
   providerInputTokens?: number | null;
   providerOutputTokens?: number | null;
   providerCachedTokens?: number | null;
+  breakdown?: {
+    systemBaselineTokens: number;
+    compactedSummaryTokens: number;
+    messagesAndMediaTokens: number;
+  };
 }
 
 export interface AgentSessionsSnapshot {

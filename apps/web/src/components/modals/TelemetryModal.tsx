@@ -326,6 +326,9 @@ export function TelemetryModal({ open, onClose }: TelemetryModalProps) {
                   </div>
                   <div className="text-[9px]" style={{ color: 'var(--text-muted)' }}>
                     {formatTokens(tokenStats.totals.inputTokens)} in · {formatTokens(tokenStats.totals.outputTokens)} out
+                    {(tokenStats.totals.reasoningTokens ?? 0) > 0
+                      ? ` · ${formatTokens(tokenStats.totals.reasoningTokens!)} reasoning`
+                      : ''}
                   </div>
                 </div>
                 <div className="p-2.5 border control-radius" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>

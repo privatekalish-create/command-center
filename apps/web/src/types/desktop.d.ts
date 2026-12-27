@@ -32,6 +32,8 @@ export interface CommandCenterDesktopBridge {
   installUpdate?: () => Promise<boolean>;
   setAutoUpdateOnLaunch?: (enabled: boolean) => Promise<DesktopUpdateState | null>;
   setZoomFactor?: (factor: number) => Promise<number>;
+  setSpellCheck?: (enabled: boolean, languages?: string[]) => Promise<{ enabled: boolean }>;
+  getSpellCheckLanguages?: () => Promise<string[]>;
   onUpdateState?: (cb: (state: DesktopUpdateState) => void) => () => void;
 }
 

@@ -652,7 +652,7 @@ export function LiveDesktopPanel({
           width={VIRTUAL_WIDTH}
           height={VIRTUAL_HEIGHT}
           className={status === 'running' && vncConnected ? 'max-w-full max-h-full w-auto h-auto block select-none' : 'hidden'}
-          style={{ cursor: isTakeOver ? 'crosshair' : 'default' }}
+          style={{ cursor: 'default' }}
           onMouseDown={(e) => {
             if (!isTakeOver || !rfbRef.current?.isConnected) return;
             e.preventDefault();
@@ -694,7 +694,7 @@ export function LiveDesktopPanel({
             alt={`${agent.name} isolated desktop`}
             draggable={false}
             className="max-w-full max-h-full w-auto h-auto block select-none"
-            style={{ cursor: isTakeOver ? 'crosshair' : 'default' }}
+            style={{ cursor: 'default' }}
             onMouseDown={(e) => {
               if (!isTakeOver) return;
               e.preventDefault();

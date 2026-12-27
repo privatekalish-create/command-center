@@ -112,14 +112,17 @@ export function normalizeAgentToolPolicy(raw: Record<string, unknown> | undefine
       typeof raw?.autoApproveWorkspaceWrites === 'boolean' ? raw.autoApproveWorkspaceWrites : false,
     autoApproveBenignBrowserClicks:
       typeof raw?.autoApproveBenignBrowserClicks === 'boolean' ? raw.autoApproveBenignBrowserClicks : false,
-    maxToolSteps: typeof raw?.maxToolSteps === 'number' ? raw.maxToolSteps : 8,
+    maxToolSteps:
+      typeof raw?.maxToolSteps === 'number'
+        ? Math.max(1, Math.min(50, Math.round(raw.maxToolSteps)))
+        : 20,
   });
   if (parsed.success) return parsed.data;
   return {
     allowedBuiltInTools: [...DEFAULT_BUILTIN_TOOLS],
     autoApproveWorkspaceWrites: false,
     autoApproveBenignBrowserClicks: false,
-    maxToolSteps: 8,
+    maxToolSteps: 20,
   };
 }
 

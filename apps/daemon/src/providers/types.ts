@@ -101,7 +101,16 @@ export type TurnEvent =
       output?: string;
     }
   | { type: 'tool_call_result'; callId: string; output: string; tainted: boolean }
-  | { type: 'usage'; inputTokens?: number; outputTokens?: number; cachedTokens?: number; model: string }
+  | {
+      type: 'usage';
+      inputTokens?: number;
+      outputTokens?: number;
+      cachedTokens?: number;
+      reasoningTokens?: number;
+      cachedIncludedInInput?: boolean;
+      scope?: 'step' | 'turn_total' | 'context_window';
+      model: string;
+    }
   | { type: 'completed'; finishReason: 'stop' | 'quiet_exit' | 'cancelled'; model?: string }
   | { type: 'error'; code: string; message: string; retryable: boolean; retryAfterSec?: number };
 

@@ -101,32 +101,42 @@ export function TablesModal({ open, onClose }: TablesModalProps) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 cc-backdrop-in"
+      style={{ backgroundColor: 'var(--backdrop-bg)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)' }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Shared Structured Tables"
-        className="w-full max-w-4xl max-h-[90vh] flex flex-col border panel-radius overflow-hidden"
-        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+        className="w-full max-w-5xl max-h-[88vh] flex flex-col border panel-radius overflow-hidden cc-modal-in"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)', boxShadow: 'var(--shadow-modal)' }}
       >
-        <div className="shrink-0 px-4 py-3 border-b flex items-center justify-between" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}>
-          <div>
-            <h2 className="font-mono-tech text-xs font-semibold tracking-[0.16em] flex items-center gap-1.5" style={{ color: 'var(--accent-primary)' }}>
-              <Table2 className="w-3.5 h-3.5" />
-              SHARED STRUCTURED TABLES
-            </h2>
-            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Shared SQLite ledgers readable &amp; editable by both you and agents (<code className="font-mono-tech">table_query</code> / <code className="font-mono-tech">table_create</code> / <code className="font-mono-tech">table_upsert_row</code> / <code className="font-mono-tech">table_delete_row</code> / <code className="font-mono-tech">table_delete</code>).
-            </p>
+        <div className="shrink-0 px-5 py-3.5 border-b flex items-center justify-between gap-3" style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}>
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg flex items-center justify-center border shrink-0" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}>
+              <Table2 className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-[15px] font-semibold tracking-[-0.015em]" style={{ color: 'var(--text-primary)' }}>
+                Shared Tables
+              </h2>
+              <p className="text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
+                Structured SQLite ledgers readable &amp; editable by you and your agents.
+              </p>
+            </div>
           </div>
-          <button type="button" aria-label="Close tables modal" onClick={onClose} className="p-1 cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+          <button type="button" aria-label="Close tables modal" onClick={onClose} className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer cc-hover-surface shrink-0" style={{ color: 'var(--text-muted)' }}>
             <X className="w-4 h-4" />
           </button>
         </div>
 
         <div className="flex-1 min-h-0 flex flex-col sm:flex-row overflow-hidden text-xs">
           {/* Table List */}
-          <div className="sm:w-56 shrink-0 border-b sm:border-b-0 sm:border-r p-3 space-y-2 overflow-y-auto" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}>
+          <div className="sm:w-56 shrink-0 border-b sm:border-b-0 sm:border-r p-3 space-y-2 overflow-y-auto" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-base)' }}>
             {tables.map((t) => (
               <button
                 key={t.id}

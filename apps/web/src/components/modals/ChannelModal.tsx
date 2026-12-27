@@ -56,25 +56,40 @@ export function ChannelModal({ open, agents, onClose, onCreated }: ChannelModalP
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 cc-backdrop-in"
+      style={{ backgroundColor: 'var(--backdrop-bg)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)' }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Create Multi-Agent Channel"
-        className="w-full max-w-md border panel-radius overflow-hidden"
-        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+        className="w-full max-w-lg border panel-radius overflow-hidden cc-modal-in"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)', boxShadow: 'var(--shadow-modal)' }}
       >
-        <div className="px-4 py-3 border-b flex items-center justify-between" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}>
-          <h2 className="font-mono-tech text-xs font-semibold tracking-[0.16em] flex items-center gap-1.5" style={{ color: 'var(--accent-primary)' }}>
-            <Hash className="w-3.5 h-3.5" />
-            CREATE COLLABORATION ROOM
-          </h2>
-          <button type="button" aria-label="Close channel modal" onClick={onClose} className="p-1 cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+        <div className="px-5 py-3.5 border-b flex items-center justify-between gap-3" style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}>
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg flex items-center justify-center border shrink-0" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}>
+              <Hash className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-[15px] font-semibold tracking-[-0.015em]" style={{ color: 'var(--text-primary)' }}>
+                Create Channel
+              </h2>
+              <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                Multi-agent collaboration room
+              </p>
+            </div>
+          </div>
+          <button type="button" aria-label="Close channel modal" onClick={onClose} className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer cc-hover-surface" style={{ color: 'var(--text-muted)' }}>
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="p-4 space-y-3 text-xs">
+        <form onSubmit={(e) => void handleSubmit(e)} className="p-5 space-y-3.5 text-xs">
           {error && (
             <div className="p-2 border" style={{ backgroundColor: 'var(--status-danger-bg)', borderColor: 'var(--status-danger)', color: 'var(--status-danger-text)' }}>
               {error}

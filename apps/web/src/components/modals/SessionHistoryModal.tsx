@@ -134,43 +134,49 @@ export function SessionHistoryModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ backgroundColor: 'rgba(6, 8, 12, 0.72)' }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 cc-backdrop-in"
+      style={{ backgroundColor: 'var(--backdrop-bg)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)' }}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl max-h-[85vh] flex flex-col border panel-radius shadow-2xl overflow-hidden"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-default)', color: 'var(--text-primary)' }}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Chat sessions for ${agent.name}`}
+        className="w-full max-w-3xl max-h-[86vh] flex flex-col border panel-radius overflow-hidden cc-modal-in"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)', color: 'var(--text-primary)', boxShadow: 'var(--shadow-modal)' }}
         onClick={(e) => e.stopPropagation()}
         data-testid="session-history-modal"
       >
         {/* Header */}
         <div
-          className="px-4 py-3 border-b flex items-center justify-between gap-2"
-          style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+          className="px-5 py-3.5 border-b flex items-center justify-between gap-3"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-2 min-w-0">
-            <History className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg flex items-center justify-center border shrink-0" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}>
+              <History className="w-4 h-4" />
+            </div>
             <div className="min-w-0">
-              <div className="font-mono-tech text-xs font-semibold truncate">
-                CHAT SESSIONS &amp; COMPACTION — {agent.name.toUpperCase()}
+              <div className="text-[15px] font-semibold tracking-[-0.015em] truncate" style={{ color: 'var(--text-primary)' }}>
+                Chat Sessions — {agent.name}
               </div>
-              <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                Strictly scoped to {agent.name}. Other agents, workspace files, skills &amp; memories are never affected.
+              <div className="text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
+                Scoped to {agent.name}. Workspace files, skills, and memories stay intact.
               </div>
             </div>
           </div>
           <button
             type="button"
+            aria-label="Close session history"
             onClick={onClose}
-            className="p-1 border control-radius cursor-pointer"
-            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer cc-hover-surface shrink-0"
+            style={{ color: 'var(--text-muted)' }}
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-4 overflow-y-auto space-y-4 text-xs">
+        <div className="p-5 overflow-y-auto space-y-4 text-xs">
           {notice && (
             <div className="px-3 py-2 border control-radius text-[11px]" style={{ backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success-muted)', color: 'var(--status-success)' }}>
               {notice}

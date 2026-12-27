@@ -363,7 +363,7 @@ export function AgentActivityBox({
 
   const liveColor =
     phase === 'waiting_approval'
-      ? 'var(--accent-primary)'
+      ? 'var(--status-warning)'
       : phase === 'error'
         ? 'var(--status-danger)'
         : phase === 'stopped'
@@ -394,12 +394,12 @@ export function AgentActivityBox({
   return (
     <div
       data-testid={mode === 'live' ? 'agent-activity-live' : 'agent-activity-completed'}
-      className="mb-2 border control-radius overflow-hidden"
+      className="mb-2.5 border rounded-xl overflow-hidden"
       style={{
-        backgroundColor: mode === 'live' ? 'var(--bg-input)' : 'rgba(148, 163, 184, 0.05)',
+        backgroundColor: mode === 'live' ? 'var(--bg-panel)' : 'var(--bg-hover)',
         borderColor:
           mode === 'live' && phase === 'waiting_approval'
-            ? 'var(--border-focus)'
+            ? 'var(--status-warning-border)'
             : 'var(--border-subtle)',
       }}
     >

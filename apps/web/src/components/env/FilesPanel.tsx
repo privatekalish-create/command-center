@@ -1,9 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentRecord, EnvironmentFileEntry } from '@command-center/shared';
-import { ChevronRight, CornerLeftUp, Download, Eye, FileText, Folder, RefreshCw, Trash2, Upload, X } from 'lucide-react';
+import { ChevronRight, CornerLeftUp, Download, Eye, FileArchive, FileCode2, FileImage, FileJson, FileText, Folder, RefreshCw, Trash2, Upload, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { api } from '../../lib/api.js';
+import { EmptyState } from '../ui/EmptyState.js';
+import { SkeletonLine } from '../ui/Skeleton.js';
+
+function getFileIcon(name: string) {
+  const lower = name.toLowerCase();
+  if (/\.(png|jpe?g|webp|gif|svg|ico)$/.test(lower)) {
+    return <FileImage className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-info)' }} />;
+  }
+  if (/\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|cpp|h|cs|sh|ps1|bat|html|css|scss)$/.test(lower)) {
+    return <FileCode2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />;
+  }
+  if (/\.(json|jsonc|ya?ml|toml|xml)$/.test(lower)) {
+    return <FileJson className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-warning)' }} />;
+  }
+  if (/\.(zip|tar|gz|7z|rar)$/.test(lower)) {
+    return <FileArchive className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-secondary)' }} />;
+  }
+  return <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />;
+}
 
 interface FilesPanelProps {
   agent: AgentRecord;
@@ -331,21 +350,32 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
       )}
 
       {/* File & Folder List */}
-      <div className="border control-radius overflow-y-auto max-h-[260px]" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-input)' }}>
-        {childDirs.length === 0 && childFiles.length === 0 ? (
-          <div className="p-4 text-center font-mono-tech text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-            {currentDir
-              ? `Folder "${currentDir}" is empty. Click UPLOAD to add files here.`
-              : scope === 'workspace'
-                ? isIsolated
-                  ? 'Desktop home folder is empty.'
-                  : 'Private workspace files/ folder is empty.'
-                : 'Shared team folder is empty.'}
+      <div className="border rounded-xl overflow-y-auto max-h-[280px]" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}>
+        {loading && childDirs.length === 0 && childFiles.length === 0 ? (
+          <div className="p-3.5 space-y-2.5">
+            <SkeletonLine className="h-3.5 w-3/4" />
+            <SkeletonLine className="h-3.5 w-1/2" />
+            <SkeletonLine className="h-3.5 w-2/3" />
           </div>
+        ) : childDirs.length === 0 && childFiles.length === 0 ? (
+          <EmptyState
+            className="border-0 rounded-none py-7"
+            icon={<Folder className="w-4 h-4" />}
+            title="No files here yet"
+            description={
+              currentDir
+                ? `Folder "${currentDir}" is empty.`
+                : scope === 'workspace'
+                  ? isIsolated
+                    ? 'Desktop home folder is empty.'
+                    : 'Private workspace files/ folder is empty.'
+                  : 'Shared team folder is empty.'
+            }
+          />
         ) : (
           <ul className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
             {childDirs.map(({ entry: dir, itemCount }) => (
-              <li key={`${dir.scope}:dir:${dir.path}`} className="hover:brightness-115">
+              <li key={`${dir.scope}:dir:${dir.path}`} className="cc-hover-surface">
                 <button
                   type="button"
                   data-testid={`files-folder-${dir.name}`}
@@ -353,15 +383,15 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
                     setCurrentDir(dir.path);
                     setPreview(null);
                   }}
-                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left cursor-pointer"
                 >
                   <span className="flex items-center gap-2 min-w-0 flex-1">
                     <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-                    <span className="font-mono-tech text-[10.5px] font-medium truncate" style={{ color: 'var(--text-primary)' }} title={dir.path}>
+                    <span className="font-mono-tech text-[11px] font-medium truncate" style={{ color: 'var(--text-primary)' }} title={dir.path}>
                       {dir.name}
                     </span>
                   </span>
-                  <span className="inline-flex items-center gap-1.5 shrink-0 font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                  <span className="inline-flex items-center gap-1.5 shrink-0 font-mono-tech text-[10px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
                     <span>{itemCount === 0 ? 'empty' : `${itemCount} ${itemCount === 1 ? 'item' : 'items'}`}</span>
                     <ChevronRight className="w-3 h-3" />
                   </span>
@@ -371,9 +401,9 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
             {childFiles.map((f) => (
               <li
                 key={`${f.scope}:${f.path}`}
-                className="flex items-center justify-between gap-2 px-2.5 py-1.5 hover:brightness-110"
+                className="group flex items-center justify-between gap-2 px-3 py-2 cc-hover-surface"
                 style={{
-                  backgroundColor: f.recentAction ? 'rgba(74, 222, 128, 0.06)' : 'transparent',
+                  backgroundColor: f.recentAction ? 'var(--status-success-bg)' : undefined,
                 }}
               >
                 <button
@@ -381,29 +411,31 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
                   onClick={() => void handleOpenPreview(f)}
                   className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
                 >
-                  <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />
-                  <span className="font-mono-tech text-[10.5px] truncate" style={{ color: 'var(--text-primary)' }} title={f.path}>
+                  {getFileIcon(f.name)}
+                  <span className="font-mono-tech text-[11px] truncate" style={{ color: 'var(--text-primary)' }} title={f.path}>
                     {f.name}
                   </span>
                   {f.recentAction && (
-                    <span className="px-1 border font-mono-tech text-[8.5px] uppercase shrink-0" style={{ borderColor: 'var(--status-success-muted)', color: 'var(--status-success)' }}>
-                      {f.recentAction === 'created' ? 'NEW' : 'EDITED'}
+                    <span className="px-1.5 py-0.5 rounded-full border font-mono-tech text-[8.5px] uppercase shrink-0" style={{ borderColor: 'rgba(16,185,129,0.35)', color: 'var(--status-success)' }}>
+                      {f.recentAction === 'created' ? 'New' : 'Edited'}
                     </span>
                   )}
                 </button>
                 <div className="flex items-center gap-1 shrink-0">
-                  <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                  <span className="font-mono-tech text-[10px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
                     {formatSize(f.size)}
                   </span>
-                  <button type="button" onClick={() => void handleOpenPreview(f)} className="p-0.5 cursor-pointer" style={{ color: 'var(--accent-primary)' }} title="Preview">
-                    <Eye className="w-3 h-3" />
-                  </button>
-                  <a href={downloadUrl(f)} download={f.name} className="p-0.5" style={{ color: 'var(--text-secondary)' }} title="Download">
-                    <Download className="w-3 h-3" />
-                  </a>
-                  <button type="button" onClick={() => void handleDelete(f)} className="p-0.5 cursor-pointer" style={{ color: 'var(--text-muted)' }} title="Delete">
-                    <Trash2 className="w-3 h-3" />
-                  </button>
+                  <span className="inline-flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity">
+                    <button type="button" onClick={() => void handleOpenPreview(f)} className="p-1 rounded cursor-pointer cc-hover-surface" style={{ color: 'var(--accent-primary)' }} title="Preview">
+                      <Eye className="w-3 h-3" />
+                    </button>
+                    <a href={downloadUrl(f)} download={f.name} className="p-1 rounded cc-hover-surface" style={{ color: 'var(--text-secondary)' }} title="Download">
+                      <Download className="w-3 h-3" />
+                    </a>
+                    <button type="button" onClick={() => void handleDelete(f)} className="p-1 rounded cursor-pointer cc-hover-surface" style={{ color: 'var(--text-muted)' }} title="Delete">
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </span>
                 </div>
               </li>
             ))}

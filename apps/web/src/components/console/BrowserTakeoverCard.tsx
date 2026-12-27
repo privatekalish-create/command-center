@@ -9,66 +9,85 @@ interface BrowserTakeoverCardProps {
 
 export function BrowserTakeoverCard({ payload, onTakeOverInBrowser, onHandBack }: BrowserTakeoverCardProps) {
   const isWaiting = payload.status === 'waiting';
+  const stripeColor = isWaiting ? 'var(--status-info)' : 'var(--status-success)';
+  const tintBg = isWaiting ? 'var(--status-info-bg)' : 'var(--status-success-bg)';
+  const borderCol = isWaiting ? 'rgba(56, 189, 248, 0.30)' : 'var(--border-subtle)';
+
   return (
     <div
       data-testid="browser-takeover-card"
-      className="border control-radius px-4 py-3 space-y-2.5"
+      className="border rounded-xl overflow-hidden flex cc-modal-in"
       style={{
-        backgroundColor: isWaiting ? 'var(--status-danger-bg)' : 'var(--bg-elevated)',
-        borderColor: isWaiting ? 'var(--status-danger)' : 'var(--border-subtle)',
+        backgroundColor: 'var(--bg-panel)',
+        borderColor: borderCol,
+        boxShadow: 'var(--shadow-card)',
       }}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div
-          className="inline-flex items-center gap-1.5 font-mono-tech text-[10.5px] font-bold tracking-wider uppercase"
-          style={{ color: isWaiting ? 'var(--status-danger-text)' : 'var(--status-success)' }}
-        >
-          <Hand className="w-3.5 h-3.5" />
-          {isWaiting
-            ? 'Take Over Needed'
-            : payload.status === 'handed_back'
-              ? 'Control Handed Back'
-              : 'Take Over Cancelled'}
+      <div className="w-[3px] shrink-0" style={{ backgroundColor: stripeColor }} />
+      <div className="flex-1 min-w-0 p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-2 text-[12.5px] font-semibold" style={{ color: stripeColor }}>
+            <span
+              className="w-6 h-6 rounded-md flex items-center justify-center shrink-0"
+              style={{ backgroundColor: tintBg }}
+            >
+              <Hand className="w-3.5 h-3.5" />
+            </span>
+            {isWaiting
+              ? 'Browser takeover needed'
+              : payload.status === 'handed_back'
+                ? 'Control handed back'
+                : 'Takeover cancelled'}
+          </div>
+          {payload.url && (
+            <span
+              className="font-mono-tech text-[10.5px] px-2 py-0.5 rounded-md border truncate max-w-[260px]"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-muted)',
+              }}
+              title={payload.url}
+            >
+              {payload.url}
+            </span>
+          )}
         </div>
-        <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-          {payload.url ? payload.url.slice(0, 60) : 'Browser'}
-        </span>
+
+        <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+          {payload.reason}
+        </p>
+
+        {isWaiting && (
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <button
+              type="button"
+              onClick={() => onTakeOverInBrowser(payload.profileId)}
+              className="h-7 inline-flex items-center gap-1.5 px-3 rounded-md text-[12px] font-medium cursor-pointer hover:brightness-110"
+              style={{
+                backgroundColor: 'var(--accent-primary)',
+                color: '#090a0d',
+              }}
+            >
+              <Globe className="w-3.5 h-3.5" />
+              Take over in Live Browser
+            </button>
+            <button
+              type="button"
+              onClick={() => void onHandBack(payload.profileId)}
+              className="h-7 inline-flex items-center gap-1.5 px-3 rounded-md border text-[12px] font-medium cursor-pointer hover:brightness-110"
+              style={{
+                backgroundColor: 'var(--status-success-bg)',
+                borderColor: 'rgba(16, 185, 129, 0.35)',
+                color: 'var(--status-success)',
+              }}
+            >
+              <Play className="w-3.5 h-3.5" />
+              Hand back to agent
+            </button>
+          </div>
+        )}
       </div>
-
-      <p className="text-xs leading-relaxed" style={{ color: 'var(--text-primary)' }}>
-        {payload.reason}
-      </p>
-
-      {isWaiting && (
-        <div className="flex flex-wrap items-center gap-2 pt-0.5">
-          <button
-            type="button"
-            onClick={() => onTakeOverInBrowser(payload.profileId)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer hover:brightness-125"
-            style={{
-              backgroundColor: 'var(--accent-bg-strong)',
-              borderColor: 'var(--accent-primary)',
-              color: 'var(--accent-primary)',
-            }}
-          >
-            <Globe className="w-3.5 h-3.5" />
-            Take Over in Live Browser
-          </button>
-          <button
-            type="button"
-            onClick={() => void onHandBack(payload.profileId)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer hover:brightness-125"
-            style={{
-              backgroundColor: 'var(--status-success-bg)',
-              borderColor: 'var(--status-success)',
-              color: 'var(--status-success)',
-            }}
-          >
-            <Play className="w-3.5 h-3.5" />
-            Hand Back to Agent
-          </button>
-        </div>
-      )}
     </div>
   );
 }

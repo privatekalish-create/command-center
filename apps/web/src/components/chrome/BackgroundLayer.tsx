@@ -16,6 +16,7 @@ export function BackgroundLayer({ appearance }: BackgroundLayerProps) {
   if (appearance.backgroundSource === 'preset') {
     const preset =
       BACKGROUND_PRESETS.find((p) => p.id === appearance.backgroundPresetId) ?? BACKGROUND_PRESETS[0];
+    const isLight = appearance.baseTheme === 'light';
     return (
       <div
         data-testid="background-layer"
@@ -25,7 +26,11 @@ export function BackgroundLayer({ appearance }: BackgroundLayerProps) {
       >
         <div
           className="absolute inset-0"
-          style={{ backgroundColor: `rgba(5, 7, 12, ${scrimAlpha * 0.65})` }}
+          style={{
+            backgroundColor: isLight
+              ? `rgba(250, 250, 250, ${scrimAlpha * 0.45})`
+              : `rgba(9, 10, 13, ${scrimAlpha * 0.65})`,
+          }}
         />
       </div>
     );

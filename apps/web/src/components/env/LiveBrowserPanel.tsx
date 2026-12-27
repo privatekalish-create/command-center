@@ -159,10 +159,13 @@ export function LiveBrowserPanel({
       }
     };
     return (
-      <div className="p-4 text-xs font-mono-tech text-center space-y-3" style={{ color: 'var(--text-muted)' }}>
-        <div>No browser profile assigned to this agent yet.</div>
+      <div className="p-6 text-center rounded-xl border space-y-3" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+        <div className="w-10 h-10 mx-auto rounded-xl border flex items-center justify-center" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+          <Globe className="w-4 h-4" />
+        </div>
+        <div className="text-[12.5px]">No browser profile assigned to this agent yet.</div>
         {error && (
-          <div className="p-2 border text-[11px] text-left" style={{ backgroundColor: 'var(--status-danger-bg)', borderColor: 'var(--status-danger)', color: 'var(--status-danger-text)' }}>
+          <div className="p-2.5 rounded-lg border text-[11.5px] text-left" style={{ backgroundColor: 'var(--status-danger-bg)', borderColor: 'rgba(244,63,94,0.35)', color: 'var(--status-danger-text)' }}>
             {error}
           </div>
         )}
@@ -171,11 +174,11 @@ export function LiveBrowserPanel({
             type="button"
             disabled={busy}
             onClick={() => void handleCreateProfile()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
-            style={{ backgroundColor: 'var(--accent-bg-strong)', borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}
+            className="h-8 inline-flex items-center gap-1.5 px-3.5 rounded-lg text-[12px] font-medium cursor-pointer disabled:opacity-40 hover:brightness-110"
+            style={{ backgroundColor: 'var(--accent-primary)', color: '#090a0d' }}
           >
-            <Globe className="w-3 h-3" />
-            {busy ? 'PROVISIONING...' : 'CREATE ISOLATED BROWSER'}
+            <Globe className="w-3.5 h-3.5" />
+            {busy ? 'Provisioning…' : 'Create isolated browser'}
           </button>
         )}
       </div>

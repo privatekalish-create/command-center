@@ -101,7 +101,7 @@ function WidgetBody({
     return (
       <div className="space-y-1.5">
         <div className="flex items-baseline gap-2 flex-wrap">
-          <span className="font-mono-tech text-2xl md:text-3xl font-bold tracking-tight" style={{ color }}>
+          <span className="font-mono-tech text-2xl md:text-3xl font-bold tracking-tight tabular-nums" style={{ color }}>
             {String(widget.value)}
           </span>
           {widget.unit && (
@@ -174,9 +174,9 @@ function WidgetBody({
                   {widget.unit ? ` ${widget.unit}` : ''}
                 </span>
               </div>
-              <div className="h-2.5 bg-black/50 border border-white/5 overflow-hidden">
+              <div className="h-2 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--bg-input)' }}>
                 <div
-                  className="h-full transition-all duration-300"
+                  className="h-full rounded-full transition-all duration-300"
                   style={{ width: `${pct}%`, backgroundColor: toneColor(item.tone) }}
                   title={`${item.label}: ${item.value}${widget.unit ? ` ${widget.unit}` : ''}`}
                 />
@@ -534,8 +534,8 @@ export function DashboardView({
     <main className="flex-1 min-w-0 flex flex-col overflow-hidden" style={{ backgroundColor: 'var(--bg-base)' }}>
       {/* Header */}
       <div
-        className="shrink-0 px-4 py-3 border-b space-y-2.5"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+        className="shrink-0 px-5 py-3.5 border-b space-y-2.5"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
@@ -719,26 +719,30 @@ export function DashboardView({
         )}
 
         {dashboard.widgets.length === 0 ? (
-          <div className="border control-radius p-8 text-center font-mono-tech text-xs" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
-            NO WIDGETS YET. ADD ONE ABOVE OR ASK {owner?.name.toUpperCase() ?? 'AN AGENT'} TO BUILD THIS DASHBOARD.
+          <div className="border rounded-2xl p-10 text-center text-[13px]" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)', color: 'var(--text-muted)' }}>
+            No widgets yet. Add one above or ask {owner?.name ?? 'an agent'} to build this dashboard.
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
             {dashboard.widgets.map((widget) => (
               <section
                 key={widget.id}
-                className={`${spanClass(widget.span)} border control-radius p-3.5 flex flex-col justify-between gap-2.5`}
-                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                className={`${spanClass(widget.span)} border rounded-xl p-4 flex flex-col justify-between gap-3 cc-interactive-card`}
+                style={{
+                  backgroundColor: 'var(--bg-panel)',
+                  borderColor: 'var(--border-subtle)',
+                  boxShadow: 'var(--shadow-card)',
+                }}
               >
-                <div className="space-y-2.5">
+                <div className="space-y-3">
                   <div className="flex items-start justify-between gap-2">
-                    <h3 className="font-mono-tech text-[10.5px] font-semibold tracking-[0.12em] uppercase" style={{ color: 'var(--accent-primary)' }}>
+                    <h3 className="cc-section-label">
                       {widget.title}
                     </h3>
                     <button
                       type="button"
                       onClick={() => void handleRemoveWidget(widget.id)}
-                      className="p-0.5 cursor-pointer opacity-60 hover:opacity-100"
+                      className="p-1 rounded cursor-pointer opacity-50 hover:opacity-100 cc-hover-surface"
                       style={{ color: 'var(--text-muted)' }}
                       title="Remove widget"
                       aria-label={`Remove ${widget.title}`}
@@ -749,10 +753,10 @@ export function DashboardView({
                   <WidgetBody widget={widget} resolvedTables={resolvedTables} />
                 </div>
 
-                <div className="pt-2 border-t flex items-center justify-between gap-2 font-mono-tech text-[9px]" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                <div className="pt-2.5 border-t flex items-center justify-between gap-2 font-mono-tech text-[10px] tabular-nums" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
                   <span>
-                    {widget.type.toUpperCase()}
-                    {widget.updatedBy ? ` · BY ${widget.updatedBy.toUpperCase()}` : ''}
+                    {widget.type}
+                    {widget.updatedBy ? ` · ${widget.updatedBy}` : ''}
                   </span>
                   <span>{formatShortTime(widget.updatedAt)}</span>
                 </div>

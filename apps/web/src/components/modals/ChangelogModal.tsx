@@ -31,39 +31,52 @@ export function ChangelogModal({
   const isError = updateState?.status === 'error';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 cc-backdrop-in"
+      style={{ backgroundColor: 'var(--backdrop-bg)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)' }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Changelog & Version History"
-        className="w-full max-w-2xl max-h-[88vh] flex flex-col border panel-radius overflow-hidden"
-        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+        className="w-full max-w-3xl max-h-[88vh] flex flex-col border panel-radius overflow-hidden cc-modal-in"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)', boxShadow: 'var(--shadow-modal)' }}
       >
         <div
-          className="shrink-0 px-4 py-3 border-b flex items-center justify-between"
-          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+          className="shrink-0 px-5 py-3.5 border-b flex items-center justify-between gap-3"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-2">
-            <History className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
-            <h2
-              className="font-mono-tech text-xs font-semibold tracking-[0.16em]"
-              style={{ color: 'var(--accent-primary)' }}
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className="w-8 h-8 rounded-lg flex items-center justify-center border shrink-0"
+              style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)', boxShadow: 'var(--highlight-top)' }}
             >
-              CHANGELOG &amp; VERSION HISTORY
-            </h2>
+              <History className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-[15px] font-semibold tracking-[-0.015em]" style={{ color: 'var(--text-primary)' }}>
+                Changelog
+              </h2>
+              <p className="text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
+                Version history and desktop updater status
+              </p>
+            </div>
           </div>
           <button
             type="button"
             aria-label="Close changelog modal"
             onClick={onClose}
-            className="p-1 cursor-pointer"
+            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer cc-hover-surface"
             style={{ color: 'var(--text-muted)' }}
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+        <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
           {/* Running version & update status card */}
           <div
             className="p-3.5 border control-radius space-y-2.5"

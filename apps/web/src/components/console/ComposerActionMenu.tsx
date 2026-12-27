@@ -106,9 +106,9 @@ export function ComposerActionMenu({
         aria-label="Add attachment or action"
         title="Add image, file, or Teach a Task"
         onClick={() => setOpen((v) => !v)}
-        className="w-9 h-9 flex items-center justify-center border control-radius cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:brightness-115 transition-transform"
+        className="w-8 h-8 flex items-center justify-center border rounded-lg cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed cc-hover-surface transition-transform"
         style={{
-          backgroundColor: open ? 'var(--accent-bg-strong)' : 'var(--bg-elevated)',
+          backgroundColor: open ? 'var(--accent-bg-strong)' : 'transparent',
           borderColor: open ? 'var(--border-focus)' : 'var(--border-subtle)',
           color: open ? 'var(--accent-primary)' : 'var(--text-secondary)',
         }}
@@ -121,10 +121,11 @@ export function ComposerActionMenu({
           role="menu"
           aria-label="Composer actions"
           onKeyDown={handleMenuKeyDown}
-          className="absolute bottom-full left-0 mb-2 w-56 max-w-[calc(100vw-2rem)] border control-radius p-1.5 shadow-2xl z-40 space-y-0.5"
+          className="absolute bottom-full left-0 mb-2 w-56 max-w-[calc(100vw-2rem)] border rounded-xl p-1.5 z-40 space-y-0.5 cc-modal-in"
           style={{
-            backgroundColor: 'var(--bg-surface)',
+            backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-default)',
+            boxShadow: 'var(--shadow-popover)',
           }}
         >
           {items.map((item, idx) => (

@@ -9,9 +9,26 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.16.1';
+export const APP_VERSION = '0.17.0';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.17.0',
+    date: '2026-12-27',
+    title: 'Linear / Raycast Obsidian Dark UI Redesign & Global Command Palette',
+    changes: {
+      changed: [
+        '**Stepped Obsidian Dark Surfaces & Typography (`theme.css`, `themeEngine.ts`):** Moved to refined neutral charcoal/obsidian elevation steps (`#090a0d`–`#1a1e26`), translucent 1px hairlines, specular top highlights, `Inter` + `JetBrains Mono` hierarchy, `tabular-nums`, snappy transitions respecting `prefers-reduced-motion`, and updated `dark`, `light`, and `high-contrast` modes with automatic WCAG contrast checks across all 6 accent presets.',
+        '**Slim `TopStatusBar` & Collapsible `RosterRail` (`TopStatusBar.tsx`, `RosterRail.tsx`, `App.tsx`):** Streamlined the top bar to a quiet `46px` strip with active context breadcrumb, `Ctrl+K` Command Palette trigger, and compact utility popovers (Notifications, GPU, Auth, Ops, Inspector, Settings). Upgraded the left sidebar into a collapsible `248px` / `60px` icon rail with inline filtering and a pinned tools footer.',
+        '**Editorial `OperationsConsole` & High-Signal Action Cards (`OperationsConsole.tsx`, `AgentActivityBox.tsx`, `ApprovalCard.tsx`, `BrowserTakeoverCard.tsx`, `TeachDraftCard.tsx`):** Centered a `max-w-3xl` reading column with an empty-chat hero and 4 quick-start prompt pills, fenced code-block language headers with one-click Copy, hover Copy/Resend/Edit actions, a floating Jump-to-latest pill, a floating rounded-2xl auto-growing composer, collapsed single-line activity pills, and left-striped human-in-the-loop cards.',
+        '**Resizable `IntelDrawer` & Bento `DashboardView` (`IntelDrawer.tsx`, `TerminalPanel.tsx`, `FilesPanel.tsx`, `ActivityPanel.tsx`, `LiveBrowserPanel.tsx`, `DashboardView.tsx`):** Added persisted drag-to-resize workspace layout, matched xterm ANSI palette to obsidian tokens, upgraded file-type icons and breadcrumbs in `FilesPanel`, refined framed live browser/desktop toolbars, and upgraded dashboards to uniform bento cards.',
+        '**Unified Modal Suite (`apps/web/src/components/modals/*`, `AttachmentPreviewModal.tsx`):** Migrated all 14 modals and attachment preview onto the shared `DialogShell` with backdrop blur, sticky headers/footers, left vertical tab rails, and grouped setting rows.',
+      ],
+      added: [
+        '**Reusable UI Primitives & Global Command Palette (`apps/web/src/components/ui/*`):** Added `DialogShell`, `SettingGroup`, `SettingRow`, `Button`, `Badge`, `Tooltip`, `EmptyState`, `Skeleton`, and a keyboard-navigable Raycast-style `CommandPalette` (`Ctrl+K` / `Cmd+K`) to jump between agents, channels, dashboards, modals, and quick actions.',
+      ],
+    },
+  },
   {
     version: '0.16.1',
     date: '2026-12-27',

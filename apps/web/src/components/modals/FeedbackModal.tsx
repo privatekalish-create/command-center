@@ -227,74 +227,78 @@ export function FeedbackModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6"
-      style={{ backgroundColor: 'rgba(0, 0, 0, 0.65)', backdropFilter: 'blur(4px)' }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 cc-backdrop-in"
+      style={{ backgroundColor: 'var(--backdrop-bg)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)' }}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[88vh] flex flex-col border panel-radius overflow-hidden shadow-2xl"
-        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Feedback Hub"
+        className="w-full max-w-4xl max-h-[88vh] flex flex-col border panel-radius overflow-hidden cc-modal-in"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)', boxShadow: 'var(--shadow-modal)' }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div
-          className="flex items-center justify-between px-4 py-3 border-b shrink-0"
-          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-elevated)' }}
+          className="flex items-center justify-between px-5 py-3.5 border-b shrink-0 gap-3"
+          style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }}
         >
-          <div className="flex items-center gap-2.5">
-            <Bug className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 className="font-display text-sm font-bold tracking-[0.1em]" style={{ color: 'var(--accent-primary)' }}>
-                  FEEDBACK HUB
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg flex items-center justify-center border shrink-0" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}>
+              <Bug className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-[15px] font-semibold tracking-[-0.015em]" style={{ color: 'var(--text-primary)' }}>
+                  Feedback Hub
                 </h2>
                 <span
-                  className="px-1.5 py-0.5 border control-radius font-mono-tech text-[9px] font-semibold tracking-wider"
+                  className="px-2 py-0.5 border rounded-full text-[10px] font-medium"
                   style={{
                     backgroundColor: githubSubmitMode === 'auto' ? 'var(--status-success-bg)' : 'var(--accent-bg)',
-                    borderColor: githubSubmitMode === 'auto' ? 'var(--status-success)' : 'var(--accent-primary)',
+                    borderColor: githubSubmitMode === 'auto' ? 'rgba(16,185,129,0.3)' : 'color-mix(in srgb, var(--accent-primary) 30%, transparent)',
                     color: githubSubmitMode === 'auto' ? 'var(--status-success)' : 'var(--accent-primary)',
                   }}
                 >
-                  {githubSubmitMode === 'auto' ? 'AUTO-SUBMIT' : 'APPROVAL CARD'}
+                  {githubSubmitMode === 'auto' ? 'Auto-submit' : 'Approval card'}
                 </span>
                 {defaultRelayUrl.trim() && (
                   <span
-                    className="px-1.5 py-0.5 border control-radius font-mono-tech text-[9px] font-semibold tracking-wider"
+                    className="px-2 py-0.5 border rounded-full text-[10px] font-medium"
                     style={{
-                      backgroundColor: 'var(--bg-surface)',
-                      borderColor: 'var(--border-default)',
-                      color: 'var(--accent-primary)',
+                      backgroundColor: 'var(--bg-panel)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
                     }}
                   >
-                    RELAY
+                    Relay
                   </span>
                 )}
               </div>
-              <p className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                Agent & user bug reports and feature requests (sanitized diagnostics, optional GitHub export)
+              <p className="text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
+                Bug reports and feature requests with sanitized diagnostics
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setShowCreate((v) => !v)}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 border control-radius font-mono-tech text-[10.5px] font-semibold tracking-wider cursor-pointer hover:brightness-110"
+              className="h-7 flex items-center gap-1.5 px-2.5 rounded-md text-[12px] font-medium cursor-pointer hover:brightness-110"
               style={{
-                backgroundColor: 'var(--accent-bg)',
-                borderColor: 'var(--accent-primary)',
-                color: 'var(--accent-primary)',
+                backgroundColor: 'var(--accent-primary)',
+                color: '#090a0d',
               }}
             >
               <Plus className="w-3.5 h-3.5" />
-              NEW REPORT
+              New report
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 border control-radius cursor-pointer hover:brightness-115"
-              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer cc-hover-surface"
+              style={{ color: 'var(--text-muted)' }}
               aria-label="Close Feedback Hub"
             >
               <X className="w-4 h-4" />

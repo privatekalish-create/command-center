@@ -109,17 +109,17 @@ export function ApprovalModeSwitcher({
         }
         onClick={() => setOpen((v) => !v)}
         disabled={saving}
-        className="inline-flex items-center gap-1.5 px-2 py-1 border control-radius font-mono-tech text-[10px] font-semibold tracking-wider cursor-pointer hover:brightness-115 transition-colors disabled:opacity-50"
+        className="inline-flex items-center gap-1.5 px-2 py-1 border rounded-md text-[11px] font-medium cursor-pointer cc-hover-surface disabled:opacity-50"
         style={{
           backgroundColor: isUnrestricted
             ? 'var(--status-danger-bg)'
             : isSmartAuto
               ? 'var(--status-success-bg)'
-              : 'var(--bg-elevated)',
+              : 'transparent',
           borderColor: isUnrestricted
-            ? 'var(--status-danger)'
+            ? 'rgba(244, 63, 94, 0.35)'
             : isSmartAuto
-              ? 'var(--status-success-muted)'
+              ? 'rgba(16, 185, 129, 0.3)'
               : 'var(--border-subtle)',
           color: isUnrestricted
             ? 'var(--status-danger-text)'
@@ -147,10 +147,11 @@ export function ApprovalModeSwitcher({
           role="menu"
           data-testid="composer-approval-mode-menu"
           aria-label={`Approval mode options for ${agentName}`}
-          className="absolute right-0 bottom-full mb-2 w-80 max-w-[calc(100vw-2rem)] border control-radius p-1.5 space-y-1 z-50 shadow-xl"
+          className="absolute right-0 bottom-full mb-2 w-80 max-w-[calc(100vw-2rem)] border rounded-xl p-1.5 space-y-1 z-50 cc-modal-in"
           style={{
-            backgroundColor: 'var(--bg-panel)',
-            borderColor: 'var(--border-focus)',
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-default)',
+            boxShadow: 'var(--shadow-popover)',
           }}
         >
           <div className="px-2 py-1 flex items-center justify-between border-b" style={{ borderColor: 'var(--border-subtle)' }}>

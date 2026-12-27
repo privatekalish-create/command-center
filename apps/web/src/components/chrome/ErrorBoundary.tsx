@@ -32,14 +32,15 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     return (
       <div
         className="min-h-screen w-full flex items-center justify-center p-6"
-        style={{ backgroundColor: 'var(--bg-base, #0b0d11)', color: 'var(--text-primary, #e2e8f0)' }}
+        style={{ backgroundColor: 'var(--bg-base, #090a0d)', color: 'var(--text-primary, #f4f5f7)' }}
         role="alert"
       >
         <div
-          className="w-full max-w-xl p-6 border panel-radius space-y-4 shadow-2xl"
+          className="w-full max-w-xl p-6 border panel-radius space-y-4"
           style={{
-            backgroundColor: 'var(--bg-surface, #11141b)',
-            borderColor: 'var(--status-danger, #ef4444)',
+            backgroundColor: 'var(--bg-surface, #0f1115)',
+            borderColor: 'var(--border-default, rgba(255,255,255,0.12))',
+            boxShadow: 'var(--shadow-modal)',
           }}
         >
           <div className="flex items-start gap-3">

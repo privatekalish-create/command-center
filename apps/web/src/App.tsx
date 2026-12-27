@@ -36,10 +36,30 @@ import {
   type ThemeMode,
   type ToolActivityEvent,
 } from '@command-center/shared';
-import { Bell, X } from 'lucide-react';
+import {
+  BarChart3,
+  Bell,
+  Bug,
+  Clock,
+  Hash,
+  KeyRound,
+  LayoutDashboard,
+  MessageSquarePlus,
+  Moon,
+  PanelRight,
+  Plug,
+  Plus,
+  Server,
+  Settings,
+  Table2,
+  X,
+} from 'lucide-react';
 import { BackgroundLayer } from './components/chrome/BackgroundLayer.js';
-import { TopStatusBar } from './components/chrome/TopStatusBar.js';
+import { TopStatusBar, type ActiveContextInfo } from './components/chrome/TopStatusBar.js';
 import { RosterRail } from './components/chrome/RosterRail.js';
+import { CommandPalette, type CommandItem } from './components/ui/CommandPalette.js';
+import { SkeletonCard } from './components/ui/Skeleton.js';
+import { AgentAvatarIcon } from './components/icons/AgentAvatarIcon.js';
 import { OperationsConsole } from './components/console/OperationsConsole.js';
 import { DashboardView } from './components/dashboards/DashboardView.js';
 import { IntelDrawer, type IntelTab } from './components/intel/IntelDrawer.js';
@@ -126,8 +146,20 @@ export function App() {
   const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [feedbackReports, setFeedbackReports] = useState<FeedbackReportRecord[]>([]);
 
-  // Responsive default: keep right drawer collapsed on narrow tablet/mobile widths (<1280px)
-  const [intelOpen, setIntelOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true));
+  // Responsive default: persist desktop preference, collapse on narrow widths (<1280px)
+  const [intelOpen, setIntelOpen] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    if (window.innerWidth < 1280) return false;
+    try {
+      const saved = localStorage.getItem('cc_intel_open');
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // ignore
+    }
+    return true;
+  });
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [intelTab, setIntelTab] = useState<IntelTab>('soul');
   const [rosterMobileOpen, setRosterMobileOpen] = useState(false);
   const [providersModalOpen, setProvidersModalOpen] = useState(false);
@@ -178,10 +210,15 @@ export function App() {
     return () => mq.removeEventListener?.('change', onChange);
   }, [globalSettings.appearance]);
 
-  // Keyboard shortcuts: Ctrl+, opens Settings; Ctrl+/-/0 adjusts Global UI Scale
+  // Keyboard shortcuts: Ctrl+K opens Command Palette; Ctrl+, opens Settings; Ctrl+/-/0 adjusts Global UI Scale
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+        return;
+      }
       if (e.key === ',') {
         e.preventDefault();
         setSettingsInitialTab('appearance');
@@ -1037,6 +1074,213 @@ export function App() {
   const runningJobsCount = jobs.filter((j) => j.status === 'running' || j.status === 'queued' || j.status === 'awaiting_approval').length;
   const onlineAgentsCount = agents.filter((a) => a.status !== 'offline').length;
 
+  const activeDashboard = selectedDashboardId
+    ? dashboards.find((d) => d.id === selectedDashboardId) ?? null
+    : null;
+  const activeContextModelId =
+    selectedAgent?.modelOverride ||
+    (typeof selectedProvider?.config?.model === 'string' && selectedProvider.config.model.trim()) ||
+    '';
+  const activeContextModelLabel = activeContextModelId
+    ? selectedProvider?.modelCatalog?.find((m) => m.id.toLowerCase() === activeContextModelId.toLowerCase())?.label ||
+      activeContextModelId.replace(/^accounts\/[^/]+\/models\//, '')
+    : null;
+  const activeContext: ActiveContextInfo | null = activeDashboard
+    ? { kind: 'dashboard', title: activeDashboard.title }
+    : activeRoom
+      ? { kind: 'room', title: activeRoom.name }
+      : selectedAgent
+        ? {
+            kind: 'agent',
+            title: selectedAgent.name,
+            status: selectedAgent.status,
+            modelLabel: activeContextModelLabel,
+          }
+        : null;
+
+  const queuedCountByChannel: Record<string, number> = {};
+  for (const [chId, list] of Object.entries(queueByChannel)) {
+    if (list.length > 0) queuedCountByChannel[chId] = list.length;
+  }
+  const hasRateLimitedProvider = providerTelemetry.some((p) => p.enabled && p.healthStatus === 'rate_limited');
+  const openFeedbackCount = feedbackReports.filter((r) => r.status === 'open').length;
+
+  const commandItems: CommandItem[] = [
+    ...agents.map((a) => ({
+      id: `agent-${a.id}`,
+      group: 'Agents',
+      label: a.name,
+      subtitle: a.role,
+      keywords: a.division,
+      icon: <AgentAvatarIcon icon={a.icon} status={a.status} size={18} />,
+      statusDot:
+        a.status === 'executing'
+          ? ('working' as const)
+          : a.status === 'awaiting_auth'
+            ? ('approval' as const)
+            : a.status === 'offline'
+              ? ('offline' as const)
+              : undefined,
+      onSelect: () => {
+        setSelectedDashboardId(null);
+        setSelectedRoomId(null);
+        setSelectedAgentId(a.id);
+      },
+    })),
+    ...channels
+      .filter((c) => c.kind === 'room')
+      .map((room) => ({
+        id: `room-${room.id}`,
+        group: 'Channels',
+        label: `#${room.name}`,
+        subtitle: `${room.memberAgentIds.length} member${room.memberAgentIds.length === 1 ? '' : 's'}`,
+        icon: <Hash className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          setSelectedDashboardId(null);
+          setSelectedRoomId(room.id);
+        },
+      })),
+    ...dashboards.map((dash) => ({
+      id: `dash-${dash.id}`,
+      group: 'Dashboards',
+      label: dash.title,
+      subtitle: `${dash.widgets.length} widget${dash.widgets.length === 1 ? '' : 's'}`,
+      icon: <LayoutDashboard className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        setSelectedRoomId(null);
+        setSelectedDashboardId(dash.id);
+      },
+    })),
+    {
+      id: 'act-new-agent',
+      group: 'Quick Actions',
+      label: 'Create new agent',
+      subtitle: 'Configure identity, model, tools & environment',
+      icon: <Plus className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        setEditingAgent(null);
+        setAgentModalOpen(true);
+      },
+    },
+    ...(selectedAgent && !activeRoom
+      ? [
+          {
+            id: 'act-fresh-chat',
+            group: 'Quick Actions',
+            label: `Start fresh chat with ${selectedAgent.name}`,
+            subtitle: 'Archive current thread and open a clean session',
+            icon: <MessageSquarePlus className="w-3.5 h-3.5" />,
+            onSelect: () => {
+              void api.startFreshChat(selectedAgent.id, { carryOverSummary: false }).then(() =>
+                Promise.all([
+                  refreshAgentSessions(selectedAgent.id),
+                  selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+                ]),
+              );
+            },
+          },
+        ]
+      : []),
+    {
+      id: 'act-toggle-intel',
+      group: 'Quick Actions',
+      label: intelOpen ? 'Hide right inspector' : 'Show right inspector',
+      subtitle: 'Browser, desktop, terminal, files & ops',
+      icon: <PanelRight className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        setIntelOpen((v) => {
+          const next = !v;
+          try {
+            localStorage.setItem('cc_intel_open', next ? '1' : '0');
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+      },
+    },
+    {
+      id: 'act-cycle-theme',
+      group: 'Quick Actions',
+      label: 'Cycle color theme',
+      subtitle: `Current: ${themeMode}`,
+      icon: <Moon className="w-3.5 h-3.5" />,
+      onSelect: cycleTheme,
+    },
+    {
+      id: 'tool-settings',
+      group: 'Tools & Settings',
+      label: 'Global Settings',
+      subtitle: 'Appearance, memory, security, environments & backups',
+      icon: <Settings className="w-3.5 h-3.5" />,
+      shortcut: 'Ctrl+,',
+      onSelect: () => {
+        setSettingsInitialTab('appearance');
+        setSettingsModalOpen(true);
+      },
+    },
+    {
+      id: 'tool-providers',
+      group: 'Tools & Settings',
+      label: 'Model Providers',
+      subtitle: 'Subscriptions, API keys, Fireworks custom models & local GPUs',
+      icon: <Server className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        setFocusProviderId(null);
+        setFocusProviderFamily(null);
+        setProvidersModalOpen(true);
+      },
+    },
+    {
+      id: 'tool-mcp',
+      group: 'Tools & Settings',
+      label: 'MCP Hub & Connectors',
+      subtitle: 'Composio, toolkits, MCP servers & allowlists',
+      icon: <Plug className="w-3.5 h-3.5" />,
+      onSelect: () => setMcpModalOpen(true),
+    },
+    {
+      id: 'tool-vault',
+      group: 'Tools & Settings',
+      label: 'Encrypted Vault',
+      subtitle: 'AES-256-GCM credentials, API keys & cards',
+      icon: <KeyRound className="w-3.5 h-3.5" />,
+      onSelect: () => setVaultModalOpen(true),
+    },
+    {
+      id: 'tool-automation',
+      group: 'Tools & Settings',
+      label: 'Automations & Webhooks',
+      subtitle: `${scheduledRoutines} enabled routine${scheduledRoutines === 1 ? '' : 's'}`,
+      icon: <Clock className="w-3.5 h-3.5" />,
+      onSelect: () => setAutomationModalOpen(true),
+    },
+    {
+      id: 'tool-tables',
+      group: 'Tools & Settings',
+      label: 'Shared Tables',
+      subtitle: 'Structured agent-maintained datasets',
+      icon: <Table2 className="w-3.5 h-3.5" />,
+      onSelect: () => setTablesModalOpen(true),
+    },
+    {
+      id: 'tool-telemetry',
+      group: 'Tools & Settings',
+      label: 'Telemetry & Remote Access',
+      subtitle: 'Token usage, costs, Tailscale & bearer auth',
+      icon: <BarChart3 className="w-3.5 h-3.5" />,
+      onSelect: () => setTelemetryModalOpen(true),
+    },
+    {
+      id: 'tool-feedback',
+      group: 'Tools & Settings',
+      label: 'Feedback Hub',
+      subtitle: `${openFeedbackCount} open report${openFeedbackCount === 1 ? '' : 's'}`,
+      icon: <Bug className="w-3.5 h-3.5" />,
+      onSelect: () => setFeedbackModalOpen(true),
+    },
+  ];
+
   const hasActiveBackground =
     globalSettings.appearance.backgroundSource === 'preset' ||
     (globalSettings.appearance.backgroundSource === 'image' && Boolean(globalSettings.appearance.backgroundImageId)) ||
@@ -1067,10 +1311,15 @@ export function App() {
   if (authState === 'checking') {
     return (
       <div
-        className="min-h-screen flex items-center justify-center font-mono-tech text-xs tracking-[0.16em]"
-        style={{ backgroundColor: 'var(--bg-app, #0b0d11)', color: 'var(--text-muted, #94a3b8)' }}
+        className="min-h-screen flex items-center justify-center p-6"
+        style={{ backgroundColor: 'var(--bg-base, #090a0d)' }}
       >
-        VERIFYING SESSION...
+        <div className="w-full max-w-sm space-y-3">
+          <SkeletonCard lines={2} />
+          <div className="text-center text-[12px]" style={{ color: 'var(--text-muted, #6c7486)' }}>
+            Connecting to Command Center…
+          </div>
+        </div>
       </div>
     );
   }
@@ -1079,31 +1328,32 @@ export function App() {
     return (
       <div
         className="min-h-screen flex items-center justify-center p-4"
-        style={{ backgroundColor: 'var(--bg-app, #0b0d11)', color: 'var(--text-primary, #f1f5f9)' }}
+        style={{ backgroundColor: 'var(--bg-base, #090a0d)', color: 'var(--text-primary, #f4f5f7)' }}
       >
         <form
           onSubmit={(e) => void handleBrowserLogin(e)}
-          className="w-full max-w-md border panel-radius p-6 space-y-4"
-          style={{ backgroundColor: 'var(--bg-surface, #11151d)', borderColor: 'var(--border-default, #2a3140)' }}
+          className="w-full max-w-md border rounded-2xl p-6 space-y-4 cc-modal-in"
+          style={{
+            backgroundColor: 'var(--bg-panel, #13161c)',
+            borderColor: 'var(--border-default, rgba(255,255,255,0.12))',
+            boxShadow: 'var(--shadow-modal)',
+          }}
         >
           <div className="space-y-1">
-            <h1
-              className="font-mono-tech text-xs font-semibold tracking-[0.18em]"
-              style={{ color: 'var(--accent-primary, #60a5fa)' }}
-            >
-              COMMAND CENTER // BROWSER SIGN-IN
+            <h1 className="text-[16px] font-semibold tracking-[-0.015em]" style={{ color: 'var(--text-primary, #f4f5f7)' }}>
+              Sign in to Command Center
             </h1>
-            <p className="text-xs" style={{ color: 'var(--text-secondary, #cbd5e1)' }}>
-              Remote / Tailscale Bearer Auth is enabled. Paste your bearer token to start a secure browser session cookie.
+            <p className="text-[13px] leading-relaxed" style={{ color: 'var(--text-secondary, #a1a8b8)' }}>
+              Remote Bearer Auth is enabled. Paste your token to start a secure session cookie.
             </p>
           </div>
           {loginError && (
             <div
-              className="p-2 border text-xs"
+              className="p-2.5 rounded-lg border text-[12px]"
               style={{
-                backgroundColor: 'var(--status-danger-bg, rgba(239,68,68,0.12))',
-                borderColor: 'var(--status-danger, #ef4444)',
-                color: 'var(--status-danger-text, #fca5a5)',
+                backgroundColor: 'var(--status-danger-bg)',
+                borderColor: 'rgba(244,63,94,0.35)',
+                color: 'var(--status-danger-text)',
               }}
             >
               {loginError}
@@ -1115,27 +1365,26 @@ export function App() {
             value={loginToken}
             onChange={(e) => setLoginToken(e.target.value)}
             placeholder="cc_..."
-            className="w-full px-3 py-2 border font-mono-tech text-xs outline-none"
+            className="w-full px-3 py-2 rounded-lg border font-mono-tech text-[12.5px] outline-none"
             style={{
-              backgroundColor: 'var(--bg-input, #0b0d11)',
-              borderColor: 'var(--border-subtle, #2a3140)',
-              color: 'var(--text-primary, #f1f5f9)',
+              backgroundColor: 'var(--bg-input, #0c0e12)',
+              borderColor: 'var(--border-default, rgba(255,255,255,0.12))',
+              color: 'var(--text-primary, #f4f5f7)',
             }}
           />
           <button
             type="submit"
             disabled={loginBusy}
-            className="w-full py-2 border control-radius font-mono-tech text-xs font-semibold tracking-wider cursor-pointer disabled:opacity-50"
+            className="w-full py-2 rounded-lg text-[13px] font-medium cursor-pointer disabled:opacity-50 hover:brightness-110 transition-all"
             style={{
-              backgroundColor: 'var(--accent-bg-strong, rgba(96,165,250,0.2))',
-              borderColor: 'var(--accent-primary, #60a5fa)',
-              color: 'var(--accent-primary, #60a5fa)',
+              backgroundColor: 'var(--accent-primary, #60a5fa)',
+              color: '#090a0d',
             }}
           >
-            {loginBusy ? 'SIGNING IN...' : 'SIGN IN'}
+            {loginBusy ? 'Signing in…' : 'Sign in'}
           </button>
-          <p className="text-[11px]" style={{ color: 'var(--text-muted, #94a3b8)' }}>
-            Find or rotate this token on the host desktop app under <strong>Global Settings &gt; Vault &amp; Security</strong> or <strong>Telemetry</strong>.
+          <p className="text-[11.5px]" style={{ color: 'var(--text-muted, #6c7486)' }}>
+            Find or rotate this token on the host desktop app under <strong>Settings → Vault &amp; Security</strong>.
           </p>
         </form>
       </div>
@@ -1148,6 +1397,7 @@ export function App() {
       <div className="app-shell">
       <TopStatusBar
         connected={connected}
+        activeContext={activeContext}
         onlineAgents={onlineAgentsCount}
         totalAgents={agents.length}
         runningJobs={runningJobsCount}
@@ -1182,6 +1432,11 @@ export function App() {
             .catch(() => {});
         }}
         onCycleTheme={cycleTheme}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onOpenSettings={() => {
+          setSettingsInitialTab('appearance');
+          setSettingsModalOpen(true);
+        }}
         onOpenProviders={() => {
           setFocusProviderId(null);
           setFocusProviderFamily(null);
@@ -1216,7 +1471,17 @@ export function App() {
           setIntelOpen(true);
         }}
         onToggleRoster={() => setRosterMobileOpen((v) => !v)}
-        onToggleIntel={() => setIntelOpen((v) => !v)}
+        onToggleIntel={() => {
+          setIntelOpen((v) => {
+            const next = !v;
+            try {
+              localStorage.setItem('cc_intel_open', next ? '1' : '0');
+            } catch {
+              // ignore
+            }
+            return next;
+          });
+        }}
         onStopAll={() => void api.cancelAllJobs()}
         intelOpen={intelOpen}
         appVersion={changelogVersion}
@@ -1234,6 +1499,11 @@ export function App() {
           selectedAgentId={activeRoom || selectedDashboardId ? null : selectedAgentId}
           selectedChannelId={selectedDashboardId ? null : selectedRoomId}
           selectedDashboardId={selectedDashboardId}
+          queuedCountByChannel={queuedCountByChannel}
+          scheduledRoutines={scheduledRoutines}
+          openFeedbackCount={openFeedbackCount}
+          outdatedCliCount={outdatedCliCount}
+          hasRateLimitedProvider={hasRateLimitedProvider}
           onSelectAgent={(id) => {
             setSelectedDashboardId(null);
             setSelectedRoomId(null);
@@ -1257,6 +1527,17 @@ export function App() {
             setSettingsInitialTab('appearance');
             setSettingsModalOpen(true);
           }}
+          onOpenProviders={() => {
+            setFocusProviderId(null);
+            setFocusProviderFamily(null);
+            setProvidersModalOpen(true);
+          }}
+          onOpenMcpHub={() => setMcpModalOpen(true)}
+          onOpenAutomation={() => setAutomationModalOpen(true)}
+          onOpenVault={() => setVaultModalOpen(true)}
+          onOpenTables={() => setTablesModalOpen(true)}
+          onOpenTelemetry={() => setTelemetryModalOpen(true)}
+          onOpenFeedback={() => setFeedbackModalOpen(true)}
           mobileOpen={rosterMobileOpen}
           onCloseMobile={() => setRosterMobileOpen(false)}
         />
@@ -1496,41 +1777,60 @@ export function App() {
       {/* Live Toast Notifications */}
       {toasts.length > 0 && (
         <div className="fixed bottom-4 right-4 z-50 space-y-2 w-80 max-w-[90vw] pointer-events-none">
-          {toasts.map((t) => (
-            <div
-              key={t.id}
-              className="pointer-events-auto border control-radius p-3 shadow-2xl space-y-1"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                borderColor:
-                  t.level === 'approval' || t.level === 'error'
-                    ? 'var(--status-danger)'
-                    : t.level === 'warning'
-                      ? 'var(--accent-primary)'
-                      : 'var(--status-success-muted)',
-              }}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <span className="font-mono-tech text-[10px] font-semibold flex items-center gap-1.5" style={{ color: 'var(--accent-primary)' }}>
-                  <Bell className="w-3 h-3" />
-                  {t.title}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
-                  className="cursor-pointer"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  <X className="w-3 h-3" />
-                </button>
+          {toasts.map((t) => {
+            const stripeColor =
+              t.level === 'approval'
+                ? 'var(--status-warning)'
+                : t.level === 'error'
+                  ? 'var(--status-danger)'
+                  : t.level === 'warning'
+                    ? 'var(--status-warning)'
+                    : 'var(--status-success)';
+            return (
+              <div
+                key={t.id}
+                className="pointer-events-auto border rounded-xl overflow-hidden flex cc-toast-in"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-default)',
+                  boxShadow: 'var(--shadow-popover)',
+                }}
+              >
+                <div className="w-[3px] shrink-0" style={{ backgroundColor: stripeColor }} />
+                <div className="flex-1 min-w-0 p-3 space-y-1">
+                  <div className="flex items-start justify-between gap-2">
+                    <span
+                      className="text-[12px] font-semibold flex items-center gap-1.5"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      <Bell className="w-3.5 h-3.5 shrink-0" style={{ color: stripeColor }} />
+                      <span className="truncate">{t.title}</span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Dismiss notification"
+                      onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+                      className="w-5 h-5 rounded flex items-center justify-center cursor-pointer cc-hover-surface shrink-0"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                  <p className="text-[12px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                    {t.body}
+                  </p>
+                </div>
               </div>
-              <p className="text-[11px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
-                {t.body}
-              </p>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        items={commandItems}
+      />
 
       <AgentModal
         open={agentModalOpen}

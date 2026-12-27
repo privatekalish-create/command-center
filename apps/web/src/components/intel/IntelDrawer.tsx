@@ -375,7 +375,7 @@ export function IntelDrawer({
       {/* Tab Header */}
       <div
         className="shrink-0 flex items-center gap-1 border-b px-1.5"
-        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}
+        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }}
       >
         <div
           ref={tabStripRef}
@@ -393,18 +393,20 @@ export function IntelDrawer({
                 type="button"
                 title={tab.title}
                 onClick={() => onTabChange(tab.id)}
-                className="relative shrink-0 flex items-center gap-1.5 px-2.5 py-2.5 font-mono-tech text-[10px] font-semibold tracking-[0.12em] cursor-pointer whitespace-nowrap border-b-2"
+                className="relative shrink-0 flex items-center gap-1.5 px-2.5 py-2.5 font-mono-tech text-[10px] font-medium tracking-[0.06em] cursor-pointer whitespace-nowrap border-b-2 transition-colors"
                 style={{
                   borderColor: active ? 'var(--accent-primary)' : 'transparent',
-                  color: active ? 'var(--accent-primary)' : 'var(--text-muted)',
+                  color: active ? 'var(--text-primary)' : 'var(--text-muted)',
                 }}
               >
-                {tab.icon}
+                <span style={{ color: active ? 'var(--accent-primary)' : 'var(--text-muted)' }}>
+                  {tab.icon}
+                </span>
                 {tab.label}
                 {tab.badge && (
                   <span
                     className="w-1.5 h-1.5 rounded-full"
-                    style={{ backgroundColor: 'var(--status-danger)' }}
+                    style={{ backgroundColor: 'var(--status-warning)' }}
                   />
                 )}
               </button>
@@ -1163,9 +1165,16 @@ export function IntelDrawer({
                 e.preventDefault();
                 setIsDraggingSplit(true);
               }}
-              className="hidden xl:block w-1.5 h-full shrink-0 cursor-col-resize hover:opacity-100 opacity-30 transition-opacity"
-              style={{ backgroundColor: isDraggingSplit ? 'var(--accent-primary)' : 'var(--border-default)' }}
-            />
+              className="hidden xl:flex w-1.5 h-full shrink-0 cursor-col-resize items-center justify-center group"
+              style={{ backgroundColor: 'transparent' }}
+            >
+              <span
+                className="w-[2px] h-full transition-colors"
+                style={{
+                  backgroundColor: isDraggingSplit ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                }}
+              />
+            </div>
             {drawerBody}
           </div>
         </div>

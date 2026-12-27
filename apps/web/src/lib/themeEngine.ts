@@ -10,12 +10,12 @@ export interface AccentPreset {
 }
 
 export const ACCENT_PRESETS: readonly AccentPreset[] = [
-  { id: 'slate-blue', label: 'Slate Blue', accentColor: '#60a5fa', surfaceTint: '#11141b', userBubbleColor: '#1d3557', agentBubbleColor: '#191e29' },
-  { id: 'emerald', label: 'Emerald', accentColor: '#22c55e', surfaceTint: '#0e1713', userBubbleColor: '#123824', agentBubbleColor: '#14201a' },
-  { id: 'amber', label: 'Amber', accentColor: '#f59e0b', surfaceTint: '#17140f', userBubbleColor: '#3b2b10', agentBubbleColor: '#211c15' },
-  { id: 'crimson', label: 'Crimson', accentColor: '#ef4444', surfaceTint: '#171012', userBubbleColor: '#3d151b', agentBubbleColor: '#211619' },
-  { id: 'violet', label: 'Violet', accentColor: '#a78bfa', surfaceTint: '#13111a', userBubbleColor: '#2d204d', agentBubbleColor: '#1c1826' },
-  { id: 'neutral', label: 'Neutral', accentColor: '#94a3b8', surfaceTint: '#121316', userBubbleColor: '#272b33', agentBubbleColor: '#1b1d22' },
+  { id: 'slate-blue', label: 'Indigo Blue', accentColor: '#60a5fa', surfaceTint: '#0f1115', userBubbleColor: '#172336', agentBubbleColor: '#13161c' },
+  { id: 'emerald', label: 'Emerald', accentColor: '#34d399', surfaceTint: '#0d1211', userBubbleColor: '#102921', agentBubbleColor: '#121816' },
+  { id: 'amber', label: 'Amber', accentColor: '#f59e0b', surfaceTint: '#12100d', userBubbleColor: '#2d2210', agentBubbleColor: '#181511' },
+  { id: 'crimson', label: 'Rose', accentColor: '#f43f5e', surfaceTint: '#130e10', userBubbleColor: '#2e141c', agentBubbleColor: '#191315' },
+  { id: 'violet', label: 'Violet', accentColor: '#a78bfa', surfaceTint: '#100f15', userBubbleColor: '#211938', agentBubbleColor: '#15131c' },
+  { id: 'neutral', label: 'Graphite', accentColor: '#a1a8b8', surfaceTint: '#0f1012', userBubbleColor: '#1f2228', agentBubbleColor: '#141518' },
 ] as const;
 
 export interface BackgroundPreset {
@@ -29,7 +29,7 @@ export const BACKGROUND_PRESETS: readonly BackgroundPreset[] = [
   { id: 'subtle-grid', label: 'Subtle Grid', description: 'Fine architectural grid lines', className: 'cc-bg-preset-subtle-grid' },
   { id: 'radial-aurora', label: 'Radial Aurora', description: 'Soft ambient corner glow', className: 'cc-bg-preset-radial-aurora' },
   { id: 'dot-matrix', label: 'Dot Matrix', description: 'Clean drafting dot field', className: 'cc-bg-preset-dot-matrix' },
-  { id: 'horizon-glow', label: 'Horizon Glow', description: 'Warm bottom gradient wash', className: 'cc-bg-preset-horizon-glow' },
+  { id: 'horizon-glow', label: 'Horizon Glow', description: 'Quiet bottom gradient wash', className: 'cc-bg-preset-horizon-glow' },
   { id: 'blueprint-mesh', label: 'Blueprint Mesh', description: 'Dual-scale technical mesh', className: 'cc-bg-preset-blueprint-mesh' },
 ] as const;
 
@@ -95,7 +95,7 @@ export function ensureReadableAccent(accentHex: string, bgHex: string, minRatio 
     return { hex: accentHex, adjusted: false, ratio: initialRatio };
   }
   const bgIsDark = relativeLuminance(bgHex) < 0.35;
-  const target = bgIsDark ? '#f8fafc' : '#0f172a';
+  const target = bgIsDark ? '#f4f5f7' : '#111827';
   let candidate = accentHex;
   for (let step = 1; step <= 10; step += 1) {
     candidate = mixHex(accentHex, target, step * 0.09);
@@ -167,51 +167,46 @@ export function applyAppearanceSettings(appearance: AppearanceSettings): { effec
   }
 
   const isLight = effectiveTheme === 'light';
-  const baseBg = isLight ? '#f8fafc' : '#0b0d11';
-  const readableAccent = ensureReadableAccent(appearance.accentColor, baseBg, isLight ? 4.0 : 3.6);
-  const accentDim = mixHex(readableAccent.hex, isLight ? '#0f172a' : '#000000', 0.18);
+  const baseBg = isLight ? '#fafafa' : '#090a0d';
+  const readableAccent = ensureReadableAccent(appearance.accentColor, baseBg, isLight ? 4.2 : 3.8);
+  const accentDim = mixHex(readableAccent.hex, isLight ? '#111827' : '#000000', 0.16);
 
   root.style.setProperty('--accent-primary', readableAccent.hex);
   root.style.setProperty('--accent-primary-dim', accentDim);
-  root.style.setProperty('--accent-bg', hexToRgba(readableAccent.hex, isLight ? 0.1 : 0.13));
-  root.style.setProperty('--accent-bg-strong', hexToRgba(readableAccent.hex, isLight ? 0.18 : 0.22));
-  root.style.setProperty('--border-focus', hexToRgba(readableAccent.hex, 0.58));
+  root.style.setProperty('--accent-bg', hexToRgba(readableAccent.hex, isLight ? 0.08 : 0.10));
+  root.style.setProperty('--accent-bg-strong', hexToRgba(readableAccent.hex, isLight ? 0.15 : 0.18));
+  root.style.setProperty('--border-focus', hexToRgba(readableAccent.hex, 0.55));
 
-  // Surface tint with automatic lightness clamp so dark stays dark and light stays light
+  // Surface tint with automatic lightness clamp so dark stays obsidian and light stays crisp
   const safeSurface = isLight
-    ? relativeLuminance(appearance.surfaceTint) < 0.55
-      ? mixHex(appearance.surfaceTint, '#ffffff', 0.86)
+    ? relativeLuminance(appearance.surfaceTint) < 0.6
+      ? mixHex(appearance.surfaceTint, '#ffffff', 0.90)
       : appearance.surfaceTint
-    : relativeLuminance(appearance.surfaceTint) > 0.22
-      ? mixHex(appearance.surfaceTint, '#0b0d11', 0.82)
+    : relativeLuminance(appearance.surfaceTint) > 0.16
+      ? mixHex(appearance.surfaceTint, '#090a0d', 0.84)
       : appearance.surfaceTint;
-  root.style.setProperty('--bg-surface', hasBg ? hexToRgba(safeSurface, isLight ? 0.88 : 0.86) : safeSurface);
+  root.style.setProperty('--bg-surface', hasBg ? hexToRgba(safeSurface, isLight ? 0.90 : 0.88) : safeSurface);
 
-  // User & Agent chat bubbles
+  // Refined low-opacity user tint & subtle editorial agent surface
   const safeUserBubble = isLight
-    ? mixHex(appearance.userBubbleColor, '#ffffff', 0.82)
-    : hexToRgba(
-        relativeLuminance(appearance.userBubbleColor) > 0.25
-          ? mixHex(appearance.userBubbleColor, '#0b0d11', 0.65)
-          : appearance.userBubbleColor,
-        0.92,
-      );
-  const safeAgentBubble = isLight
-    ? mixHex(appearance.agentBubbleColor, '#ffffff', 0.9)
-    : hexToRgba(
-        relativeLuminance(appearance.agentBubbleColor) > 0.22
-          ? mixHex(appearance.agentBubbleColor, '#0b0d11', 0.72)
-          : appearance.agentBubbleColor,
-        0.92,
-      );
+    ? hexToRgba(mixHex(appearance.userBubbleColor, '#ffffff', 0.72), 0.72)
+    : hexToRgba(readableAccent.hex, 0.10);
+  const safeAgentBubble = hasBg
+    ? isLight
+      ? 'rgba(255, 255, 255, 0.82)'
+      : 'rgba(19, 22, 28, 0.72)'
+    : 'transparent';
 
   root.style.setProperty('--user-bubble-bg', safeUserBubble);
-  root.style.setProperty('--user-bubble-border', hexToRgba(readableAccent.hex, isLight ? 0.4 : 0.45));
+  root.style.setProperty('--user-bubble-border', hexToRgba(readableAccent.hex, isLight ? 0.24 : 0.24));
   root.style.setProperty('--agent-bubble-bg', safeAgentBubble);
-  root.style.setProperty('--agent-bubble-border', isLight ? 'rgba(15, 23, 42, 0.12)' : 'rgba(148, 163, 184, 0.22)');
+  root.style.setProperty('--agent-bubble-border', isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.07)');
 
-  const shieldAlpha = isLight ? 0.82 : 0.74;
-  root.style.setProperty('--chat-shield-bg', isLight ? `rgba(248, 250, 252, ${shieldAlpha})` : `rgba(11, 13, 17, ${shieldAlpha})`);
+  const shieldAlpha = isLight ? 0.84 : 0.78;
+  root.style.setProperty(
+    '--chat-shield-bg',
+    isLight ? `rgba(250, 250, 250, ${shieldAlpha})` : `rgba(9, 10, 13, ${shieldAlpha})`,
+  );
 
   return { effectiveTheme, accentAdjusted: readableAccent.adjusted, accentRatio: readableAccent.ratio };
 }

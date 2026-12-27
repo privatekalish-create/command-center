@@ -120,30 +120,40 @@ export function TeachTaskModal({ open, agents, selectedAgentId, liveStep, onClos
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 cc-backdrop-in"
+      style={{ backgroundColor: 'var(--backdrop-bg)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)' }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Teach a Task Workflow Recorder"
-        className="w-full max-w-3xl max-h-[90vh] flex flex-col border panel-radius overflow-hidden"
-        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+        className="w-full max-w-3xl max-h-[88vh] flex flex-col border panel-radius overflow-hidden cc-modal-in"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)', boxShadow: 'var(--shadow-modal)' }}
       >
-        <div className="shrink-0 px-4 py-3 border-b flex items-center justify-between" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}>
-          <div>
-            <h2 className="font-mono-tech text-xs font-semibold tracking-[0.16em] flex items-center gap-1.5" style={{ color: 'var(--accent-primary)' }}>
-              <Video className="w-3.5 h-3.5" />
-              TEACH A TASK // WORKFLOW RECORDER
-            </h2>
-            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Demonstrate once in the agent&apos;s browser. Passwords auto-convert to <code className="font-mono-tech">vault://</code> placeholders.
-            </p>
+        <div className="shrink-0 px-5 py-3.5 border-b flex items-center justify-between gap-3" style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}>
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg flex items-center justify-center border shrink-0" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}>
+              <Video className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-[15px] font-semibold tracking-[-0.015em]" style={{ color: 'var(--text-primary)' }}>
+                Teach a Task
+              </h2>
+              <p className="text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
+                Demonstrate once in the browser — passwords auto-convert to <code className="font-mono-tech text-[11px]">vault://</code> placeholders.
+              </p>
+            </div>
           </div>
-          <button type="button" aria-label="Close teach modal" onClick={onClose} className="p-1 cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+          <button type="button" aria-label="Close teach modal" onClick={onClose} className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer cc-hover-surface shrink-0" style={{ color: 'var(--text-muted)' }}>
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+        <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
           {error && (
             <div className="p-2 border" style={{ backgroundColor: 'var(--status-danger-bg)', borderColor: 'var(--status-danger)', color: 'var(--status-danger-text)' }}>
               {error}

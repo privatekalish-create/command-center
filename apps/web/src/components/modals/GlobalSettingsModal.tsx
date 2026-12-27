@@ -403,70 +403,91 @@ export function GlobalSettingsModal({
   const customAgents = compactionStatus.filter((c) => c.mode === 'custom');
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-2 sm:p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-5 cc-backdrop-in"
+      style={{ backgroundColor: 'var(--backdrop-bg)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)' }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) handleClose();
+      }}
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Global Settings"
         data-testid="global-settings-modal"
-        className="w-full max-w-5xl h-[92vh] sm:h-[86vh] flex flex-col border panel-radius overflow-hidden shadow-2xl"
-        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+        className="w-full max-w-5xl h-[90vh] sm:h-[86vh] flex flex-col border panel-radius overflow-hidden cc-modal-in"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-default)',
+          boxShadow: 'var(--shadow-modal)',
+        }}
       >
         {/* Top Bar */}
         <div
-          className="shrink-0 px-4 py-3 border-b flex items-center justify-between gap-3 flex-wrap"
-          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+          className="shrink-0 px-5 py-3.5 border-b flex items-center justify-between gap-3 flex-wrap"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Sliders className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-            <h2 className="font-mono-tech text-xs font-semibold tracking-[0.16em]" style={{ color: 'var(--accent-primary)' }}>
-              GLOBAL SETTINGS
-            </h2>
-            {dirty && (
-              <span
-                data-testid="unsaved-changes-badge"
-                className="font-mono-tech text-[9.5px] font-semibold px-2 py-0.5 border"
-                style={{
-                  borderColor: 'var(--accent-primary)',
-                  backgroundColor: 'var(--accent-bg)',
-                  color: 'var(--accent-primary)',
-                }}
-              >
-                UNSAVED CHANGES
-              </span>
-            )}
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className="w-8 h-8 rounded-lg flex items-center justify-center border shrink-0"
+              style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)', boxShadow: 'var(--highlight-top)' }}
+            >
+              <Sliders className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-[15px] font-semibold tracking-[-0.015em]" style={{ color: 'var(--text-primary)' }}>
+                  Settings
+                </h2>
+                {dirty && (
+                  <span
+                    data-testid="unsaved-changes-badge"
+                    className="rounded-full text-[10px] font-medium px-2 py-0.5 border"
+                    style={{
+                      borderColor: 'var(--status-warning-border)',
+                      backgroundColor: 'var(--status-warning-bg)',
+                      color: 'var(--status-warning-text)',
+                    }}
+                  >
+                    Unsaved changes
+                  </span>
+                )}
+              </div>
+              <p className="text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
+                Appearance, context &amp; memory, providers, security, environments, and backups
+              </p>
+            </div>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               disabled={saving}
               onClick={() => void handleResetSection()}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-125 disabled:opacity-40"
-              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+              className="h-7 inline-flex items-center gap-1.5 px-2.5 border rounded-md text-[12px] font-medium cursor-pointer cc-hover-surface disabled:opacity-40"
+              style={{ borderColor: 'var(--border-default)', color: 'var(--text-secondary)' }}
             >
               <RotateCcw className="w-3 h-3" />
-              <span className="hidden sm:inline">RESET SECTION</span>
+              <span className="hidden sm:inline">Reset section</span>
             </button>
             <button
               type="button"
               disabled={saving || !dirty}
               onClick={() => void handleSave()}
               data-testid="save-settings-btn"
-              className="inline-flex items-center gap-1 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer hover:brightness-125 disabled:opacity-40"
+              className="h-7 inline-flex items-center gap-1.5 px-3 rounded-md text-[12px] font-medium cursor-pointer hover:brightness-110 disabled:opacity-40"
               style={{
-                backgroundColor: 'var(--status-success-bg)',
-                borderColor: 'var(--status-success)',
-                color: 'var(--status-success)',
+                backgroundColor: 'var(--accent-primary)',
+                color: '#090a0d',
               }}
             >
               <Save className="w-3 h-3" />
-              {saving ? 'SAVING...' : 'SAVE SETTINGS'}
+              {saving ? 'Saving…' : 'Save changes'}
             </button>
             <button
               type="button"
               onClick={handleClose}
               aria-label="Close Global Settings"
-              className="p-1.5 cursor-pointer"
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer cc-hover-surface"
               style={{ color: 'var(--text-muted)' }}
             >
               <X className="w-4 h-4" />
@@ -478,8 +499,8 @@ export function GlobalSettingsModal({
         <div className="flex-1 min-h-0 flex flex-col md:flex-row">
           <nav
             aria-label="Settings sections"
-            className="shrink-0 flex md:flex-col overflow-x-auto md:overflow-y-auto md:w-52 border-b md:border-b-0 md:border-r p-2 gap-1"
-            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+            className="shrink-0 flex md:flex-col overflow-x-auto md:overflow-y-auto md:w-52 border-b md:border-b-0 md:border-r p-2.5 gap-0.5 cc-no-scrollbar"
+            style={{ backgroundColor: 'var(--bg-base)', borderColor: 'var(--border-subtle)' }}
           >
             {TAB_ITEMS.map((t) => {
               const active = activeTab === t.id;
@@ -488,11 +509,10 @@ export function GlobalSettingsModal({
                   key={t.id}
                   type="button"
                   onClick={() => setActiveTab(t.id)}
-                  className="flex items-center gap-2 px-3 py-2 border control-radius text-left text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
+                  className="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-[12.5px] font-medium whitespace-nowrap cursor-pointer transition-colors"
                   style={{
                     backgroundColor: active ? 'var(--accent-bg)' : 'transparent',
-                    borderColor: active ? 'var(--border-focus)' : 'transparent',
-                    color: active ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                   }}
                 >
                   {t.icon}

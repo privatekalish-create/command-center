@@ -596,31 +596,37 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
   });
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 cc-backdrop-in"
+      style={{ backgroundColor: 'var(--backdrop-bg)', backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)' }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="MCP Hub and Tool Allowlists"
-        className="w-full max-w-3xl max-h-[90vh] flex flex-col border panel-radius overflow-hidden"
-        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+        className="w-full max-w-5xl max-h-[88vh] flex flex-col border panel-radius overflow-hidden cc-modal-in"
+        style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)', boxShadow: 'var(--shadow-modal)' }}
       >
         <div
-          className="shrink-0 px-4 py-3 border-b flex items-center justify-between"
-          style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+          className="shrink-0 px-5 py-3.5 border-b flex items-center justify-between gap-3"
+          style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-subtle)' }}
         >
-          <div>
-            <h2 className="font-mono-tech text-xs font-semibold tracking-[0.16em]" style={{ color: 'var(--accent-primary)' }}>
-              CONNECTORS &amp; MCP HUB // COMPOSIO, MCP SERVERS &amp; HARD ALLOWLISTS
+          <div className="min-w-0">
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em]" style={{ color: 'var(--text-primary)' }}>
+              Connectors &amp; MCP Hub
             </h2>
-            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Native Composio connector, external MCP servers, and per-agent allowlists enforced in backend TypeScript.
+            <p className="text-[12px] mt-0.5 truncate" style={{ color: 'var(--text-muted)' }}>
+              Native Composio connector, toolkits, external MCP servers, and per-agent allowlists.
             </p>
           </div>
           <button
             type="button"
             aria-label="Close MCP Hub modal"
             onClick={onClose}
-            className="p-1 cursor-pointer"
+            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer cc-hover-surface shrink-0"
             style={{ color: 'var(--text-muted)' }}
           >
             <X className="w-4 h-4" />

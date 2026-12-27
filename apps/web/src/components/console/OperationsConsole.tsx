@@ -34,6 +34,7 @@ import {
   Check,
   ChevronDown,
   Clock,
+  Copy,
   Download,
   Eye,
   FileText,
@@ -55,6 +56,62 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import type { Components } from 'react-markdown';
+
+function MarkdownCodePre({ children }: { children?: React.ReactNode }) {
+  const [copied, setCopied] = useState(false);
+  const childEl = Array.isArray(children) ? children[0] : children;
+  const codeProps =
+    childEl && typeof childEl === 'object' && 'props' in (childEl as object)
+      ? ((childEl as React.ReactElement<{ className?: string; children?: React.ReactNode }>).props ?? {})
+      : {};
+  const className = typeof codeProps.className === 'string' ? codeProps.className : '';
+  const langMatch = className.match(/language-([a-z0-9_+-]+)/i);
+  const language = langMatch ? langMatch[1] : 'code';
+  const rawText = String(codeProps.children ?? '').replace(/\n$/, '');
+
+  const handleCopy = () => {
+    void navigator.clipboard?.writeText(rawText).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    });
+  };
+
+  return (
+    <div
+      className="my-3 rounded-xl border overflow-hidden"
+      style={{
+        backgroundColor: 'var(--bg-code)',
+        borderColor: 'var(--border-subtle)',
+      }}
+    >
+      <div
+        className="flex items-center justify-between gap-2 px-3 py-1.5 border-b text-[10.5px]"
+        style={{
+          backgroundColor: 'var(--bg-panel)',
+          borderColor: 'var(--border-subtle)',
+          color: 'var(--text-muted)',
+        }}
+      >
+        <span className="font-mono-tech uppercase tracking-wider">{language}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-medium cursor-pointer cc-hover-surface"
+          style={{ color: copied ? 'var(--status-success)' : 'var(--text-secondary)' }}
+        >
+          {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <pre className="!m-0 !border-0 !rounded-none !bg-transparent px-3.5 py-3 overflow-x-auto">{children}</pre>
+    </div>
+  );
+}
+
+const MARKDOWN_COMPONENTS: Components = {
+  pre: ({ children }) => <MarkdownCodePre>{children}</MarkdownCodePre>,
+};
 import { api } from '../../lib/api.js';
 import { AgentAvatarIcon } from '../icons/AgentAvatarIcon.js';
 import { MemoryIcon, SoulIcon } from '../icons/BrandIcons.js';
@@ -261,18 +318,29 @@ export function OperationsConsole({
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueDraft, setEditingQueueDraft] = useState('');
   const [resendingMsgId, setResendingMsgId] = useState<string | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [modelMenuRefreshing, setModelMenuRefreshing] = useState(false);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const freshMenuRef = useRef<HTMLDivElement>(null);
   const dragCounterRef = useRef(0);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const endRef = useRef<HTMLDivElement>(null);
   const pendingRef = useRef<PendingAttachmentItem[]>([]);
 
   pendingRef.current = pendingItems;
+
+  // Auto-grow composer textarea cleanly between 44px and 200px
+  useEffect(() => {
+    const el = composerInputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
+  }, [draft, activeChannelId]);
 
   useEffect(() => {
     if (activeTeachRecording) {
@@ -293,6 +361,7 @@ export function OperationsConsole({
     setConfirmDeleteActive(false);
     setCarryOverSummary(false);
     setSessionToast(null);
+    setShowJumpToLatest(false);
     isNearBottomRef.current = true;
   }, [activeChannelId]);
 
@@ -346,8 +415,19 @@ export function OperationsConsole({
   if (!agent) {
     return (
       <main className="flex-1 flex items-center justify-center p-6" style={{ backgroundColor: 'var(--bg-base)' }}>
-        <div className="text-center font-mono-tech text-xs tracking-wider" style={{ color: 'var(--text-muted)' }}>
-          SELECT AN AGENT FROM THE ROSTER TO OPEN THE OPERATIONS CONSOLE
+        <div
+          className="text-center p-8 rounded-2xl border max-w-sm space-y-2"
+          style={{
+            backgroundColor: 'var(--bg-panel)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          <div className="text-[14px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+            Select an agent to get started
+          </div>
+          <p className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+            Choose an agent, channel, or dashboard from the sidebar — or press Ctrl+K to jump anywhere.
+          </p>
         </div>
       </main>
     );
@@ -680,32 +760,32 @@ export function OperationsConsole({
         </div>
       )}
 
-      {/* Agent Header Bar */}
+      {/* Agent Sub-Header Bar */}
       <div
-        className="shrink-0 px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+        className="shrink-0 px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2"
+        style={{ backgroundColor: 'var(--bg-base)', borderColor: 'var(--border-subtle)' }}
       >
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             {activeRoom ? (
               <>
                 <Hash className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-                <h1 className="text-sm md:text-base font-semibold truncate" style={{ color: 'var(--accent-primary)' }}>
+                <h1 className="text-[14.5px] font-semibold tracking-[-0.015em] truncate" style={{ color: 'var(--text-primary)' }}>
                   {activeRoom.name}
                 </h1>
-                <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                  {activeRoom.memberAgentIds.length} AGENTS · MAX {activeRoom.maxHandoffHops} HOPS
+                <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                  {activeRoom.memberAgentIds.length} agents · max {activeRoom.maxHandoffHops} hops
                 </span>
               </>
             ) : (
               <>
-                <AgentAvatarIcon icon={agent.icon} status={agent.status} size={34} showBadge />
-                <span className="font-mono-tech text-[11px] uppercase tracking-[0.14em]" style={{ color: 'var(--text-muted)' }}>
-                  {agent.division} //
-                </span>
-                <h1 className="text-sm md:text-base font-semibold truncate" style={{ color: 'var(--accent-primary)' }}>
+                <AgentAvatarIcon icon={agent.icon} status={agent.status} size={28} showBadge />
+                <h1 className="text-[14.5px] font-semibold tracking-[-0.015em] truncate" style={{ color: 'var(--text-primary)' }}>
                   {agent.name}
                 </h1>
+                <span className="hidden sm:inline text-[11.5px] truncate" style={{ color: 'var(--text-muted)' }}>
+                  {agent.role}
+                </span>
               </>
             )}
             {!activeRoom && agent.privacyStrict && (
@@ -1305,9 +1385,12 @@ export function OperationsConsole({
         ref={scrollContainerRef}
         onScroll={(e) => {
           const el = e.currentTarget;
-          isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+          const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          const nearBottom = distFromBottom < 120;
+          isNearBottomRef.current = nearBottom;
+          setShowJumpToLatest(!nearBottom && el.scrollHeight > el.clientHeight + 200);
         }}
-        className={`flex-1 overflow-y-auto px-4 py-4 ${
+        className={`relative flex-1 overflow-y-auto px-4 sm:px-6 pt-5 pb-6 ${
           hasBackground && chatReadabilityShield ? 'backdrop-blur-md' : ''
         }`}
         style={
@@ -1316,21 +1399,70 @@ export function OperationsConsole({
             : undefined
         }
       >
-      <div className="cc-chat-feed flex flex-col space-y-3.5 max-w-5xl mx-auto">
+      <div className="cc-chat-feed flex flex-col space-y-5 max-w-3xl mx-auto">
         {messages.length === 0 && !streaming && (
-          <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto py-12">
-            <div className="mb-3">
-              <AgentAvatarIcon icon={agent.icon} status={agent.status} size={52} showBadge />
+          <div className="flex flex-col items-center justify-center text-center max-w-xl mx-auto py-14 sm:py-20 space-y-5">
+            <AgentAvatarIcon icon={agent.icon} status={agent.status} size={56} showBadge />
+            <div className="space-y-1.5">
+              <h2
+                className="text-[20px] font-semibold tracking-[-0.02em]"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {activeRoom ? `#${activeRoom.name}` : agent.name}
+              </h2>
+              <p className="text-[13.5px] leading-relaxed max-w-md mx-auto" style={{ color: 'var(--text-secondary)' }}>
+                {activeRoom
+                  ? `Collaborate with ${activeRoom.memberAgentIds.length} agents. Mention any member with @ to route directly.`
+                  : agent.role}
+              </p>
+              {modelLabel && (
+                <div className="pt-1">
+                  <span
+                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-mono-tech text-[10.5px]"
+                    style={{
+                      backgroundColor: 'var(--bg-panel)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${providerOnline ? 'pip-executing' : 'pip-offline'}`} />
+                    {modelLabel}
+                  </span>
+                </div>
+              )}
             </div>
-            <p className="font-mono-tech text-xs tracking-[0.14em] uppercase" style={{ color: 'var(--accent-primary)' }}>
-              READY — {agent.name}
-            </p>
-            <p className="mt-2 text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-              Every message loads <code className="font-mono-tech text-xs">SOUL.md</code>,{' '}
-              <code className="font-mono-tech text-xs">AGENTS.md</code>, and core{' '}
-              <code className="font-mono-tech text-xs">MEMORY</code> facts directly from this agent&apos;s workspace.
-              Use <strong className="font-mono-tech text-xs">+</strong> to insert images, files, or Teach a Task.
-            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full pt-2">
+              {[
+                { label: 'Summarize current workspace', prompt: 'Inspect my workspace files and summarize what is here and any next steps.' },
+                { label: 'Plan a multi-step task', prompt: 'Help me break down a project goal into a clear, actionable plan with verification steps.' },
+                { label: 'Check connected tools', prompt: 'Which tools, browser profiles, and shared tables do you currently have access to?' },
+                { label: 'Review SOUL & memory', prompt: 'Briefly review your active SOUL.md, AGENTS.md, and pinned memory facts.' },
+              ].map((s) => (
+                <button
+                  key={s.label}
+                  type="button"
+                  onClick={() => {
+                    setDraft(s.prompt);
+                    composerInputRef.current?.focus();
+                  }}
+                  className="text-left px-3.5 py-2.5 rounded-xl border text-[12.5px] cursor-pointer cc-interactive-card"
+                  style={{
+                    backgroundColor: 'var(--bg-panel)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                    boxShadow: 'var(--highlight-top)',
+                  }}
+                >
+                  <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                    {s.label}
+                  </div>
+                  <div className="text-[11px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                    {s.prompt}
+                  </div>
+                </button>
+              ))}
+            </div>
           </div>
         )}
 
@@ -1376,18 +1508,17 @@ export function OperationsConsole({
           const imageAttachments = attachments.filter((a) => a.kind === 'image');
           const fileAttachments = attachments.filter((a) => a.kind === 'file');
           const senderObj = msg.senderAgentId ? agents.find((a) => a.id === msg.senderAgentId) : null;
-          const senderLabel = isUser
-            ? 'YOU'
-            : isSystem
-              ? handoff
-                ? 'TASK HANDOFF'
-                : 'SYSTEM'
-              : (senderObj?.name ?? agent.name).toUpperCase();
 
           return (
             <div
               key={msg.id}
-              className={`cc-chat-bubble border control-radius px-4 py-3 ${isUser ? 'ml-auto max-w-[92%] md:max-w-[78%]' : 'max-w-full'}`}
+              className={`group cc-chat-bubble ${
+                isUser
+                  ? 'ml-auto max-w-[90%] md:max-w-[78%] border rounded-2xl px-4 py-3'
+                  : isSystem || isError || hasBackground
+                    ? 'border rounded-xl px-4 py-3 max-w-full'
+                    : 'px-1 py-1 max-w-full'
+              }`}
               style={{
                 backgroundColor: isError
                   ? 'var(--status-danger-bg)'
@@ -1395,58 +1526,86 @@ export function OperationsConsole({
                     ? 'var(--accent-bg)'
                     : isUser
                       ? 'var(--user-bubble-bg)'
-                      : 'var(--agent-bubble-bg)',
+                      : isSystem
+                        ? 'var(--bg-panel)'
+                        : 'var(--agent-bubble-bg)',
                 borderColor: isError
-                  ? 'var(--status-danger)'
+                  ? 'rgba(244, 63, 94, 0.35)'
                   : handoff && isSystem
-                    ? 'var(--accent-primary)'
+                    ? 'color-mix(in srgb, var(--accent-primary) 35%, transparent)'
                     : isUser
                       ? 'var(--user-bubble-border)'
                       : 'var(--agent-bubble-border)',
+                boxShadow: isUser ? 'var(--highlight-top)' : undefined,
               }}
             >
-              <div className="flex items-center justify-between gap-2 mb-1.5 font-mono-tech text-[10px] tracking-wider">
+              <div className="flex items-center justify-between gap-2 mb-1.5 text-[11px]">
                 <span
-                  className="inline-flex items-center gap-1.5 flex-wrap"
+                  className="inline-flex items-center gap-2 flex-wrap font-medium"
                   style={{
                     color: isError
-                      ? 'var(--status-danger)'
+                      ? 'var(--status-danger-text)'
                       : handoff && isSystem
                         ? 'var(--accent-primary)'
                         : isUser
                           ? 'var(--accent-primary)'
                           : isSystem
                             ? 'var(--text-muted)'
-                            : 'var(--status-success)',
+                            : 'var(--text-primary)',
                   }}
                 >
                   {!isUser && !isSystem && (
                     <AgentAvatarIcon icon={senderObj?.icon ?? agent.icon} status="idle" size={20} />
                   )}
-                  {senderLabel}
+                  <span>{isUser ? 'You' : isSystem ? (handoff ? 'Task handoff' : 'System') : senderObj?.name ?? agent.name}</span>
                   {handoff && (
-                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 border text-[9px]" style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}>
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border font-mono-tech text-[9.5px]" style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}>
                       {handoff.fromAgentName} <ArrowRight className="w-2.5 h-2.5" /> {handoff.toAgentName} [{handoff.hopCount}/{handoff.maxHops}]
                     </span>
                   )}
-                  {msg.modelUsed && !isUser ? ` · ${msg.modelUsed}` : ''}
-                  {msg.metadata?.usedFallback ? ' [FALLBACK]' : ''}
+                  {msg.modelUsed && !isUser && (
+                    <span className="font-mono-tech text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                      {msg.modelUsed.replace(/^accounts\/[^/]+\/models\//, '')}
+                    </span>
+                  )}
+                  {msg.metadata?.usedFallback ? (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full border" style={{ borderColor: 'var(--status-warning-border)', color: 'var(--status-warning-text)' }}>
+                      Fallback
+                    </span>
+                  ) : null}
                   {isUser && msg.metadata?.steered === true && (
                     <span
                       data-testid="message-steered-badge"
-                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 border text-[8.5px] font-semibold uppercase"
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full border text-[9.5px] font-medium"
                       style={{
-                        borderColor: '#f59e0b',
-                        backgroundColor: 'rgba(245, 158, 11, 0.14)',
-                        color: '#fbbf24',
+                        borderColor: 'var(--status-warning-border)',
+                        backgroundColor: 'var(--status-warning-bg)',
+                        color: 'var(--status-warning-text)',
                       }}
                     >
                       <Zap className="w-2.5 h-2.5" />
-                      STEERED
+                      Steered
                     </span>
                   )}
                 </span>
-                <span className="inline-flex items-center gap-1.5 shrink-0">
+                <span className="inline-flex items-center gap-1 shrink-0">
+                  {!isUser && !isSystem && msg.contentMd.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(msg.contentMd).then(() => {
+                          setCopiedMsgId(msg.id);
+                          window.setTimeout(() => setCopiedMsgId((cur) => (cur === msg.id ? null : cur)), 1500);
+                        });
+                      }}
+                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] cursor-pointer cc-hover-surface transition-opacity"
+                      style={{ color: copiedMsgId === msg.id ? 'var(--status-success)' : 'var(--text-muted)' }}
+                      title="Copy response"
+                    >
+                      {copiedMsgId === msg.id ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {copiedMsgId === msg.id ? 'Copied' : 'Copy'}
+                    </button>
+                  )}
                   {isUser && onResendMessage && (
                     <>
                       <button
@@ -1459,7 +1618,7 @@ export function OperationsConsole({
                             setResendingMsgId((cur) => (cur === msg.id ? null : cur));
                           });
                         }}
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 border font-mono-tech text-[9px] cursor-pointer hover:brightness-125 disabled:opacity-40"
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] cursor-pointer cc-hover-surface disabled:opacity-40 transition-opacity"
                         style={{
                           borderColor: 'var(--border-subtle)',
                           backgroundColor: 'var(--bg-elevated)',
@@ -1476,7 +1635,7 @@ export function OperationsConsole({
                         ) : (
                           <RotateCcw className="w-2.5 h-2.5" />
                         )}
-                        {turnActive ? 'Queue again' : 'Resend'}
+                        {turnActive ? 'Queue' : 'Resend'}
                       </button>
                       <button
                         type="button"
@@ -1503,8 +1662,9 @@ export function OperationsConsole({
                               })),
                             );
                           }
+                          composerInputRef.current?.focus();
                         }}
-                        className="p-0.5 border cursor-pointer hover:brightness-125"
+                        className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded border cursor-pointer cc-hover-surface transition-opacity"
                         style={{
                           borderColor: 'var(--border-subtle)',
                           backgroundColor: 'var(--bg-elevated)',
@@ -1516,7 +1676,9 @@ export function OperationsConsole({
                       </button>
                     </>
                   )}
-                  <span style={{ color: 'var(--text-muted)' }}>{formatTime(msg.createdAt)}</span>
+                  <span className="font-mono-tech text-[10px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                    {formatTime(msg.createdAt)}
+                  </span>
                 </span>
               </div>
 
@@ -1639,7 +1801,9 @@ export function OperationsConsole({
 
               {msg.contentMd.trim() && (
                 <div className="markdown-body">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.contentMd}</ReactMarkdown>
+                  <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+                    {msg.contentMd}
+                  </ReactMarkdown>
                 </div>
               )}
             </div>
@@ -1656,31 +1820,30 @@ export function OperationsConsole({
         ))}
 
         {streaming && (
-          <div
-            className="border control-radius px-4 py-3"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              borderColor:
-                streaming.phase === 'waiting_approval'
-                  ? 'var(--border-focus)'
-                  : 'var(--status-success-muted)',
-            }}
-          >
-            <div className="flex items-center justify-between gap-2 mb-2 font-mono-tech text-[10px] tracking-wider">
-              <span className="flex items-center gap-2" style={{ color: 'var(--status-success)' }}>
-                <AgentAvatarIcon icon={agent.icon} status="executing" size={24} />
-                {agent.name.toUpperCase()}
-                {streaming.modelUsed ? ` · ${streaming.modelUsed}` : ''}
+          <div className="px-1 py-1">
+            <div className="flex items-center justify-between gap-2 mb-2 text-[11px]">
+              <span className="flex items-center gap-2 font-medium" style={{ color: 'var(--text-primary)' }}>
+                <AgentAvatarIcon icon={agent.icon} status="executing" size={20} />
+                <span>{agent.name}</span>
+                {streaming.modelUsed && (
+                  <span className="font-mono-tech text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                    {streaming.modelUsed.replace(/^accounts\/[^/]+\/models\//, '')}
+                  </span>
+                )}
               </span>
               {activeJob && (
                 <button
                   type="button"
                   onClick={() => onCancelJob(activeJob.id)}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 border font-mono-tech text-[10px] cursor-pointer hover:brightness-125"
-                  style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger)' }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-medium cursor-pointer hover:brightness-115"
+                  style={{
+                    borderColor: 'rgba(244,63,94,0.35)',
+                    backgroundColor: 'var(--status-danger-bg)',
+                    color: 'var(--status-danger-text)',
+                  }}
                 >
                   <Square className="w-2.5 h-2.5 fill-current" />
-                  STOP
+                  Stop
                 </button>
               )}
             </div>
@@ -1696,7 +1859,9 @@ export function OperationsConsole({
             />
             {streaming.text && (
               <div className="markdown-body">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{streaming.text}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+                  {streaming.text}
+                </ReactMarkdown>
               </div>
             )}
           </div>
@@ -1704,13 +1869,34 @@ export function OperationsConsole({
 
         <div ref={endRef} />
       </div>
+
+      {showJumpToLatest && (
+        <div className="sticky bottom-3 flex justify-center pointer-events-none">
+          <button
+            type="button"
+            onClick={() => {
+              isNearBottomRef.current = true;
+              setShowJumpToLatest(false);
+              endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+            }}
+            className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[11.5px] font-medium cursor-pointer hover:brightness-110 cc-modal-in"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-default)',
+              color: 'var(--text-primary)',
+              boxShadow: 'var(--shadow-popover)',
+            }}
+          >
+            <ArrowDown className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+            Jump to latest
+          </button>
+        </div>
+      )}
       </div>
 
-      {/* Composer Footer */}
-      <div
-        className="shrink-0 p-3 md:p-4 border-t space-y-2"
-        style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
-      >
+      {/* Floating Raycast-Style Composer */}
+      <div className="shrink-0 px-3 sm:px-6 pb-3 pt-2">
+      <div className="max-w-3xl mx-auto space-y-2">
         {/* Inline Provider Auth Expired / Rate Limited Recovery Banner (preserves unsent draft) */}
         {effectiveRecoveryBanner && (
           <div
@@ -2137,11 +2323,16 @@ export function OperationsConsole({
           </div>
         )}
 
-        {/* Composer Input Bar */}
+        {/* Floating Composer Card */}
         <div
-          className="flex items-end gap-2 border control-radius p-2"
-          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
+          className="rounded-2xl border p-2.5 transition-all focus-within:border-[var(--border-focus)]"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-default)',
+            boxShadow: 'var(--shadow-composer)',
+          }}
         >
+        <div className="flex items-end gap-2">
           <ComposerActionMenu
             disabled={teachBusy}
             onInsertImage={() => imageInputRef.current?.click()}
@@ -2149,6 +2340,7 @@ export function OperationsConsole({
             onTeachTask={handleStartTeachClick}
           />
           <textarea
+            ref={composerInputRef}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onPaste={handlePaste}
@@ -2162,28 +2354,28 @@ export function OperationsConsole({
                 void handleSubmit(turnActive ? 'steer' : undefined);
               }
             }}
-            rows={2}
+            rows={1}
             placeholder={
               turnActive
-                ? `${agent.name} is working… Enter to Queue, Ctrl+Enter to Steer`
-                : `Message ${agent.name}... (Enter to send, Shift+Enter for newline)`
+                ? `${agent.name} is working… Enter to queue, Ctrl+Enter to steer`
+                : `Message ${agent.name}…`
             }
-            className="flex-1 min-w-0 bg-transparent resize-none outline-none text-sm leading-relaxed px-1.5 py-1"
-            style={{ color: 'var(--text-primary)' }}
+            className="flex-1 min-w-0 min-h-[44px] max-h-[200px] bg-transparent resize-none outline-none text-[14px] leading-relaxed px-1.5 py-2"
+            style={{ color: 'var(--text-primary)', boxShadow: 'none' }}
           />
           {turnActive && draft.trim().length === 0 && pendingItems.length === 0 && activeJob ? (
             <button
               type="button"
               onClick={() => onCancelJob(activeJob.id)}
-              className="shrink-0 flex items-center gap-1.5 px-3.5 py-2 border control-radius font-mono-tech text-xs font-semibold tracking-wider cursor-pointer hover:brightness-115"
+              className="shrink-0 h-8 flex items-center gap-1.5 px-3 rounded-lg border text-[12px] font-medium cursor-pointer hover:brightness-110"
               style={{
                 backgroundColor: 'var(--status-danger-bg)',
-                borderColor: 'var(--status-danger)',
-                color: 'var(--status-danger)',
+                borderColor: 'rgba(244,63,94,0.4)',
+                color: 'var(--status-danger-text)',
               }}
             >
-              <Square className="w-3.5 h-3.5 fill-current" />
-              STOP
+              <Square className="w-3 h-3 fill-current" />
+              Stop
             </button>
           ) : turnActive && onQueueOrSteer ? (
             <div className="shrink-0 flex items-center gap-1.5">
@@ -2191,15 +2383,15 @@ export function OperationsConsole({
                 <button
                   type="button"
                   onClick={() => onCancelJob(activeJob.id)}
-                  className="p-2 border control-radius cursor-pointer hover:brightness-115"
+                  className="w-8 h-8 flex items-center justify-center rounded-lg border cursor-pointer hover:brightness-110"
                   style={{
                     backgroundColor: 'var(--status-danger-bg)',
-                    borderColor: 'var(--status-danger)',
-                    color: 'var(--status-danger)',
+                    borderColor: 'rgba(244,63,94,0.4)',
+                    color: 'var(--status-danger-text)',
                   }}
                   title="Stop current run"
                 >
-                  <Square className="w-3.5 h-3.5 fill-current" />
+                  <Square className="w-3 h-3 fill-current" />
                 </button>
               )}
               <button
@@ -2207,32 +2399,32 @@ export function OperationsConsole({
                 data-testid="composer-queue-btn"
                 onClick={() => void handleSubmit('queue')}
                 disabled={!canSend}
-                className="flex items-center gap-1 px-3 py-2 border control-radius font-mono-tech text-[11px] font-semibold tracking-wider cursor-pointer disabled:opacity-40 hover:brightness-115"
+                className="h-8 flex items-center gap-1 px-2.5 rounded-lg border text-[12px] font-medium cursor-pointer disabled:opacity-40 hover:brightness-110"
                 style={{
-                  backgroundColor: 'var(--accent-bg-strong)',
+                  backgroundColor: 'var(--accent-bg)',
                   borderColor: 'var(--border-focus)',
                   color: 'var(--accent-primary)',
                 }}
                 title="Queue message to run after the current turn completes"
               >
                 <Clock className="w-3 h-3" />
-                QUEUE
+                Queue
               </button>
               <button
                 type="button"
                 data-testid="composer-steer-btn"
                 onClick={() => void handleSubmit('steer')}
                 disabled={!canSend}
-                className="flex items-center gap-1 px-3 py-2 border control-radius font-mono-tech text-[11px] font-semibold tracking-wider cursor-pointer disabled:opacity-40 hover:brightness-115"
+                className="h-8 flex items-center gap-1 px-2.5 rounded-lg border text-[12px] font-medium cursor-pointer disabled:opacity-40 hover:brightness-110"
                 style={{
-                  backgroundColor: 'rgba(245, 158, 11, 0.14)',
-                  borderColor: '#f59e0b',
-                  color: '#fbbf24',
+                  backgroundColor: 'var(--status-warning-bg)',
+                  borderColor: 'var(--status-warning-border)',
+                  color: 'var(--status-warning-text)',
                 }}
                 title="Inject before next tool step, or run next with priority on native-loop providers"
               >
                 <Zap className="w-3 h-3" />
-                STEER
+                Steer
               </button>
             </div>
           ) : (
@@ -2240,27 +2432,27 @@ export function OperationsConsole({
               type="button"
               onClick={() => void handleSubmit()}
               disabled={!canSend}
-              className="shrink-0 flex items-center gap-1.5 px-4 py-2 border control-radius font-mono-tech text-xs font-semibold tracking-wider cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:brightness-115"
+              className="shrink-0 h-8 flex items-center gap-1.5 px-3.5 rounded-lg text-[12.5px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:brightness-110 transition-all"
               style={{
-                backgroundColor: 'var(--accent-bg-strong)',
-                borderColor: 'var(--border-focus)',
-                color: 'var(--accent-primary)',
+                backgroundColor: canSend ? 'var(--accent-primary)' : 'var(--bg-panel)',
+                color: canSend ? '#090a0d' : 'var(--text-muted)',
               }}
             >
               {hasUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-              SEND
+              Send
             </button>
           )}
+        </div>
         </div>
 
         {/* Subtle Composer Footer: Verbose Mode + Per-Agent Approval Mode on Right Side */}
         {agent && (onSetAgentApprovalMode || onToggleVerboseMode) && (
           <div
             data-testid="composer-footer-bar"
-            className="flex items-center justify-between gap-2 pt-0.5 px-0.5"
+            className="flex items-center justify-between gap-2 pt-0.5 px-1"
           >
-            <span className="font-mono-tech text-[9.5px] truncate" style={{ color: 'var(--text-muted)' }}>
-              Scoped to {agent.name}
+            <span className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+              Enter to send · Shift+Enter for newline
             </span>
             <div className="flex items-center gap-2 shrink-0">
               {onToggleVerboseMode && (
@@ -2269,9 +2461,9 @@ export function OperationsConsole({
                   data-testid="verbose-mode-toggle"
                   aria-pressed={verboseMode}
                   onClick={onToggleVerboseMode}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-115"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 border rounded-md text-[11px] font-medium cursor-pointer cc-hover-surface"
                   style={{
-                    backgroundColor: verboseMode ? 'var(--accent-bg)' : 'var(--bg-elevated)',
+                    backgroundColor: verboseMode ? 'var(--accent-bg)' : 'transparent',
                     borderColor: verboseMode ? 'var(--border-focus)' : 'var(--border-subtle)',
                     color: verboseMode ? 'var(--accent-primary)' : 'var(--text-muted)',
                   }}
@@ -2293,6 +2485,7 @@ export function OperationsConsole({
             </div>
           </div>
         )}
+      </div>
       </div>
 
       <AttachmentPreviewModal

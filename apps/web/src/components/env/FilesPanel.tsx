@@ -3,7 +3,7 @@ import type { AgentRecord, EnvironmentFileEntry } from '@command-center/shared';
 import { ChevronRight, CornerLeftUp, Download, Eye, FileArchive, FileCode2, FileImage, FileJson, FileText, Folder, RefreshCw, Trash2, Upload, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { api } from '../../lib/api.js';
+import { api, buildAuthenticatedAssetUrl } from '../../lib/api.js';
 import { EmptyState } from '../ui/EmptyState.js';
 import { SkeletonLine } from '../ui/Skeleton.js';
 
@@ -207,7 +207,9 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
   };
 
   const downloadUrl = (entry: EnvironmentFileEntry) =>
-    `/api/env/${encodeURIComponent(agent.id)}/files/content?scope=${scope}&path=${encodeURIComponent(entry.path)}&download=1`;
+    buildAuthenticatedAssetUrl(
+      `/api/env/${encodeURIComponent(agent.id)}/files/content?scope=${scope}&path=${encodeURIComponent(entry.path)}&download=1`,
+    );
 
   const isIsolated = agent.environment?.mode === 'isolated_desktop';
   const sharedMode = agent.environment?.mountSharedFolder ?? 'none';
@@ -457,7 +459,9 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
           <div className="flex-1 overflow-auto p-2.5">
             {preview.isImage ? (
               <img
-                src={`/api/env/${encodeURIComponent(agent.id)}/files/content?scope=${preview.entry.scope}&path=${encodeURIComponent(preview.entry.path)}`}
+                src={buildAuthenticatedAssetUrl(
+                  `/api/env/${encodeURIComponent(agent.id)}/files/content?scope=${preview.entry.scope}&path=${encodeURIComponent(preview.entry.path)}`,
+                )}
                 alt={preview.entry.name}
                 className="max-w-full max-h-[320px] object-contain mx-auto"
               />

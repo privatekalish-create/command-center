@@ -937,3 +937,74 @@ select:focus-visible {
   transform-origin: 16px 16px;
   animation: cc-spin-cw 6s linear infinite;
 }
+
+/* ==========================================================================
+   Mobile & Foldable Workspace Shell Utilities
+   ========================================================================== */
+
+:root {
+  --fold-hinge-x: 0px;
+  --fold-hinge-y: 0px;
+  --fold-hinge-width: 0px;
+  --fold-hinge-height: 0px;
+  --safe-area-top: env(safe-area-inset-top, 0px);
+  --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-area-left: env(safe-area-inset-left, 0px);
+  --safe-area-right: env(safe-area-inset-right, 0px);
+}
+
+.cc-safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.cc-safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.cc-safe-x {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+[data-mobile-app="true"] {
+  overscroll-behavior-y: contain;
+  -webkit-tap-highlight-color: transparent;
+}
+
+[data-mobile-app="true"] body,
+[data-mobile-app="true"] #root {
+  overscroll-behavior: none;
+  touch-action: manipulation;
+}
+
+[data-fold-posture="book"] .cc-fold-crease-v,
+[data-fold-posture="tabletop"] .cc-fold-crease-h {
+  background: linear-gradient(
+    to right,
+    transparent,
+    rgba(255, 255, 255, 0.06) 50%,
+    transparent
+  );
+}
+
+[data-fold-posture="tabletop"] .cc-fold-crease-h {
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    rgba(255, 255, 255, 0.06) 50%,
+    transparent
+  );
+}
+
+@media (max-width: 599px) {
+  .cc-mobile-touch-target {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+/* Keep full-screen modals comfortably padded inside safe areas on phones */
+[data-size-class="compact"] .cc-modal-in,
+[data-mobile-app="true"] .cc-modal-in {
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px);
+}

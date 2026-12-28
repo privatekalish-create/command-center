@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#090a0d</color>
+    <color name="colorPrimaryDark">#090a0d</color>
+    <color name="colorAccent">#38bdf8</color>
+    <color name="obsidian_bg">#090a0d</color>
+</resources>

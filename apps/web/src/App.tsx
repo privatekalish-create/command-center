@@ -36,14 +36,18 @@ import {
   type ThemeMode,
 } from '@command-center/shared';
 import {
+  Activity,
   BarChart3,
   Bell,
   Bug,
   Clock,
+  FileCode2,
+  Globe,
   Hash,
   KeyRound,
   LayoutDashboard,
   MessageSquarePlus,
+  Monitor,
   Moon,
   PanelRight,
   Plug,
@@ -51,6 +55,7 @@ import {
   Server,
   Settings,
   Table2,
+  TerminalSquare,
   X,
 } from 'lucide-react';
 import { BackgroundLayer } from './components/chrome/BackgroundLayer.js';
@@ -61,7 +66,17 @@ import { SkeletonCard } from './components/ui/Skeleton.js';
 import { AgentAvatarIcon } from './components/icons/AgentAvatarIcon.js';
 import { OperationsConsole } from './components/console/OperationsConsole.js';
 import { DashboardView } from './components/dashboards/DashboardView.js';
+import { LiveBrowserPanel } from './components/env/LiveBrowserPanel.js';
+import { LiveDesktopPanel } from './components/env/LiveDesktopPanel.js';
+import { TerminalPanel } from './components/env/TerminalPanel.js';
+import { FilesPanel } from './components/env/FilesPanel.js';
+import { ActivityPanel } from './components/env/ActivityPanel.js';
 import { IntelDrawer, type IntelTab } from './components/intel/IntelDrawer.js';
+import { FoldableWorkspaceShell } from './components/mobile/FoldableWorkspaceShell.js';
+import { MobileApprovalsJobsView } from './components/mobile/MobileApprovalsJobsView.js';
+import { type MobileTab } from './components/mobile/MobileBottomNav.js';
+import { MobileHubView, type HubHostItem } from './components/mobile/MobileHubView.js';
+import { MobileOnboarding } from './components/mobile/MobileOnboarding.js';
 import { AgentModal } from './components/modals/AgentModal.js';
 import { AutomationModal } from './components/modals/AutomationModal.js';
 import { ChangelogModal } from './components/modals/ChangelogModal.js';
@@ -75,7 +90,18 @@ import { SessionHistoryModal } from './components/modals/SessionHistoryModal.js'
 import { TablesModal } from './components/modals/TablesModal.js';
 import { TelemetryModal } from './components/modals/TelemetryModal.js';
 import { VaultModal } from './components/modals/VaultModal.js';
+import { useDevicePosture } from './hooks/useDevicePosture.js';
 import { api, clearAuthToken, getAuthToken, setAuthToken, subscribeSettingsWs, subscribeSse } from './lib/api.js';
+import {
+  applyActiveHostConnection,
+  loadHostProfiles,
+  probeAndSelectBestUrl,
+  removeHostProfile,
+  subscribeHostFailoverReprobe,
+  upsertHostProfile,
+  type HostProfile,
+} from './lib/hostProfiles.js';
+import { isNativeAndroid, setDarkStatusBar, subscribeAppLifecycle } from './lib/mobileBridge.js';
 import { applyAppearanceSettings } from './lib/themeEngine.js';
 import type { DesktopUpdateState } from './types/desktop.js';
 
@@ -105,8 +131,19 @@ export function App() {
     }
   });
 
+  const { sizeClass, posture, hingeRect, isDesktopLayout } = useDevicePosture();
+  const [mobileTab, setMobileTab] = useState<MobileTab>('chats');
+  const [mobileLiveSubTab, setMobileLiveSubTab] = useState<'browser' | 'desktop' | 'terminal' | 'files' | 'activity'>('browser');
+  const [tabletopControlsHost, setTabletopControlsHost] = useState<HTMLDivElement | null>(null);
+  const [hostProfiles, setHostProfiles] = useState<HostProfile[]>([]);
+  const [activeHostId, setActiveHostId] = useState<string | null>(null);
+  const [hostReachability, setHostReachability] = useState<Record<string, { reachable: boolean; latencyMs: number | null }>>({});
+  const [probingHostId, setProbingHostId] = useState<string | null>(null);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [pendingDeepLinkPair, setPendingDeepLinkPair] = useState<string | null>(null);
+
   const [connected, setConnected] = useState(false);
-  const [authState, setAuthState] = useState<'checking' | 'ready' | 'login_required'>('checking');
+  const [authState, setAuthState] = useState<'checking' | 'ready' | 'login_required' | 'onboarding'>('checking');
   const [authEpoch, setAuthEpoch] = useState(0);
   const [loginToken, setLoginToken] = useState('');
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -356,6 +393,57 @@ export function App() {
     window.addEventListener('cc:auth-required', onAuthRequired);
 
     const bootstrapAuth = async () => {
+      void setDarkStatusBar();
+
+      // Load saved host profiles from EncryptedSharedPreferences/Keystore (or web fallback)
+      const { profiles, activeHostId: savedActiveId } = await loadHostProfiles();
+      if (cancelled) return;
+      setHostProfiles(profiles);
+      setActiveHostId(savedActiveId);
+
+      const activeProfile = savedActiveId ? profiles.find((p) => p.id === savedActiveId) ?? null : null;
+      if (activeProfile) {
+        setProbingHostId(activeProfile.id);
+        const probeRes = await probeAndSelectBestUrl(activeProfile, 2500);
+        if (cancelled) return;
+        setProbingHostId(null);
+        setHostReachability((prev) => ({
+          ...prev,
+          [activeProfile.id]: { reachable: probeRes.reachable, latencyMs: probeRes.latencyMs },
+        }));
+        if (probeRes.reachable && probeRes.selectedUrl !== activeProfile.activeUrl) {
+          const updated: HostProfile = {
+            ...activeProfile,
+            activeUrl: probeRes.selectedUrl,
+            lastLatencyMs: probeRes.latencyMs,
+            lastConnectedAt: new Date().toISOString(),
+            hostName: probeRes.status?.hostName || activeProfile.hostName,
+            daemonVersion: probeRes.status?.daemonVersion || activeProfile.daemonVersion,
+          };
+          setHostProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+          void upsertHostProfile(updated, true);
+        }
+        if (probeRes.status && (!probeRes.status.remoteAuthEnabled || probeRes.status.authenticated)) {
+          setAuthState('ready');
+          setAuthEpoch((n) => n + 1);
+          return;
+        }
+        if (isNativeAndroid()) {
+          if (probeRes.reachable && probeRes.status && probeRes.status.remoteAuthEnabled && !probeRes.status.authenticated) {
+            setOnboardingOpen(true);
+            setAuthState('onboarding');
+            return;
+          }
+          setAuthState('ready');
+          setAuthEpoch((n) => n + 1);
+          return;
+        }
+      } else if (isNativeAndroid()) {
+        setOnboardingOpen(true);
+        setAuthState('onboarding');
+        return;
+      }
+
       const hashMatch = window.location.hash.match(/cc_token=([^&]+)/);
       if (hashMatch) {
         const tokenFromHash = decodeURIComponent(hashMatch[1]).trim();
@@ -411,6 +499,107 @@ export function App() {
       window.removeEventListener('cc:auth-required', onAuthRequired);
     };
   }, []);
+
+  // Auto-reprobe active host when switching between Wi-Fi <-> 5G / Tailscale
+  useEffect(() => {
+    const activeProfile = activeHostId ? hostProfiles.find((p) => p.id === activeHostId) ?? null : null;
+    if (!activeProfile) return;
+    return subscribeHostFailoverReprobe(
+      () => activeProfile,
+      (updated, latencyMs, reachable) => {
+        setHostReachability((prev) => ({
+          ...prev,
+          [updated.id]: { reachable, latencyMs },
+        }));
+        setHostProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        if (reachable && updated.activeUrl !== activeProfile.activeUrl) {
+          setAuthEpoch((n) => n + 1);
+        }
+      },
+    );
+  }, [activeHostId, hostProfiles]);
+
+  // Android hardware Back button stack + deep link pairing + foreground resume
+  useEffect(() => {
+    return subscribeAppLifecycle({
+      onAppUrlOpen: (url) => {
+        if (url.toLowerCase().startsWith('commandcenter://pair')) {
+          setPendingDeepLinkPair(url);
+          setOnboardingOpen(true);
+        }
+      },
+      onResume: () => {
+        void setDarkStatusBar();
+        const activeProfile = activeHostId ? hostProfiles.find((p) => p.id === activeHostId) ?? null : null;
+        if (activeProfile) {
+          void probeAndSelectBestUrl(activeProfile, 2500).then((res) => {
+            setHostReachability((prev) => ({
+              ...prev,
+              [activeProfile.id]: { reachable: res.reachable, latencyMs: res.latencyMs },
+            }));
+            if (res.reachable && res.selectedUrl !== activeProfile.activeUrl) {
+              const updated = { ...activeProfile, activeUrl: res.selectedUrl, lastLatencyMs: res.latencyMs };
+              setHostProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+              void upsertHostProfile(updated, true);
+              setAuthEpoch((n) => n + 1);
+            }
+          });
+        }
+      },
+      onBackButton: () => {
+        if (onboardingOpen && hostProfiles.length > 0) {
+          setOnboardingOpen(false);
+          setPendingDeepLinkPair(null);
+          return true;
+        }
+        if (commandPaletteOpen) { setCommandPaletteOpen(false); return true; }
+        if (agentModalOpen) { setAgentModalOpen(false); return true; }
+        if (channelModalOpen) { setChannelModalOpen(false); return true; }
+        if (dashboardModalOpen) { setDashboardModalOpen(false); return true; }
+        if (providersModalOpen) { setProvidersModalOpen(false); return true; }
+        if (mcpModalOpen) { setMcpModalOpen(false); return true; }
+        if (settingsModalOpen) { setSettingsModalOpen(false); return true; }
+        if (automationModalOpen) { setAutomationModalOpen(false); return true; }
+        if (vaultModalOpen) { setVaultModalOpen(false); return true; }
+        if (tablesModalOpen) { setTablesModalOpen(false); return true; }
+        if (telemetryModalOpen) { setTelemetryModalOpen(false); return true; }
+        if (sessionHistoryOpen) { setSessionHistoryOpen(false); return true; }
+        if (feedbackModalOpen) { setFeedbackModalOpen(false); return true; }
+        if (changelogModalOpen) { setChangelogModalOpen(false); return true; }
+        if (typeof document !== 'undefined' && document.fullscreenElement) {
+          void document.exitFullscreen().catch(() => {});
+          return true;
+        }
+        if (rosterMobileOpen) { setRosterMobileOpen(false); return true; }
+        if (!isDesktopLayout && mobileTab !== 'chats') {
+          setMobileTab('chats');
+          return true;
+        }
+        return false;
+      },
+    });
+  }, [
+    activeHostId,
+    hostProfiles,
+    onboardingOpen,
+    commandPaletteOpen,
+    agentModalOpen,
+    channelModalOpen,
+    dashboardModalOpen,
+    providersModalOpen,
+    mcpModalOpen,
+    settingsModalOpen,
+    automationModalOpen,
+    vaultModalOpen,
+    tablesModalOpen,
+    telemetryModalOpen,
+    sessionHistoryOpen,
+    feedbackModalOpen,
+    changelogModalOpen,
+    rosterMobileOpen,
+    isDesktopLayout,
+    mobileTab,
+  ]);
 
   useEffect(() => {
     if (authState !== 'ready') return;
@@ -1413,6 +1602,40 @@ export function App() {
     );
   }
 
+  if (onboardingOpen || authState === 'onboarding') {
+    return (
+      <MobileOnboarding
+        initialQrPayload={pendingDeepLinkPair}
+        onCancel={
+          hostProfiles.length > 0 || !isNativeAndroid()
+            ? () => {
+                setOnboardingOpen(false);
+                setPendingDeepLinkPair(null);
+                if (authState === 'onboarding') setAuthState('ready');
+              }
+            : undefined
+        }
+        onPaired={(profile) => {
+          setHostProfiles((prev) =>
+            prev.some((p) => p.id === profile.id)
+              ? prev.map((p) => (p.id === profile.id ? profile : p))
+              : [profile, ...prev],
+          );
+          setActiveHostId(profile.id);
+          setHostReachability((prev) => ({
+            ...prev,
+            [profile.id]: { reachable: true, latencyMs: profile.lastLatencyMs ?? null },
+          }));
+          setPendingDeepLinkPair(null);
+          setOnboardingOpen(false);
+          setMobileTab('chats');
+          setAuthState('ready');
+          setAuthEpoch((n) => n + 1);
+        }}
+      />
+    );
+  }
+
   if (authState === 'login_required') {
     return (
       <div
@@ -1480,9 +1703,516 @@ export function App() {
     );
   }
 
+  const activeHostProfile = activeHostId ? hostProfiles.find((p) => p.id === activeHostId) ?? null : null;
+  const hubHostItems: HubHostItem[] = hostProfiles.map((p) => ({
+    id: p.id,
+    hostName: p.hostName,
+    activeUrl: p.activeUrl,
+    urls: p.urls,
+    latencyMs: hostReachability[p.id]?.latencyMs ?? p.lastLatencyMs ?? null,
+    reachable: hostReachability[p.id]?.reachable ?? (p.id === activeHostId ? connected : undefined),
+    lastConnectedAt: p.lastConnectedAt ?? null,
+    daemonVersion: p.daemonVersion ?? null,
+  }));
+
+  const handleSelectHost = async (hostId: string) => {
+    const target = hostProfiles.find((p) => p.id === hostId);
+    if (!target) return;
+    setActiveHostId(hostId);
+    setProbingHostId(hostId);
+    applyActiveHostConnection(target.activeUrl, target.token);
+    const probeRes = await probeAndSelectBestUrl(target, 2500);
+    setProbingHostId(null);
+    const updated: HostProfile = {
+      ...target,
+      activeUrl: probeRes.selectedUrl,
+      lastLatencyMs: probeRes.latencyMs,
+      lastConnectedAt: probeRes.reachable ? new Date().toISOString() : target.lastConnectedAt,
+      hostName: probeRes.status?.hostName || target.hostName,
+      daemonVersion: probeRes.status?.daemonVersion || target.daemonVersion,
+    };
+    setHostReachability((prev) => ({
+      ...prev,
+      [hostId]: { reachable: probeRes.reachable, latencyMs: probeRes.latencyMs },
+    }));
+    setHostProfiles((prev) => prev.map((p) => (p.id === hostId ? updated : p)));
+    await upsertHostProfile(updated, true);
+    setAuthEpoch((n) => n + 1);
+    setMobileTab('chats');
+  };
+
+  const handleProbeAllHosts = async () => {
+    if (hostProfiles.length === 0) return;
+    setProbingHostId('__all__');
+    await Promise.all(
+      hostProfiles.map(async (prof) => {
+        const res = await probeAndSelectBestUrl(prof, 2500);
+        setHostReachability((prev) => ({
+          ...prev,
+          [prof.id]: { reachable: res.reachable, latencyMs: res.latencyMs },
+        }));
+      }),
+    );
+    if (activeHostProfile) {
+      applyActiveHostConnection(activeHostProfile.activeUrl, activeHostProfile.token);
+    }
+    setProbingHostId(null);
+  };
+
+  const handleRemoveHost = async (hostId: string) => {
+    const res = await removeHostProfile(hostId);
+    setHostProfiles(res.profiles);
+    setActiveHostId(res.activeHostId);
+    if (res.activeHostId) {
+      const nextProf = res.profiles.find((p) => p.id === res.activeHostId);
+      if (nextProf) {
+        applyActiveHostConnection(nextProf.activeUrl, nextProf.token);
+        setAuthEpoch((n) => n + 1);
+      }
+    } else if (isNativeAndroid()) {
+      setOnboardingOpen(true);
+      setAuthState('onboarding');
+    }
+  };
+
+  const rosterRailNode = (
+    <RosterRail
+      agents={agents}
+      channels={channels}
+      dashboards={dashboards}
+      providers={providers}
+      selectedAgentId={activeRoom || selectedDashboardId ? null : selectedAgentId}
+      selectedChannelId={selectedDashboardId ? null : selectedRoomId}
+      selectedDashboardId={selectedDashboardId}
+      queuedCountByChannel={queuedCountByChannel}
+      scheduledRoutines={scheduledRoutines}
+      openFeedbackCount={openFeedbackCount}
+      outdatedCliCount={outdatedCliCount}
+      hasRateLimitedProvider={hasRateLimitedProvider}
+      onSelectAgent={(id) => {
+        setSelectedDashboardId(null);
+        setSelectedRoomId(null);
+        setSelectedAgentId(id);
+        setMobileTab('chats');
+        setRosterMobileOpen(false);
+      }}
+      onSelectRoom={(chId) => {
+        setSelectedDashboardId(null);
+        setSelectedRoomId(chId);
+        setMobileTab('chats');
+        setRosterMobileOpen(false);
+      }}
+      onSelectDashboard={(dashId) => {
+        setSelectedRoomId(null);
+        setSelectedDashboardId(dashId);
+        setMobileTab('chats');
+        setRosterMobileOpen(false);
+      }}
+      onNewAgent={() => {
+        setEditingAgent(null);
+        setAgentModalOpen(true);
+      }}
+      onNewChannel={() => {
+        setEditingChannel(null);
+        setChannelModalOpen(true);
+      }}
+      onNewDashboard={() => setDashboardModalOpen(true)}
+      onOpenSettings={() => {
+        setSettingsInitialTab('appearance');
+        setSettingsModalOpen(true);
+      }}
+      onOpenProviders={() => {
+        setFocusProviderId(null);
+        setFocusProviderFamily(null);
+        setProvidersModalOpen(true);
+      }}
+      onOpenMcpHub={() => setMcpModalOpen(true)}
+      onOpenAutomation={() => setAutomationModalOpen(true)}
+      onOpenVault={() => setVaultModalOpen(true)}
+      onOpenTables={() => setTablesModalOpen(true)}
+      onOpenTelemetry={() => setTelemetryModalOpen(true)}
+      onOpenFeedback={() => setFeedbackModalOpen(true)}
+      mobileOpen={isDesktopLayout ? rosterMobileOpen : false}
+      onCloseMobile={() => setRosterMobileOpen(false)}
+    />
+  );
+
+  const dashboardViewNode = selectedDashboardId ? (
+    <DashboardView
+      dashboardId={selectedDashboardId}
+      agents={agents}
+      refreshTick={dashboardRefreshTick}
+      onDeleted={() => {
+        setSelectedDashboardId(null);
+      }}
+      onAskAgentToUpdate={async (agentId, prompt) => {
+        const target = agents.find((a) => a.id === agentId);
+        if (!target?.dmChannelId) return;
+        setSelectedDashboardId(null);
+        setSelectedRoomId(null);
+        setSelectedAgentId(target.id);
+        setMobileTab('chats');
+        await api.sendMessage(target.dmChannelId, prompt);
+      }}
+    />
+  ) : null;
+
+  const operationsConsoleNode = (
+    <OperationsConsole
+      agent={selectedAgent}
+      agents={agents}
+      activeRoom={activeRoom}
+      activeChannelId={activeChannelId}
+      provider={selectedProvider}
+      providerAlert={activeChannelId ? providerAlertByChannel[activeChannelId] ?? null : null}
+      messages={activeMessages}
+      pendingApprovals={activeChannelApprovals}
+      streaming={activeStream}
+      onEditRoom={(room) => {
+        setEditingChannel(room);
+        setChannelModalOpen(true);
+      }}
+      onClearRoomMessages={async (roomId) => {
+        await api.clearChannelMessages(roomId);
+        setMessagesByChannel((prev) => ({ ...prev, [roomId]: [] }));
+        setQueueByChannel((prev) => ({ ...prev, [roomId]: [] }));
+      }}
+      onDeleteRoom={async (roomId) => {
+        await api.deleteChannel(roomId);
+        setChannels((prev) => prev.filter((c) => c.id !== roomId));
+        setMessagesByChannel((prev) => {
+          const next = { ...prev };
+          delete next[roomId];
+          return next;
+        });
+        setSelectedRoomId((prev) => (prev === roomId ? null : prev));
+      }}
+      activeJob={activeJob}
+      sending={sending}
+      activeTeachRecording={activeTeachRecording}
+      queuedMessages={activeQueuedMessages}
+      onQueueOrSteer={async (content, attachmentIds, mode: QueuedMessageMode) => {
+        if (!activeChannelId) return;
+        const res = await api.enqueueOrSteerMessage(activeChannelId, content, attachmentIds, mode);
+        setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.queue }));
+      }}
+      onUpdateQueuedMessage={async (queuedId, patch) => {
+        if (!activeChannelId) return;
+        const res = await api.updateQueuedMessage(activeChannelId, queuedId, patch);
+        setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.items }));
+      }}
+      onRemoveQueuedMessage={async (queuedId) => {
+        if (!activeChannelId) return;
+        const res = await api.removeQueuedMessage(activeChannelId, queuedId);
+        setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.items }));
+      }}
+      onResendMessage={async (messageId, mode) => {
+        if (!activeChannelId) return;
+        const res = await api.resendMessage(activeChannelId, messageId, mode);
+        if (res.queue) {
+          setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.queue }));
+        }
+      }}
+      spellCheckEnabled={globalSettings.appearance.spellCheckEnabled ?? true}
+      onSendMessage={handleSendMessage}
+      onCancelJob={handleCancelJob}
+      onResolveApproval={handleResolveApproval}
+      onStartTeach={async () => {
+        if (!selectedAgent || !activeChannelId) return;
+        const rec = await api.startTeachRecording({
+          agentId: selectedAgent.id,
+          channelId: activeChannelId,
+          headless: true,
+        });
+        setTeachRecordings((prev) => [rec, ...prev.filter((r) => r.id !== rec.id)]);
+        setIntelTab('browser');
+        setIntelOpen(true);
+        if (!isDesktopLayout) {
+          setMobileLiveSubTab('browser');
+          setMobileTab('live');
+        }
+      }}
+      onStopTeach={async (recordingId, name) => {
+        await api.stopTeachRecording(recordingId, {
+          channelId: activeChannelId ?? undefined,
+          postToChat: true,
+          name,
+        });
+        setTeachRecordings((prev) => prev.filter((r) => r.id !== recordingId));
+      }}
+      onCancelTeach={async (recordingId) => {
+        await api.cancelTeachRecording(recordingId);
+        setTeachRecordings((prev) => prev.filter((r) => r.id !== recordingId));
+      }}
+      onTeachSkillSaved={async (aId) => {
+        await refreshBrain(aId);
+        await refreshRoutinesCount();
+      }}
+      onDismissTeachDraft={async (recordingId, chId) => {
+        await api.dismissTeachDraft(recordingId, chId);
+      }}
+      onEditAgent={() => {
+        setEditingAgent(selectedAgent);
+        setAgentModalOpen(true);
+      }}
+      sessionSnapshot={!activeRoom && selectedAgent ? sessionsByAgent[selectedAgent.id] ?? null : null}
+      onCompactSession={
+        !activeRoom && selectedAgent
+          ? async () => {
+              await api.compactAgentSession(selectedAgent.id);
+              await Promise.all([
+                refreshAgentSessions(selectedAgent.id),
+                selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+              ]);
+            }
+          : undefined
+      }
+      onFreshChat={
+        !activeRoom && selectedAgent
+          ? async (carryOverSummary) => {
+              await api.startFreshChat(selectedAgent.id, { carryOverSummary });
+              await Promise.all([
+                refreshAgentSessions(selectedAgent.id),
+                selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+              ]);
+            }
+          : undefined
+      }
+      onDeleteCurrentSession={
+        !activeRoom && selectedAgent
+          ? async () => {
+              const snap = sessionsByAgent[selectedAgent.id];
+              if (!snap) return;
+              await api.deleteAgentSession(selectedAgent.id, snap.activeSession.id);
+              await Promise.all([
+                refreshAgentSessions(selectedAgent.id),
+                selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
+              ]);
+            }
+          : undefined
+      }
+      onOpenSessionHistory={!activeRoom && selectedAgent ? () => setSessionHistoryOpen(true) : undefined}
+      globalDefaultApprovalMode={globalSettings.security.defaultApprovalMode ?? 'manual'}
+      onSetAgentApprovalMode={async (agentId, nextMode) => {
+        const res = await api.setAgentApprovalMode(agentId, nextMode);
+        setAgents((prev) => prev.map((a) => (a.id === res.agent.id ? res.agent : a)));
+      }}
+      verboseMode={Boolean(globalSettings.appearance.verboseActivityMode)}
+      onToggleVerboseMode={() => {
+        const next = !globalSettings.appearance.verboseActivityMode;
+        setGlobalSettings((prev) => ({
+          ...prev,
+          appearance: { ...prev.appearance, verboseActivityMode: next },
+        }));
+        void api
+          .patchGlobalSettings({ appearance: { verboseActivityMode: next } })
+          .then((res) => setGlobalSettings(res.settings))
+          .catch(() => {});
+      }}
+      onOpenProviders={() => {
+        setFocusProviderId(null);
+        setProvidersModalOpen(true);
+      }}
+      onRefreshProviders={refreshProviders}
+      onReauthProvider={(provId) => {
+        setFocusProviderId(provId ?? selectedProvider?.id ?? null);
+        setProvidersModalOpen(true);
+      }}
+      onDismissProviderAlert={() => {
+        if (!activeChannelId) return;
+        setProviderAlertByChannel((prev) => {
+          const next = { ...prev };
+          delete next[activeChannelId];
+          return next;
+        });
+      }}
+      onTakeOverInBrowser={(profileId) => {
+        setIntelTab('browser');
+        setIntelOpen(true);
+        if (!isDesktopLayout) {
+          setMobileLiveSubTab('browser');
+          setMobileTab('live');
+        }
+        void api.takeoverBrowser(profileId, undefined, false).then((p) => {
+          setBrowserProfiles((prev) =>
+            prev.some((x) => x.id === p.id) ? prev.map((x) => (x.id === p.id ? p : x)) : [...prev, p],
+          );
+        });
+      }}
+      onHandBackBrowser={async (profileId) => {
+        const p = await api.handBackBrowser(profileId);
+        setBrowserProfiles((prev) =>
+          prev.some((x) => x.id === p.id) ? prev.map((x) => (x.id === p.id ? p : x)) : [...prev, p],
+        );
+      }}
+      onJumpToTab={(tab) => {
+        setIntelTab(tab);
+        setIntelOpen(true);
+        if (!isDesktopLayout) {
+          if (tab === 'browser') {
+            setMobileLiveSubTab('browser');
+            setMobileTab('live');
+          } else if (tab === 'ops') {
+            setMobileTab('approvals');
+          } else {
+            setMobileTab('live');
+          }
+        }
+      }}
+      hasBackground={hasActiveBackground}
+      chatReadabilityShield={globalSettings.appearance.chatReadabilityShield}
+      chatShieldOpacity={globalSettings.appearance.chatShieldOpacity ?? 55}
+    />
+  );
+
+  const hasTakeoverAlert =
+    browserProfiles.some((p) => p.takeoverRequested) ||
+    Object.values(desktopStatesByAgent).some((d) => d.controlMode === 'human_takeover');
+
+  const mobileLiveViewNode = (
+    <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+      <div
+        className="shrink-0 flex items-center gap-1 px-2.5 py-1.5 border-b overflow-x-auto cc-no-scrollbar"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-subtle)',
+        }}
+      >
+        {(
+          [
+            { id: 'browser', label: 'Browser', Icon: Globe },
+            { id: 'desktop', label: 'Desktop', Icon: Monitor },
+            { id: 'terminal', label: 'Terminal', Icon: TerminalSquare },
+            { id: 'files', label: 'Files', Icon: FileCode2 },
+            { id: 'activity', label: 'Activity', Icon: Activity },
+          ] as const
+        ).map(({ id, label, Icon }) => {
+          const active = mobileLiveSubTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setMobileLiveSubTab(id)}
+              className="inline-flex items-center gap-1.5 px-3 min-h-[36px] rounded-lg text-[12px] font-medium shrink-0 cursor-pointer"
+              style={{
+                backgroundColor: active ? 'var(--accent-bg)' : 'transparent',
+                color: active ? 'var(--accent-primary)' : 'var(--text-secondary)',
+              }}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {label}
+            </button>
+          );
+        })}
+      </div>
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+        {mobileLiveSubTab === 'browser' && (
+          <LiveBrowserPanel
+            agent={selectedAgent}
+            profile={selectedBrowserProfile}
+            allProfiles={browserProfiles}
+            isTabletopMode={posture === 'tabletop'}
+            tabletopControlsHost={posture === 'tabletop' ? tabletopControlsHost : null}
+            onProfileUpdated={(profile) => {
+              setBrowserProfiles((prev) =>
+                prev.some((p) => p.id === profile.id)
+                  ? prev.map((p) => (p.id === profile.id ? profile : p))
+                  : [...prev, profile],
+              );
+            }}
+            onBrowserProfilesChanged={async () => {
+              await Promise.all([refreshAgents(), refreshOps()]);
+            }}
+          />
+        )}
+        {mobileLiveSubTab === 'desktop' && selectedAgent && (
+          <LiveDesktopPanel
+            agent={selectedAgent}
+            desktopState={desktopStatesByAgent[selectedAgent.id] ?? null}
+            isTabletopMode={posture === 'tabletop'}
+            tabletopControlsHost={posture === 'tabletop' ? tabletopControlsHost : null}
+            onDesktopStateUpdated={(st) => {
+              setDesktopStatesByAgent((prev) => ({ ...prev, [st.agentId]: st }));
+            }}
+            onOpenEnvironmentsSettings={() => {
+              setSettingsInitialTab('desktopEnvironments');
+              setSettingsModalOpen(true);
+            }}
+          />
+        )}
+        {mobileLiveSubTab === 'desktop' && !selectedAgent && (
+          <div className="p-6 text-center text-[13px]" style={{ color: 'var(--text-muted)' }}>
+            Select an agent from the roster to open its Live Desktop.
+          </div>
+        )}
+        {mobileLiveSubTab === 'terminal' && selectedAgent && (
+          <TerminalPanel
+            agent={selectedAgent}
+            terminalState={terminalStatesByAgent[selectedAgent.id] ?? null}
+            onTerminalStateChange={(st) => {
+              setTerminalStatesByAgent((prev) => ({ ...prev, [st.agentId]: st }));
+            }}
+          />
+        )}
+        {mobileLiveSubTab === 'files' && selectedAgent && (
+          <FilesPanel agent={selectedAgent} fileChangeTick={fileChangeTick} />
+        )}
+        {mobileLiveSubTab === 'activity' && selectedAgent && (
+          <ActivityPanel items={envActivityByAgent[selectedAgent.id] ?? []} />
+        )}
+      </div>
+    </div>
+  );
+
+  const intelDrawerNode = (
+    <IntelDrawer
+      open={isDesktopLayout ? intelOpen : true}
+      activeTab={intelTab}
+      onTabChange={setIntelTab}
+      onClose={() => setIntelOpen(false)}
+      agent={selectedAgent}
+      agents={agents}
+      brain={brain}
+      browserProfile={selectedBrowserProfile}
+      browserProfiles={browserProfiles}
+      spellCheckEnabled={globalSettings.appearance.spellCheckEnabled ?? true}
+      onBrowserProfileUpdated={(profile) => {
+        setBrowserProfiles((prev) =>
+          prev.some((p) => p.id === profile.id)
+            ? prev.map((p) => (p.id === profile.id ? profile : p))
+            : [...prev, profile],
+        );
+      }}
+      onBrowserProfilesChanged={async () => {
+        await Promise.all([refreshAgents(), refreshOps()]);
+      }}
+      terminalState={selectedAgent ? terminalStatesByAgent[selectedAgent.id] ?? null : null}
+      onTerminalStateChange={(st) => {
+        setTerminalStatesByAgent((prev) => ({ ...prev, [st.agentId]: st }));
+      }}
+      desktopState={selectedAgent ? desktopStatesByAgent[selectedAgent.id] ?? null : null}
+      onDesktopStateUpdated={(st) => {
+        setDesktopStatesByAgent((prev) => ({ ...prev, [st.agentId]: st }));
+      }}
+      onOpenEnvironmentsSettings={() => {
+        setSettingsInitialTab('desktopEnvironments');
+        setSettingsModalOpen(true);
+      }}
+      envActivities={selectedAgent ? envActivityByAgent[selectedAgent.id] ?? [] : []}
+      fileChangeTick={fileChangeTick}
+      jobs={jobs}
+      pendingApprovals={pendingApprovals}
+      auditLogs={auditLogs}
+      onRefreshBrain={refreshBrain}
+      onCancelJob={handleCancelJob}
+      onResolveApproval={handleResolveApproval}
+    />
+  );
+
   return (
     <>
       <BackgroundLayer appearance={globalSettings.appearance} />
+      {isDesktopLayout ? (
       <div className="app-shell">
       <TopStatusBar
         connected={connected}
@@ -1580,310 +2310,96 @@ export function App() {
       />
 
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        <RosterRail
-          agents={agents}
-          channels={channels}
-          dashboards={dashboards}
-          providers={providers}
-          selectedAgentId={activeRoom || selectedDashboardId ? null : selectedAgentId}
-          selectedChannelId={selectedDashboardId ? null : selectedRoomId}
-          selectedDashboardId={selectedDashboardId}
-          queuedCountByChannel={queuedCountByChannel}
-          scheduledRoutines={scheduledRoutines}
-          openFeedbackCount={openFeedbackCount}
-          outdatedCliCount={outdatedCliCount}
-          hasRateLimitedProvider={hasRateLimitedProvider}
-          onSelectAgent={(id) => {
-            setSelectedDashboardId(null);
-            setSelectedRoomId(null);
-            setSelectedAgentId(id);
-          }}
-          onSelectRoom={(chId) => {
-            setSelectedDashboardId(null);
-            setSelectedRoomId(chId);
-          }}
-          onSelectDashboard={(dashId) => {
-            setSelectedRoomId(null);
-            setSelectedDashboardId(dashId);
-          }}
-          onNewAgent={() => {
-            setEditingAgent(null);
-            setAgentModalOpen(true);
-          }}
-          onNewChannel={() => {
-            setEditingChannel(null);
-            setChannelModalOpen(true);
-          }}
-          onNewDashboard={() => setDashboardModalOpen(true)}
-          onOpenSettings={() => {
-            setSettingsInitialTab('appearance');
-            setSettingsModalOpen(true);
-          }}
-          onOpenProviders={() => {
-            setFocusProviderId(null);
-            setFocusProviderFamily(null);
-            setProvidersModalOpen(true);
-          }}
-          onOpenMcpHub={() => setMcpModalOpen(true)}
-          onOpenAutomation={() => setAutomationModalOpen(true)}
-          onOpenVault={() => setVaultModalOpen(true)}
-          onOpenTables={() => setTablesModalOpen(true)}
-          onOpenTelemetry={() => setTelemetryModalOpen(true)}
-          onOpenFeedback={() => setFeedbackModalOpen(true)}
-          mobileOpen={rosterMobileOpen}
-          onCloseMobile={() => setRosterMobileOpen(false)}
-        />
-
-        {selectedDashboardId ? (
-          <DashboardView
-            dashboardId={selectedDashboardId}
-            agents={agents}
-            refreshTick={dashboardRefreshTick}
-            onDeleted={() => {
-              setSelectedDashboardId(null);
-            }}
-            onAskAgentToUpdate={async (agentId, prompt) => {
-              const target = agents.find((a) => a.id === agentId);
-              if (!target?.dmChannelId) return;
-              setSelectedDashboardId(null);
-              setSelectedRoomId(null);
-              setSelectedAgentId(target.id);
-              await api.sendMessage(target.dmChannelId, prompt);
-            }}
-          />
-        ) : (
-          <OperationsConsole
-            agent={selectedAgent}
-            agents={agents}
-            activeRoom={activeRoom}
-            activeChannelId={activeChannelId}
-            provider={selectedProvider}
-            providerAlert={activeChannelId ? providerAlertByChannel[activeChannelId] ?? null : null}
-            messages={activeMessages}
-            pendingApprovals={activeChannelApprovals}
-            streaming={activeStream}
-            onEditRoom={(room) => {
-              setEditingChannel(room);
-              setChannelModalOpen(true);
-            }}
-            onClearRoomMessages={async (roomId) => {
-              await api.clearChannelMessages(roomId);
-              setMessagesByChannel((prev) => ({ ...prev, [roomId]: [] }));
-              setQueueByChannel((prev) => ({ ...prev, [roomId]: [] }));
-            }}
-            onDeleteRoom={async (roomId) => {
-              await api.deleteChannel(roomId);
-              setChannels((prev) => prev.filter((c) => c.id !== roomId));
-              setMessagesByChannel((prev) => {
-                const next = { ...prev };
-                delete next[roomId];
-                return next;
-              });
-              setSelectedRoomId((prev) => (prev === roomId ? null : prev));
-            }}
-            activeJob={activeJob}
-            sending={sending}
-            activeTeachRecording={activeTeachRecording}
-            queuedMessages={activeQueuedMessages}
-            onQueueOrSteer={async (content, attachmentIds, mode: QueuedMessageMode) => {
-              if (!activeChannelId) return;
-              const res = await api.enqueueOrSteerMessage(activeChannelId, content, attachmentIds, mode);
-              setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.queue }));
-            }}
-            onUpdateQueuedMessage={async (queuedId, patch) => {
-              if (!activeChannelId) return;
-              const res = await api.updateQueuedMessage(activeChannelId, queuedId, patch);
-              setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.items }));
-            }}
-            onRemoveQueuedMessage={async (queuedId) => {
-              if (!activeChannelId) return;
-              const res = await api.removeQueuedMessage(activeChannelId, queuedId);
-              setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.items }));
-            }}
-            onResendMessage={async (messageId, mode) => {
-              if (!activeChannelId) return;
-              const res = await api.resendMessage(activeChannelId, messageId, mode);
-              if (res.queue) {
-                setQueueByChannel((prev) => ({ ...prev, [activeChannelId]: res.queue }));
-              }
-            }}
-            spellCheckEnabled={globalSettings.appearance.spellCheckEnabled ?? true}
-            onSendMessage={handleSendMessage}
-            onCancelJob={handleCancelJob}
-            onResolveApproval={handleResolveApproval}
-            onStartTeach={async () => {
-              if (!selectedAgent || !activeChannelId) return;
-              const rec = await api.startTeachRecording({
-                agentId: selectedAgent.id,
-                channelId: activeChannelId,
-                headless: true,
-              });
-              setTeachRecordings((prev) => [rec, ...prev.filter((r) => r.id !== rec.id)]);
-              setIntelTab('browser');
-              setIntelOpen(true);
-            }}
-            onStopTeach={async (recordingId, name) => {
-              await api.stopTeachRecording(recordingId, {
-                channelId: activeChannelId ?? undefined,
-                postToChat: true,
-                name,
-              });
-              setTeachRecordings((prev) => prev.filter((r) => r.id !== recordingId));
-            }}
-            onCancelTeach={async (recordingId) => {
-              await api.cancelTeachRecording(recordingId);
-              setTeachRecordings((prev) => prev.filter((r) => r.id !== recordingId));
-            }}
-            onTeachSkillSaved={async (aId) => {
-              await refreshBrain(aId);
-              await refreshRoutinesCount();
-            }}
-            onDismissTeachDraft={async (recordingId, chId) => {
-              await api.dismissTeachDraft(recordingId, chId);
-            }}
-            onEditAgent={() => {
-              setEditingAgent(selectedAgent);
-              setAgentModalOpen(true);
-            }}
-            sessionSnapshot={!activeRoom && selectedAgent ? sessionsByAgent[selectedAgent.id] ?? null : null}
-            onCompactSession={
-              !activeRoom && selectedAgent
-                ? async () => {
-                    await api.compactAgentSession(selectedAgent.id);
-                    await Promise.all([
-                      refreshAgentSessions(selectedAgent.id),
-                      selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
-                    ]);
-                  }
-                : undefined
-            }
-            onFreshChat={
-              !activeRoom && selectedAgent
-                ? async (carryOverSummary) => {
-                    await api.startFreshChat(selectedAgent.id, { carryOverSummary });
-                    await Promise.all([
-                      refreshAgentSessions(selectedAgent.id),
-                      selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
-                    ]);
-                  }
-                : undefined
-            }
-            onDeleteCurrentSession={
-              !activeRoom && selectedAgent
-                ? async () => {
-                    const snap = sessionsByAgent[selectedAgent.id];
-                    if (!snap) return;
-                    await api.deleteAgentSession(selectedAgent.id, snap.activeSession.id);
-                    await Promise.all([
-                      refreshAgentSessions(selectedAgent.id),
-                      selectedAgent.dmChannelId ? refreshMessages(selectedAgent.dmChannelId) : Promise.resolve(),
-                    ]);
-                  }
-                : undefined
-            }
-            onOpenSessionHistory={!activeRoom && selectedAgent ? () => setSessionHistoryOpen(true) : undefined}
-            globalDefaultApprovalMode={globalSettings.security.defaultApprovalMode ?? 'manual'}
-            onSetAgentApprovalMode={async (agentId, nextMode) => {
-              const res = await api.setAgentApprovalMode(agentId, nextMode);
-              setAgents((prev) => prev.map((a) => (a.id === res.agent.id ? res.agent : a)));
-            }}
-            verboseMode={Boolean(globalSettings.appearance.verboseActivityMode)}
-            onToggleVerboseMode={() => {
-              const next = !globalSettings.appearance.verboseActivityMode;
-              setGlobalSettings((prev) => ({
-                ...prev,
-                appearance: { ...prev.appearance, verboseActivityMode: next },
-              }));
-              void api
-                .patchGlobalSettings({ appearance: { verboseActivityMode: next } })
-                .then((res) => setGlobalSettings(res.settings))
-                .catch(() => {});
-            }}
-            onOpenProviders={() => {
-              setFocusProviderId(null);
-              setProvidersModalOpen(true);
-            }}
-            onRefreshProviders={refreshProviders}
-            onReauthProvider={(provId) => {
-              setFocusProviderId(provId ?? selectedProvider?.id ?? null);
-              setProvidersModalOpen(true);
-            }}
-            onDismissProviderAlert={() => {
-              if (!activeChannelId) return;
-              setProviderAlertByChannel((prev) => {
-                const next = { ...prev };
-                delete next[activeChannelId];
-                return next;
-              });
-            }}
-            onTakeOverInBrowser={(profileId) => {
-              setIntelTab('browser');
-              setIntelOpen(true);
-              void api.takeoverBrowser(profileId, undefined, false).then((p) => {
-                setBrowserProfiles((prev) =>
-                  prev.some((x) => x.id === p.id) ? prev.map((x) => (x.id === p.id ? p : x)) : [...prev, p],
-                );
-              });
-            }}
-            onHandBackBrowser={async (profileId) => {
-              const p = await api.handBackBrowser(profileId);
-              setBrowserProfiles((prev) =>
-                prev.some((x) => x.id === p.id) ? prev.map((x) => (x.id === p.id ? p : x)) : [...prev, p],
-              );
-            }}
-            onJumpToTab={(tab) => {
-              setIntelTab(tab);
-              setIntelOpen(true);
-            }}
-            hasBackground={hasActiveBackground}
-            chatReadabilityShield={globalSettings.appearance.chatReadabilityShield}
-            chatShieldOpacity={globalSettings.appearance.chatShieldOpacity ?? 55}
-          />
-        )}
-
-        <IntelDrawer
-          open={intelOpen}
-          activeTab={intelTab}
-          onTabChange={setIntelTab}
-          onClose={() => setIntelOpen(false)}
-          agent={selectedAgent}
-          agents={agents}
-          brain={brain}
-          browserProfile={selectedBrowserProfile}
-          browserProfiles={browserProfiles}
-          spellCheckEnabled={globalSettings.appearance.spellCheckEnabled ?? true}
-          onBrowserProfileUpdated={(profile) => {
-            setBrowserProfiles((prev) =>
-              prev.some((p) => p.id === profile.id)
-                ? prev.map((p) => (p.id === profile.id ? profile : p))
-                : [...prev, profile],
-            );
-          }}
-          onBrowserProfilesChanged={async () => {
-            await Promise.all([refreshAgents(), refreshOps()]);
-          }}
-          terminalState={selectedAgent ? terminalStatesByAgent[selectedAgent.id] ?? null : null}
-          onTerminalStateChange={(st) => {
-            setTerminalStatesByAgent((prev) => ({ ...prev, [st.agentId]: st }));
-          }}
-          desktopState={selectedAgent ? desktopStatesByAgent[selectedAgent.id] ?? null : null}
-          onDesktopStateUpdated={(st) => {
-            setDesktopStatesByAgent((prev) => ({ ...prev, [st.agentId]: st }));
-          }}
-          onOpenEnvironmentsSettings={() => {
-            setSettingsInitialTab('desktopEnvironments');
-            setSettingsModalOpen(true);
-          }}
-          envActivities={selectedAgent ? envActivityByAgent[selectedAgent.id] ?? [] : []}
-          fileChangeTick={fileChangeTick}
-          jobs={jobs}
-          pendingApprovals={pendingApprovals}
-          auditLogs={auditLogs}
-          onRefreshBrain={refreshBrain}
-          onCancelJob={handleCancelJob}
-          onResolveApproval={handleResolveApproval}
-        />
+        {rosterRailNode}
+        {dashboardViewNode ?? operationsConsoleNode}
+        {intelDrawerNode}
       </div>
+      </div>
+      ) : (
+        <FoldableWorkspaceShell
+          sizeClass={sizeClass}
+          posture={posture}
+          hingeRect={hingeRect}
+          connected={connected}
+          hostName={activeHostProfile?.hostName ?? null}
+          activeTab={mobileTab}
+          onSelectTab={setMobileTab}
+          rosterDrawerOpen={rosterMobileOpen}
+          onSetRosterDrawerOpen={setRosterMobileOpen}
+          selectedAgent={selectedAgent}
+          activeRoom={activeRoom}
+          activeDashboard={activeDashboard}
+          pendingApprovalsCount={pendingApprovals.length}
+          runningJobsCount={runningJobsCount}
+          hasTakeoverAlert={hasTakeoverAlert}
+          onStopAll={() => void api.cancelAllJobs()}
+          onTabletopControlsHostChange={setTabletopControlsHost}
+          rosterNode={rosterRailNode}
+          chatNode={operationsConsoleNode}
+          dashboardNode={dashboardViewNode}
+          liveViewNode={mobileLiveViewNode}
+          intelPaneNode={intelDrawerNode}
+          approvalsNode={
+            <MobileApprovalsJobsView
+              agents={agents}
+              pendingApprovals={pendingApprovals}
+              jobs={jobs}
+              onResolveApproval={handleResolveApproval}
+              onCancelJob={handleCancelJob}
+              onStopAll={() => void api.cancelAllJobs()}
+              onJumpToAgent={(aId) => {
+                setSelectedDashboardId(null);
+                setSelectedRoomId(null);
+                setSelectedAgentId(aId);
+                setMobileTab('chats');
+              }}
+            />
+          }
+          hubNode={
+            <MobileHubView
+              connected={connected}
+              hosts={hubHostItems}
+              activeHostId={activeHostId}
+              probingHostId={probingHostId}
+              onSelectHost={(hostId) => void handleSelectHost(hostId)}
+              onProbeHosts={() => void handleProbeAllHosts()}
+              onRemoveHost={(hostId) => void handleRemoveHost(hostId)}
+              onAddHost={() => setOnboardingOpen(true)}
+              dashboards={dashboards}
+              scheduledRoutines={scheduledRoutines}
+              outdatedCliCount={outdatedCliCount}
+              onOpenDashboard={(dashId) => {
+                setSelectedRoomId(null);
+                setSelectedDashboardId(dashId);
+                setMobileTab('chats');
+              }}
+              onOpenDashboards={() => {
+                if (dashboards.length > 0) {
+                  setSelectedRoomId(null);
+                  setSelectedDashboardId(dashboards[0].id);
+                  setMobileTab('chats');
+                } else {
+                  setDashboardModalOpen(true);
+                }
+              }}
+              onOpenVault={() => setVaultModalOpen(true)}
+              onOpenAutomations={() => setAutomationModalOpen(true)}
+              onOpenProviders={() => {
+                setFocusProviderId(null);
+                setFocusProviderFamily(null);
+                setProvidersModalOpen(true);
+              }}
+              onOpenMcpHub={() => setMcpModalOpen(true)}
+              onOpenTables={() => setTablesModalOpen(true)}
+              onOpenTelemetry={() => setTelemetryModalOpen(true)}
+              onOpenSettings={() => {
+                setSettingsInitialTab('appearance');
+                setSettingsModalOpen(true);
+              }}
+            />
+          }
+        />
+      )}
 
       {/* Live Toast Notifications */}
       {toasts.length > 0 && (
@@ -2146,7 +2662,6 @@ export function App() {
         onInstallUpdate={() => void window.commandCenterDesktop?.installUpdate?.()}
         onToggleAutoUpdate={(enabled) => void window.commandCenterDesktop?.setAutoUpdateOnLaunch?.(enabled)}
       />
-      </div>
     </>
   );
 }

@@ -6,6 +6,7 @@ import type {
   ApprovalGrantRecord,
   ApprovalRecord,
   AuditLogRecord,
+  AuthStatusResponse,
   BackgroundAssetRecord,
   BillingMode,
   BrowserInteractInput,
@@ -56,6 +57,10 @@ import type {
   MessageActivityStep,
   MessageAttachmentRecord,
   MessageRecord,
+  PairDeviceInput,
+  PairDeviceResponse,
+  PairedDeviceRecord,
+  PairingSessionResponse,
   SandboxPolicySettings,
   SandboxRegistrySnapshot,
   ModelCatalogEntry,
@@ -106,34 +111,194 @@ import type {
   WebhookRecord,
 } from '@command-center/shared';
 
-export function getAuthToken(): string {
+const AUTH_TOKEN_STORAGE_KEY = 'cc_auth_token';
+const HOST_BASE_URL_STORAGE_KEY = 'cc_host_base_url';
+
+let inMemoryAuthToken: string | null = null;
+let inMemoryHostBaseUrl: string | null = null;
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (lower === 'localhost' || lower.endsWith('.localhost') || lower.endsWith('.local') || lower === '::1') {
+    return true;
+  }
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 Tailscale / CGNAT
+  return false;
+}
+
+export function normalizeHostBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let candidate = trimmed;
+  if (!/^https?:\/\//i.test(candidate)) {
+    const bareHost = candidate.split('/')[0].replace(/^\[|\]$/g, '').split(':')[0];
+    const scheme = isPrivateOrLocalHostname(bareHost) ? 'http://' : 'https://';
+    candidate = `${scheme}${candidate}`;
+  }
   try {
-    return localStorage.getItem('cc_auth_token') ?? '';
+    const parsed = new URL(candidate);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol}//${parsed.host}${cleanPath}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
+export function isAllowedHostUrl(url: string): { ok: boolean; reason?: string } {
+  const normalized = normalizeHostBaseUrl(url);
+  if (!normalized) {
+    return { ok: false, reason: 'Host URL is required.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    return { ok: false, reason: 'Invalid host URL format.' };
+  }
+  if (parsed.protocol === 'https:') {
+    return { ok: true };
+  }
+  if (parsed.protocol === 'http:') {
+    if (isPrivateOrLocalHostname(parsed.hostname)) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      reason:
+        'Plain HTTP is only allowed for localhost, *.local, private LAN, or Tailscale addresses. Use HTTPS for public domains.',
+    };
+  }
+  return { ok: false, reason: 'Host URL must use http:// or https://.' };
+}
+
+export function getHostBaseUrl(): string {
+  if (inMemoryHostBaseUrl !== null) {
+    return inMemoryHostBaseUrl;
+  }
+  try {
+    return localStorage.getItem(HOST_BASE_URL_STORAGE_KEY) ?? '';
   } catch {
     return '';
   }
 }
 
-export function setAuthToken(token: string): void {
-  try {
-    if (token.trim()) {
-      localStorage.setItem('cc_auth_token', token.trim());
+export function setHostBaseUrl(url: string, persist = false): void {
+  const normalized = normalizeHostBaseUrl(url);
+  if (!normalized) {
+    clearHostBaseUrl();
+    return;
+  }
+  const check = isAllowedHostUrl(normalized);
+  if (!check.ok) {
+    throw new Error(check.reason ?? 'Host URL is not allowed.');
+  }
+  inMemoryHostBaseUrl = normalized;
+  if (persist) {
+    try {
+      localStorage.setItem(HOST_BASE_URL_STORAGE_KEY, normalized);
+    } catch {
+      // ignore storage failures
     }
+  }
+}
+
+export function clearHostBaseUrl(): void {
+  inMemoryHostBaseUrl = '';
+  try {
+    localStorage.removeItem(HOST_BASE_URL_STORAGE_KEY);
   } catch {
     // ignore storage failures
   }
 }
 
-export function clearAuthToken(): void {
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const base = getHostBaseUrl();
+  if (!base) return path;
+  return `${base}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+export function buildAuthenticatedAssetUrl(path: string): string {
+  const resolved = resolveApiUrl(path);
+  const token = getAuthToken();
+  if (!token) return resolved;
+  const hashIdx = resolved.indexOf('#');
+  const basePart = hashIdx >= 0 ? resolved.slice(0, hashIdx) : resolved;
+  const hashPart = hashIdx >= 0 ? resolved.slice(hashIdx) : '';
+  const queryIdx = basePart.indexOf('?');
+  if (queryIdx >= 0) {
+    const queryStr = basePart.slice(queryIdx + 1);
+    const params = new URLSearchParams(queryStr);
+    if (!params.has('token')) {
+      params.set('token', token);
+    }
+    return `${basePart.slice(0, queryIdx)}?${params.toString()}${hashPart}`;
+  }
+  return `${basePart}?token=${encodeURIComponent(token)}${hashPart}`;
+}
+
+export function getAuthToken(): string {
+  if (inMemoryAuthToken !== null) {
+    return inMemoryAuthToken;
+  }
   try {
-    localStorage.removeItem('cc_auth_token');
+    return localStorage.getItem(AUTH_TOKEN_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAuthToken(token: string, opts?: { persist?: boolean }): void {
+  const trimmed = token.trim();
+  const persist = opts?.persist !== false;
+  inMemoryAuthToken = trimmed;
+  if (persist) {
+    try {
+      if (trimmed) {
+        localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, trimmed);
+      } else {
+        localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage failures
+    }
+  }
+}
+
+export function clearAuthToken(): void {
+  inMemoryAuthToken = '';
+  try {
+    localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
   } catch {
     // ignore storage failures
   }
 }
 
 export function buildWsUrl(wsPath: string, extraParams?: Record<string, string | number | boolean>): string {
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const base = getHostBaseUrl();
+  let proto: string;
+  let host: string;
+  let prefix = '';
+  if (base) {
+    const parsed = new URL(base);
+    proto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+    host = parsed.host;
+    prefix = parsed.pathname.replace(/\/+$/, '');
+  } else {
+    proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    host = window.location.host;
+  }
   const params = new URLSearchParams();
   const token = getAuthToken();
   if (token) params.set('token', token);
@@ -143,7 +308,8 @@ export function buildWsUrl(wsPath: string, extraParams?: Record<string, string |
     }
   }
   const qs = params.toString();
-  return `${proto}//${window.location.host}${wsPath}${qs ? `?${qs}` : ''}`;
+  const normalizedPath = wsPath.startsWith('/') ? wsPath : `/${wsPath}`;
+  return `${proto}//${host}${prefix}${normalizedPath}${qs ? `?${qs}` : ''}`;
 }
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -157,7 +323,12 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
-  const res = await fetch(url, { ...init, headers, credentials: 'same-origin' });
+  const hasRemoteHost = Boolean(getHostBaseUrl());
+  const res = await fetch(resolveApiUrl(url), {
+    ...init,
+    headers,
+    credentials: hasRemoteHost ? 'omit' : 'same-origin',
+  });
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
     try {
@@ -166,7 +337,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore
     }
-    if (res.status === 401 && url !== '/api/auth/login') {
+    if (res.status === 401 && url !== '/api/auth/login' && url !== '/api/auth/pair') {
       window.dispatchEvent(new CustomEvent('cc:auth-required'));
     }
     throw new Error(message);
@@ -175,14 +346,87 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getAuthStatus: () =>
-    apiFetch<{ remoteAuthEnabled: boolean; authenticated: boolean }>('/api/auth/status'),
+  getAuthStatus: () => apiFetch<AuthStatusResponse>('/api/auth/status'),
   loginWithToken: (token: string) =>
     apiFetch<{ ok: boolean; remoteAuthEnabled: boolean; authenticated: boolean }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ token }),
     }),
   logoutSession: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  createPairingSession: (customPublicUrl?: string) =>
+    apiFetch<PairingSessionResponse>('/api/auth/pairing-sessions', {
+      method: 'POST',
+      body: JSON.stringify(customPublicUrl?.trim() ? { customPublicUrl: customPublicUrl.trim() } : {}),
+    }),
+  pairWithHost: async (baseUrl: string, input: PairDeviceInput): Promise<PairDeviceResponse> => {
+    const normalized = normalizeHostBaseUrl(baseUrl);
+    const check = isAllowedHostUrl(normalized);
+    if (!check.ok) {
+      throw new Error(check.reason ?? 'Host URL is not allowed.');
+    }
+    const res = await fetch(`${normalized}/api/auth/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+      credentials: 'omit',
+    });
+    if (!res.ok) {
+      let message = `HTTP ${res.status}`;
+      try {
+        const data = (await res.json()) as { error?: string };
+        if (data.error) message = data.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(message);
+    }
+    return (await res.json()) as PairDeviceResponse;
+  },
+  probeHostStatus: async (
+    baseUrl: string,
+    token?: string,
+    timeoutMs = 2500,
+  ): Promise<{ ok: boolean; latencyMs: number; status: AuthStatusResponse | null }> => {
+    const normalized = normalizeHostBaseUrl(baseUrl);
+    const check = isAllowedHostUrl(normalized);
+    if (!check.ok) {
+      return { ok: false, latencyMs: 0, status: null };
+    }
+    const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers: Record<string, string> = {};
+      if (token?.trim()) {
+        headers['Authorization'] = `Bearer ${token.trim()}`;
+      }
+      const res = await fetch(`${normalized}/api/auth/status`, {
+        method: 'GET',
+        headers,
+        credentials: 'omit',
+        signal: controller.signal,
+      });
+      const elapsed = Math.round(
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start,
+      );
+      if (!res.ok) {
+        return { ok: false, latencyMs: elapsed, status: null };
+      }
+      const status = (await res.json()) as AuthStatusResponse;
+      return { ok: true, latencyMs: elapsed, status };
+    } catch {
+      const elapsed = Math.round(
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start,
+      );
+      return { ok: false, latencyMs: elapsed, status: null };
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
+  listPairedDevices: () =>
+    apiFetch<{ devices: PairedDeviceRecord[] }>('/api/auth/devices').then((r) => r.devices),
+  revokePairedDevice: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/auth/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getTelemetry: () => apiFetch<TelemetrySnapshot>('/api/telemetry'),
   getChangelog: () => apiFetch<{ version: string; entries: ChangelogEntry[] }>('/api/changelog'),
 
@@ -1123,7 +1367,8 @@ const SSE_EVENT_TYPE_MAP: Record<SseEvent['type'], true> = {
 
 export function subscribeSse(onEvent: (event: SseEvent) => void, onStatus?: (connected: boolean) => void): () => void {
   const token = getAuthToken();
-  const url = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events';
+  const baseUrl = resolveApiUrl('/api/events');
+  const url = token ? `${baseUrl}?token=${encodeURIComponent(token)}` : baseUrl;
   const es = new EventSource(url);
 
   const eventTypes = Object.keys(SSE_EVENT_TYPE_MAP) as SseEvent['type'][];

@@ -1,10 +1,51 @@
 import crypto from 'node:crypto';
 import type { DaemonConfig } from '../config/config.js';
+import type { CommandCenterStore } from '../db/database.js';
 
 export const SESSION_COOKIE_NAME = 'cc_session';
 
 const SESSION_COOKIE_DOMAIN_SEP = 'command-center:remote-session:v1';
 const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+const DEVICE_LAST_SEEN_THROTTLE_MS = 60_000;
+
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+const TAILSCALE_ORIGIN_RE = /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net(:\d+)?$/i;
+const CAPACITOR_ORIGIN_RE = /^(capacitor|ionic):\/\/localhost$/i;
+
+const deviceLastSeenTouchMs = new Map<string, number>();
+
+export function hashDeviceToken(token: string): string {
+  return crypto.createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+export function clearDeviceLastSeenCache(deviceId: string): void {
+  deviceLastSeenTouchMs.delete(deviceId);
+}
+
+export function parseAllowedOriginsEnv(raw = process.env.CC_ALLOWED_ORIGINS ?? ''): Set<string> {
+  return new Set(
+    raw
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+export function isAllowedCorsOrigin(
+  origin: string | undefined,
+  extraAllowedOrigins?: Set<string>,
+): boolean {
+  if (!origin) return true;
+  if (
+    LOOPBACK_ORIGIN_RE.test(origin) ||
+    TAILSCALE_ORIGIN_RE.test(origin) ||
+    CAPACITOR_ORIGIN_RE.test(origin)
+  ) {
+    return true;
+  }
+  const extra = extraAllowedOrigins ?? parseAllowedOriginsEnv();
+  return extra.has(origin.toLowerCase());
+}
 
 /**
  * Derives an opaque session cookie value from the active bearer token using HMAC-SHA256.
@@ -49,9 +90,23 @@ export function isSecureRequest(req: { headers?: Record<string, unknown>; protoc
   return req.protocol === 'https';
 }
 
+function tryAuthorizeDeviceToken(token: string, store: CommandCenterStore): boolean {
+  if (!token) return false;
+  const device = store.findActivePairedDeviceByTokenHash(hashDeviceToken(token));
+  if (!device) return false;
+  const nowMs = Date.now();
+  const prevMs = deviceLastSeenTouchMs.get(device.id) ?? 0;
+  if (device.lastSeenAt === null || nowMs - prevMs >= DEVICE_LAST_SEEN_THROTTLE_MS) {
+    deviceLastSeenTouchMs.set(device.id, nowMs);
+    store.touchPairedDeviceLastSeen(device.id, new Date(nowMs).toISOString());
+  }
+  return true;
+}
+
 export function isRequestAuthorized(
   config: DaemonConfig,
   req: { headers?: Record<string, unknown>; query?: unknown },
+  store?: CommandCenterStore,
 ): boolean {
   if (!config.remoteAccess.enabled || !config.remoteAccess.bearerToken) return true;
   const expected = config.remoteAccess.bearerToken;
@@ -67,6 +122,11 @@ export function isRequestAuthorized(
   const cookieHeader = typeof req.headers?.cookie === 'string' ? req.headers.cookie : undefined;
   const sessionCookie = parseCookieHeader(cookieHeader, SESSION_COOKIE_NAME);
   if (sessionCookie && safeEqual(sessionCookie, deriveSessionCookieValue(expected))) return true;
+
+  if (store) {
+    if (bearer && tryAuthorizeDeviceToken(bearer, store)) return true;
+    if (queryToken && tryAuthorizeDeviceToken(queryToken, store)) return true;
+  }
 
   return false;
 }

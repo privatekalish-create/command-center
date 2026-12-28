@@ -33,6 +33,7 @@ import { CliUpdateChecker } from './providers/cliUpdateChecker.js';
 import { ModelRouter } from './providers/modelRouter.js';
 import { getFamilyMeta, getProviderFamily } from './providers/providerCatalog.js';
 import { registerApiRoutes } from './routes/api.js';
+import { isAllowedCorsOrigin, parseAllowedOriginsEnv } from './routes/remoteAuth.js';
 import { registerWsRoutes } from './routes/wsRoutes.js';
 import { ContextBuilder } from './runtime/contextBuilder.js';
 import { EventBus } from './runtime/eventBus.js';
@@ -204,27 +205,14 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
   toolRegistry.setRoutineScheduler(routineScheduler);
 
   const app = Fastify({ logger: options?.logger ?? false, bodyLimit: 32 * 1024 * 1024 });
-  const extraAllowedOrigins = new Set(
-    (process.env.CC_ALLOWED_ORIGINS ?? '')
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean),
-  );
-  const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
-  const TAILSCALE_ORIGIN_RE = /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net(:\d+)?$/i;
+  const extraAllowedOrigins = parseAllowedOriginsEnv();
   await app.register(cors, {
     origin: (origin, cb) => {
-      if (!origin) return cb(null, true);
-      if (
-        LOOPBACK_ORIGIN_RE.test(origin) ||
-        TAILSCALE_ORIGIN_RE.test(origin) ||
-        extraAllowedOrigins.has(origin.toLowerCase())
-      ) {
-        return cb(null, true);
-      }
-      return cb(null, false);
+      return cb(null, isAllowedCorsOrigin(origin, extraAllowedOrigins));
     },
     credentials: true,
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
   await app.register(websocket);
   acpToolBridge.registerRoutes(app);

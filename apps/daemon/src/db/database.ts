@@ -45,6 +45,8 @@ import {
   MemoryTier,
   MessageAttachmentKind,
   MessageAttachmentRecord,
+  type MobileDevicePlatform,
+  type PairedDeviceRecord,
   type ActivityStepKind,
   type ActivityStepStatus,
   type FeedbackDiagnostics,
@@ -844,6 +846,18 @@ export class CommandCenterStore {
       );
       CREATE INDEX IF NOT EXISTS idx_agent_inbox_to_status_created ON agent_inbox_messages(to_agent_id, status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_agent_inbox_from_created ON agent_inbox_messages(from_agent_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS paired_devices (
+        id TEXT PRIMARY KEY,
+        device_name TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        app_version TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT,
+        revoked_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_paired_devices_token_hash ON paired_devices(token_hash);
     `);
 
     // Idempotent column upgrades for pre-Phase-2 SQLite databases
@@ -5667,6 +5681,107 @@ export class CommandCenterStore {
       .prepare(`SELECT COUNT(*) AS cnt FROM agent_inbox_messages WHERE to_agent_id = ? AND status = 'unread'`)
       .get(agentId) as unknown as { cnt: number };
     return Number(row?.cnt ?? 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // Mobile Paired Devices
+  // -------------------------------------------------------------------------
+
+  private mapPairedDeviceRow(row: {
+    id: string;
+    device_name: string;
+    platform: string;
+    app_version: string;
+    created_at: string;
+    last_seen_at: string | null;
+    revoked_at: string | null;
+  }): PairedDeviceRecord {
+    const platform: MobileDevicePlatform =
+      row.platform === 'ios' || row.platform === 'web' ? row.platform : 'android';
+    return {
+      id: row.id,
+      deviceName: row.device_name,
+      platform,
+      appVersion: row.app_version,
+      createdAt: row.created_at,
+      lastSeenAt: row.last_seen_at ?? null,
+      revokedAt: row.revoked_at ?? null,
+    };
+  }
+
+  createPairedDevice(input: {
+    deviceName: string;
+    platform: MobileDevicePlatform;
+    appVersion: string;
+    tokenHash: string;
+  }): PairedDeviceRecord {
+    const id = genId('dev');
+    const createdAt = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO paired_devices (
+          id, device_name, platform, app_version, token_hash, created_at, last_seen_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)`,
+      )
+      .run(id, input.deviceName, input.platform, input.appVersion, input.tokenHash, createdAt);
+    return {
+      id,
+      deviceName: input.deviceName,
+      platform: input.platform,
+      appVersion: input.appVersion,
+      createdAt,
+      lastSeenAt: null,
+      revokedAt: null,
+    };
+  }
+
+  findActivePairedDeviceByTokenHash(tokenHash: string): PairedDeviceRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, device_name, platform, app_version, created_at, last_seen_at, revoked_at
+         FROM paired_devices
+         WHERE token_hash = ? AND revoked_at IS NULL
+         LIMIT 1`,
+      )
+      .get(tokenHash) as unknown as Parameters<CommandCenterStore['mapPairedDeviceRow']>[0] | undefined;
+    return row ? this.mapPairedDeviceRow(row) : null;
+  }
+
+  touchPairedDeviceLastSeen(id: string, iso: string): void {
+    this.db
+      .prepare('UPDATE paired_devices SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(iso, id);
+  }
+
+  listPairedDevices(includeRevoked = false): PairedDeviceRecord[] {
+    const sql = includeRevoked
+      ? `SELECT id, device_name, platform, app_version, created_at, last_seen_at, revoked_at
+         FROM paired_devices
+         ORDER BY created_at DESC`
+      : `SELECT id, device_name, platform, app_version, created_at, last_seen_at, revoked_at
+         FROM paired_devices
+         WHERE revoked_at IS NULL
+         ORDER BY created_at DESC`;
+    const rows = this.db.prepare(sql).all() as unknown as Array<
+      Parameters<CommandCenterStore['mapPairedDeviceRow']>[0]
+    >;
+    return rows.map((r) => this.mapPairedDeviceRow(r));
+  }
+
+  revokePairedDevice(id: string): PairedDeviceRecord | null {
+    const now = nowIso();
+    const res = this.db
+      .prepare('UPDATE paired_devices SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?')
+      .run(now, id);
+    if (Number(res.changes ?? 0) === 0) return null;
+    const row = this.db
+      .prepare(
+        `SELECT id, device_name, platform, app_version, created_at, last_seen_at, revoked_at
+         FROM paired_devices
+         WHERE id = ?`,
+      )
+      .get(id) as unknown as Parameters<CommandCenterStore['mapPairedDeviceRow']>[0] | undefined;
+    return row ? this.mapPairedDeviceRow(row) : null;
   }
 
   close(): void {

@@ -28,7 +28,7 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
       close(code?: number, reason?: string): void;
     };
 
-    if (!isRequestAuthorized(config, req)) {
+    if (!isRequestAuthorized(config, req, store)) {
       try {
         ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
         ws.close(4401, 'Unauthorized');
@@ -78,7 +78,7 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
     };
 
     // Enforce optional LAN/Tailscale bearer token guard
-    if (!isRequestAuthorized(config, req)) {
+    if (!isRequestAuthorized(config, req, store)) {
       try {
         ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
         ws.close(4401, 'Unauthorized');
@@ -251,7 +251,7 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
       close(code?: number, reason?: string): void;
     };
 
-    if (!isRequestAuthorized(config, req)) {
+    if (!isRequestAuthorized(config, req, store)) {
       try {
         ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
         ws.close(4401, 'Unauthorized');
@@ -338,7 +338,7 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
       close(code?: number, reason?: string): void;
     };
 
-    if (!isRequestAuthorized(config, req)) {
+    if (!isRequestAuthorized(config, req, store)) {
       try {
         ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
         ws.close(4401, 'Unauthorized');
@@ -429,7 +429,7 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
       close(code?: number, reason?: string): void;
     };
 
-    if (!isRequestAuthorized(config, req)) {
+    if (!isRequestAuthorized(config, req, store)) {
       try {
         clientWs.close(4401, 'Unauthorized');
       } catch {

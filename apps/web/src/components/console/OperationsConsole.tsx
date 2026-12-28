@@ -123,7 +123,7 @@ const MemoizedMarkdown = memo(function MemoizedMarkdown({ content }: { content: 
     </div>
   );
 });
-import { api } from '../../lib/api.js';
+import { api, buildAuthenticatedAssetUrl } from '../../lib/api.js';
 import { AgentAvatarIcon } from '../icons/AgentAvatarIcon.js';
 import { MemoryIcon, SoulIcon } from '../icons/BrandIcons.js';
 import { AgentActivityBox } from './AgentActivityBox.js';
@@ -1659,7 +1659,7 @@ export const OperationsConsole = memo(function OperationsConsole({
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
                       <img
-                        src={`/api/attachments/${encodeURIComponent(img.id)}/content`}
+                        src={buildAuthenticatedAssetUrl(`/api/attachments/${encodeURIComponent(img.id)}/content`)}
                         alt={img.filename}
                         className="max-w-[220px] max-h-[160px] object-cover block"
                       />
@@ -1697,7 +1697,7 @@ export const OperationsConsole = memo(function OperationsConsole({
                           <Eye className="w-3.5 h-3.5" />
                         </button>
                         <a
-                          href={`/api/attachments/${encodeURIComponent(file.id)}/content?download=1`}
+                          href={buildAuthenticatedAssetUrl(`/api/attachments/${encodeURIComponent(file.id)}/content?download=1`)}
                           download={file.filename}
                           className="p-1 border hover:brightness-125"
                           style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}

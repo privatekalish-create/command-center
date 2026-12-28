@@ -2151,6 +2151,68 @@ export const UpdateRemoteAccessInputSchema = z.object({
 export type UpdateRemoteAccessInput = z.infer<typeof UpdateRemoteAccessInputSchema>;
 
 // ============================================================================
+// Mobile Pairing & Paired Devices
+// ============================================================================
+
+export const MobileDevicePlatformSchema = z.enum(['android', 'ios', 'web']);
+export type MobileDevicePlatform = z.infer<typeof MobileDevicePlatformSchema>;
+
+export interface PairedDeviceRecord {
+  id: string;
+  deviceName: string;
+  platform: MobileDevicePlatform;
+  appVersion: string;
+  createdAt: string;
+  lastSeenAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface PairingSessionPayload {
+  v: 1;
+  hostName: string;
+  urls: string[];
+  pairCode: string;
+  expiresAt: string;
+  daemonVersion: string;
+}
+
+export interface PairingSessionResponse {
+  sessionId: string;
+  hostName: string;
+  urls: string[];
+  pairCode: string;
+  manualCode: string;
+  qrPayload: string;
+  expiresAt: string;
+  daemonVersion: string;
+  remoteAuthEnabled: boolean;
+}
+
+export const PairDeviceInputSchema = z.object({
+  pairCode: z.string().min(4).max(128),
+  deviceName: z.string().min(1).max(120),
+  platform: MobileDevicePlatformSchema.default('android'),
+  appVersion: z.string().max(40).default('0.18.0'),
+});
+export type PairDeviceInput = z.infer<typeof PairDeviceInputSchema>;
+
+export interface PairDeviceResponse {
+  deviceToken: string;
+  device: PairedDeviceRecord;
+  hostName: string;
+  daemonVersion: string;
+  remoteAuthEnabled: boolean;
+}
+
+export interface AuthStatusResponse {
+  remoteAuthEnabled: boolean;
+  authenticated: boolean;
+  hostName?: string;
+  daemonVersion?: string;
+  agentCount?: number;
+}
+
+// ============================================================================
 // Telemetry & SSE Events
 // ============================================================================
 

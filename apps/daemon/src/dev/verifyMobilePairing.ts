@@ -1,0 +1,491 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  AuthStatusResponse,
+  PairDeviceResponse,
+  PairedDeviceRecord,
+  PairingSessionPayload,
+  PairingSessionResponse,
+} from '@command-center/shared';
+import { createDaemonApp } from '../index.js';
+
+interface TestResult {
+  name: string;
+  ok: boolean;
+  detail?: string;
+}
+
+const results: TestResult[] = [];
+
+async function runCheck(name: string, fn: () => Promise<string | void>): Promise<void> {
+  try {
+    const detail = await fn();
+    results.push({ name, ok: true, detail: detail ?? undefined });
+    console.log(`[PASS] ${name}${detail ? ` — ${detail}` : ''}`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    results.push({ name, ok: false, detail: message });
+    console.error(`[FAIL] ${name} — ${message}`);
+    throw err;
+  }
+}
+
+function decodeQrPayload(qrPayload: string): PairingSessionPayload {
+  const prefix = 'commandcenter://pair?v=1&data=';
+  assert.ok(qrPayload.startsWith(prefix), `QR payload must start with ${prefix}`);
+  const b64 = qrPayload.slice(prefix.length);
+  const raw = Buffer.from(b64, 'base64url').toString('utf8');
+  return JSON.parse(raw) as PairingSessionPayload;
+}
+
+async function checkWsUpgradeStatus(baseUrl: string, token: string): Promise<number> {
+  const url = new URL(`/ws/events?token=${encodeURIComponent(token)}`, baseUrl);
+  return await new Promise<number>((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: `${url.pathname}${url.search}`,
+        method: 'GET',
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
+        },
+      },
+      (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      },
+    );
+    req.on('upgrade', (_res, socket) => {
+      socket.destroy();
+      resolve(101);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function openWsEvents(
+  baseUrl: string,
+  token: string,
+): Promise<{ closeCode: number | null; gotInit: boolean; error: string | null }> {
+  const wsUrl = `${baseUrl.replace(/^http/i, 'ws')}/ws/events?token=${encodeURIComponent(token)}`;
+  return await new Promise((resolve) => {
+    let settled = false;
+    let gotInit = false;
+    let closeCode: number | null = null;
+    let error: string | null = null;
+    const ws = new WebSocket(wsUrl);
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      resolve({ closeCode, gotInit, error });
+    };
+
+    const timer = setTimeout(finish, 3000);
+
+    ws.addEventListener('message', (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as { type?: string; message?: string };
+        if (msg.type === 'settings:init') {
+          gotInit = true;
+          finish();
+        } else if (msg.type === 'error') {
+          error = msg.message ?? 'error';
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    });
+
+    ws.addEventListener('close', (ev) => {
+      closeCode = ev.code;
+      finish();
+    });
+
+    ws.addEventListener('error', () => {
+      error = error ?? 'ws_error';
+    });
+  });
+}
+
+async function main(): Promise<void> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-verify-mobile-pairing-'));
+  const bearerToken = `cc_test_${crypto.randomBytes(16).toString('hex')}`;
+  const origDateNow = Date.now;
+  let clockOffsetMs = 0;
+  Date.now = () => origDateNow() + clockOffsetMs;
+
+  const handle = await createDaemonApp({
+    dataDir: tmpDir,
+    host: '127.0.0.1',
+    port: 0,
+    bearerToken,
+    healthCheckIntervalMs: 0,
+    serveWeb: false,
+    autoConnectMcp: false,
+    startScheduler: false,
+    logger: false,
+  });
+
+  const baseUrl = handle.url;
+  const authHeaders = {
+    Authorization: `Bearer ${bearerToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    // 1. Auth status (unauthenticated vs authenticated)
+    await runCheck('GET /api/auth/status reflects auth state & host metadata', async () => {
+      const unauthRes = await fetch(`${baseUrl}/api/auth/status`);
+      assert.equal(unauthRes.status, 200);
+      const unauth = (await unauthRes.json()) as AuthStatusResponse;
+      assert.equal(unauth.remoteAuthEnabled, true);
+      assert.equal(unauth.authenticated, false);
+      assert.ok(unauth.hostName && unauth.hostName.length > 0);
+      assert.ok(unauth.daemonVersion && unauth.daemonVersion.length > 0);
+      assert.equal(unauth.agentCount, undefined);
+
+      const authRes = await fetch(`${baseUrl}/api/auth/status`, {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      assert.equal(authRes.status, 200);
+      const auth = (await authRes.json()) as AuthStatusResponse;
+      assert.equal(auth.authenticated, true);
+      assert.equal(typeof auth.agentCount, 'number');
+      return `host=${auth.hostName} agents=${auth.agentCount}`;
+    });
+
+    // 2. Pairing session creation & QR payload decoding
+    let session1!: PairingSessionResponse;
+    await runCheck('POST /api/auth/pairing-sessions creates valid QR payload & manual code', async () => {
+      const res = await fetch(`${baseUrl}/api/auth/pairing-sessions`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ customPublicUrl: 'https://my-host.tail1234.ts.net' }),
+      });
+      assert.equal(res.status, 200);
+      session1 = (await res.json()) as PairingSessionResponse;
+      assert.ok(session1.sessionId.startsWith('psess_'));
+      assert.ok(session1.pairCode.startsWith('ccpair_'));
+      assert.match(session1.manualCode, /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/);
+      assert.equal(session1.remoteAuthEnabled, true);
+      assert.ok(session1.urls.includes('https://my-host.tail1234.ts.net'));
+
+      const decoded = decodeQrPayload(session1.qrPayload);
+      assert.equal(decoded.v, 1);
+      assert.equal(decoded.hostName, session1.hostName);
+      assert.equal(decoded.pairCode, session1.pairCode);
+      assert.equal(decoded.expiresAt, session1.expiresAt);
+      assert.equal(decoded.daemonVersion, session1.daemonVersion);
+      assert.deepEqual(decoded.urls, session1.urls);
+      return `urls=${session1.urls.length} manualCode=${session1.manualCode}`;
+    });
+
+    // Unauthorized request to create pairing session must fail with 401
+    await runCheck('POST /api/auth/pairing-sessions requires auth (401)', async () => {
+      const res = await fetch(`${baseUrl}/api/auth/pairing-sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 401);
+    });
+
+    // 3. Single-use pairCode redemption
+    let device1!: PairDeviceResponse;
+    await runCheck('POST /api/auth/pair redeems single-use pairCode', async () => {
+      const res = await fetch(`${baseUrl}/api/auth/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pairCode: session1.pairCode,
+          deviceName: 'Pixel 9 Pro Fold',
+          platform: 'android',
+          appVersion: '0.18.0',
+        }),
+      });
+      assert.equal(res.status, 200);
+      device1 = (await res.json()) as PairDeviceResponse;
+      assert.ok(device1.deviceToken.startsWith('ccdev_'));
+      assert.equal(device1.device.deviceName, 'Pixel 9 Pro Fold');
+      assert.equal(device1.device.platform, 'android');
+      assert.equal(device1.device.revokedAt, null);
+      assert.equal(device1.remoteAuthEnabled, true);
+      const rawDevice = device1.device as unknown as Record<string, unknown>;
+      assert.equal('tokenHash' in rawDevice, false);
+      assert.equal('token_hash' in rawDevice, false);
+      return `deviceId=${device1.device.id}`;
+    });
+
+    // 4. Replay rejection
+    await runCheck('Replayed pairCode is rejected with 401', async () => {
+      const res = await fetch(`${baseUrl}/api/auth/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pairCode: session1.pairCode,
+          deviceName: 'Replay Attempt',
+          platform: 'android',
+        }),
+      });
+      assert.equal(res.status, 401);
+    });
+
+    // 5. 6-char manualCode redemption (case-insensitive & spaced)
+    let device2!: PairDeviceResponse;
+    await runCheck('6-char manualCode redeems case-insensitively', async () => {
+      const sessRes = await fetch(`${baseUrl}/api/auth/pairing-sessions`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(sessRes.status, 200);
+      const sess2 = (await sessRes.json()) as PairingSessionResponse;
+
+      const formattedManual = `${sess2.manualCode.slice(0, 3).toLowerCase()} ${sess2.manualCode.slice(3).toLowerCase()}`;
+      const pairRes = await fetch(`${baseUrl}/api/auth/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pairCode: formattedManual,
+          deviceName: 'Galaxy Z Fold6',
+          platform: 'android',
+          appVersion: '0.18.0',
+        }),
+      });
+      assert.equal(pairRes.status, 200);
+      device2 = (await pairRes.json()) as PairDeviceResponse;
+      assert.ok(device2.deviceToken.startsWith('ccdev_'));
+      assert.notEqual(device2.deviceToken, device1.deviceToken);
+      return `device2Id=${device2.device.id}`;
+    });
+
+    // 6. Expired session rejection (advance clock by 6 minutes)
+    await runCheck('Expired pairing session is rejected with 401', async () => {
+      const sessRes = await fetch(`${baseUrl}/api/auth/pairing-sessions`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(sessRes.status, 200);
+      const sess3 = (await sessRes.json()) as PairingSessionResponse;
+
+      clockOffsetMs += 6 * 60 * 1000;
+      const pairRes = await fetch(`${baseUrl}/api/auth/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pairCode: sess3.pairCode,
+          deviceName: 'Late Device',
+          platform: 'android',
+        }),
+      });
+      assert.equal(pairRes.status, 401);
+    });
+
+    // 7. Rate-limit 429 enforcement (fresh 5-minute window)
+    await runCheck('POST /api/auth/pair enforces 10/5min IP rate limit (429)', async () => {
+      clockOffsetMs += 6 * 60 * 1000;
+      for (let i = 1; i <= 10; i++) {
+        const res = await fetch(`${baseUrl}/api/auth/pair`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pairCode: `BADCODE${i}`,
+            deviceName: `Brute ${i}`,
+            platform: 'android',
+          }),
+        });
+        assert.equal(res.status, 401, `Attempt ${i} should return 401, got ${res.status}`);
+      }
+      const blocked = await fetch(`${baseUrl}/api/auth/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pairCode: 'BADCODE11',
+          deviceName: 'Brute 11',
+          platform: 'android',
+        }),
+      });
+      assert.equal(blocked.status, 429);
+      return '10 failed attempts -> 11th returned 429';
+    });
+
+    // 8. Per-device token acceptance on REST & WS
+    await runCheck('Per-device token authorized on REST (/api/agents, /api/auth/status) & WS (/ws/events)', async () => {
+      const agentsRes = await fetch(`${baseUrl}/api/agents`, {
+        headers: { Authorization: `Bearer ${device1.deviceToken}` },
+      });
+      assert.equal(agentsRes.status, 200);
+
+      const statusRes = await fetch(`${baseUrl}/api/auth/status`, {
+        headers: { Authorization: `Bearer ${device1.deviceToken}` },
+      });
+      assert.equal(statusRes.status, 200);
+      const status = (await statusRes.json()) as AuthStatusResponse;
+      assert.equal(status.authenticated, true);
+      assert.equal(typeof status.agentCount, 'number');
+
+      const wsRes = await openWsEvents(baseUrl, device1.deviceToken);
+      assert.equal(wsRes.gotInit, true, `Expected settings:init on WS, got ${JSON.stringify(wsRes)}`);
+    });
+
+    // 9. GET /api/auth/devices omits tokenHash and populates lastSeenAt
+    await runCheck('GET /api/auth/devices omits tokenHash and populates lastSeenAt', async () => {
+      const res = await fetch(`${baseUrl}/api/auth/devices`, {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { devices: PairedDeviceRecord[] };
+      assert.equal(body.devices.length, 2);
+      for (const dev of body.devices) {
+        const raw = dev as unknown as Record<string, unknown>;
+        assert.equal('tokenHash' in raw, false);
+        assert.equal('token_hash' in raw, false);
+      }
+      const d1 = body.devices.find((d) => d.id === device1.device.id);
+      assert.ok(d1, 'device1 should be listed');
+      assert.ok(d1.lastSeenAt, 'device1.lastSeenAt should be populated after REST/WS auth');
+      return `lastSeenAt=${d1.lastSeenAt}`;
+    });
+
+    // 10. DELETE /api/auth/devices/:id revokes device 1 only
+    await runCheck('DELETE /api/auth/devices/:id revokes device 1 on REST & WS without affecting others', async () => {
+      const delRes = await fetch(`${baseUrl}/api/auth/devices/${device1.device.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      assert.equal(delRes.status, 200);
+
+      // Revoked device gets 401 on REST & rejected (401 on upgrade or 4401 close) on WS
+      const d1Rest = await fetch(`${baseUrl}/api/agents`, {
+        headers: { Authorization: `Bearer ${device1.deviceToken}` },
+      });
+      assert.equal(d1Rest.status, 401);
+      const d1WsUpgradeStatus = await checkWsUpgradeStatus(baseUrl, device1.deviceToken);
+      assert.equal(d1WsUpgradeStatus, 401, `Expected HTTP 401 on revoked WS upgrade, got ${d1WsUpgradeStatus}`);
+      const d1Ws = await openWsEvents(baseUrl, device1.deviceToken);
+      assert.equal(d1Ws.gotInit, false);
+      assert.ok(
+        d1Ws.closeCode === 4401 || d1Ws.closeCode === 1006,
+        `Expected WS close 4401 or 1006 (HTTP 401 upgrade reject), got ${JSON.stringify(d1Ws)}`,
+      );
+
+      // Primary bearer token keeps working
+      const primaryRest = await fetch(`${baseUrl}/api/agents`, {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      assert.equal(primaryRest.status, 200);
+
+      // Second paired device keeps working on REST & WS
+      const d2Rest = await fetch(`${baseUrl}/api/agents`, {
+        headers: { Authorization: `Bearer ${device2.deviceToken}` },
+      });
+      assert.equal(d2Rest.status, 200);
+      const d2Ws = await openWsEvents(baseUrl, device2.deviceToken);
+      assert.equal(d2Ws.gotInit, true);
+
+      // Default list excludes revoked device; includeRevoked shows it with revokedAt
+      const listRes = await fetch(`${baseUrl}/api/auth/devices`, {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      const listBody = (await listRes.json()) as { devices: PairedDeviceRecord[] };
+      assert.equal(listBody.devices.length, 1);
+      assert.equal(listBody.devices[0].id, device2.device.id);
+
+      const listAllRes = await fetch(`${baseUrl}/api/auth/devices?includeRevoked=true`, {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      const listAllBody = (await listAllRes.json()) as { devices: PairedDeviceRecord[] };
+      assert.equal(listAllBody.devices.length, 2);
+      const revoked = listAllBody.devices.find((d) => d.id === device1.device.id);
+      assert.ok(revoked?.revokedAt, 'revoked device must have revokedAt set');
+
+      const missingRes = await fetch(`${baseUrl}/api/auth/devices/dev-does-not-exist`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      assert.equal(missingRes.status, 404);
+    });
+
+    // 11. CORS preflight & SSE /api/events headers
+    await runCheck('CORS preflight & SSE /api/events permit https://localhost and capacitor://localhost', async () => {
+      for (const origin of ['https://localhost', 'capacitor://localhost', 'ionic://localhost']) {
+        const preflight = await fetch(`${baseUrl}/api/agents`, {
+          method: 'OPTIONS',
+          headers: {
+            Origin: origin,
+            'Access-Control-Request-Method': 'GET',
+            'Access-Control-Request-Headers': 'Authorization, Content-Type',
+          },
+        });
+        assert.ok(preflight.status === 200 || preflight.status === 204, `Preflight ${origin} status=${preflight.status}`);
+        assert.equal(
+          preflight.headers.get('access-control-allow-origin'),
+          origin,
+          `Preflight ACAO mismatch for ${origin}`,
+        );
+      }
+
+      const evilPreflight = await fetch(`${baseUrl}/api/agents`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'https://evil.example.com',
+          'Access-Control-Request-Method': 'GET',
+        },
+      });
+      assert.equal(evilPreflight.headers.get('access-control-allow-origin'), null);
+
+      for (const origin of ['https://localhost', 'capacitor://localhost']) {
+        const ac = new AbortController();
+        const sseRes = await fetch(`${baseUrl}/api/events?token=${encodeURIComponent(bearerToken)}`, {
+          headers: { Origin: origin, Accept: 'text/event-stream' },
+          signal: ac.signal,
+        });
+        assert.equal(sseRes.status, 200);
+        assert.equal(
+          sseRes.headers.get('access-control-allow-origin'),
+          origin,
+          `SSE ACAO mismatch for ${origin}`,
+        );
+        assert.equal(sseRes.headers.get('vary'), 'Origin', `SSE Vary mismatch for ${origin}`);
+        ac.abort();
+      }
+
+      const evilAc = new AbortController();
+      const evilSse = await fetch(`${baseUrl}/api/events?token=${encodeURIComponent(bearerToken)}`, {
+        headers: { Origin: 'https://evil.example.com', Accept: 'text/event-stream' },
+        signal: evilAc.signal,
+      });
+      assert.equal(evilSse.status, 200);
+      assert.equal(evilSse.headers.get('access-control-allow-origin'), null);
+      evilAc.abort();
+    });
+
+    console.log(`\nALL ${results.length} MOBILE PAIRING CHECKS PASSED.`);
+  } finally {
+    Date.now = origDateNow;
+    await handle.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+main().catch((err) => {
+  console.error('verifyMobilePairing failed:', err);
+  process.exit(1);
+});

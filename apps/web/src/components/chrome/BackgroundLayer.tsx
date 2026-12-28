@@ -1,5 +1,6 @@
 import { memo } from 'react';
 import type { AppearanceSettings } from '@command-center/shared';
+import { buildAuthenticatedAssetUrl } from '../../lib/api.js';
 import { BACKGROUND_PRESETS } from '../../lib/themeEngine.js';
 
 interface BackgroundLayerProps {
@@ -38,7 +39,9 @@ export const BackgroundLayer = memo(function BackgroundLayer({ appearance }: Bac
   }
 
   if (appearance.backgroundSource === 'image' && appearance.backgroundImageId) {
-    const bgUrl = `/api/settings/backgrounds/${encodeURIComponent(appearance.backgroundImageId)}/content`;
+    const bgUrl = buildAuthenticatedAssetUrl(
+      `/api/settings/backgrounds/${encodeURIComponent(appearance.backgroundImageId)}/content`,
+    );
     const bgSize =
       appearance.fitMode === 'contain' ? 'contain' : appearance.fitMode === 'tile' ? 'auto' : 'cover';
     const bgRepeat = appearance.fitMode === 'tile' ? 'repeat' : 'no-repeat';

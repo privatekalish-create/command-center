@@ -58,3 +58,6 @@ jobs:
 
       - name: Verify Wave 5 features
         run: npm run verify:wave5-features
+
+      - name: Verify mobile QR pairing & device auth
+        run: npm run verify:mobile-pairing

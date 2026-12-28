@@ -46,6 +46,10 @@
     "verify:wave5-bugs": "tsx apps/daemon/src/dev/verifyWave5Bugs.ts",
     "verify:wave5-features": "tsx apps/daemon/src/dev/verifyWave5Features.ts",
     "verify:updater": "tsx apps/desktop/scripts/verifyUpdater.ts",
+    "verify:mobile-pairing": "tsx apps/daemon/src/dev/verifyMobilePairing.ts",
+    "mobile:sync": "npm run build:web && npm run cap:sync -w apps/mobile",
+    "mobile:apk:debug": "npm run mobile:sync && npm run apk:debug -w apps/mobile",
+    "mobile:apk:release": "npm run mobile:sync && npm run apk:release -w apps/mobile",
     "drive:stage": "node scripts/driveSyncHelper.mjs stage",
     "drive:clean": "node scripts/driveSyncHelper.mjs clean"
   },

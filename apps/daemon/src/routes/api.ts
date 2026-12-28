@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
@@ -30,6 +31,7 @@ import {
   GlobalSettingsSchema,
   GlobalSettingsSectionSchema,
   MarkdownContentInputSchema,
+  PairDeviceInputSchema,
   ProviderFamilySchema,
   ResolveApprovalInputSchema,
   resolveEffectiveCompactionPolicy,
@@ -56,8 +58,12 @@ import {
   UpsertSharedRowInputSchema,
   type AgentBrainSnapshot,
   type AgentCompactionStatus,
+  type AuthStatusResponse,
   type BillingMode,
   type DiskUsageBreakdown,
+  type PairDeviceResponse,
+  type PairingSessionPayload,
+  type PairingSessionResponse,
   type QueuedMessageMode,
   type RemoteAccessSettings,
   type SseEvent,
@@ -72,6 +78,9 @@ import { COMPOSIO_VAULT_HANDLE, type ComposioService } from '../connectors/compo
 import {
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
+  clearDeviceLastSeenCache,
+  hashDeviceToken,
+  isAllowedCorsOrigin,
   isRequestAuthorized,
   isSecureRequest,
   safeEqual,
@@ -172,6 +181,104 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     routineScheduler,
   } = deps;
 
+  const PAIRING_TTL_MS = 5 * 60 * 1000;
+  const MANUAL_CODE_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const PAIR_RATE_LIMIT_MAX = 10;
+  const PAIR_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+
+  interface PairingSessionEntry {
+    sessionId: string;
+    pairCode: string;
+    manualCode: string;
+    expiresAtMs: number;
+    expiresAt: string;
+  }
+
+  const pairingSessions = new Map<string, PairingSessionEntry>();
+  const pairAttemptsByIp = new Map<string, number[]>();
+
+  const pruneExpiredPairingSessions = (nowMs: number): void => {
+    for (const [id, entry] of pairingSessions.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        pairingSessions.delete(id);
+      }
+    }
+  };
+
+  const generateManualCode = (): string => {
+    const bytes = crypto.randomBytes(6);
+    let out = '';
+    for (let i = 0; i < 6; i++) {
+      out += MANUAL_CODE_CHARSET[bytes[i] & 31];
+    }
+    return out;
+  };
+
+  const isPrivateRfc1918Ipv4 = (ip: string): boolean => {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b] = parts;
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    return false;
+  };
+
+  const isTailscaleIpv4 = (ip: string): boolean => {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+  };
+
+  const collectPairingCandidateUrls = (customPublicUrlRaw?: string): string[] => {
+    const addrInfo = app.server.address();
+    const effectivePort = (typeof addrInfo === 'object' && addrInfo ? addrInfo.port : config.port) || config.port;
+    const lanUrls: string[] = [];
+    const tailscaleUrls: string[] = [];
+    const ifaces = os.networkInterfaces();
+    for (const list of Object.values(ifaces)) {
+      if (!list) continue;
+      for (const iface of list) {
+        if (iface.internal || iface.family !== 'IPv4') continue;
+        if (isPrivateRfc1918Ipv4(iface.address)) {
+          lanUrls.push(`http://${iface.address}:${effectivePort}`);
+        } else if (isTailscaleIpv4(iface.address)) {
+          tailscaleUrls.push(`http://${iface.address}:${effectivePort}`);
+        }
+      }
+    }
+
+    const urls: string[] = [];
+    const addUnique = (raw: string | undefined) => {
+      if (!raw) return;
+      const trimmed = raw.trim().replace(/\/+$/, '');
+      if (!trimmed) return;
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      } catch {
+        return;
+      }
+      if (!urls.includes(trimmed)) urls.push(trimmed);
+    };
+
+    for (const u of lanUrls) addUnique(u);
+    for (const u of tailscaleUrls) addUnique(u);
+
+    const hostname = os.hostname().trim();
+    if (hostname) {
+      addUnique(`http://${hostname.toLowerCase()}.local:${effectivePort}`);
+    }
+
+    addUnique(customPublicUrlRaw);
+    addUnique(process.env.CC_PUBLIC_URL);
+
+    if (urls.length === 0) {
+      addUnique(`http://127.0.0.1:${effectivePort}`);
+    }
+    return urls;
+  };
+
   // Optional bearer token / HttpOnly session cookie guard for LAN/Tailscale remote access mode
   app.addHook('onRequest', async (req: FastifyRequest, reply: FastifyReply) => {
     if (!config.remoteAccess.enabled || !config.remoteAccess.bearerToken) return;
@@ -181,12 +288,13 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       urlPath === '/api/health' ||
       urlPath === '/api/auth/status' ||
       urlPath === '/api/auth/login' ||
-      urlPath === '/api/auth/logout'
+      urlPath === '/api/auth/logout' ||
+      urlPath === '/api/auth/pair'
     ) {
       return;
     }
 
-    if (!isRequestAuthorized(config, req)) {
+    if (!isRequestAuthorized(config, req, store)) {
       return reply.code(401).send({ error: 'Unauthorized: valid Command Center bearer token required' });
     }
   });
@@ -215,10 +323,16 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     timestamp: new Date().toISOString(),
   }));
 
-  app.get('/api/auth/status', async (req) => ({
-    remoteAuthEnabled: config.remoteAccess.enabled,
-    authenticated: isRequestAuthorized(config, req),
-  }));
+  app.get('/api/auth/status', async (req): Promise<AuthStatusResponse> => {
+    const authenticated = isRequestAuthorized(config, req, store);
+    return {
+      remoteAuthEnabled: config.remoteAccess.enabled,
+      authenticated,
+      hostName: os.hostname(),
+      daemonVersion: APP_VERSION,
+      ...(authenticated ? { agentCount: store.listAgents().length } : {}),
+    };
+  });
 
   app.post('/api/auth/login', async (req, reply) => {
     if (!config.remoteAccess.enabled || !config.remoteAccess.bearerToken) {
@@ -238,6 +352,131 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { ok: true };
   });
 
+  app.post('/api/auth/pairing-sessions', async (req): Promise<PairingSessionResponse> => {
+    const nowMs = Date.now();
+    pruneExpiredPairingSessions(nowMs);
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { customPublicUrl?: unknown };
+    const customPublicUrl = typeof body.customPublicUrl === 'string' ? body.customPublicUrl.trim() : undefined;
+    const hostName = os.hostname();
+    const urls = collectPairingCandidateUrls(customPublicUrl);
+    const sessionId = `psess_${crypto.randomUUID().slice(0, 12)}`;
+    const pairCode = `ccpair_${crypto.randomBytes(24).toString('hex')}`;
+
+    let manualCode = generateManualCode();
+    const activeManualCodes = new Set(Array.from(pairingSessions.values()).map((s) => s.manualCode));
+    for (let attempt = 0; attempt < 8 && activeManualCodes.has(manualCode); attempt++) {
+      manualCode = generateManualCode();
+    }
+
+    const expiresAtMs = nowMs + PAIRING_TTL_MS;
+    const expiresAt = new Date(expiresAtMs).toISOString();
+
+    pairingSessions.set(sessionId, {
+      sessionId,
+      pairCode,
+      manualCode,
+      expiresAtMs,
+      expiresAt,
+    });
+
+    const payload: PairingSessionPayload = {
+      v: 1,
+      hostName,
+      urls,
+      pairCode,
+      expiresAt,
+      daemonVersion: APP_VERSION,
+    };
+    const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const qrPayload = `commandcenter://pair?v=1&data=${encoded}`;
+
+    return {
+      sessionId,
+      hostName,
+      urls,
+      pairCode,
+      manualCode,
+      qrPayload,
+      expiresAt,
+      daemonVersion: APP_VERSION,
+      remoteAuthEnabled: config.remoteAccess.enabled,
+    };
+  });
+
+  app.post('/api/auth/pair', async (req, reply) => {
+    const nowMs = Date.now();
+    const ip = req.ip || 'unknown';
+    const windowStart = nowMs - PAIR_RATE_LIMIT_WINDOW_MS;
+    const recent = (pairAttemptsByIp.get(ip) ?? []).filter((ts) => ts > windowStart);
+    if (recent.length >= PAIR_RATE_LIMIT_MAX) {
+      pairAttemptsByIp.set(ip, recent);
+      return reply.code(429).send({ error: 'Too many pairing attempts. Please wait and try again.' });
+    }
+    recent.push(nowMs);
+    pairAttemptsByIp.set(ip, recent);
+
+    pruneExpiredPairingSessions(nowMs);
+
+    const input = PairDeviceInputSchema.parse(req.body);
+    const supplied = input.pairCode.trim();
+    const suppliedNormalized = supplied.toUpperCase().replace(/[\s-]+/g, '');
+
+    let matchedSessionId: string | null = null;
+    for (const [id, entry] of pairingSessions.entries()) {
+      const pairMatch = safeEqual(supplied, entry.pairCode);
+      const manualMatch =
+        suppliedNormalized.length === 6 && safeEqual(suppliedNormalized, entry.manualCode);
+      if (pairMatch || manualMatch) {
+        matchedSessionId = id;
+        break;
+      }
+    }
+
+    if (!matchedSessionId) {
+      return reply.code(401).send({ error: 'Invalid or expired pairing code.' });
+    }
+
+    // Atomically consume the single-use pairing session
+    const consumed = pairingSessions.delete(matchedSessionId);
+    if (!consumed) {
+      return reply.code(401).send({ error: 'Invalid or expired pairing code.' });
+    }
+
+    const deviceToken = `ccdev_${crypto.randomBytes(32).toString('hex')}`;
+    const device = store.createPairedDevice({
+      deviceName: input.deviceName.trim(),
+      platform: input.platform,
+      appVersion: input.appVersion,
+      tokenHash: hashDeviceToken(deviceToken),
+    });
+
+    const response: PairDeviceResponse = {
+      deviceToken,
+      device,
+      hostName: os.hostname(),
+      daemonVersion: APP_VERSION,
+      remoteAuthEnabled: config.remoteAccess.enabled,
+    };
+    return reply.code(200).send(response);
+  });
+
+  app.get('/api/auth/devices', async (req) => {
+    const q = (req.query ?? {}) as { includeRevoked?: string };
+    const includeRevoked = q.includeRevoked === 'true' || q.includeRevoked === '1';
+    return { devices: store.listPairedDevices(includeRevoked) };
+  });
+
+  app.delete('/api/auth/devices/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const device = store.revokePairedDevice(id);
+    if (!device) {
+      return reply.code(404).send({ error: 'Paired device not found' });
+    }
+    clearDeviceLastSeenCache(id);
+    return { ok: true, device };
+  });
+
   app.get('/api/changelog', async () => ({
     version: APP_VERSION,
     entries: CHANGELOG,
@@ -250,12 +489,18 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   // -------------------------------------------------------------------------
 
   app.get('/api/events', async (req, reply) => {
-    reply.raw.writeHead(200, {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const sseHeaders: Record<string, string> = {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
-    });
+    };
+    if (origin && isAllowedCorsOrigin(origin)) {
+      sseHeaders['Access-Control-Allow-Origin'] = origin;
+      sseHeaders['Vary'] = 'Origin';
+    }
+    reply.raw.writeHead(200, sseHeaders);
 
     const writeEvent = (ev: SseEvent) => {
       if (reply.raw.destroyed || reply.raw.writableEnded) return;

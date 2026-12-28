@@ -48,8 +48,9 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { api, clearAuthToken, setAuthToken } from '../../lib/api.js';
+import { api, buildAuthenticatedAssetUrl, clearAuthToken, setAuthToken } from '../../lib/api.js';
 import { ACCENT_PRESETS, BACKGROUND_PRESETS, applyAppearanceSettings } from '../../lib/themeEngine.js';
+import { MobilePairingCard } from './MobilePairingCard.js';
 
 export type SettingsTabId = GlobalSettingsSection;
 
@@ -742,7 +743,9 @@ export function GlobalSettingsModal({
                                   className="block w-full text-left cursor-pointer"
                                 >
                                   <img
-                                    src={`/api/settings/backgrounds/${encodeURIComponent(bg.id)}/content`}
+                                    src={buildAuthenticatedAssetUrl(
+                                      `/api/settings/backgrounds/${encodeURIComponent(bg.id)}/content`,
+                                    )}
                                     alt={bg.filename}
                                     className="w-full h-20 object-cover block"
                                   />
@@ -1798,6 +1801,8 @@ export function GlobalSettingsModal({
                     </div>
                   </div>
                 )}
+
+                <MobilePairingCard onNotice={setNotice} onError={setError} />
 
                 <div className="flex flex-wrap gap-2">
                   <button

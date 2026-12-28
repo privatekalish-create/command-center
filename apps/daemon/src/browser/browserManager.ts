@@ -109,6 +109,28 @@ export function detectBrowserExecutable(): string | undefined {
   return candidates.find((p) => p && fs.existsSync(p));
 }
 
+const SAFE_PROFILE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+function sanitizeProfileSlug(raw: string, maxLen = 44): string {
+  const lower = raw.toLowerCase();
+  let out = '';
+  let prevDash = true;
+  for (let i = 0; i < lower.length; i += 1) {
+    const ch = lower[i];
+    const isAlnum = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+    if (isAlnum) {
+      out += ch;
+      prevDash = false;
+    } else if (!prevDash) {
+      out += '-';
+      prevDash = true;
+    }
+  }
+  let end = Math.min(out.length, maxLen);
+  while (end > 0 && out.charCodeAt(end - 1) === 45) end -= 1;
+  return out.slice(0, end);
+}
+
 function validateHttpUrl(rawUrl: string): URL {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -179,21 +201,44 @@ export class BrowserManager {
     this.onActivity({ agentId, category, title, detail, status });
   }
 
+  private resolveSafeProfileDir(slug: string): string {
+    if (!SAFE_PROFILE_SLUG_RE.test(slug)) {
+      throw new Error(`Invalid browser profile slug: "${slug}"`);
+    }
+    const rootDir = path.resolve(this.profilesRoot);
+    const resolved = path.resolve(rootDir, slug);
+    if (resolved === rootDir || !resolved.startsWith(rootDir + path.sep)) {
+      throw new Error(`Browser profile path escapes profiles root: "${slug}"`);
+    }
+    return resolved;
+  }
+
+  private ensureContainedProfileDir(userDataDir: string): string {
+    const rootDir = path.resolve(this.profilesRoot);
+    const resolved = path.resolve(userDataDir);
+    if (resolved === rootDir || !resolved.startsWith(rootDir + path.sep)) {
+      throw new Error('Browser profile directory escapes profiles root.');
+    }
+    fs.mkdirSync(resolved, { recursive: true });
+    return resolved;
+  }
+
   private allocateUniqueProfile(baseSlug: string): { slug: string; userDataDir: string } {
-    const base =
-      baseSlug
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 44) || 'agent';
+    const base = sanitizeProfileSlug(baseSlug, 44) || 'agent';
+    const rootDir = path.resolve(this.profilesRoot);
     let candidate = base;
+    let candidateDir = this.resolveSafeProfileDir(candidate);
     while (
       this.store.getBrowserProfileBySlug(candidate) !== null ||
-      fs.existsSync(path.join(this.profilesRoot, candidate))
+      (candidateDir.startsWith(rootDir + path.sep) && fs.existsSync(candidateDir))
     ) {
       candidate = `${base}-${crypto.randomBytes(3).toString('hex')}`;
+      candidateDir = this.resolveSafeProfileDir(candidate);
     }
-    const userDataDir = path.join(this.profilesRoot, candidate);
+    const userDataDir = path.resolve(rootDir, candidate);
+    if (userDataDir === rootDir || !userDataDir.startsWith(rootDir + path.sep)) {
+      throw new Error(`Browser profile path escapes profiles root: "${candidate}"`);
+    }
     fs.mkdirSync(userDataDir, { recursive: true });
     return { slug: candidate, userDataDir };
   }
@@ -304,7 +349,7 @@ export class BrowserManager {
     if (agent.browserProfileId) {
       const shared = this.store.getBrowserProfile(agent.browserProfileId);
       if (shared) {
-        fs.mkdirSync(shared.userDataDir, { recursive: true });
+        this.ensureContainedProfileDir(shared.userDataDir);
         return this.toRecord(shared);
       }
     }
@@ -317,13 +362,13 @@ export class BrowserManager {
     if (agent.browserProfileId) {
       const shared = this.store.getBrowserProfile(agent.browserProfileId);
       if (shared) {
-        fs.mkdirSync(shared.userDataDir, { recursive: true });
+        this.ensureContainedProfileDir(shared.userDataDir);
         return this.toRecord(shared);
       }
     }
     const existing = this.store.getBrowserProfileByAgent(agentId);
     if (existing) {
-      fs.mkdirSync(existing.userDataDir, { recursive: true });
+      this.ensureContainedProfileDir(existing.userDataDir);
       return this.toRecord(existing);
     }
     const { slug, userDataDir } = this.allocateUniqueProfile(agent.slug);
@@ -340,13 +385,7 @@ export class BrowserManager {
   }
 
   createProfile(input: { name: string; slug?: string; agentId: string | null; headlessDefault: boolean }): BrowserProfileRecord {
-    const rawSlug =
-      input.slug ??
-      input.name
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 40);
+    const rawSlug = input.slug ? sanitizeProfileSlug(input.slug, 40) : sanitizeProfileSlug(input.name, 40);
     const { slug, userDataDir } = this.allocateUniqueProfile(rawSlug || 'profile');
     const created = this.store.createBrowserProfile({
       name: input.name,
@@ -449,7 +488,7 @@ export class BrowserManager {
       err.statusCode = 404;
       throw err;
     }
-    fs.mkdirSync(base.userDataDir, { recursive: true });
+    const safeUserDataDir = this.ensureContainedProfileDir(base.userDataDir);
 
     // Host-bridged Playwright CDP for isolated_desktop agents (Vault stays host-only!)
     const ownerAgent = base.agentId ? this.store.getAgent(base.agentId) : null;
@@ -468,7 +507,7 @@ export class BrowserManager {
         if (!executablePath) {
           throw new Error('No Chromium, Google Chrome, or Microsoft Edge executable found. Set CC_BROWSER_EXECUTABLE.');
         }
-        context = await chromium.launchPersistentContext(base.userDataDir, {
+        context = await chromium.launchPersistentContext(safeUserDataDir, {
           headless,
           executablePath,
           viewport: { width: 1280, height: 800 },

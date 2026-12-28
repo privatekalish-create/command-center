@@ -1,11 +1,19 @@
 import path from 'node:path';
-import type {
-  AgentRecord,
-  EffectiveApprovalMode,
-  RiskCategory,
-  RiskTier,
-  SecuritySettings,
+import {
+  BROWSER_ACTION_TOOL_SET,
+  HARD_FLOOR_DESTRUCTIVE_TOOL_SET,
+  HOST_DESKTOP_TOOL_SET,
+  SECRET_VAULT_TOOL_SET,
+  WORKSPACE_DELETE_TOOL_SET,
+  resolveApprovalModeWithSource,
+  type AgentRecord,
+  type EffectiveApprovalMode,
+  type RiskCategory,
+  type RiskTier,
+  type SecuritySettings,
 } from '@command-center/shared';
+
+export { resolveApprovalModeWithSource };
 
 export interface SafetyClassification {
   safeToAutoApprove: boolean;
@@ -36,11 +44,7 @@ export function resolveEffectiveApprovalMode(
   agent: Pick<AgentRecord, 'approvalMode'>,
   security?: Pick<SecuritySettings, 'defaultApprovalMode'> | null,
 ): EffectiveApprovalMode {
-  if (agent.approvalMode === 'manual') return 'manual';
-  if (agent.approvalMode === 'smart_auto') return 'smart_auto';
-  if (agent.approvalMode === 'unrestricted') return 'unrestricted';
-  if (security?.defaultApprovalMode === 'unrestricted') return 'unrestricted';
-  return security?.defaultApprovalMode === 'smart_auto' ? 'smart_auto' : 'manual';
+  return resolveApprovalModeWithSource(agent.approvalMode, security?.defaultApprovalMode).effectiveMode;
 }
 
 const ALWAYS_SAFE_READ_ONLY_TOOLS = new Set<string>([
@@ -90,21 +94,17 @@ const ALWAYS_SAFE_READ_ONLY_TOOLS = new Set<string>([
   'agent_get_context_status',
   'skill_list',
   'skill_read',
+  'env_read_shared_file',
+  'attachment_read',
+  'app_get_changelog',
+  'web_search',
 ]);
 
-const HOST_DESKTOP_TOOLS = new Set<string>([
-  'host_desktop_move',
-  'host_desktop_click',
-  'host_desktop_type',
-  'host_desktop_hotkey',
-]);
+const HOST_DESKTOP_TOOLS = HOST_DESKTOP_TOOL_SET;
 
 const VAULT_PAYMENT_TOOLS = new Set<string>([
   'vault_fill_card',
-  'vault_fill_login',
-  'vault_fill_totp',
-  'vault_fill_contact',
-  'browser_vault_fill',
+  ...SECRET_VAULT_TOOL_SET,
 ]);
 
 const SECRET_FILE_RE =
@@ -116,17 +116,54 @@ const SECRET_VALUE_RE =
 const CONFIG_PATH_RE =
   /(^|[\\/])(global_settings|settings\.json|config\.json|AGENTS\.md|SOUL\.md|\.npmrc|\.gitconfig|package-lock\.json|pnpm-lock\.yaml)$/i;
 
+// Strictly linear-time regexes (ZERO `\s+.*` or overlapping quantifiers — CodeQL ReDoS #29, #30, #31).
 const DESTRUCTIVE_CMD_RE =
-  /\b(rm|rmdir|rd|del|erase|unlink|shred|remove-item|clear-content|format-volume|format\s+[a-z]:|diskpart|dd\s+if=|mkfs|fdisk|shutdown|reboot|restart-computer|stop-computer|uninstall|reg(\.exe)?\s+(add|delete|import)|set-itemproperty\s+.*hk(lm|cu|cr|u):|remove-itemproperty\s+.*hk(lm|cu|cr|u):|new-item\s+.*hk(lm|cu|cr|u):|sc(\.exe)?\s+(delete|stop|config|create)|stop-service|set-service|remove-service|netsh\s+advfirewall|set-netfirewall|schtasks|register-scheduledtask|unregister-scheduledtask|git\s+(push\s+.*(--force|-f\b)|reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D)|npm\s+uninstall\s+-g|winget\s+uninstall|choco\s+uninstall|apt(-get)?\s+(remove|purge)|dnf\s+remove|pacman\s+-R)\b/i;
+  /\b(rm|rmdir|rd|del|erase|unlink|shred|remove-item|clear-content|format-volume|format\s+[a-z]:|diskpart|dd\s+if=|mkfs|fdisk|shutdown|reboot|restart-computer|stop-computer|uninstall|reg(?:\.exe)?\s+(?:add|delete|import)|sc(?:\.exe)?\s+(?:delete|stop|config|create)|stop-service|set-service|remove-service|netsh\s+advfirewall|set-netfirewall|schtasks|register-scheduledtask|unregister-scheduledtask|git\s+(?:reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D)|npm\s+uninstall\s+-g|winget\s+uninstall|choco\s+uninstall|apt(?:-get)?\s+(?:remove|purge)|dnf\s+remove|pacman\s+-R)\b/i;
+
+const REGISTRY_ITEM_CMD_RE = /\b(set-itemproperty|remove-itemproperty|new-item)\b/i;
+const REGISTRY_HIVE_RE = /\bhk(?:lm|cu|cr|u):/i;
+const GIT_PUSH_CMD_RE = /\bgit\s+push\b/i;
+const FORCE_FLAG_RE = /(?:^|\s)(?:--force|-f\b)/i;
 
 const PRIVILEGE_OR_SECRET_CMD_RE =
-  /\b(sudo|su\s+-|runas(\.exe)?|-verb\s+runas|gsudo|chmod\s+[0-7]*7[0-7]{2}|chown\b|takeown\b|icacls\b|vault\.enc|vault\.key|command-center\.db|credentials\.json|\.ssh([\\/]|$)|\.env(\b|\.)|printenv\b|env\b\s*$|get-childitem\s+env:|ls\s+env:|echo\s+\$[A-Z_]*(KEY|TOKEN|SECRET|PASS)|\$env:[A-Z_]*(KEY|TOKEN|SECRET|PASS))\b/i;
+  /\b(sudo|su\s+-|runas(?:\.exe)?|-verb\s+runas|gsudo|chmod\s+[0-7]*7[0-7]{2}|chown\b|takeown\b|icacls\b|vault\.enc|vault\.key|command-center\.db|credentials\.json|\.ssh(?:[\\/]|$)|\.env(?:\b|\.)|printenv\b|env\b\s*$|get-childitem\s+env:|ls\s+env:|echo\s+\$[A-Z_]*(?:KEY|TOKEN|SECRET|PASS)|\$env:[A-Z_]*(?:KEY|TOKEN|SECRET|PASS))\b/i;
 
 const OBFUSCATED_OR_PIPE_EXEC_RE =
-  /(\|\s*(iex|invoke-expression|sh|bash|zsh|pwsh|powershell|cmd|python|node)\b|\b(iex|invoke-expression)\b|-(enc|encodedcommand)\b|frombase64string|base64\s+(-d|--decode)|certutil\s+.*-decode|\beval\s*\(|invoke-webrequest.*\|.*iex|\birm\b.*\|.*\biex\b|\biwr\b.*\|.*\biex\b|\bcurl\b.*\|\s*(sh|bash|zsh)|\bwget\b.*\|\s*(sh|bash|zsh))/i;
+  /(\|\s*(?:iex|invoke-expression|sh|bash|zsh|pwsh|powershell|cmd|python|node)\b|\b(?:iex|invoke-expression)\b|-(?:enc|encodedcommand)\b|frombase64string|base64\s+(?:-d|--decode)|\beval\s*\()/i;
+const CERTUTIL_CMD_RE = /\bcertutil(?:\.exe)?\b/i;
+const CERTUTIL_DECODE_FLAG_RE = /(?:^|\s)-decode\b/i;
+const REMOTE_DOWNLOADER_RE = /\b(invoke-webrequest|irm|iwr|curl|wget)\b/i;
+const SHELL_INTERPRETER_RE = /\b(iex|invoke-expression|sh|bash|zsh|pwsh|powershell)\b/i;
 
 const EXTERNAL_NET_SEND_RE =
-  /\b(curl\s+.*(-X\s*(POST|PUT|PATCH|DELETE)|-d\b|--data|-F\b|--form)|invoke-restmethod.*-method\s+(post|put|patch|delete)|git\s+push\b|npm\s+publish\b|scp\b|rsync\b|sftp\b|ftp\b|ssh\b|sendmail\b|msmtp\b)/i;
+  /\b(git\s+push\b|npm\s+publish\b|scp\b|rsync\b|sftp\b|ftp\b|ssh\b|sendmail\b|msmtp\b)/i;
+const CURL_CMD_RE = /\bcurl(?:\.exe)?\b/i;
+const CURL_MUTATING_FLAG_RE = /(?:^|\s)(?:-X\s*(?:POST|PUT|PATCH|DELETE)\b|-d\b|--data(?:-[a-z]+)?\b|-F\b|--form\b)/i;
+const IRM_CMD_RE = /\b(invoke-restmethod|irm)\b/i;
+const IRM_MUTATING_METHOD_RE = /-method\s+(?:post|put|patch|delete)\b/i;
+
+function isObfuscatedOrPipeExec(command: string): boolean {
+  if (OBFUSCATED_OR_PIPE_EXEC_RE.test(command)) return true;
+  if (CERTUTIL_CMD_RE.test(command) && CERTUTIL_DECODE_FLAG_RE.test(command)) return true;
+  if (command.includes('|') && REMOTE_DOWNLOADER_RE.test(command) && SHELL_INTERPRETER_RE.test(command)) {
+    return true;
+  }
+  return false;
+}
+
+function isDestructiveCommand(command: string): boolean {
+  if (DESTRUCTIVE_CMD_RE.test(command)) return true;
+  if (REGISTRY_ITEM_CMD_RE.test(command) && REGISTRY_HIVE_RE.test(command)) return true;
+  if (GIT_PUSH_CMD_RE.test(command) && FORCE_FLAG_RE.test(command)) return true;
+  return false;
+}
+
+function isExternalNetSendCommand(command: string): boolean {
+  if (EXTERNAL_NET_SEND_RE.test(command)) return true;
+  if (CURL_CMD_RE.test(command) && CURL_MUTATING_FLAG_RE.test(command)) return true;
+  if (IRM_CMD_RE.test(command) && IRM_MUTATING_METHOD_RE.test(command)) return true;
+  return false;
+}
 
 const SAFE_SINGLE_SEGMENT_PATTERNS: RegExp[] = [
   /^(pwd|Get-Location)$/i,
@@ -212,7 +249,7 @@ function classifyShellCommand(
     };
   }
 
-  if (OBFUSCATED_OR_PIPE_EXEC_RE.test(trimmed)) {
+  if (isObfuscatedOrPipeExec(trimmed)) {
     return {
       safeToAutoApprove: false,
       riskCategory: 'PRIVILEGE_SECRETS',
@@ -230,7 +267,7 @@ function classifyShellCommand(
     };
   }
 
-  if (DESTRUCTIVE_CMD_RE.test(trimmed)) {
+  if (isDestructiveCommand(trimmed)) {
     return {
       safeToAutoApprove: false,
       riskCategory: 'DESTRUCTIVE',
@@ -239,7 +276,7 @@ function classifyShellCommand(
     };
   }
 
-  if (EXTERNAL_NET_SEND_RE.test(trimmed)) {
+  if (isExternalNetSendCommand(trimmed)) {
     return {
       safeToAutoApprove: false,
       riskCategory: 'EXTERNAL_SEND',
@@ -311,6 +348,8 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     'cwd',
     'from',
     'to',
+    'fromPath',
+    'toPath',
     'source',
     'destination',
     'workspaceImagePath',
@@ -360,19 +399,11 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     };
   }
 
-  // 3. Destructive actions always require explicit approval
+  // 3. Destructive actions always require explicit approval (in Manual / Smart Auto-Approve)
   if (
     riskTier === 'DESTRUCTIVE' ||
-    rawToolName === 'workspace_delete_file' ||
-    rawToolName === 'delete_chat' ||
-    rawToolName === 'dashboard_delete_widget' ||
-    rawToolName === 'dashboard_delete' ||
-    rawToolName === 'memory_delete' ||
-    rawToolName === 'routine_delete' ||
-    rawToolName === 'table_delete_row' ||
-    rawToolName === 'table_delete' ||
-    rawToolName === 'table_sweep_scratch' ||
-    rawToolName === 'skill_delete'
+    WORKSPACE_DELETE_TOOL_SET.has(rawToolName) ||
+    HARD_FLOOR_DESTRUCTIVE_TOOL_SET.has(rawToolName)
   ) {
     return {
       safeToAutoApprove: false,
@@ -465,15 +496,8 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     };
   }
 
-  // 8. Browser mutating actions
-  if (
-    source === 'builtin' &&
-    (rawToolName === 'browser_click' ||
-      rawToolName === 'browser_drag' ||
-      rawToolName === 'browser_type' ||
-      rawToolName === 'browser_fill_fields' ||
-      rawToolName === 'browser_select')
-  ) {
+  // 8. Browser & isolated desktop VM interactive input actions
+  if (source === 'builtin' && BROWSER_ACTION_TOOL_SET.has(rawToolName)) {
     if (
       !security.smartAutoAlwaysAskBrowserClick &&
       (rawToolName === 'browser_click' || rawToolName === 'browser_drag') &&
@@ -489,26 +513,43 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     return {
       safeToAutoApprove: false,
       riskCategory: 'EXTERNAL_SEND',
-      riskReason: security.smartAutoAlwaysAskBrowserClick
-        ? 'Browser interaction paused by "Always ask before any browser click/submit" rule.'
-        : `Browser action "${rawToolName}" could submit or mutate an external site.`,
+      riskReason:
+        rawToolName.startsWith('browser_') && security.smartAutoAlwaysAskBrowserClick
+          ? 'Browser interaction paused by "Always ask before any browser click/submit" rule.'
+          : `Interactive action "${rawToolName}" requires operator approval.`,
       neverPermanentBypass: false,
     };
   }
 
   // 9. Workspace writes & reversible local mutations
-  if (source === 'builtin' && rawToolName === 'workspace_write_file') {
-    const targetPath = typeof args.path === 'string' ? args.path : '';
-    if (CONFIG_PATH_RE.test(targetPath)) {
-      return {
-        safeToAutoApprove: false,
-        riskCategory: 'CONFIG_CHANGE',
-        riskReason: `Overwriting instruction or config file "${targetPath}" requires approval.`,
-        neverPermanentBypass: true,
-      };
+  if (
+    source === 'builtin' &&
+    (rawToolName === 'workspace_write_file' ||
+      rawToolName === 'workspace_edit_file' ||
+      rawToolName === 'workspace_move_file' ||
+      rawToolName === 'env_write_shared_file')
+  ) {
+    const candidatePaths = [args.path, args.fromPath, args.toPath].filter(
+      (v): v is string => typeof v === 'string' && v.trim().length > 0,
+    );
+    for (const targetPath of candidatePaths) {
+      if (CONFIG_PATH_RE.test(targetPath)) {
+        return {
+          safeToAutoApprove: false,
+          riskCategory: 'CONFIG_CHANGE',
+          riskReason: `Overwriting instruction or config file "${targetPath}" requires approval.`,
+          neverPermanentBypass: true,
+        };
+      }
     }
-    const content = typeof args.content === 'string' ? args.content : '';
-    if (SECRET_VALUE_RE.test(content)) {
+    const textChunks: string[] = [];
+    if (typeof args.content === 'string') textChunks.push(args.content);
+    if (Array.isArray(args.edits)) {
+      for (const e of args.edits as Array<{ replacement?: unknown }>) {
+        if (typeof e?.replacement === 'string') textChunks.push(e.replacement);
+      }
+    }
+    if (textChunks.some((chunk) => SECRET_VALUE_RE.test(chunk))) {
       return {
         safeToAutoApprove: false,
         riskCategory: 'PRIVILEGE_SECRETS',
@@ -524,7 +565,7 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     };
   }
 
-  if (source === 'builtin' && rawToolName === 'memory_save') {
+  if (source === 'builtin' && (rawToolName === 'memory_save' || rawToolName === 'memory_update')) {
     const content = typeof args.content === 'string' ? args.content : '';
     if (SECRET_VALUE_RE.test(content)) {
       return {
@@ -566,7 +607,7 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     };
   }
 
-  if (source === 'builtin' && rawToolName === 'feedback_submit_report') {
+  if (source === 'builtin' && (rawToolName === 'feedback_submit_report' || rawToolName === 'feedback_update_report')) {
     const combined = [
       args.title,
       args.summary,
@@ -575,6 +616,7 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
       args.actualBehavior,
       args.proposedSolution,
       args.component,
+      args.notes,
     ]
       .filter((v): v is string => typeof v === 'string')
       .join('\n');
@@ -654,6 +696,7 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
       rawToolName === 'table_update_schema' ||
       rawToolName === 'table_upsert_row' ||
       rawToolName === 'dashboard_create' ||
+      rawToolName === 'dashboard_update' ||
       rawToolName === 'dashboard_upsert_widget' ||
       rawToolName === 'desktop_open_file' ||
       rawToolName === 'desktop_focus_window' ||
@@ -665,6 +708,24 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
       safeToAutoApprove: true,
       riskCategory: 'MANUAL_APPROVAL',
       riskReason: `Reversible local operation "${rawToolName}".`,
+      neverPermanentBypass: false,
+    };
+  }
+
+  // 9b. Taught skill replay: dryRun validation is safe on clean turns; live replay executes external UI actions
+  if (source === 'builtin' && rawToolName === 'taught_skill_replay') {
+    if (args.dryRun === true) {
+      return {
+        safeToAutoApprove: true,
+        riskCategory: 'MANUAL_APPROVAL',
+        riskReason: 'Dry-run validation of saved taught skill workflow.',
+        neverPermanentBypass: false,
+      };
+    }
+    return {
+      safeToAutoApprove: false,
+      riskCategory: 'EXTERNAL_SEND',
+      riskReason: 'Replaying a saved taught skill executes live browser or desktop interactions.',
       neverPermanentBypass: false,
     };
   }

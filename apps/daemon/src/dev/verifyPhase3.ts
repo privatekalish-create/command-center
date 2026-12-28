@@ -59,6 +59,15 @@ function pass(name: string, detail?: string): void {
   console.log(`PASS  ${name}${detail ? ` — ${detail}` : ''}`);
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 async function startTestLoginPortal(totpSeed: string, expectedPassword: string): Promise<{ url: string; close: () => Promise<void> }> {
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -69,18 +78,18 @@ async function startTestLoginPortal(totpSeed: string, expectedPassword: string):
     if (req.method === 'GET' && urlPath === '/set-cookie') {
       const tag = reqUrl.searchParams.get('tag') ?? 'unknown';
       res.writeHead(200, {
-        'Content-Type': 'text/html',
+        'Content-Type': 'text/html; charset=utf-8',
         'Set-Cookie': `cc_agent_tag=${encodeURIComponent(tag)}; Path=/; Max-Age=86400`,
       });
-      res.end(`<html><head><title>Cookie Set</title></head><body>COOKIE_SET=${tag}</body></html>`);
+      res.end('<html><head><title>Cookie Set</title></head><body>COOKIE_SET</body></html>');
       return;
     }
 
     if (req.method === 'GET' && urlPath === '/whoami') {
       const match = cookies.match(/(?:^|;\s*)cc_agent_tag=([^;]+)/);
       const tag = match ? decodeURIComponent(match[1]) : 'NONE';
-      res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end(`<html><head><title>WhoAmI</title></head><body>COOKIE=${tag}</body></html>`);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<html><head><title>WhoAmI</title></head><body>COOKIE=${escapeHtml(tag)}</body></html>`);
       return;
     }
 

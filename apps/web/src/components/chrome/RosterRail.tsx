@@ -1,8 +1,16 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import type { AgentRecord, ChannelWithMembers, DashboardRecord, ProviderKind, ProviderRecord } from '@command-center/shared';
+import type {
+  AgentRecord,
+  AgentTaskCompletionStatus,
+  ChannelWithMembers,
+  DashboardRecord,
+  ProviderKind,
+  ProviderRecord,
+} from '@command-center/shared';
 import {
   BarChart3,
   Bug,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -27,6 +35,7 @@ import {
   Table2,
   Trash2,
   X,
+  XCircle,
 } from 'lucide-react';
 import { AgentAvatarIcon } from '../icons/AgentAvatarIcon.js';
 
@@ -90,6 +99,12 @@ interface QuickMessagePopoverState {
   anchorY: number;
 }
 
+export interface AgentCompletionIndicator {
+  count: number;
+  status: AgentTaskCompletionStatus;
+  summary?: string;
+}
+
 interface RosterRailProps {
   agents: AgentRecord[];
   channels: ChannelWithMembers[];
@@ -100,9 +115,11 @@ interface RosterRailProps {
   selectedDashboardId: string | null;
   queuedCountByChannel?: Record<string, number>;
   unreadByAgent?: Record<string, number>;
+  completedUnreadByAgent?: Record<string, AgentCompletionIndicator>;
   pendingApprovalsByAgent?: Record<string, number>;
   scheduledRoutines?: number;
   openFeedbackCount?: number;
+  unseenCompletedFeedbackCount?: number;
   outdatedCliCount?: number;
   hasRateLimitedProvider?: boolean;
   inDrawer?: boolean;
@@ -142,9 +159,11 @@ export const RosterRail = memo(function RosterRail({
   selectedDashboardId,
   queuedCountByChannel = {},
   unreadByAgent = {},
+  completedUnreadByAgent = {},
   pendingApprovalsByAgent = {},
   scheduledRoutines = 0,
   openFeedbackCount = 0,
+  unseenCompletedFeedbackCount = 0,
   outdatedCliCount = 0,
   hasRateLimitedProvider = false,
   inDrawer = false,
@@ -409,8 +428,22 @@ export const RosterRail = memo(function RosterRail({
     { id: 'mcp', label: 'MCP Hub', icon: <Plug className="w-3.5 h-3.5" />, badge: null, onClick: onOpenMcpHub },
     { id: 'tables', label: 'Tables', icon: <Table2 className="w-3.5 h-3.5" />, badge: null, onClick: onOpenTables },
     { id: 'telemetry', label: 'Telemetry', icon: <BarChart3 className="w-3.5 h-3.5" />, badge: null, onClick: onOpenTelemetry },
-    { id: 'providers', label: 'Providers', icon: <Server className="w-3.5 h-3.5" />, badge: hasRateLimitedProvider ? '!' : outdatedCliCount > 0 ? outdatedCliCount : null, warn: hasRateLimitedProvider || outdatedCliCount > 0, onClick: onOpenProviders },
-    { id: 'feedback', label: 'Feedback', icon: <Bug className="w-3.5 h-3.5" />, badge: openFeedbackCount > 0 ? openFeedbackCount : null, onClick: onOpenFeedback },
+    { id: 'providers', label: 'Providers', icon: <Server className="w-3.5 h-3.5" />, badge: hasRateLimitedProvider ? '!' : outdatedCliCount > 0 ? outdatedCliCount : null, warn: hasRateLimitedProvider || outdatedCliCount > 0, successBadge: false, onClick: onOpenProviders },
+    {
+      id: 'feedback',
+      label: 'Feedback',
+      icon: <Bug className="w-3.5 h-3.5" />,
+      badge: unseenCompletedFeedbackCount > 0 ? unseenCompletedFeedbackCount : openFeedbackCount > 0 ? openFeedbackCount : null,
+      warn: false,
+      successBadge: unseenCompletedFeedbackCount > 0,
+      badgeTitle:
+        unseenCompletedFeedbackCount > 0
+          ? `${unseenCompletedFeedbackCount} completed feedback report(s) ready to review`
+          : openFeedbackCount > 0
+            ? `${openFeedbackCount} open feedback report(s)`
+            : undefined,
+      onClick: onOpenFeedback,
+    },
   ].filter((t) => Boolean(t.onClick));
 
   const renderCollapsedRail = () => (
@@ -470,6 +503,7 @@ export const RosterRail = memo(function RosterRail({
           const selected = agent.id === selectedAgentId;
           const queued = agent.dmChannelId ? queuedCountByChannel[agent.dmChannelId] ?? 0 : 0;
           const unread = unreadByAgent[agent.id] ?? 0;
+          const completedUnread = completedUnreadByAgent[agent.id];
           const badgeCount = queued > 0 ? queued : unread;
           return (
             <button
@@ -477,7 +511,11 @@ export const RosterRail = memo(function RosterRail({
               type="button"
               onClick={() => onSelectAgent(agent.id)}
               onContextMenu={(e) => openAgentContextMenu(e, agent)}
-              title={`${agent.name} — ${agent.role}`}
+              title={
+                completedUnread
+                  ? `${agent.name} — Task ${completedUnread.status}${completedUnread.summary ? `: ${completedUnread.summary}` : ''}`
+                  : `${agent.name} — ${agent.role}`
+              }
               aria-label={`Select agent ${agent.name}`}
               className="relative w-10 h-10 rounded-lg flex items-center justify-center cursor-pointer transition-colors"
               style={{
@@ -497,14 +535,28 @@ export const RosterRail = memo(function RosterRail({
                 size={28}
                 showBadge
               />
-              {badgeCount > 0 && (
+              {completedUnread ? (
+                <span
+                  data-testid={`roster-completed-badge-${agent.id}`}
+                  className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full text-[9px] font-mono-tech font-bold flex items-center justify-center"
+                  style={{
+                    backgroundColor:
+                      completedUnread.status === 'failed'
+                        ? 'var(--status-danger)'
+                        : 'var(--status-success)',
+                    color: '#090a0d',
+                  }}
+                >
+                  {completedUnread.status === 'failed' ? '!' : '✓'}
+                </span>
+              ) : badgeCount > 0 ? (
                 <span
                   className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-1 rounded-full text-[9px] font-mono-tech font-bold flex items-center justify-center"
                   style={{ backgroundColor: 'var(--accent-primary)', color: '#090a0d' }}
                 >
                   {badgeCount}
                 </span>
-              )}
+              ) : null}
             </button>
           );
         })}
@@ -740,6 +792,7 @@ export const RosterRail = memo(function RosterRail({
                     const isRateLimited = primary?.healthStatus === 'rate_limited';
                     const queued = agent.dmChannelId ? queuedCountByChannel[agent.dmChannelId] ?? 0 : 0;
                     const unread = unreadByAgent[agent.id] ?? 0;
+                    const completedUnread = completedUnreadByAgent[agent.id];
                     const isPinned = pinnedSet.has(agent.id);
                     const allowHostDesktop = agent.toolPolicy?.allowHostDesktopControl === true;
                     const statusTitle =
@@ -825,7 +878,43 @@ export const RosterRail = memo(function RosterRail({
                                   {queued}
                                 </span>
                               )}
-                              {unread > 0 && queued === 0 && (
+                              {completedUnread && (
+                                <span
+                                  data-testid={`roster-completed-badge-${agent.id}`}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full border font-mono-tech text-[8.5px] font-semibold leading-none"
+                                  style={{
+                                    backgroundColor:
+                                      completedUnread.status === 'failed'
+                                        ? 'var(--status-danger-bg)'
+                                        : 'var(--status-success-bg)',
+                                    borderColor:
+                                      completedUnread.status === 'failed'
+                                        ? 'var(--status-danger)'
+                                        : 'var(--status-success-muted)',
+                                    color:
+                                      completedUnread.status === 'failed'
+                                        ? 'var(--status-danger-text)'
+                                        : 'var(--status-success)',
+                                  }}
+                                  title={
+                                    completedUnread.summary
+                                      ? `Background task ${completedUnread.status}: ${completedUnread.summary}`
+                                      : `Background task ${completedUnread.status}`
+                                  }
+                                >
+                                  {completedUnread.status === 'failed' ? (
+                                    <XCircle className="w-2.5 h-2.5" />
+                                  ) : (
+                                    <CheckCircle2 className="w-2.5 h-2.5" />
+                                  )}
+                                  {completedUnread.count > 1
+                                    ? completedUnread.count
+                                    : completedUnread.status === 'failed'
+                                      ? 'ERR'
+                                      : 'DONE'}
+                                </span>
+                              )}
+                              {unread > 0 && queued === 0 && !completedUnread && (
                                 <span
                                   data-testid={`roster-unread-${agent.id}`}
                                   className="min-w-[16px] h-[16px] px-1 rounded-full text-[9.5px] font-mono-tech font-semibold tabular-nums flex items-center justify-center"
@@ -1035,10 +1124,12 @@ export const RosterRail = memo(function RosterRail({
                 <button
                   key={item.id}
                   type="button"
+                  data-testid={item.id === 'feedback' ? 'roster-feedback-btn' : undefined}
                   onClick={() => {
                     item.onClick?.();
                     closeDrawer();
                   }}
+                  title={'badgeTitle' in item ? item.badgeTitle : undefined}
                   className={`flex items-center justify-between gap-1 px-2 ${touchSizing ? 'py-2 min-h-[40px]' : 'py-1.5'} rounded-md text-[11.5px] font-medium cursor-pointer cc-hover-surface`}
                   style={{ color: 'var(--text-secondary)' }}
                 >
@@ -1048,13 +1139,26 @@ export const RosterRail = memo(function RosterRail({
                   </span>
                   {item.badge !== null && item.badge !== undefined && (
                     <span
-                      className="text-[9.5px] font-mono-tech tabular-nums px-1 rounded-full shrink-0"
+                      data-testid={
+                        item.id === 'feedback' && item.successBadge
+                          ? 'roster-feedback-completed-badge'
+                          : undefined
+                      }
+                      className="text-[9.5px] font-mono-tech font-semibold tabular-nums px-1.5 rounded-full shrink-0"
                       style={{
-                        backgroundColor: item.warn ? 'var(--status-warning-bg)' : 'var(--bg-elevated)',
-                        color: item.warn ? 'var(--status-warning-text)' : 'var(--text-muted)',
+                        backgroundColor: item.successBadge
+                          ? 'var(--status-success-bg)'
+                          : item.warn
+                            ? 'var(--status-warning-bg)'
+                            : 'var(--bg-elevated)',
+                        color: item.successBadge
+                          ? 'var(--status-success)'
+                          : item.warn
+                            ? 'var(--status-warning-text)'
+                            : 'var(--text-muted)',
                       }}
                     >
-                      {item.badge}
+                      {item.successBadge ? `✓ ${item.badge}` : item.badge}
                     </span>
                   )}
                 </button>

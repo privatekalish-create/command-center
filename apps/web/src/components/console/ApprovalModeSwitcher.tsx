@@ -1,51 +1,63 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AgentApprovalMode, EffectiveApprovalMode } from '@command-center/shared';
-import { Check, ChevronUp, RotateCcw, Shield, ShieldAlert, ShieldCheck } from 'lucide-react';
+import {
+  APPROVAL_TIER_METADATA,
+  resolveApprovalModeWithSource,
+  type AgentApprovalMode,
+  type EffectiveApprovalMode,
+} from '@command-center/shared';
+import { Check, ChevronUp, Lock, RotateCcw } from 'lucide-react';
+import {
+  ApprovalPolicyMatrixTable,
+  ApprovalSourceBadge,
+  ApprovalTierDiffPreview,
+  ApprovalTierIcon,
+  type ApprovalStrictnessFlags,
+} from './ApprovalPolicyMatrixPanel.js';
 
 interface ApprovalModeSwitcherProps {
   agentId: string;
   agentName: string;
   mode: AgentApprovalMode;
   globalDefault: EffectiveApprovalMode;
+  strictness?: ApprovalStrictnessFlags;
   onChange: (agentId: string, nextMode: AgentApprovalMode) => Promise<void>;
 }
 
-function formatModeName(mode: EffectiveApprovalMode): string {
-  switch (mode) {
-    case 'smart_auto':
-      return 'Smart Auto-Approve';
-    case 'unrestricted':
-      return 'Unrestricted';
-    default:
-      return 'Manual';
-  }
-}
+const TIER_OPTIONS: readonly EffectiveApprovalMode[] = ['manual', 'smart_auto', 'unrestricted'];
 
 export function ApprovalModeSwitcher({
   agentId,
   agentName,
   mode,
   globalDefault,
+  strictness,
   onChange,
 }: ApprovalModeSwitcherProps) {
   const [open, setOpen] = useState(false);
+  const [hoveredTier, setHoveredTier] = useState<EffectiveApprovalMode | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
-  const effectiveMode: EffectiveApprovalMode = mode === 'inherit_global' ? globalDefault : mode;
+  const resolved = resolveApprovalModeWithSource(mode, globalDefault);
+  const { effectiveMode, source, tierMeta } = resolved;
+  const globalMeta = APPROVAL_TIER_METADATA[resolved.globalDefault];
   const isSmartAuto = effectiveMode === 'smart_auto';
   const isUnrestricted = effectiveMode === 'unrestricted';
-  const isInherited = mode === 'inherit_global';
+  const isInherited = source === 'global';
 
   useEffect(() => {
     setOpen(false);
+    setHoveredTier(null);
     setError(null);
   }, [agentId]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setHoveredTier(null);
+      return;
+    }
     const onMouseDown = (ev: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
         setOpen(false);
@@ -80,11 +92,8 @@ export function ApprovalModeSwitcher({
     }
   };
 
-  const buttonLabel = isUnrestricted
-    ? 'Unrestricted'
-    : isSmartAuto
-      ? 'Auto-Approve (Safe)'
-      : 'Manual';
+  const buttonLabel = tierMeta.shortLabel;
+  const compareTier = hoveredTier && hoveredTier !== effectiveMode ? hoveredTier : null;
 
   return (
     <div ref={containerRef} className="relative shrink-0">
@@ -94,14 +103,8 @@ export function ApprovalModeSwitcher({
         data-testid="composer-approval-mode-btn"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={`Approval mode for ${agentName}: ${buttonLabel}`}
-        title={
-          isUnrestricted
-            ? `Unrestricted mode active for ${agentName}${isInherited ? ' (Global Default)' : ''} — auto-runs all allowed tools except payment cards`
-            : isSmartAuto
-              ? `Smart Auto-Approve active for ${agentName}${isInherited ? ' (Global Default)' : ''} — auto-runs safe work, pauses on unsafe actions`
-              : `Manual Approval active for ${agentName}${isInherited ? ' (Global Default)' : ''} — asks before every mutating action`
-        }
+        aria-label={`Approval mode for ${agentName}: ${buttonLabel} (${resolved.sourceBadge})`}
+        title={`${tierMeta.label} (${resolved.sourceBadge}) for ${agentName} — ${tierMeta.summary}`}
         onClick={() => setOpen((v) => !v)}
         disabled={saving}
         className="inline-flex items-center gap-1.5 px-2 py-1 border rounded-md text-[11px] font-medium cursor-pointer cc-hover-surface disabled:opacity-50"
@@ -123,17 +126,13 @@ export function ApprovalModeSwitcher({
               : 'var(--text-secondary)',
         }}
       >
-        {isUnrestricted ? (
-          <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-        ) : isSmartAuto ? (
-          <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-        ) : (
-          <Shield className="w-3.5 h-3.5 shrink-0" />
-        )}
+        <ApprovalTierIcon mode={effectiveMode} />
         <span data-testid="composer-approval-mode-label">{buttonLabel}</span>
-        {isInherited && (
-          <span className="opacity-65 text-[9px] font-normal hidden sm:inline">Global</span>
-        )}
+        <ApprovalSourceBadge
+          source={source}
+          globalDefault={resolved.globalDefault}
+          testId="composer-approval-source-badge"
+        />
         <ChevronUp className={`w-3 h-3 opacity-70 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
 
@@ -142,99 +141,141 @@ export function ApprovalModeSwitcher({
           role="menu"
           data-testid="composer-approval-mode-menu"
           aria-label={`Approval mode options for ${agentName}`}
-          className="absolute right-0 bottom-full mb-2 w-80 max-w-[calc(100vw-2rem)] border rounded-xl p-1.5 space-y-1 z-50 cc-modal-in"
+          className="absolute right-0 bottom-full mb-2 w-[370px] max-w-[calc(100vw-1.5rem)] max-h-[75vh] overflow-y-auto border rounded-xl p-2 space-y-1.5 z-50 cc-modal-in"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-default)',
             boxShadow: 'var(--shadow-popover)',
           }}
         >
-          <div className="px-2 py-1 flex items-center justify-between border-b" style={{ borderColor: 'var(--border-subtle)' }}>
-            <span className="font-mono-tech text-[9.5px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+          <div
+            className="px-2 py-1 flex items-center justify-between gap-2 border-b"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <span
+              className="font-mono-tech text-[9.5px] font-semibold tracking-wider truncate"
+              style={{ color: 'var(--accent-primary)' }}
+            >
               APPROVAL MODE · {agentName.toUpperCase()}
             </span>
+            <ApprovalSourceBadge
+              source={source}
+              globalDefault={resolved.globalDefault}
+              testId="composer-approval-menu-source-badge"
+            />
           </div>
 
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={effectiveMode === 'manual'}
-            data-testid="approval-mode-opt-manual"
-            disabled={saving}
-            onClick={() => void handleSelect('manual')}
-            className="w-full text-left px-2.5 py-2 border control-radius flex items-start gap-2.5 cursor-pointer hover:brightness-115 disabled:opacity-50"
-            style={{
-              backgroundColor: mode === 'manual' ? 'var(--accent-bg)' : 'transparent',
-              borderColor: mode === 'manual' ? 'var(--border-default)' : 'transparent',
-            }}
-          >
-            <Shield className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--text-secondary)' }} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  Manual
-                </span>
-                {mode === 'manual' && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />}
-              </div>
-              <div className="text-[10.5px] leading-snug" style={{ color: 'var(--text-muted)' }}>
-                Ask before every mutating action, file write, shell command, or external click.
-              </div>
-            </div>
-          </button>
+          <div className="space-y-1">
+            {TIER_OPTIONS.map((tier) => {
+              const meta = APPROVAL_TIER_METADATA[tier];
+              const isConfigured = mode === tier;
+              const isEffective = effectiveMode === tier;
+              const optTestId =
+                tier === 'smart_auto'
+                  ? 'approval-mode-opt-smart-auto'
+                  : `approval-mode-opt-${tier}`;
+              const bgActive =
+                tier === 'unrestricted'
+                  ? 'var(--status-danger-bg)'
+                  : tier === 'smart_auto'
+                    ? 'var(--status-success-bg)'
+                    : 'var(--accent-bg)';
+              const borderActive =
+                tier === 'unrestricted'
+                  ? 'var(--status-danger)'
+                  : tier === 'smart_auto'
+                    ? 'var(--status-success-muted)'
+                    : 'var(--border-default)';
+              const titleColor =
+                tier === 'unrestricted'
+                  ? 'var(--status-danger-text)'
+                  : tier === 'smart_auto'
+                    ? 'var(--status-success)'
+                    : 'var(--text-primary)';
 
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={effectiveMode === 'smart_auto'}
-            data-testid="approval-mode-opt-smart-auto"
-            disabled={saving}
-            onClick={() => void handleSelect('smart_auto')}
-            className="w-full text-left px-2.5 py-2 border control-radius flex items-start gap-2.5 cursor-pointer hover:brightness-115 disabled:opacity-50"
-            style={{
-              backgroundColor: mode === 'smart_auto' ? 'var(--status-success-bg)' : 'transparent',
-              borderColor: mode === 'smart_auto' ? 'var(--status-success-muted)' : 'transparent',
-            }}
-          >
-            <ShieldCheck className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--status-success)' }} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold" style={{ color: 'var(--status-success)' }}>
-                  Smart Auto-Approve
-                </span>
-                {mode === 'smart_auto' && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />}
-              </div>
-              <div className="text-[10.5px] leading-snug" style={{ color: 'var(--text-muted)' }}>
-                Auto-run safe routine work; always pause for destructive, payment, secret, shell, or outside-workspace actions.
-              </div>
-            </div>
-          </button>
+              return (
+                <button
+                  key={tier}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isEffective}
+                  data-testid={optTestId}
+                  disabled={saving}
+                  onMouseEnter={() => setHoveredTier(tier)}
+                  onFocus={() => setHoveredTier(tier)}
+                  onMouseLeave={() => setHoveredTier((cur) => (cur === tier ? null : cur))}
+                  onClick={() => void handleSelect(tier)}
+                  className="w-full text-left px-2.5 py-2 border control-radius flex items-start gap-2.5 cursor-pointer hover:brightness-115 disabled:opacity-50"
+                  style={{
+                    backgroundColor: isEffective ? bgActive : 'transparent',
+                    borderColor: isEffective ? borderActive : 'transparent',
+                  }}
+                >
+                  <ApprovalTierIcon mode={tier} className="w-4 h-4 mt-0.5 shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold" style={{ color: titleColor }}>
+                        <span>{meta.label}</span>
+                        {isEffective && isInherited && (
+                          <span
+                            className="font-mono-tech text-[8.5px] px-1 py-0.5 border rounded"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            ACTIVE (GLOBAL)
+                          </span>
+                        )}
+                        {isConfigured && (
+                          <span
+                            className="font-mono-tech text-[8.5px] px-1 py-0.5 border rounded"
+                            style={{
+                              borderColor: 'var(--status-warning-border)',
+                              color: 'var(--status-warning-text)',
+                            }}
+                          >
+                            OVERRIDE
+                          </span>
+                        )}
+                      </span>
+                      {isEffective && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: titleColor }} />}
+                    </div>
+                    <div className="text-[10.5px] leading-snug mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                      {meta.summary}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
 
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={effectiveMode === 'unrestricted'}
-            data-testid="approval-mode-opt-unrestricted"
-            disabled={saving}
-            onClick={() => void handleSelect('unrestricted')}
-            className="w-full text-left px-2.5 py-2 border control-radius flex items-start gap-2.5 cursor-pointer hover:brightness-115 disabled:opacity-45 disabled:cursor-not-allowed"
-            style={{
-              backgroundColor: mode === 'unrestricted' ? 'var(--status-danger-bg)' : 'transparent',
-              borderColor: mode === 'unrestricted' ? 'var(--status-danger)' : 'transparent',
-            }}
+          {compareTier && (
+            <ApprovalTierDiffPreview
+              currentMode={effectiveMode}
+              targetMode={compareTier}
+              compact
+              testId="composer-approval-tier-diff"
+            />
+          )}
+
+          <ApprovalPolicyMatrixTable
+            mode={compareTier ?? effectiveMode}
+            strictness={strictness}
+            compact
+            testId="composer-approval-policy-matrix"
+          />
+
+          <div
+            className="px-2 py-1 flex items-start gap-1.5 text-[9.5px]"
+            style={{ color: 'var(--text-muted)' }}
           >
-            <ShieldAlert className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--status-danger-text)' }} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold" style={{ color: 'var(--status-danger-text)' }}>
-                  Unrestricted
-                </span>
-                {mode === 'unrestricted' && <Check className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-danger-text)' }} />}
-              </div>
-              <div className="text-[10.5px] leading-snug" style={{ color: 'var(--text-muted)' }}>
-                Auto-run all allowed tools (files, deletes, shell, browser, external, config) without asking. Payment cards stay gated; Kill Switch &amp; audit log stay active.
-              </div>
-            </div>
-          </button>
+            <Lock className="w-3 h-3 mt-0.5 shrink-0" style={{ color: 'var(--status-danger-text)' }} />
+            <span>
+              Hard floors always gated: <code>vault_fill_card</code>, <code>dashboard_delete</code>,{' '}
+              <code>table_delete</code>, and opt-in <code>host_desktop_*</code>.
+            </span>
+          </div>
 
           {!isInherited && (
             <button
@@ -243,14 +284,14 @@ export function ApprovalModeSwitcher({
               data-testid="approval-mode-opt-inherit"
               disabled={saving}
               onClick={() => void handleSelect('inherit_global')}
-              className="w-full text-left px-2.5 py-1.5 border-t flex items-center gap-2 font-mono-tech text-[10px] cursor-pointer hover:brightness-115 disabled:opacity-50"
+              className="w-full text-left px-2.5 py-1.5 border-t flex items-center gap-2 font-mono-tech text-[10px] font-semibold cursor-pointer hover:brightness-115 disabled:opacity-50"
               style={{
                 borderColor: 'var(--border-subtle)',
-                color: 'var(--text-muted)',
+                color: 'var(--accent-primary)',
               }}
             >
               <RotateCcw className="w-3 h-3 shrink-0" />
-              <span>Reset to Global Default ({formatModeName(globalDefault)})</span>
+              <span>Reset to Global Default ({globalMeta.label})</span>
             </button>
           )}
 

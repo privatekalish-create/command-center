@@ -49,6 +49,7 @@
     "verify:wave7-bugs": "tsx apps/daemon/src/dev/verifyWave7Bugs.ts",
     "verify:wave7-features": "tsx apps/daemon/src/dev/verifyWave7Features.ts",
     "verify:wave7-ui": "tsx apps/daemon/src/dev/verifyWave7Ui.ts",
+    "verify:wave8": "tsx apps/daemon/src/dev/verifyWave8Backend.ts",
     "verify:updater": "tsx apps/desktop/scripts/verifyUpdater.ts",
     "verify:mobile-pairing": "tsx apps/daemon/src/dev/verifyMobilePairing.ts",
     "verify:portraits-3d": "tsx apps/web/scripts/verify3dPortraits.ts",

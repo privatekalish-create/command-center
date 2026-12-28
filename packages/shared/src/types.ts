@@ -1,4 +1,12 @@
 import { z } from 'zod';
+import {
+  TaughtSkillStepSchema,
+  TaughtSkillTargetKindSchema,
+  type TaughtSkillWorkflow,
+} from './taughtSkill.js';
+
+export * from './approvalPolicy.js';
+export * from './taughtSkill.js';
 
 /**
  * Zod v4's `.partial()` wraps each field in `z.optional(...)`, which still runs
@@ -739,6 +747,7 @@ export interface AgentRecord {
   privacyStrict: boolean;
   status: AgentStatus;
   approvalMode?: AgentApprovalMode;
+  notifyOnCompletion?: boolean;
   toolPolicy: Record<string, unknown>;
   environment?: AgentEnvironmentConfig;
   dmChannelId: string | null;
@@ -759,6 +768,7 @@ export const CreateAgentInputSchema = z.object({
   browserProfileId: z.string().nullable().optional(),
   privacyStrict: z.boolean().default(false),
   approvalMode: AgentApprovalModeSchema.optional(),
+  notifyOnCompletion: z.boolean().optional(),
   createIsolatedBrowser: z.boolean().default(true),
   autoApproveBenignBrowserClicks: z.boolean().default(false),
   allowHostDesktopControl: z.boolean().optional(),
@@ -792,6 +802,7 @@ export const UpdateAgentInputSchema = z.object({
   browserProfileId: z.string().nullable().optional(),
   privacyStrict: z.boolean().optional(),
   approvalMode: AgentApprovalModeSchema.optional(),
+  notifyOnCompletion: z.boolean().optional(),
   allowHostDesktopControl: z.boolean().optional(),
   status: AgentStatusSchema.optional(),
   toolPolicy: z.record(z.string(), z.unknown()).optional(),
@@ -922,6 +933,7 @@ export interface SkillFile {
   provenance?: SkillProvenance;
   status?: SkillStatus;
   triggerSummary?: string;
+  workflow?: TaughtSkillWorkflow | null;
   updatedAt: string;
 }
 
@@ -1250,6 +1262,7 @@ export const AgentToolPolicySchema = z.object({
   autoApproveWorkspaceWrites: z.boolean().default(false),
   autoApproveBenignBrowserClicks: z.boolean().default(false),
   allowHostDesktopControl: z.boolean().optional(),
+  notifyOnCompletion: z.boolean().optional(),
   maxToolSteps: z.number().int().min(1).max(100).default(20),
   contextCompaction: AgentContextCompactionPolicySchema.optional(),
   environment: AgentEnvironmentConfigSchema.optional(),
@@ -1263,6 +1276,44 @@ export interface BuiltInToolMetadata {
   tainted: boolean;
   inputSchema: Record<string, unknown>;
 }
+
+// ============================================================================
+// Native Built-in Web Search (#108)
+// ============================================================================
+
+export const WebSearchRecencySchema = z.enum(['any', 'day', 'week', 'month', 'year']);
+export type WebSearchRecency = z.infer<typeof WebSearchRecencySchema>;
+
+export const WebSearchInputSchema = z.object({
+  query: z.string().trim().min(1).max(500),
+  maxResults: z.number().int().min(1).max(20).default(5),
+  recency: WebSearchRecencySchema.default('any'),
+  site: z.string().trim().max(255).optional(),
+});
+export type WebSearchInput = z.infer<typeof WebSearchInputSchema>;
+
+export const WebSearchResultSchema = z.object({
+  rank: z.number().int().min(1),
+  title: z.string(),
+  url: z.string(),
+  snippet: z.string(),
+  domain: z.string().optional(),
+  publishedAt: z.string().nullable().optional(),
+  source: z.string().optional(),
+});
+export type WebSearchResult = z.infer<typeof WebSearchResultSchema>;
+
+export const WebSearchResponseSchema = z.object({
+  query: z.string(),
+  engine: z.string(),
+  fetchedAt: z.string(),
+  /** Web search outputs are always untrusted external data. */
+  tainted: z.literal(true).default(true),
+  resultCount: z.number().int().min(0),
+  results: z.array(WebSearchResultSchema),
+  warning: z.string().nullable().optional(),
+});
+export type WebSearchResponse = z.infer<typeof WebSearchResponseSchema>;
 
 // ============================================================================
 // MCP Client Hub & Account Scoping (Phase 2)
@@ -1618,14 +1669,80 @@ export const BrowserInteractInputSchema = z.discriminatedUnion('action', [
 ]);
 export type BrowserInteractInput = z.infer<typeof BrowserInteractInputSchema>;
 
+export const AgentTaskCompletionStatusSchema = z.enum([
+  'completed',
+  'failed',
+  'cancelled',
+  'quiet_exit',
+]);
+export type AgentTaskCompletionStatus = z.infer<typeof AgentTaskCompletionStatusSchema>;
+
+export const AgentTaskCompletionNotificationSchema = z.object({
+  id: z.string().min(1),
+  agentId: z.string().min(1),
+  agentName: z.string().min(1),
+  channelId: z.string().min(1),
+  jobId: z.string().min(1),
+  status: AgentTaskCompletionStatusSchema,
+  summary: z.string().max(1000),
+  completedAt: z.string().min(1),
+  durationMs: z.number().int().min(0).nullable().optional(),
+  triggerType: JobTriggerTypeSchema.optional(),
+  seenAt: z.string().nullable().optional(),
+});
+export type AgentTaskCompletionNotification = z.infer<
+  typeof AgentTaskCompletionNotificationSchema
+>;
+
+export const FeedbackCompletionNotificationSchema = z.object({
+  id: z.string().min(1),
+  reportId: z.string().min(1),
+  kind: z.enum(['bug', 'feature']),
+  title: z.string().min(1),
+  resolvedVersion: z.string().nullable().optional(),
+  resolvedAt: z.string().nullable().optional(),
+  resolvedIssueNumber: z.number().int().positive().nullable().optional(),
+  githubIssueUrl: z.string().nullable().optional(),
+  completedAt: z.string().min(1),
+});
+export type FeedbackCompletionNotification = z.infer<
+  typeof FeedbackCompletionNotificationSchema
+>;
+
+export const NotificationKindSchema = z.enum([
+  'general',
+  'task_completed',
+  'feedback_resolved',
+]);
+export type NotificationKind = z.infer<typeof NotificationKindSchema>;
+
+export const NotificationRecordSchema = z.object({
+  id: z.string().min(1),
+  level: z.enum(['info', 'warning', 'error', 'approval']),
+  kind: NotificationKindSchema.optional(),
+  title: z.string(),
+  body: z.string(),
+  agentId: z.string().nullable().optional(),
+  agentName: z.string().nullable().optional(),
+  channelId: z.string().nullable().optional(),
+  jobId: z.string().nullable().optional(),
+  taskCompletion: AgentTaskCompletionNotificationSchema.nullable().optional(),
+  feedbackCompletion: FeedbackCompletionNotificationSchema.nullable().optional(),
+  createdAt: z.string(),
+});
+
 export interface NotificationRecord {
   id: string;
   level: 'info' | 'warning' | 'error' | 'approval';
+  kind?: NotificationKind;
   title: string;
   body: string;
   agentId?: string | null;
+  agentName?: string | null;
   channelId?: string | null;
   jobId?: string | null;
+  taskCompletion?: AgentTaskCompletionNotification | null;
+  feedbackCompletion?: FeedbackCompletionNotification | null;
   createdAt: string;
 }
 
@@ -1676,6 +1793,9 @@ export const RecordedStepSchema = z.object({
   selector: z.string().optional(),
   label: z.string().optional(),
   value: z.string().optional(),
+  x: z.number().finite().optional(),
+  y: z.number().finite().optional(),
+  key: z.string().max(120).optional(),
   isSecretPlaceholder: z.boolean().optional(),
 });
 export type RecordedStep = z.infer<typeof RecordedStepSchema>;
@@ -1694,6 +1814,7 @@ export interface TeachRecordingRecord {
   target?: TeachTarget;
   status: TeachRecordingStatus;
   steps: RecordedStep[];
+  workflow?: TaughtSkillWorkflow | null;
   draftSkillMd: string;
   savedSkillFilename: string | null;
   createdAt: string;
@@ -1725,6 +1846,9 @@ export interface TeachDraftCardPayload {
 export const SaveTeachSkillInputSchema = z.object({
   filename: z.string().min(1).max(80).regex(/^[a-zA-Z0-9._-]+$/),
   content: z.string().min(1).max(100_000),
+  steps: z.array(TaughtSkillStepSchema).max(200).optional(),
+  targetKind: TaughtSkillTargetKindSchema.optional(),
+  description: z.string().max(1000).optional(),
   createRoutine: z
     .object({
       name: z.string().min(1).max(100),
@@ -2810,6 +2934,8 @@ export const NotificationsBackupSettingsSchema = z.object({
   notifyOnComplete: z.boolean().default(true),
   notifyOnApproval: z.boolean().default(true),
   notifyOnError: z.boolean().default(true),
+  notifyOnFeedbackResolved: z.boolean().default(true),
+  mutedAgentIds: z.array(z.string().min(1).max(120)).max(200).default([]),
   webhookProvider: z.enum(['none', 'ntfy', 'discord', 'telegram']).default('none'),
   webhookUrl: z.string().max(500).default(''),
   backupSchedule: z.enum(['manual', 'daily', 'weekly']).default('manual'),
@@ -2818,6 +2944,29 @@ export const NotificationsBackupSettingsSchema = z.object({
   lastBackupPath: z.string().nullable().default(null),
 });
 export type NotificationsBackupSettings = z.infer<typeof NotificationsBackupSettingsSchema>;
+
+/**
+ * Resolves whether background task completion notifications should fire for a given agent,
+ * honoring both global `mutedAgentIds` and per-agent `notifyOnCompletion` overrides (#104, #106).
+ */
+export function shouldNotifyOnAgentTaskCompletion(params: {
+  agent: Pick<AgentRecord, 'id' | 'notifyOnCompletion' | 'toolPolicy'>;
+  notifications: Pick<NotificationsBackupSettings, 'notifyOnComplete' | 'mutedAgentIds'>;
+}): boolean {
+  if (params.notifications.mutedAgentIds?.includes(params.agent.id)) {
+    return false;
+  }
+  const agentPref =
+    typeof params.agent.notifyOnCompletion === 'boolean'
+      ? params.agent.notifyOnCompletion
+      : typeof params.agent.toolPolicy?.notifyOnCompletion === 'boolean'
+        ? params.agent.toolPolicy.notifyOnCompletion
+        : undefined;
+  if (agentPref !== undefined) {
+    return agentPref;
+  }
+  return params.notifications.notifyOnComplete !== false;
+}
 
 export const FeedbackSubmitModeSchema = z.enum(['auto', 'manual']);
 export type FeedbackSubmitMode = z.infer<typeof FeedbackSubmitModeSchema>;
@@ -3080,6 +3229,10 @@ export interface FeedbackReportRecord {
   diagnostics: FeedbackDiagnostics | null;
   githubIssueUrl: string | null;
   githubIssueNumber: number | null;
+  resolvedVersion?: string | null;
+  resolvedAt?: string | null;
+  resolvedIssueNumber?: number | null;
+  completionSeenAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -3104,12 +3257,40 @@ export const UpdateFeedbackReportInputSchema = z.object({
   status: FeedbackStatusSchema.optional(),
   severity: FeedbackSeveritySchema.optional(),
   title: z.string().trim().min(3).max(200).optional(),
-  summary: z.string().trim().min(3).max(4000).optional(),
+  summary: z.string().trim().max(4000).min(3).optional(),
   component: z.string().trim().max(120).nullable().optional(),
   githubIssueUrl: z.string().trim().max(500).nullable().optional(),
   githubIssueNumber: z.number().int().positive().nullable().optional(),
+  resolvedVersion: z.string().trim().max(40).nullable().optional(),
+  resolvedAt: z.string().trim().max(64).nullable().optional(),
+  resolvedIssueNumber: z.number().int().positive().nullable().optional(),
+  completionSeenAt: z.string().trim().max(64).nullable().optional(),
 });
 export type UpdateFeedbackReportInput = z.infer<typeof UpdateFeedbackReportInputSchema>;
+
+export const MarkFeedbackCompletionSeenInputSchema = z.object({
+  reportIds: z.array(z.string().min(1)).max(200).optional(),
+  markAll: z.boolean().optional(),
+});
+export type MarkFeedbackCompletionSeenInput = z.infer<
+  typeof MarkFeedbackCompletionSeenInputSchema
+>;
+
+export function isFeedbackCompletionUnseen(
+  report: Pick<FeedbackReportRecord, 'status' | 'completionSeenAt'>,
+): boolean {
+  return report.status === 'resolved' && !report.completionSeenAt;
+}
+
+export function countUnseenCompletedFeedbackReports(
+  reports: ReadonlyArray<Pick<FeedbackReportRecord, 'status' | 'completionSeenAt'>>,
+): number {
+  let count = 0;
+  for (const r of reports) {
+    if (isFeedbackCompletionUnseen(r)) count += 1;
+  }
+  return count;
+}
 
 export interface DiskUsageBreakdown {
   sqliteBytes: number;

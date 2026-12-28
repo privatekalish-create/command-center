@@ -3,13 +3,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type {} from '@fastify/rate-limit';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   APP_VERSION,
+  APPROVAL_TIER_METADATA,
   ApprovalStatusSchema,
   BrowserInteractInputSchema,
   CHANGELOG,
   CompactSessionInputSchema,
+  countUnseenCompletedFeedbackReports,
   CreateAgentInputSchema,
   CreateApprovalGrantInputSchema,
   CreateBrowserProfileInputSchema,
@@ -31,10 +34,14 @@ import {
   GlobalSettingsSchema,
   GlobalSettingsSectionSchema,
   ImportAgentInputSchema,
+  MarkFeedbackCompletionSeenInputSchema,
   MarkdownContentInputSchema,
   PairDeviceInputSchema,
+  parseTaughtSkillWorkflowBlock,
   ProviderFamilySchema,
+  ReplayTaughtSkillInputSchema,
   ResolveApprovalInputSchema,
+  resolveApprovalModeWithSource,
   resolveEffectiveCompactionPolicy,
   SandboxPolicySettingsPatchSchema,
   SaveTeachSkillInputSchema,
@@ -51,6 +58,7 @@ import {
   UpdateRemoteAccessInputSchema,
   UpdateSharedTableInputSchema,
   UpdateRoutineInputSchema,
+  UpdateTaughtSkillWorkflowInputSchema,
   UpdateVaultEntryInputSchema,
   UpdateWebhookInputSchema,
   UploadAttachmentInputSchema,
@@ -60,9 +68,11 @@ import {
   UpsertSharedRowInputSchema,
   type AgentBrainSnapshot,
   type AgentCompactionStatus,
+  type AgentContextUsage,
   type AuthStatusResponse,
   type BillingMode,
   type DiskUsageBreakdown,
+  type FeedbackCompletionNotification,
   type PairDeviceResponse,
   type PairingSessionPayload,
   type PairingSessionResponse,
@@ -108,6 +118,7 @@ import {
   resolveEffectiveRelayUrl,
   sanitizeFeedbackField,
   submitFeedbackToGitHub,
+  validateFeedbackRelayUrl,
 } from '../runtime/feedbackService.js';
 import type { AgentOrchestrator } from '../runtime/orchestrator.js';
 import {
@@ -136,6 +147,13 @@ const SAFE_HOSTNAME_PATTERN = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i;
 const TAILSCALE_DETECT_TTL_MS = 30_000;
 let tailscaleUrlCache: { value: string | null; expiresAt: number } | null = null;
 
+function stripTrailingChar(value: string, ch: string): string {
+  const code = ch.charCodeAt(0);
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === code) end -= 1;
+  return value.slice(0, end);
+}
+
 export function isVirtualAdapterName(name: string): boolean {
   return VIRTUAL_ADAPTER_PATTERN.test(name);
 }
@@ -146,7 +164,7 @@ export function parseTailscaleDnsUrl(jsonText: string): string | null {
     const self = parsed?.Self;
     if (!self || self.Online === false) return null;
     if (typeof self.DNSName !== 'string') return null;
-    const dnsName = self.DNSName.trim().replace(/\.+$/, '');
+    const dnsName = stripTrailingChar(self.DNSName.trim(), '.');
     if (!dnsName || dnsName.includes('..') || !SAFE_HOSTNAME_PATTERN.test(dnsName)) {
       return null;
     }
@@ -184,12 +202,48 @@ export async function detectTailscaleHttpsUrl(): Promise<string | null> {
 }
 
 function slugify(name: string): string {
-  const base = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
+  const lower = name.toLowerCase();
+  let out = '';
+  let prevDash = true;
+  for (let i = 0; i < lower.length; i += 1) {
+    const ch = lower[i];
+    const isAlnum = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+    if (isAlnum) {
+      out += ch;
+      prevDash = false;
+    } else if (!prevDash) {
+      out += '-';
+      prevDash = true;
+    }
+  }
+  let end = Math.min(out.length, 48);
+  while (end > 0 && out.charCodeAt(end - 1) === 45) end -= 1;
+  const base = out.slice(0, end);
   return base || `agent-${Date.now()}`;
+}
+
+function ensureReconciledContextUsage(usage: AgentContextUsage): AgentContextUsage {
+  if (!usage.breakdown) return usage;
+  const systemBaselineTokens = Math.max(0, Math.round(usage.breakdown.systemBaselineTokens));
+  const compactedSummaryTokens = Math.max(0, Math.round(usage.breakdown.compactedSummaryTokens));
+  const messagesAndMediaTokens = Math.max(0, Math.round(usage.breakdown.messagesAndMediaTokens));
+  const providerOverheadTokens = Math.max(0, Math.round(usage.breakdown.providerOverheadTokens ?? 0));
+  const currentTokens =
+    systemBaselineTokens + compactedSummaryTokens + messagesAndMediaTokens + providerOverheadTokens;
+  const maxContextTokens = Math.max(1, usage.maxContextTokens);
+  const thresholdTokens = Math.max(1, usage.thresholdTokens);
+  return {
+    ...usage,
+    currentTokens,
+    percentUsed: Math.min(999, Math.round((currentTokens / maxContextTokens) * 100)),
+    thresholdPercentUsed: Math.min(999, Math.round((currentTokens / thresholdTokens) * 100)),
+    breakdown: {
+      systemBaselineTokens,
+      compactedSummaryTokens,
+      messagesAndMediaTokens,
+      providerOverheadTokens,
+    },
+  };
 }
 
 export interface ApiDependencies {
@@ -311,7 +365,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const urls: string[] = [];
     const addUnique = (raw: string | null | undefined) => {
       if (!raw) return;
-      const trimmed = raw.trim().replace(/\/+$/, '');
+      const trimmed = stripTrailingChar(raw.trim(), '/');
       if (!trimmed) return;
       try {
         const parsed = new URL(trimmed);
@@ -371,11 +425,14 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return reply.code(statusCode).send({ error: maybeZod.message ?? 'Internal server error' });
   });
 
+  const authRateLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } };
+  const generalRateLimit = { config: { rateLimit: { max: 600, timeWindow: '1 minute' } } };
+
   // -------------------------------------------------------------------------
   // Health & Telemetry
   // -------------------------------------------------------------------------
 
-  app.get('/api/health', async () => ({
+  app.get('/api/health', generalRateLimit, async () => ({
     ok: true,
     service: 'command-center-daemon',
     version: APP_VERSION,
@@ -383,7 +440,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     timestamp: new Date().toISOString(),
   }));
 
-  app.get('/api/auth/status', async (req): Promise<AuthStatusResponse> => {
+  app.get('/api/auth/status', generalRateLimit, async (req): Promise<AuthStatusResponse> => {
     const authenticated = isRequestAuthorized(config, req, store);
     return {
       remoteAuthEnabled: config.remoteAccess.enabled,
@@ -394,7 +451,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     };
   });
 
-  app.post('/api/auth/login', async (req, reply) => {
+  app.post('/api/auth/login', authRateLimit, async (req, reply) => {
     if (!config.remoteAccess.enabled || !config.remoteAccess.bearerToken) {
       return { ok: true, remoteAuthEnabled: false, authenticated: true };
     }
@@ -407,12 +464,12 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { ok: true, remoteAuthEnabled: true, authenticated: true };
   });
 
-  app.post('/api/auth/logout', async (_req, reply) => {
+  app.post('/api/auth/logout', authRateLimit, async (_req, reply) => {
     reply.header('Set-Cookie', buildClearSessionCookieHeader());
     return { ok: true };
   });
 
-  app.post('/api/auth/pairing-sessions', async (req): Promise<PairingSessionResponse> => {
+  app.post('/api/auth/pairing-sessions', authRateLimit, async (req): Promise<PairingSessionResponse> => {
     const nowMs = Date.now();
     pruneExpiredPairingSessions(nowMs);
 
@@ -464,7 +521,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     };
   });
 
-  app.post('/api/auth/pair', async (req, reply) => {
+  app.post('/api/auth/pair', authRateLimit, async (req, reply) => {
     const nowMs = Date.now();
     const ip = req.ip || 'unknown';
     const windowStart = nowMs - PAIR_RATE_LIMIT_WINDOW_MS;
@@ -647,7 +704,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { provider };
   });
 
-  app.delete('/api/providers/:id', async (req, reply) => {
+  app.delete('/api/providers/:id', generalRateLimit, async (req, reply) => {
     const { id } = req.params as { id: string };
     authFlowManager?.cancelAuthFlow(id);
     const existing = store.getProvider(id);
@@ -691,7 +748,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { provider };
   });
 
-  app.post('/api/providers/:id/auth/start', async (req, reply) => {
+  app.post('/api/providers/:id/auth/start', authRateLimit, async (req, reply) => {
     const { id } = req.params as { id: string };
     const existing = store.getProvider(id);
     if (!existing) return reply.code(404).send({ error: 'Provider not found' });
@@ -704,19 +761,19 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     }
   });
 
-  app.get('/api/providers/:id/auth/status', async (req, reply) => {
+  app.get('/api/providers/:id/auth/status', generalRateLimit, async (req, reply) => {
     const { id } = req.params as { id: string };
     const existing = store.getProvider(id);
     if (!existing) return reply.code(404).send({ error: 'Provider not found' });
     return { session: authFlowManager?.getSession(id) ?? null };
   });
 
-  app.post('/api/providers/:id/auth/cancel', async (req) => {
+  app.post('/api/providers/:id/auth/cancel', authRateLimit, async (req) => {
     const { id } = req.params as { id: string };
     return { cancelled: authFlowManager?.cancelAuthFlow(id) ?? false };
   });
 
-  app.post('/api/providers/:id/disconnect', async (req, reply) => {
+  app.post('/api/providers/:id/disconnect', authRateLimit, async (req, reply) => {
     const { id } = req.params as { id: string };
     const existing = store.getProvider(id);
     if (!existing) return reply.code(404).send({ error: 'Provider not found' });
@@ -734,7 +791,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { provider };
   });
 
-  app.post('/api/providers/install-agy', async (_req, reply) => {
+  app.post('/api/providers/install-agy', authRateLimit, async (_req, reply) => {
     const cmd =
       process.platform === 'win32'
         ? {
@@ -793,7 +850,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { session: cliInstallManager?.getSession(parsed.data) ?? null };
   });
 
-  app.post('/api/providers/cli-install/:family', async (req, reply) => {
+  app.post('/api/providers/cli-install/:family', authRateLimit, async (req, reply) => {
     const { family } = req.params as { family: string };
     const parsed = ProviderFamilySchema.safeParse(family);
     if (!parsed.success) {
@@ -833,7 +890,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     lastCheckedAt: cliUpdateChecker?.getLastCheckedAt() ?? null,
   }));
 
-  app.post('/api/providers/cli-updates/check', async (req) => {
+  app.post('/api/providers/cli-updates/check', generalRateLimit, async (req) => {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { family?: string };
     if (!cliUpdateChecker) {
       return { updates: [], outdatedCount: 0, lastCheckedAt: null };
@@ -853,7 +910,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     };
   });
 
-  app.post('/api/providers/cli-updates/:family/apply', async (req, reply) => {
+  app.post('/api/providers/cli-updates/:family/apply', authRateLimit, async (req, reply) => {
     const { family } = req.params as { family: string };
     const parsed = ProviderFamilySchema.safeParse(family);
     if (!parsed.success) {
@@ -907,9 +964,19 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
 
   app.get('/api/agents', async () => ({ agents: store.listAgents() }));
 
+  app.get('/api/agents/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const globalDefault = store.getGlobalSettings().security.defaultApprovalMode;
+    const approvalPolicy = resolveApprovalModeWithSource(agent.approvalMode, globalDefault);
+    return { agent, approvalPolicy };
+  });
+
   app.post('/api/agents', async (req, reply) => {
     try {
-      const result = provisionAgent(req.body as Record<string, unknown>, {
+      const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const result = provisionAgent(rawBody, {
         store,
         workspaces,
         browserManager,
@@ -918,6 +985,17 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         sandboxRegistry,
         eventBus,
       });
+      if (typeof rawBody.notifyOnCompletion === 'boolean') {
+        const nextPolicy = {
+          ...(result.agent.toolPolicy ?? {}),
+          notifyOnCompletion: rawBody.notifyOnCompletion,
+        };
+        const updated = store.updateAgent(result.agent.id, { toolPolicy: nextPolicy });
+        if (updated) {
+          result.agent = updated;
+          eventBus.emitEvent({ type: 'agent_updated', data: updated });
+        }
+      }
       if (result.agent.environment?.mode === 'isolated_desktop' && desktopRuntime) {
         await desktopRuntime.syncAgentDesktopState(result.agent);
       }
@@ -1024,7 +1102,11 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!existing) return reply.code(404).send({ error: 'Agent not found' });
 
     let nextToolPolicy = patch.toolPolicy;
-    if (patch.environment || patch.allowHostDesktopControl !== undefined) {
+    if (
+      patch.environment ||
+      patch.allowHostDesktopControl !== undefined ||
+      patch.notifyOnCompletion !== undefined
+    ) {
       const basePolicy = { ...(nextToolPolicy ?? existing.toolPolicy ?? {}) };
       if (patch.environment) {
         basePolicy.environment = {
@@ -1034,6 +1116,9 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       }
       if (patch.allowHostDesktopControl !== undefined) {
         basePolicy.allowHostDesktopControl = patch.allowHostDesktopControl;
+      }
+      if (patch.notifyOnCompletion !== undefined) {
+        basePolicy.notifyOnCompletion = patch.notifyOnCompletion;
       }
       nextToolPolicy = basePolicy;
     }
@@ -1107,16 +1192,21 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!existing) return reply.code(404).send({ error: 'Agent not found' });
     const updated = store.updateAgent(agentId, { approvalMode: input.approvalMode });
     if (!updated) return reply.code(404).send({ error: 'Agent not found' });
-    const effectiveApprovalMode = resolveEffectiveApprovalMode(updated, store.getGlobalSettings().security);
+    const globalSecurity = store.getGlobalSettings().security;
+    const effectiveApprovalMode = resolveEffectiveApprovalMode(updated, globalSecurity);
+    const approvalPolicy = resolveApprovalModeWithSource(
+      updated.approvalMode,
+      globalSecurity.defaultApprovalMode,
+    );
     const audit = store.logAudit({
       agentId: updated.id,
       actionType: 'approval_mode_changed',
       decision: 'ok',
-      outputSummary: `Approval mode set to ${input.approvalMode} (effective: ${effectiveApprovalMode}) for ${updated.name}`,
+      outputSummary: `Approval mode set to ${input.approvalMode} (effective: ${effectiveApprovalMode}, source: ${approvalPolicy.sourceBadge}) for ${updated.name}`,
     });
     eventBus.emitEvent({ type: 'audit_logged', data: audit });
     eventBus.emitEvent({ type: 'agent_updated', data: updated });
-    return { agent: updated, effectiveApprovalMode };
+    return { agent: updated, effectiveApprovalMode, approvalPolicy };
   });
 
   app.delete('/api/agents/:id', async (req, reply) => {
@@ -1145,7 +1235,9 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const agent = store.getAgent(agentId);
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
     const { activeSession, archivedSessions } = store.listAgentSessions(agentId, q);
-    const contextUsage = computeAgentContextUsage(store, agent, activeSession, router);
+    const contextUsage = ensureReconciledContextUsage(
+      computeAgentContextUsage(store, agent, activeSession, router),
+    );
     return { activeSession, archivedSessions, contextUsage };
   });
 
@@ -1203,7 +1295,9 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         action: 'fresh',
       },
     });
-    const contextUsage = computeAgentContextUsage(store, agent, activeSession, router);
+    const contextUsage = ensureReconciledContextUsage(
+      computeAgentContextUsage(store, agent, activeSession, router),
+    );
     return { activeSession, archivedSession, contextUsage };
   });
 
@@ -1221,7 +1315,10 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       focusNote: input.focusNote,
       source: 'manual',
     });
-    return result;
+    return {
+      ...result,
+      contextUsage: ensureReconciledContextUsage(result.contextUsage),
+    };
   });
 
   app.get('/api/agents/:agentId/sessions/:sessionId/messages', async (req, reply) => {
@@ -1252,7 +1349,9 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         action: 'activate',
       },
     });
-    const contextUsage = computeAgentContextUsage(store, agent, activeSession, router);
+    const contextUsage = ensureReconciledContextUsage(
+      computeAgentContextUsage(store, agent, activeSession, router),
+    );
     return { activeSession, contextUsage };
   });
 
@@ -1281,7 +1380,9 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         action: 'delete',
       },
     });
-    const contextUsage = computeAgentContextUsage(store, agent, activeSession, router);
+    const contextUsage = ensureReconciledContextUsage(
+      computeAgentContextUsage(store, agent, activeSession, router),
+    );
     return { ok: true, deleted: true, activeSession, contextUsage };
   });
 
@@ -1298,7 +1399,10 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       agentsMd: workspaces.readAgentsMd(agent.workspacePath),
       memoryMd: workspaces.readMemoryMd(agent.workspacePath),
       memoryItems: store.listMemoryItems(agent.id),
-      skills: workspaces.listSkills(agent.workspacePath),
+      skills: workspaces.listSkills(agent.workspacePath).map((skill) => ({
+        ...skill,
+        workflow: parseTaughtSkillWorkflowBlock(skill.content),
+      })),
       files: workspaces.listFiles(agent.workspacePath),
     };
     return snapshot;
@@ -1431,6 +1535,51 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const deleted = workspaces.deleteSkill(agent.workspacePath, filename);
     if (!deleted) return reply.code(404).send({ error: 'Skill not found' });
     return { deleted: true };
+  });
+
+  // ── Durable, Step-Editable & Replayable Taught Skills (#103, #105) ────────
+  app.get('/api/agents/:id/taught-skills', generalRateLimit, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    try {
+      const skills = teachRecorder.listTaughtSkills(id);
+      return { skills };
+    } catch (err) {
+      const e = err as { statusCode?: number; message?: string };
+      if (e?.statusCode === 404 || e?.statusCode === 400) {
+        return reply.code(e.statusCode).send({ error: e.message ?? 'Taught skills lookup failed' });
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/api/agents/:id/taught-skills/:skillName', generalRateLimit, async (req, reply) => {
+    const { id, skillName } = req.params as { id: string; skillName: string };
+    const input = UpdateTaughtSkillWorkflowInputSchema.parse(req.body ?? {});
+    try {
+      const result = teachRecorder.updateTaughtSkill(id, skillName, input);
+      return result;
+    } catch (err) {
+      const e = err as { statusCode?: number; message?: string };
+      if (e?.statusCode === 404 || e?.statusCode === 400) {
+        return reply.code(e.statusCode).send({ error: e.message ?? 'Taught skill update failed' });
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/agents/:id/taught-skills/:skillName/replay', generalRateLimit, async (req, reply) => {
+    const { id, skillName } = req.params as { id: string; skillName: string };
+    const input = ReplayTaughtSkillInputSchema.parse(req.body ?? {});
+    try {
+      const result = await teachRecorder.replayTaughtSkill(id, skillName, input);
+      return result;
+    } catch (err) {
+      const e = err as { statusCode?: number; message?: string };
+      if (e?.statusCode === 404 || e?.statusCode === 400 || e?.statusCode === 503) {
+        return reply.code(e.statusCode).send({ error: e.message ?? 'Taught skill replay failed' });
+      }
+      throw err;
+    }
   });
 
   app.get('/api/agents/:id/files/*', async (req, reply) => {
@@ -1665,7 +1814,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return reply.code(201).send({ attachment });
   });
 
-  app.get('/api/attachments/:id/content', async (req, reply) => {
+  app.get('/api/attachments/:id/content', generalRateLimit, async (req, reply) => {
     const { id } = req.params as { id: string };
     const attachment = store.getAttachment(id);
     if (!attachment) return reply.code(404).send({ error: 'Attachment not found' });
@@ -1790,7 +1939,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     };
   });
 
-  app.get('/api/env/:agentId/files/content', async (req, reply) => {
+  app.get('/api/env/:agentId/files/content', generalRateLimit, async (req, reply) => {
     const { agentId } = req.params as { agentId: string };
     const agent = store.getAgent(agentId);
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
@@ -1857,7 +2006,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     };
   });
 
-  app.post('/api/env/:agentId/files/upload', async (req, reply) => {
+  app.post('/api/env/:agentId/files/upload', generalRateLimit, async (req, reply) => {
     const { agentId } = req.params as { agentId: string };
     const agent = store.getAgent(agentId);
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
@@ -1909,7 +2058,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return reply.code(201).send({ file: entry });
   });
 
-  app.delete('/api/env/:agentId/files', async (req, reply) => {
+  app.delete('/api/env/:agentId/files', generalRateLimit, async (req, reply) => {
     const { agentId } = req.params as { agentId: string };
     const agent = store.getAgent(agentId);
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
@@ -2407,7 +2556,11 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   // Teach a Task Workflow Recorder (Phase 4)
   // -------------------------------------------------------------------------
 
-  app.get('/api/teach', async () => ({ recordings: teachRecorder ? store.listTeachRecordings() : [] }));
+  app.get('/api/teach', async () => ({
+    recordings: teachRecorder
+      ? store.listTeachRecordings().map((r) => teachRecorder.enrichRecording(r))
+      : [],
+  }));
 
   app.post('/api/teach/start', async (req, reply) => {
     const input = StartTeachInputSchema.parse(req.body);
@@ -2681,11 +2834,11 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     };
   };
 
-  app.get('/api/settings/remote-access', async () => ({
+  app.get('/api/settings/remote-access', generalRateLimit, async () => ({
     settings: buildRemoteAccessSettings(),
   }));
 
-  app.post('/api/settings/remote-access', async (req, reply) => {
+  app.post('/api/settings/remote-access', authRateLimit, async (req, reply) => {
     const input = UpdateRemoteAccessInputSchema.parse(req.body);
     const nextEnabled = input.enabled ?? config.remoteAccess.enabled;
 
@@ -2791,15 +2944,27 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
 
   app.get('/api/settings/global', async () => {
     const settings = store.getGlobalSettings();
+    const globalDefault = settings.security.defaultApprovalMode;
     return {
       settings,
       backgrounds: store.listBackgroundAssets(),
       compactionStatus: buildCompactionStatus(settings),
+      approvalPolicySummary: {
+        globalDefault,
+        tierMeta: APPROVAL_TIER_METADATA[globalDefault],
+      },
     };
   });
 
   app.patch('/api/settings/global', async (req, reply) => {
     const patch = GlobalSettingsPatchSchema.parse(req.body);
+    if (patch.advanced?.feedbackRelayUrl !== undefined && patch.advanced.feedbackRelayUrl.trim() !== '') {
+      const check = validateFeedbackRelayUrl(patch.advanced.feedbackRelayUrl);
+      if (!check.valid) {
+        return reply.code(400).send({ error: check.error });
+      }
+      patch.advanced.feedbackRelayUrl = check.url;
+    }
     if (patch.desktopEnvironments?.sandboxPolicy && sandboxRegistry) {
       try {
         sandboxRegistry.assertPatchAllowed(patch.desktopEnvironments.sandboxPolicy);
@@ -2856,10 +3021,17 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     settings: store.getGlobalSettings(),
   }));
 
-  app.post('/api/settings/global/import', async (req) => {
+  app.post('/api/settings/global/import', async (req, reply) => {
     const rawBody = (req.body ?? {}) as Record<string, unknown>;
     const candidate = rawBody.settings && typeof rawBody.settings === 'object' ? rawBody.settings : rawBody;
     const validated = GlobalSettingsSchema.parse(candidate);
+    if (validated.advanced.feedbackRelayUrl.trim() !== '') {
+      const check = validateFeedbackRelayUrl(validated.advanced.feedbackRelayUrl);
+      if (!check.valid) {
+        return reply.code(400).send({ error: check.error });
+      }
+      validated.advanced.feedbackRelayUrl = check.url;
+    }
     const settings = store.patchGlobalSettings(validated);
     applySettingsSideEffects(settings);
     eventBus.emitEvent({ type: 'settings_updated', data: settings });
@@ -2872,7 +3044,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   const ALLOWED_BG_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
   const MAX_BG_BYTES = 15 * 1024 * 1024;
 
-  app.post('/api/settings/backgrounds', async (req, reply) => {
+  app.post('/api/settings/backgrounds', generalRateLimit, async (req, reply) => {
     const input = UploadBackgroundInputSchema.parse(req.body);
     const cleanMime = input.mimeType.toLowerCase() === 'image/jpg' ? 'image/jpeg' : input.mimeType.toLowerCase();
     if (!ALLOWED_BG_MIMES.has(cleanMime)) {
@@ -2901,7 +3073,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return reply.code(201).send({ asset });
   });
 
-  app.get('/api/settings/backgrounds/:id/content', async (req, reply) => {
+  app.get('/api/settings/backgrounds/:id/content', generalRateLimit, async (req, reply) => {
     const { id } = req.params as { id: string };
     const asset = store.getBackgroundAsset(id);
     if (!asset) return reply.code(404).send({ error: 'Background image not found' });
@@ -2913,7 +3085,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return reply.send(fs.readFileSync(fullPath));
   });
 
-  app.delete('/api/settings/backgrounds/:id', async (req, reply) => {
+  app.delete('/api/settings/backgrounds/:id', generalRateLimit, async (req, reply) => {
     const { id } = req.params as { id: string };
     const asset = store.getBackgroundAsset(id);
     if (!asset) return reply.code(404).send({ error: 'Background image not found' });
@@ -2935,7 +3107,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { ok: true };
   });
 
-  app.get('/api/settings/disk-usage', async () => {
+  app.get('/api/settings/disk-usage', generalRateLimit, async () => {
     let sqliteBytes = 0;
     for (const f of [config.dbPath, `${config.dbPath}-wal`, `${config.dbPath}-shm`]) {
       try {
@@ -3040,7 +3212,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   });
 
   // ── On-Demand Isolated Desktop Container APIs ─────────────────────────────
-  app.get('/api/desktops/health', async () => {
+  app.get('/api/desktops/health', generalRateLimit, async () => {
     if (!desktopRuntime) return { available: false, error: 'Desktop runtime not initialized' };
     return desktopRuntime.getEngineHealth();
   });
@@ -3064,13 +3236,13 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return desktopRuntime.startImageBuild();
   });
 
-  app.post('/api/environments/setup/wslconfig', async (req, reply) => {
+  app.post('/api/environments/setup/wslconfig', generalRateLimit, async (req, reply) => {
     if (!desktopRuntime) return reply.code(503).send({ error: 'Desktop runtime unavailable' });
     const body = (req.body ?? {}) as { overwrite?: boolean };
     return desktopRuntime.writeRecommendedWslConfig(Boolean(body.overwrite));
   });
 
-  app.post('/api/environments/setup/prerequisites', async (_req, reply) => {
+  app.post('/api/environments/setup/prerequisites', authRateLimit, async (_req, reply) => {
     if (!desktopRuntime) return reply.code(503).send({ error: 'Desktop runtime unavailable' });
     return await desktopRuntime.launchWindowsPrerequisitesSetup();
   });
@@ -3155,7 +3327,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return result;
   });
 
-  app.post('/api/settings/backup-now', async () => {
+  app.post('/api/settings/backup-now', generalRateLimit, async () => {
     fs.mkdirSync(backupsDir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const dbBackupName = `command-center-${stamp}.db`;
@@ -3216,7 +3388,11 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       query: q.q?.trim() || undefined,
       limit: Number.isFinite(limitNum) ? limitNum : 100,
     });
-    return { reports, openCount: store.countOpenFeedbackReports() };
+    return {
+      reports,
+      openCount: store.countOpenFeedbackReports(),
+      unseenCompletedCount: countUnseenCompletedFeedbackReports(reports),
+    };
   });
 
   app.post('/api/feedback', async (req, reply) => {
@@ -3302,20 +3478,122 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
 
   app.patch('/api/feedback/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const parsed = UpdateFeedbackReportInputSchema.safeParse(req.body);
+    const existing = store.getFeedbackReport(id);
+    if (!existing) return reply.code(404).send({ error: 'Feedback report not found' });
+
+    const rawBody =
+      req.body && typeof req.body === 'object'
+        ? { ...(req.body as Record<string, unknown>) }
+        : req.body;
+    if (
+      rawBody &&
+      typeof rawBody === 'object' &&
+      ((rawBody as Record<string, unknown>).status === 'completed' ||
+        (rawBody as Record<string, unknown>).status === 'closed')
+    ) {
+      (rawBody as Record<string, unknown>).status = 'resolved';
+    }
+
+    const parsed = UpdateFeedbackReportInputSchema.safeParse(rawBody);
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Invalid feedback update payload', details: parsed.error.flatten() });
     }
     const patch = parsed.data;
+    const nextStatus = patch.status ?? existing.status;
+    const transitionedToResolved = existing.status !== 'resolved' && nextStatus === 'resolved';
+    const nowIsoStr = new Date().toISOString();
+
     const updated = store.updateFeedbackReport(id, {
       ...patch,
       title: patch.title !== undefined ? (sanitizeFeedbackField(patch.title) ?? patch.title) : undefined,
       summary: patch.summary !== undefined ? (sanitizeFeedbackField(patch.summary) ?? patch.summary) : undefined,
       component: patch.component !== undefined ? sanitizeFeedbackField(patch.component) : undefined,
+      ...(transitionedToResolved
+        ? {
+            resolvedAt: patch.resolvedAt ?? existing.resolvedAt ?? nowIsoStr,
+            resolvedVersion: patch.resolvedVersion ?? existing.resolvedVersion ?? APP_VERSION,
+            resolvedIssueNumber:
+              patch.resolvedIssueNumber ??
+              patch.githubIssueNumber ??
+              existing.resolvedIssueNumber ??
+              existing.githubIssueNumber ??
+              null,
+            completionSeenAt: patch.completionSeenAt !== undefined ? patch.completionSeenAt : null,
+          }
+        : {}),
     });
     if (!updated) return reply.code(404).send({ error: 'Feedback report not found' });
     eventBus.emitEvent({ type: 'feedback_updated', data: updated });
-    return { report: updated };
+
+    if (
+      transitionedToResolved &&
+      store.getGlobalSettings().notificationsBackup.notifyOnFeedbackResolved !== false
+    ) {
+      const resolvedIssueNumber =
+        updated.resolvedIssueNumber ?? updated.githubIssueNumber ?? null;
+      const resolvedVersion = updated.resolvedVersion ?? APP_VERSION;
+      const resolvedAt = updated.resolvedAt ?? nowIsoStr;
+      const notifId = `ntf-fb-resolved-${updated.id}-${Date.now()}`;
+      const feedbackCompletion: FeedbackCompletionNotification = {
+        id: notifId,
+        reportId: updated.id,
+        kind: updated.kind,
+        title: updated.title,
+        resolvedVersion,
+        resolvedAt,
+        resolvedIssueNumber,
+        githubIssueUrl: updated.githubIssueUrl ?? null,
+        completedAt: resolvedAt,
+      };
+      const issueLabel = resolvedIssueNumber ? `#${resolvedIssueNumber} · ` : '';
+      eventBus.emitEvent({
+        type: 'notification',
+        data: {
+          id: notifId,
+          level: 'info',
+          kind: 'feedback_resolved',
+          title: `${updated.kind === 'bug' ? 'Bug Fixed' : 'Feature Shipped'}: ${updated.title}`,
+          body: `${issueLabel}Resolved in v${resolvedVersion}`,
+          agentId: updated.agentId,
+          agentName: updated.agentName,
+          channelId: updated.channelId,
+          feedbackCompletion,
+          createdAt: nowIsoStr,
+        },
+      });
+    }
+
+    return {
+      report: updated,
+      unseenCompletedCount: store.countUnseenCompletedFeedbackReports(),
+    };
+  });
+
+  app.post('/api/feedback/:id/mark-seen', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const report = store.markFeedbackCompletionSeen(id);
+    if (!report) return reply.code(404).send({ error: 'Feedback report not found' });
+    eventBus.emitEvent({ type: 'feedback_updated', data: report });
+    return {
+      ok: true,
+      report,
+      unseenCompletedCount: store.countUnseenCompletedFeedbackReports(),
+    };
+  });
+
+  app.post('/api/feedback/mark-all-seen', async (req) => {
+    const input = MarkFeedbackCompletionSeenInputSchema.parse(req.body ?? {});
+    const { markedCount, reports } = store.markAllFeedbackCompletionsSeen(
+      input.markAll ? undefined : input.reportIds,
+    );
+    for (const report of reports) {
+      eventBus.emitEvent({ type: 'feedback_updated', data: report });
+    }
+    return {
+      ok: true,
+      markedCount,
+      unseenCompletedCount: store.countUnseenCompletedFeedbackReports(),
+    };
   });
 
   app.delete('/api/feedback/:id', async (req, reply) => {
@@ -3326,7 +3604,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { ok: true };
   });
 
-  app.post('/api/feedback/:id/github', async (req, reply) => {
+  app.post('/api/feedback/:id/github', generalRateLimit, async (req, reply) => {
     const { id } = req.params as { id: string };
     const report = store.getFeedbackReport(id);
     if (!report) return reply.code(404).send({ error: 'Feedback report not found' });
@@ -3334,11 +3612,20 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       repo?: string;
       relayUrl?: string;
     };
+    if (typeof body.relayUrl === 'string' && body.relayUrl.trim()) {
+      const check = validateFeedbackRelayUrl(body.relayUrl);
+      const configured = resolveEffectiveRelayUrl(store);
+      if (!check.valid || check.url !== configured) {
+        return reply.code(400).send({
+          error:
+            'Custom per-request relayUrl is not permitted. Configure a validated public HTTPS Feedback Relay URL in Global Settings > Advanced.',
+        });
+      }
+    }
     try {
       const res = await submitFeedbackToGitHub({
         report,
         repo: body.repo,
-        relayUrl: body.relayUrl,
         store,
         vaultService,
       });
@@ -3367,7 +3654,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { status };
   });
 
-  app.post('/api/connectors/composio/auth/start', async (req, reply) => {
+  app.post('/api/connectors/composio/auth/start', authRateLimit, async (req, reply) => {
     if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       scope?: 'project' | 'user';
@@ -3381,7 +3668,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     }
   });
 
-  app.get('/api/connectors/composio/auth/status', async (_req, reply) => {
+  app.get('/api/connectors/composio/auth/status', generalRateLimit, async (_req, reply) => {
     if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
     return {
       session: composioService.getBrowserAuthSession(),
@@ -3389,7 +3676,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     };
   });
 
-  app.post('/api/connectors/composio/auth/cancel', async (_req, reply) => {
+  app.post('/api/connectors/composio/auth/cancel', authRateLimit, async (_req, reply) => {
     if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
     return {
       session: composioService.cancelBrowserAuth(),

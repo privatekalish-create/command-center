@@ -1,3 +1,4 @@
+import type {} from '@fastify/rate-limit';
 import type { FastifyInstance } from 'fastify';
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { DaemonConfig } from '../config/config.js';
@@ -20,7 +21,12 @@ export interface WsRoutesDependencies {
 export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencies): void {
   const { config, browserManager, store, environmentRuntime, desktopRuntime, eventBus } = deps;
 
-  app.get('/ws/events', { websocket: true }, (socket, req) => {
+  const wsRouteOptions = {
+    websocket: true,
+    config: { rateLimit: { max: 600, timeWindow: '1 minute' } },
+  } as const;
+
+  app.get('/ws/events', wsRouteOptions, (socket, req) => {
     const ws = socket as unknown as MinimalWebSocket & {
       on(event: 'message', cb: (data: Buffer | string) => void): void;
       on(event: 'close', cb: () => void): void;
@@ -69,7 +75,7 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
     ws.on('error', cleanup);
   });
 
-  app.get('/ws/browser/:profileId', { websocket: true }, (socket, req) => {
+  app.get('/ws/browser/:profileId', wsRouteOptions, (socket, req) => {
     const ws = socket as unknown as MinimalWebSocket & {
       on(event: 'message', cb: (data: Buffer | string) => void): void;
       on(event: 'close', cb: () => void): void;
@@ -243,7 +249,7 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
     ws.on('error', cleanup);
   });
 
-  app.get('/ws/terminal/:agentId', { websocket: true }, (socket, req) => {
+  app.get('/ws/terminal/:agentId', wsRouteOptions, (socket, req) => {
     const ws = socket as unknown as MinimalWebSocket & {
       on(event: 'message', cb: (data: Buffer | string) => void): void;
       on(event: 'close', cb: () => void): void;
@@ -330,7 +336,7 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
   });
 
   // ── Authenticated Desktop Control & Frame Stream ──────────────────────────
-  app.get('/ws/desktop/:agentId', { websocket: true }, (socket, req) => {
+  app.get('/ws/desktop/:agentId', wsRouteOptions, (socket, req) => {
     const ws = socket as unknown as MinimalWebSocket & {
       on(event: 'message', cb: (data: Buffer | string) => void): void;
       on(event: 'close', cb: () => void): void;
@@ -422,7 +428,7 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
   });
 
   // ── Authenticated Raw KasmVNC / websockify RFB Proxy (Watch-mode drops RFB input!) ──
-  app.get('/ws/desktop/:agentId/vnc', { websocket: true }, (socket, req) => {
+  app.get('/ws/desktop/:agentId/vnc', wsRouteOptions, (socket, req) => {
     const clientWs = socket as unknown as {
       readyState: number;
       send(data: Buffer | string): void;

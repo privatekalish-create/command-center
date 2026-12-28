@@ -119,9 +119,9 @@ if (javaHome) {
   env.JAVA_HOME = javaHome;
 }
 
-console.log(`[mobile:gradle] JAVA_HOME=${env.JAVA_HOME ?? '(from PATH)'}`);
-console.log(`[mobile:gradle] ANDROID_HOME=${androidSdk}`);
-console.log(`[mobile:gradle] Running: ${gradleWrapper} ${tasks.join(' ')}`);
+console.log(`[mobile:gradle] JDK detected via ${javaHome ? 'JAVA_HOME' : 'PATH'}`);
+console.log(`[mobile:gradle] Android SDK configured: ${Boolean(androidSdk)}`);
+console.log(`[mobile:gradle] Running Gradle task(s): ${tasks.join(' ')}`);
 
 const result = spawnSync(gradleWrapper, tasks, {
   cwd: androidDir,

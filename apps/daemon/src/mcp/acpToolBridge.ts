@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type {} from '@fastify/rate-limit';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { APP_VERSION, type RiskCategory, type RiskTier } from '@command-center/shared';
 import type { CommandCenterStore } from '../db/database.js';
@@ -62,6 +63,9 @@ interface JsonRpcRequest {
 }
 
 const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 600;
+const RATE_LIMIT_MAX_FAILED_AUTH = 60;
 
 // Inline Node stdio-to-HTTP relay for ACP CLIs that do not advertise mcpCapabilities.http.
 // Uses node:http with timeout: 0 so long operator approval waits never time out inside undici.
@@ -149,6 +153,8 @@ function sha256Buf(value: string): Buffer {
 
 export class AcpToolBridge {
   private sessions = new Map<string, BridgeSession>();
+  private requestTimestamps = new Map<string, number[]>();
+  private failedAuthTimestamps = new Map<string, number[]>();
   private loopbackBaseUrl = '';
 
   constructor(
@@ -157,7 +163,9 @@ export class AcpToolBridge {
   ) {}
 
   setLoopbackBaseUrl(url: string): void {
-    this.loopbackBaseUrl = url.replace(/\/+$/, '');
+    let end = url.length;
+    while (end > 0 && url[end - 1] === '/') end -= 1;
+    this.loopbackBaseUrl = url.slice(0, end);
   }
 
   getLoopbackBaseUrl(): string {
@@ -230,6 +238,24 @@ export class AcpToolBridge {
     };
   }
 
+  private enforceRateLimit(
+    bucket: Map<string, number[]>,
+    key: string,
+    maxCount: number,
+  ): boolean {
+    const now = Date.now();
+    const cutoff = now - RATE_LIMIT_WINDOW_MS;
+    const existing = bucket.get(key);
+    const recent = existing ? existing.filter((ts) => ts > cutoff) : [];
+    if (recent.length >= maxCount) {
+      bucket.set(key, recent);
+      return false;
+    }
+    recent.push(now);
+    bucket.set(key, recent);
+    return true;
+  }
+
   private verifyAccess(req: FastifyRequest, reply: FastifyReply, sessionKey: string): BridgeSession | null {
     const remoteIp = req.ip || '';
     if (!LOOPBACK_IPS.has(remoteIp)) {
@@ -237,8 +263,17 @@ export class AcpToolBridge {
       return null;
     }
 
+    if (!this.enforceRateLimit(this.requestTimestamps, remoteIp, RATE_LIMIT_MAX_REQUESTS)) {
+      void reply.code(429).send({ error: 'Too many ACP MCP bridge requests. Please slow down.' });
+      return null;
+    }
+
     const session = this.sessions.get(sessionKey);
     if (!session) {
+      if (!this.enforceRateLimit(this.failedAuthTimestamps, remoteIp, RATE_LIMIT_MAX_FAILED_AUTH)) {
+        void reply.code(429).send({ error: 'Too many failed ACP MCP bridge authentication attempts.' });
+        return null;
+      }
       void reply.code(401).send({ error: 'Unknown or expired ACP MCP bridge session.' });
       return null;
     }
@@ -246,12 +281,20 @@ export class AcpToolBridge {
     const authHeader = req.headers.authorization;
     const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!token) {
+      if (!this.enforceRateLimit(this.failedAuthTimestamps, remoteIp, RATE_LIMIT_MAX_FAILED_AUTH)) {
+        void reply.code(429).send({ error: 'Too many failed ACP MCP bridge authentication attempts.' });
+        return null;
+      }
       void reply.code(401).send({ error: 'Missing Bearer token.' });
       return null;
     }
 
     const providedHash = sha256Buf(token);
     if (providedHash.length !== session.tokenHash.length || !crypto.timingSafeEqual(providedHash, session.tokenHash)) {
+      if (!this.enforceRateLimit(this.failedAuthTimestamps, remoteIp, RATE_LIMIT_MAX_FAILED_AUTH)) {
+        void reply.code(429).send({ error: 'Too many failed ACP MCP bridge authentication attempts.' });
+        return null;
+      }
       void reply.code(401).send({ error: 'Invalid Bearer token.' });
       return null;
     }
@@ -260,18 +303,20 @@ export class AcpToolBridge {
   }
 
   registerRoutes(app: FastifyInstance): void {
-    app.get('/internal/mcp/:sessionKey', async (_req, reply) => {
+    const bridgeRateLimit = { config: { rateLimit: { max: 600, timeWindow: '1 minute' } } };
+
+    app.get('/internal/mcp/:sessionKey', bridgeRateLimit, async (_req, reply) => {
       return reply.code(405).send({ error: 'Method Not Allowed: stateless MCP HTTP endpoint does not offer SSE GET stream.' });
     });
 
-    app.delete('/internal/mcp/:sessionKey', async (req, reply) => {
+    app.delete('/internal/mcp/:sessionKey', bridgeRateLimit, async (req, reply) => {
       const { sessionKey } = req.params as { sessionKey: string };
       const session = this.verifyAccess(req, reply, sessionKey);
       if (!session) return;
       return reply.code(200).send({ ok: true });
     });
 
-    app.post('/internal/mcp/:sessionKey', async (req, reply) => {
+    app.post('/internal/mcp/:sessionKey', bridgeRateLimit, async (req, reply) => {
       const { sessionKey } = req.params as { sessionKey: string };
       const session = this.verifyAccess(req, reply, sessionKey);
       if (!session) return;
@@ -483,5 +528,7 @@ export class AcpToolBridge {
 
   dispose(): void {
     this.sessions.clear();
+    this.requestTimestamps.clear();
+    this.failedAuthTimestamps.clear();
   }
 }

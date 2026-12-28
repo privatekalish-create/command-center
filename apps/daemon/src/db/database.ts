@@ -843,6 +843,10 @@ export class CommandCenterStore {
         diagnostics_json TEXT,
         github_issue_url TEXT,
         github_issue_number INTEGER,
+        resolved_version TEXT,
+        resolved_at TEXT,
+        resolved_issue_number INTEGER,
+        completion_seen_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -1058,6 +1062,24 @@ export class CommandCenterStore {
     }
     if (!tokenCols.has('reasoning_tokens')) {
       this.db.exec('ALTER TABLE token_usage_ledger ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0;');
+    }
+
+    const feedbackCols = new Set(
+      (this.db.prepare('PRAGMA table_info(feedback_reports)').all() as unknown as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!feedbackCols.has('resolved_version')) {
+      this.db.exec('ALTER TABLE feedback_reports ADD COLUMN resolved_version TEXT;');
+    }
+    if (!feedbackCols.has('resolved_at')) {
+      this.db.exec('ALTER TABLE feedback_reports ADD COLUMN resolved_at TEXT;');
+    }
+    if (!feedbackCols.has('resolved_issue_number')) {
+      this.db.exec('ALTER TABLE feedback_reports ADD COLUMN resolved_issue_number INTEGER;');
+    }
+    if (!feedbackCols.has('completion_seen_at')) {
+      this.db.exec('ALTER TABLE feedback_reports ADD COLUMN completion_seen_at TEXT;');
     }
 
     // One-time backfill granting dashboard_* built-in tools to existing agents
@@ -1884,6 +1906,39 @@ export class CommandCenterStore {
         .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
         .run('migration_wave7_tools_v1', now);
     }
+
+    // One-time migration backfilling Wave 8 tools (app_get_changelog, web_search, taught_skill_replay)
+    const wave8ToolsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_wave8_tools_v1') as unknown as { value: string } | undefined;
+    if (!wave8ToolsMig) {
+      const wave8Tools = ['app_get_changelog', 'web_search', 'taught_skill_replay'];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of wave8Tools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_wave8_tools_v1', now);
+    }
   }
 
   private recoverStaleRuns(): void {
@@ -2030,6 +2085,10 @@ export class CommandCenterStore {
       approvalMode: (AgentApprovalModeSchema.safeParse(row.approval_mode).success
         ? row.approval_mode
         : 'inherit_global') as AgentApprovalMode,
+      notifyOnCompletion:
+        typeof toolPolicy.notifyOnCompletion === 'boolean'
+          ? toolPolicy.notifyOnCompletion
+          : undefined,
       status: row.status as AgentStatus,
       toolPolicy,
       environment: normalizeAgentEnvironmentConfig(toolPolicy.environment),
@@ -3562,6 +3621,11 @@ export class CommandCenterStore {
       githubIssueUrl: row.github_issue_url ? String(row.github_issue_url) : null,
       githubIssueNumber:
         typeof row.github_issue_number === 'number' ? row.github_issue_number : null,
+      resolvedVersion: row.resolved_version ? String(row.resolved_version) : null,
+      resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
+      resolvedIssueNumber:
+        typeof row.resolved_issue_number === 'number' ? row.resolved_issue_number : null,
+      completionSeenAt: row.completion_seen_at ? String(row.completion_seen_at) : null,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -3667,6 +3731,13 @@ export class CommandCenterStore {
     return Number(row?.cnt ?? 0);
   }
 
+  countUnseenCompletedFeedbackReports(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM feedback_reports WHERE status = 'resolved' AND completion_seen_at IS NULL")
+      .get() as unknown as { cnt: number };
+    return Number(row?.cnt ?? 0);
+  }
+
   updateFeedbackReport(
     id: string,
     patch: {
@@ -3677,6 +3748,10 @@ export class CommandCenterStore {
       component?: string | null;
       githubIssueUrl?: string | null;
       githubIssueNumber?: number | null;
+      resolvedVersion?: string | null;
+      resolvedAt?: string | null;
+      resolvedIssueNumber?: number | null;
+      completionSeenAt?: string | null;
     },
   ): FeedbackReportRecord | null {
     const existing = this.getFeedbackReport(id);
@@ -3686,7 +3761,9 @@ export class CommandCenterStore {
       .prepare(
         `UPDATE feedback_reports
          SET status = ?, severity = ?, title = ?, summary = ?, component = ?,
-             github_issue_url = ?, github_issue_number = ?, updated_at = ?
+             github_issue_url = ?, github_issue_number = ?,
+             resolved_version = ?, resolved_at = ?, resolved_issue_number = ?, completion_seen_at = ?,
+             updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -3697,10 +3774,61 @@ export class CommandCenterStore {
         patch.component !== undefined ? patch.component : existing.component,
         patch.githubIssueUrl !== undefined ? patch.githubIssueUrl : existing.githubIssueUrl,
         patch.githubIssueNumber !== undefined ? patch.githubIssueNumber : existing.githubIssueNumber,
+        patch.resolvedVersion !== undefined ? patch.resolvedVersion : (existing.resolvedVersion ?? null),
+        patch.resolvedAt !== undefined ? patch.resolvedAt : (existing.resolvedAt ?? null),
+        patch.resolvedIssueNumber !== undefined ? patch.resolvedIssueNumber : (existing.resolvedIssueNumber ?? null),
+        patch.completionSeenAt !== undefined ? patch.completionSeenAt : (existing.completionSeenAt ?? null),
         now,
         id,
       );
     return this.getFeedbackReport(id);
+  }
+
+  markFeedbackCompletionSeen(id: string): FeedbackReportRecord | null {
+    const existing = this.getFeedbackReport(id);
+    if (!existing) return null;
+    const now = nowIso();
+    const seenAt = existing.completionSeenAt ?? now;
+    this.db
+      .prepare(
+        `UPDATE feedback_reports
+         SET completion_seen_at = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(seenAt, now, id);
+    return this.getFeedbackReport(id);
+  }
+
+  markAllFeedbackCompletionsSeen(reportIds?: string[]): { markedCount: number; reports: FeedbackReportRecord[] } {
+    const now = nowIso();
+    const updated: FeedbackReportRecord[] = [];
+    if (Array.isArray(reportIds) && reportIds.length > 0) {
+      const uniqueIds = Array.from(new Set(reportIds.map((r) => r.trim()).filter(Boolean)));
+      for (const id of uniqueIds) {
+        const existing = this.getFeedbackReport(id);
+        if (!existing || existing.status !== 'resolved' || existing.completionSeenAt) continue;
+        const marked = this.markFeedbackCompletionSeen(id);
+        if (marked) updated.push(marked);
+      }
+      return { markedCount: updated.length, reports: updated };
+    }
+
+    const unseenRows = this.db
+      .prepare("SELECT id FROM feedback_reports WHERE status = 'resolved' AND completion_seen_at IS NULL")
+      .all() as unknown as Array<{ id: string }>;
+    if (unseenRows.length === 0) return { markedCount: 0, reports: [] };
+    this.db
+      .prepare(
+        `UPDATE feedback_reports
+         SET completion_seen_at = ?, updated_at = ?
+         WHERE status = 'resolved' AND completion_seen_at IS NULL`,
+      )
+      .run(now, now);
+    for (const row of unseenRows) {
+      const rec = this.getFeedbackReport(row.id);
+      if (rec) updated.push(rec);
+    }
+    return { markedCount: updated.length, reports: updated };
   }
 
   deleteFeedbackReport(id: string): boolean {

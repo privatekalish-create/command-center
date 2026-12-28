@@ -2,11 +2,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  classifyActionClassForTool,
+  getApprovalDisposition,
+  isHardFloorActionClass,
+  isHardFloorTool,
+  resolveApprovalModeWithSource,
   resolveEffectiveCompactionPolicy,
+  shouldNotifyOnAgentTaskCompletion,
   type AgentActivityPhase,
   type AgentInboxMessageRecord,
   type AgentMessageDeliveryStatus,
   type AgentRecord,
+  type AgentTaskCompletionNotification,
+  type AgentTaskCompletionStatus,
   type HandoffPacket,
   type JobRecord,
   type JobTriggerType,
@@ -14,6 +22,7 @@ import {
   type MessageActivitySummary,
   type MessageAttachmentRecord,
   type MessageRecord,
+  type NotificationKind,
   type QueuedMessageMode,
   type QueuedMessageRecord,
   type RiskCategory,
@@ -25,9 +34,10 @@ import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js'
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
 import type { AcpToolBridge } from '../mcp/acpToolBridge.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
+import { detectMalformedRawTextToolCall } from '../providers/toolCallValidation.js';
 import type { AcpBridgeHandle, MessageImagePart, NormalizedMessage, ToolCallRef } from '../providers/types.js';
 import type { ApprovalGate } from '../safety/approvalGate.js';
-import { buildScopeSummary, normalizeAgentToolPolicy, resolveEffectiveApprovalMode } from '../safety/policyEngine.js';
+import { buildScopeSummary, normalizeAgentToolPolicy } from '../safety/policyEngine.js';
 import { classifyToolRisk } from '../safety/riskClassifier.js';
 import { classifyToolSafety } from '../safety/safetyClassifier.js';
 import {
@@ -74,13 +84,17 @@ export function pruneStaleToolOutputsInLoop(
   for (let k = 0; k < cutoff; k += 1) {
     const msg = loopMessages[toolIndices[k]];
     const content = msg.content ?? '';
-    if (content.startsWith('[Output omitted —') || content.startsWith('[Earlier browser_snapshot omitted')) {
+    if (
+      content.startsWith('[Output omitted —') ||
+      content.startsWith('[OUTPUT_ELIDED:') ||
+      content.startsWith('[Earlier browser_snapshot omitted')
+    ) {
       continue;
     }
     const bytes = Buffer.byteLength(content, 'utf-8');
     if (bytes > minBytes) {
       const preview = content.replace(/\s+/g, ' ').trim().slice(0, 160);
-      msg.content = `[Output omitted — ${bytes.toLocaleString()} bytes from ${msg.toolName ?? 'tool'}; preview: ${preview}]`;
+      msg.content = `[Output omitted — ${bytes.toLocaleString()} bytes from ${msg.toolName ?? 'tool'} | [OUTPUT_ELIDED: observation_masked | omittedBytes=${bytes} — re-verify before claiming success]; preview: ${preview}]`;
       masked += 1;
     }
   }
@@ -170,6 +184,7 @@ interface RecordedToolStep {
   riskTier: string;
   decision: string;
   tainted: boolean;
+  outputElided?: boolean;
   durationMs: number;
 }
 
@@ -220,25 +235,84 @@ export class AgentOrchestrator {
   }
 
   private emitNotification(params: {
+    id?: string;
     level: 'info' | 'warning' | 'error' | 'approval';
+    kind?: NotificationKind;
     title: string;
     body: string;
     agentId?: string | null;
+    agentName?: string | null;
     channelId?: string | null;
     jobId?: string | null;
+    taskCompletion?: AgentTaskCompletionNotification | null;
+    createdAt?: string;
   }): void {
     this.eventBus.emitEvent({
       type: 'notification',
       data: {
-        id: `ntf-${crypto.randomUUID().slice(0, 10)}`,
+        id: params.id ?? `ntf-${crypto.randomUUID().slice(0, 10)}`,
         level: params.level,
+        ...(params.kind ? { kind: params.kind } : {}),
         title: params.title,
         body: this.scrub(params.body).slice(0, 240),
         agentId: params.agentId ?? null,
+        ...(params.agentName !== undefined ? { agentName: params.agentName } : {}),
         channelId: params.channelId ?? null,
         jobId: params.jobId ?? null,
-        createdAt: new Date().toISOString(),
+        ...(params.taskCompletion !== undefined ? { taskCompletion: params.taskCompletion } : {}),
+        createdAt: params.createdAt ?? new Date().toISOString(),
       },
+    });
+  }
+
+  private emitTaskCompletionNotification(params: {
+    agent: AgentRecord | null;
+    agentId: string;
+    channelId: string;
+    jobId: string;
+    status: AgentTaskCompletionStatus;
+    summary: string;
+    durationMs: number;
+    triggerType: JobTriggerType;
+    level: 'info' | 'warning' | 'error';
+    title: string;
+  }): void {
+    const freshAgent = this.store.getAgent(params.agentId) ?? params.agent;
+    if (!freshAgent) return;
+    const notifications = this.store.getGlobalSettings().notificationsBackup;
+    if (params.status === 'failed' && notifications.notifyOnError === false) {
+      return;
+    }
+    if (!shouldNotifyOnAgentTaskCompletion({ agent: freshAgent, notifications })) {
+      return;
+    }
+    const completedAt = new Date().toISOString();
+    const id = `ntf-task-${crypto.randomUUID().slice(0, 10)}`;
+    const cleanSummary = this.scrub(params.summary).replace(/[#*_`]/g, '').trim().slice(0, 240) || 'Task finished';
+    const taskCompletion: AgentTaskCompletionNotification = {
+      id,
+      agentId: freshAgent.id,
+      agentName: freshAgent.name,
+      channelId: params.channelId,
+      jobId: params.jobId,
+      status: params.status,
+      summary: cleanSummary,
+      completedAt,
+      durationMs: Math.max(0, Math.round(params.durationMs)),
+      triggerType: params.triggerType,
+    };
+    this.emitNotification({
+      id,
+      level: params.level,
+      kind: 'task_completed',
+      title: params.title,
+      body: cleanSummary,
+      agentId: freshAgent.id,
+      agentName: freshAgent.name,
+      channelId: params.channelId,
+      jobId: params.jobId,
+      taskCompletion,
+      createdAt: completedAt,
     });
   }
 
@@ -1780,6 +1854,12 @@ export class AgentOrchestrator {
 
       turnError = null;
       let finishReason: 'stop' | 'quiet_exit' | 'cancelled' = 'stop';
+      const MAX_MALFORMED_TOOL_RETRIES = 2;
+      let malformedToolRetries = 0;
+      let malformedToolCallCount = 0;
+      let failedToolCallCount = 0;
+      let lastMalformedReason: string | null = null;
+      let unresolvedMalformedOnLastRound = false;
 
       const maxSteps = selection.adapter.capabilities.nativeToolLoop ? 1 : policy.maxToolSteps;
       const allowedToolNamesSet = new Set(allowedTools.map((t) => t.name));
@@ -1812,6 +1892,7 @@ export class AgentOrchestrator {
         }
         let stepText = '';
         let stepInsertedSeparator = false;
+        const roundTools = getRoundTools();
         const pendingToolCalls: ToolCallRef[] = [];
 
         const turnStream = selection.adapter.executeTurn({
@@ -1826,7 +1907,7 @@ export class AgentOrchestrator {
           systemPromptStatic,
           systemPromptDynamic,
           messages: loopMessages,
-          tools: getRoundTools(),
+          tools: roundTools,
           modelOverride: agent.modelOverride ?? undefined,
           reasoningEffort: agent.reasoningEffort ?? undefined,
           signal,
@@ -1842,13 +1923,19 @@ export class AgentOrchestrator {
                 ? authReq.options?.find((o) => o.kind?.includes('allow_always'))
                 : undefined) ??
               authReq.options?.find((o) => o.kind?.includes('allow_once')) ??
-              authReq.options?.find((o) => o.kind?.includes('allow'));
+              authReq.options?.find((o) => o.kind?.includes('allow')) ??
+              authReq.options?.find(
+                (o) =>
+                  /allow|approve|proceed|yes/i.test(`${o.kind ?? ''} ${o.name ?? ''} ${o.optionId ?? ''}`) &&
+                  !/deny|reject|cancel|no/i.test(`${o.kind ?? ''} ${o.name ?? ''}`),
+              );
 
             const extractBridgedToolCandidate = (raw?: string): string | null => {
               if (!raw) return null;
-              const trimmed = raw.trim();
-              const mcpMatch = trimmed.match(/^MCP\s+Tool\s+([a-z0-9_.:-]+)$/i);
-              if (mcpMatch) return mcpMatch[1];
+              let trimmed = raw.trim();
+              const mcpMatch = trimmed.match(/^MCP\s+Tool\s+([a-z0-9_.:/-]+)$/i);
+              if (mcpMatch) trimmed = mcpMatch[1];
+              trimmed = trimmed.replace(/^(?:mcp__)?command[-_]center(?:__|:|\/)/i, '');
               if (/^[a-z0-9_.:-]+$/i.test(trimmed)) return trimmed;
               return null;
             };
@@ -1875,7 +1962,7 @@ export class AgentOrchestrator {
               };
             }
 
-            // Non-bridged ACP-native tool: apply ApprovalMode + fail-closed SafetyClassifier
+            // Non-bridged ACP-native tool: apply canonical shared ApprovalPolicy + fail-closed SafetyClassifier
             const riskTier = classifyToolRisk(authReq.toolName, authReq.title ?? '');
             const safety = classifyToolSafety({
               agent: freshAgent,
@@ -1886,13 +1973,26 @@ export class AgentOrchestrator {
               turnTainted: turnTainted,
               security,
             });
-            const effectiveMode = resolveEffectiveApprovalMode(freshAgent, security);
+            const resolvedMode = resolveApprovalModeWithSource(
+              freshAgent.approvalMode,
+              security.defaultApprovalMode,
+            );
+            const effectiveMode = resolvedMode.effectiveMode;
+            const actionClass = classifyActionClassForTool({
+              rawToolName: authReq.toolName,
+              source: 'acp',
+              riskTier,
+              hasSecretOrVaultAccess:
+                safety.riskCategory === 'PRIVILEGE_SECRETS' || safety.riskCategory === 'PAYMENT_VAULT',
+              isConfigFileWrite: safety.riskCategory === 'CONFIG_CHANGE',
+            });
+            const disposition = getApprovalDisposition(effectiveMode, actionClass);
 
             if (
               authReq.kind === 'read' ||
-              (riskTier === 'READ_ONLY' && safety.safeToAutoApprove)
+              (actionClass === 'read_only' && (effectiveMode === 'unrestricted' || safety.safeToAutoApprove))
             ) {
-              const allowOpt = pickAllowOption(false);
+              const allowOpt = pickAllowOption(effectiveMode === 'unrestricted');
               return {
                 allowed: true,
                 selectedOptionId: allowOpt?.optionId,
@@ -1900,8 +2000,13 @@ export class AgentOrchestrator {
               };
             }
 
-            if (effectiveMode === 'unrestricted' && riskTier !== 'FINANCIAL') {
-              const allowOpt = pickAllowOption(false);
+            if (
+              effectiveMode === 'unrestricted' &&
+              disposition !== 'hard_prompt' &&
+              !isHardFloorActionClass(actionClass) &&
+              !isHardFloorTool(authReq.toolName, riskTier)
+            ) {
+              const allowOpt = pickAllowOption(true);
               const audit = this.store.logAudit({
                 jobId,
                 agentId: freshAgent.id,
@@ -1922,7 +2027,11 @@ export class AgentOrchestrator {
               };
             }
 
-            if (effectiveMode === 'smart_auto' && safety.safeToAutoApprove) {
+            if (
+              effectiveMode === 'smart_auto' &&
+              disposition !== 'hard_prompt' &&
+              safety.safeToAutoApprove
+            ) {
               const allowOpt = pickAllowOption(false);
               const audit = this.store.logAudit({
                 jobId,
@@ -2259,7 +2368,12 @@ export class AgentOrchestrator {
                 }
               }
             } else {
-              pendingToolCalls.push({ callId: ev.callId, name: ev.name, args: ev.args });
+              pendingToolCalls.push({
+                callId: ev.callId,
+                name: ev.name,
+                args: ev.args,
+                ...(ev.argsParseError ? { argsParseError: ev.argsParseError, rawArgsText: ev.rawArgsText } : {}),
+              });
             }
           } else if (ev.type === 'tool_call_updated') {
             if (selection.adapter.capabilities.nativeToolLoop) {
@@ -2311,20 +2425,186 @@ export class AgentOrchestrator {
           break;
         }
 
-        if (pendingToolCalls.length === 0 || selection.adapter.capabilities.nativeToolLoop) {
+        if (pendingToolCalls.length === 0) {
+          // #109: Detect malformed/raw-text tool-call markup emitted as plain assistant text
+          if (!selection.adapter.capabilities.nativeToolLoop && roundTools.length > 0 && stepText.trim()) {
+            const malformed = detectMalformedRawTextToolCall(stepText, allowedToolNamesSet);
+            if (malformed) {
+              malformedToolCallCount += 1;
+              failedToolCallCount += 1;
+              lastMalformedReason = malformed.reason;
+              unresolvedMalformedOnLastRound = true;
+              const errToolName = malformed.suspectedToolName ?? 'malformed_tool_call';
+              const nowIso = new Date().toISOString();
+              const malformedStep: MessageActivityStep = {
+                id: `stp-${crypto.randomUUID().slice(0, 10)}`,
+                seq: activitySteps.length + 1,
+                kind: 'tool',
+                status: 'error',
+                decision: 'error',
+                label: 'Malformed tool call detected',
+                toolName: errToolName,
+                source: 'builtin',
+                targetSummary: malformed.kind,
+                summary: malformed.reason,
+                outputText: this.scrub(malformed.snippet),
+                modelUsed,
+                startedAt: nowIso,
+                finishedAt: nowIso,
+                durationMs: 0,
+              };
+              activitySteps.push(malformedStep);
+              toolSteps.push({
+                callId: `malformed-${step}-${malformedToolCallCount}`,
+                toolName: errToolName,
+                source: 'builtin',
+                accountScope: null,
+                riskTier: 'READ_ONLY',
+                decision: 'error',
+                tainted: false,
+                durationMs: 0,
+              });
+              if (!isAutomated) {
+                this.eventBus.emitEvent({
+                  type: 'tool_start',
+                  data: { channelId, messageId: assistantMsgId, jobId, step: { ...malformedStep } },
+                });
+                this.eventBus.emitEvent({
+                  type: 'tool_end',
+                  data: { channelId, messageId: assistantMsgId, jobId, step: { ...malformedStep } },
+                });
+              }
+              const audit = this.store.logAudit({
+                jobId,
+                agentId: agent.id,
+                actionType: 'malformed_tool_call',
+                toolName: errToolName,
+                inputSummary: this.scrub(malformed.snippet).slice(0, 400),
+                outputSummary: malformed.reason,
+                decision: 'error',
+              });
+              this.eventBus.emitEvent({ type: 'audit_logged', data: audit });
+
+              // Strip raw malformed markup from accumulatedText so recovery or error reporting is clean
+              if (accumulatedText.endsWith(stepText)) {
+                accumulatedText = accumulatedText.slice(0, accumulatedText.length - stepText.length).trimEnd();
+              }
+
+              if (malformedToolRetries < MAX_MALFORMED_TOOL_RETRIES && step < maxSteps - 1) {
+                malformedToolRetries += 1;
+                loopMessages.push({ role: 'assistant', content: stepText });
+                loopMessages.push({
+                  role: 'user',
+                  content: JSON.stringify({
+                    error: 'MALFORMED_TOOL_CALL',
+                    kind: malformed.kind,
+                    suspectedToolName: malformed.suspectedToolName ?? null,
+                    message: malformed.reason,
+                    retryAttempt: malformedToolRetries,
+                    maxRetries: MAX_MALFORMED_TOOL_RETRIES,
+                    instruction:
+                      'Your previous response emitted raw tool-call markup or JSON as plain text instead of invoking a structured tool call. Do NOT output <tool_call>, [TOOL_CALL], or raw JSON tool envelopes in text. Invoke tools using native structured function/tool calling, or respond directly without claiming unexecuted actions.',
+                  }),
+                });
+                continue;
+              }
+              break;
+            }
+          }
+          unresolvedMalformedOnLastRound = false;
           break;
         }
 
+        if (selection.adapter.capabilities.nativeToolLoop) {
+          break;
+        }
+
+        unresolvedMalformedOnLastRound = false;
         loopMessages.push({
           role: 'assistant',
           content: stepText,
           toolCalls: pendingToolCalls,
         });
 
+        let roundHadOnlyMalformedArgs = true;
         for (const call of pendingToolCalls) {
           if (signal.aborted) break;
+          // #109: Surface structured tool error when streamed tool arguments JSON failed to parse
+          if (call.argsParseError) {
+            malformedToolCallCount += 1;
+            failedToolCallCount += 1;
+            lastMalformedReason = `${call.name}: ${call.argsParseError}`;
+            const nowIso = new Date().toISOString();
+            const errPayload = JSON.stringify({
+              error: 'MALFORMED_TOOL_CALL_ARGUMENTS',
+              toolName: call.name,
+              message: call.argsParseError,
+              rawSnippet: this.scrub((call.rawArgsText ?? '').slice(0, 300)),
+              retryHint:
+                'Re-emit this tool call with valid JSON object arguments matching its inputSchema.',
+            });
+            const errStep: MessageActivityStep = {
+              id: `stp-${crypto.randomUUID().slice(0, 10)}`,
+              seq: activitySteps.length + 1,
+              kind: 'tool',
+              status: 'error',
+              decision: 'error',
+              label: formatToolHumanLabel(call.name),
+              toolName: call.name,
+              source: 'builtin',
+              targetSummary: 'Malformed arguments JSON',
+              summary: call.argsParseError,
+              outputText: errPayload,
+              modelUsed,
+              startedAt: nowIso,
+              finishedAt: nowIso,
+              durationMs: 0,
+            };
+            activitySteps.push(errStep);
+            if (!isAutomated) {
+              this.eventBus.emitEvent({
+                type: 'tool_start',
+                data: { channelId, messageId: assistantMsgId, jobId, step: { ...errStep } },
+              });
+              this.eventBus.emitEvent({
+                type: 'tool_end',
+                data: { channelId, messageId: assistantMsgId, jobId, step: { ...errStep } },
+              });
+            }
+            const audit = this.store.logAudit({
+              jobId,
+              agentId: agent.id,
+              actionType: 'malformed_tool_call',
+              toolName: call.name,
+              inputSummary: this.scrub((call.rawArgsText ?? '').slice(0, 400)),
+              outputSummary: call.argsParseError,
+              decision: 'error',
+            });
+            this.eventBus.emitEvent({ type: 'audit_logged', data: audit });
+            toolSteps.push({
+              callId: call.callId,
+              toolName: call.name,
+              source: 'builtin',
+              accountScope: null,
+              riskTier: 'READ_ONLY',
+              decision: 'error',
+              tainted: false,
+              durationMs: 0,
+            });
+            loopMessages.push({
+              role: 'tool',
+              toolCallId: call.callId,
+              toolName: call.name,
+              content: errPayload,
+            });
+            continue;
+          }
+
+          roundHadOnlyMalformedArgs = false;
+          // Refresh live agent record before each tool call so mid-turn approvalMode switches apply immediately (#111)
+          const liveAgent = this.store.getAgent(agent.id) ?? agent;
           const outcome = await this.toolRegistry.executeToolCall({
-            agent,
+            agent: liveAgent,
             jobId,
             channelId,
             callId: call.callId,
@@ -2342,7 +2622,7 @@ export class AgentOrchestrator {
               this.executeHandoff({
                 parentJobId: jobId,
                 channelId,
-                parentAgent: agent,
+                parentAgent: liveAgent,
                 opts,
                 turnTainted,
                 signal,
@@ -2359,6 +2639,17 @@ export class AgentOrchestrator {
           if (outcome.tainted) turnTainted = true;
           if (outcome.mutatedBrain) mutatedBrain = true;
           if (outcome.quietExitReason) quietExitReason = outcome.quietExitReason;
+          if (outcome.decision === 'error') failedToolCallCount += 1;
+
+          // #109: Ensure overflow-capped outputs carry an unmistakable structured [OUTPUT_ELIDED: ...] flag
+          let toolOutputForModel = outcome.output;
+          if (
+            toolOutputForModel.includes('bytes omitted —') &&
+            !toolOutputForModel.includes('[OUTPUT_ELIDED:')
+          ) {
+            toolOutputForModel = `${toolOutputForModel}\n[OUTPUT_ELIDED: overflow_truncated — full output saved to .tool-overflow/; inspect or re-verify before claiming success]`;
+          }
+          const outputElided = toolOutputForModel.includes('[OUTPUT_ELIDED:');
 
           toolSteps.push({
             callId: call.callId,
@@ -2368,13 +2659,15 @@ export class AgentOrchestrator {
             riskTier: outcome.riskTier,
             decision: outcome.decision,
             tainted: outcome.tainted,
+            ...(outputElided ? { outputElided: true } : {}),
             durationMs: outcome.durationMs,
           });
 
           if (call.name === 'browser_snapshot') {
             for (const prev of loopMessages) {
               if (prev.role === 'tool' && prev.toolName === 'browser_snapshot') {
-                prev.content = '[Earlier browser_snapshot omitted — superseded by newer snapshot]';
+                prev.content =
+                  '[Earlier browser_snapshot omitted — superseded by newer snapshot | [OUTPUT_ELIDED: snapshot_superseded — re-verify current page before acting]]';
               }
             }
           }
@@ -2382,9 +2675,17 @@ export class AgentOrchestrator {
             role: 'tool',
             toolCallId: call.callId,
             toolName: call.name,
-            content: outcome.output,
+            content: toolOutputForModel,
           });
           pruneStaleToolOutputsInLoop(loopMessages);
+        }
+
+        if (roundHadOnlyMalformedArgs) {
+          malformedToolRetries += 1;
+          if (malformedToolRetries > MAX_MALFORMED_TOOL_RETRIES) {
+            unresolvedMalformedOnLastRound = true;
+            break;
+          }
         }
 
         const updatedJob = this.store.updateJob(jobId, { stepCount });
@@ -2615,10 +2916,16 @@ export class AgentOrchestrator {
         return { text: '', tainted: turnTainted };
       }
 
-      closeOpenSteps('success');
+      const endedWithUnresolvedToolFailure =
+        unresolvedMalformedOnLastRound || (failedToolCallCount > 0 && !accumulatedText.trim());
+      closeOpenSteps(endedWithUnresolvedToolFailure ? 'error' : 'success');
       const totalDurationMs = Date.now() - startedAt;
       const activitySummary: MessageActivitySummary = {
-        status: hitMaxToolSteps ? 'limit_reached' : 'completed',
+        status: endedWithUnresolvedToolFailure
+          ? 'error'
+          : hitMaxToolSteps
+            ? 'limit_reached'
+            : 'completed',
         durationMs: totalDurationMs,
         stepCount: activitySteps.length,
         modelRounds,
@@ -2628,7 +2935,17 @@ export class AgentOrchestrator {
         outputTokens: hasTurnUsage ? turnOutputTokens : null,
         reasoningTokens: turnReasoningTokens > 0 ? turnReasoningTokens : null,
       };
-      const finalContent = this.scrub(accumulatedText.trim() ? accumulatedText : '*(Empty response)*');
+      const rawFinalText = endedWithUnresolvedToolFailure
+        ? [
+            accumulatedText.trim(),
+            `⚠️ **Tool call failed (${malformedToolCallCount > 0 ? 'malformed invocation' : 'tool error'}):** ${lastMalformedReason ?? `${failedToolCallCount} tool call(s) failed without a final response`}. Please retry or inspect the activity trace before assuming any action succeeded.`,
+          ]
+            .filter(Boolean)
+            .join('\n\n')
+        : accumulatedText.trim()
+          ? accumulatedText
+          : '*(Empty response)*';
+      const finalContent = this.scrub(rawFinalText);
       const assistantMsg = this.store.createMessage({
         id: assistantMsgId,
         channelId,
@@ -2648,6 +2965,9 @@ export class AgentOrchestrator {
           activitySummary,
           turnTainted,
           mutatedBrain,
+          ...(malformedToolCallCount > 0 ? { malformedToolCallCount } : {}),
+          ...(failedToolCallCount > 0 ? { failedToolCallCount } : {}),
+          ...(endedWithUnresolvedToolFailure ? { hasUnresolvedToolFailure: true } : {}),
           durationMs: totalDurationMs,
         },
       });
@@ -2721,25 +3041,36 @@ export class AgentOrchestrator {
       }
       this.eventBus.emitEvent({ type: 'message_completed', data: assistantMsg });
 
+      const finalJobStatus = endedWithUnresolvedToolFailure ? 'failed' : 'completed';
       const doneJob = this.store.updateJob(jobId, {
-        status: 'completed',
+        status: finalJobStatus,
+        ...(endedWithUnresolvedToolFailure && lastMalformedReason ? { errorText: lastMalformedReason } : {}),
         stepCount,
         providerId: providerIdUsed,
         modelUsed,
       });
       if (doneJob) this.eventBus.emitEvent({ type: 'job_updated', data: doneJob });
-      this.updateRoutineStatus(opts.routineId, 'completed');
+      this.updateRoutineStatus(opts.routineId, finalJobStatus);
 
-      if (isAutomated) {
-        this.emitNotification({
-          level: 'info',
-          title: `${opts.routineName ?? opts.triggerType.toUpperCase()} — Update`,
-          body: finalContent.replace(/[#*_`]/g, '').slice(0, 180),
-          agentId,
-          channelId,
-          jobId,
-        });
-      }
+      // #104 & #106: Emit structured background agent task completion notification (honoring mute & per-agent prefs)
+      this.emitTaskCompletionNotification({
+        agent,
+        agentId,
+        channelId,
+        jobId,
+        status: endedWithUnresolvedToolFailure ? 'failed' : 'completed',
+        summary: finalContent,
+        durationMs: totalDurationMs,
+        triggerType: opts.triggerType,
+        level: endedWithUnresolvedToolFailure ? 'error' : hitMaxToolSteps ? 'warning' : 'info',
+        title: endedWithUnresolvedToolFailure
+          ? `${agent.name} encountered a tool error`
+          : isAutomated
+            ? `${opts.routineName ?? opts.triggerType.toUpperCase()} — Update`
+            : hitMaxToolSteps
+              ? `${agent.name} reached step limit`
+              : `${agent.name} finished task`,
+      });
 
       const audit = this.store.logAudit({
         jobId,
@@ -2844,13 +3175,23 @@ export class AgentOrchestrator {
       }
       this.updateRoutineStatus(opts.routineId, 'failed');
 
-      this.emitNotification({
-        level: 'error',
-        title: isPrivacyLock ? 'Privacy Lock Blocked Failover' : authExpired ? 'Provider Auth Expired' : rateLimited ? 'Provider Rate Limited' : 'Agent Job Failed',
-        body: message,
+      this.emitTaskCompletionNotification({
+        agent: resolvedAgentRef,
         agentId,
         channelId,
         jobId,
+        status: 'failed',
+        summary: message,
+        durationMs: errDurationMs,
+        triggerType: opts.triggerType,
+        level: 'error',
+        title: isPrivacyLock
+          ? 'Privacy Lock Blocked Failover'
+          : authExpired
+            ? 'Provider Auth Expired'
+            : rateLimited
+              ? 'Provider Rate Limited'
+              : `${resolvedAgentRef?.name ?? 'Agent'} task failed`,
       });
 
       this.eventBus.emitEvent({

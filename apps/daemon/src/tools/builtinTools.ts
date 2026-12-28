@@ -4,17 +4,23 @@ import path from 'node:path';
 import {
   ACCENT_PRESET_IDS,
   AGENT_ICON_IDS,
+  APP_VERSION,
+  AppChangelogQuerySchema,
   AppearanceSettingsPatchSchema,
   BACKGROUND_PRESET_IDS,
   BackgroundSourceSchema,
   CreateRoutineInputSchema,
   DashboardWidgetInputSchema,
   parseStrictDashboardWidgetInput,
+  queryAppChangelog,
   FeedbackKindSchema,
   FeedbackSeveritySchema,
   FeedbackStatusSchema,
+  ReplayTaughtSkillInputSchema,
   TableColumnDefSchema,
   UpdateFeedbackReportInputSchema,
+  WebSearchInputSchema,
+  WebSearchResponseSchema,
   validateSharedRowData,
   normalizeAgentEnvironmentConfig,
   SweepTablesInputSchema,
@@ -34,12 +40,16 @@ import {
   type SweepTablesInput,
   type SweepTablesResult,
   type TableColumnDef,
+  type WebSearchInput,
+  type WebSearchResponse,
+  type WebSearchResult,
 } from '@command-center/shared';
 import { computeNextRun } from '../automation/cronParser.js';
 import type { RoutineScheduler } from '../automation/routineScheduler.js';
 import type { ToolDescriptor } from '../providers/types.js';
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { BrowserSnapshotResult } from '../browser/snapshotEngine.js';
+import { TeachRecorder } from '../browser/teachRecorder.js';
 import type { ComposioService } from '../connectors/composioService.js';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
@@ -96,10 +106,1010 @@ const BG_EXT_TO_MIME: Record<string, string> = {
   '.webp': 'image/webp',
 };
 
-function stripScriptTags(html: string): string {
-  return html
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
-    .replace(/<script\b[^>]*\/?>/gi, '');
+function isHtmlNameChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 || // -
+    code === 95 || // _
+    code === 58 // :
+  );
+}
+
+function isHtmlSpace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function hasDangerousUriScheme(rawValue: string): boolean {
+  let compact = '';
+  for (let i = 0; i < rawValue.length; i += 1) {
+    const c = rawValue.charCodeAt(i);
+    if (c <= 32) continue;
+    compact += rawValue[i].toLowerCase();
+  }
+  return (
+    compact.startsWith('javascript:') ||
+    compact.startsWith('vbscript:') ||
+    compact.startsWith('data:text/html')
+  );
+}
+
+function findTagCloseIndex(html: string, startAfterLt: number): number {
+  let quote: number = 0;
+  for (let i = startAfterLt; i < html.length; i += 1) {
+    const c = html.charCodeAt(i);
+    if (quote !== 0) {
+      if (c === quote) quote = 0;
+      continue;
+    }
+    if (c === 34 || c === 39) {
+      quote = c;
+    } else if (c === 62) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function sanitizeHtmlTagAttributes(tagText: string): string {
+  // tagText starts with '<' and ends with '>'
+  if (tagText.length < 3 || tagText[1] === '/' || tagText[1] === '!' || tagText[1] === '?') {
+    return tagText;
+  }
+  let pos = 1;
+  while (pos < tagText.length && isHtmlNameChar(tagText.charCodeAt(pos))) pos += 1;
+  const tagName = tagText.slice(1, pos);
+  if (!tagName) return tagText;
+
+  const endLimit = tagText.endsWith('/>') ? tagText.length - 2 : tagText.length - 1;
+  const keptAttrs: string[] = [];
+
+  while (pos < endLimit) {
+    while (pos < endLimit && (isHtmlSpace(tagText.charCodeAt(pos)) || tagText[pos] === '/')) pos += 1;
+    if (pos >= endLimit) break;
+
+    const nameStart = pos;
+    while (
+      pos < endLimit &&
+      !isHtmlSpace(tagText.charCodeAt(pos)) &&
+      tagText[pos] !== '=' &&
+      tagText[pos] !== '/' &&
+      tagText[pos] !== '>'
+    ) {
+      pos += 1;
+    }
+    const attrName = tagText.slice(nameStart, pos);
+    if (!attrName) {
+      pos += 1;
+      continue;
+    }
+    const attrNameLower = attrName.toLowerCase();
+
+    while (pos < endLimit && isHtmlSpace(tagText.charCodeAt(pos))) pos += 1;
+    let rawAttrSlice = attrName;
+    let attrValUnquoted = '';
+    if (pos < endLimit && tagText[pos] === '=') {
+      pos += 1;
+      while (pos < endLimit && isHtmlSpace(tagText.charCodeAt(pos))) pos += 1;
+      const valStart = pos;
+      if (pos < endLimit && (tagText[pos] === '"' || tagText[pos] === "'")) {
+        const q = tagText[pos];
+        pos += 1;
+        const innerStart = pos;
+        while (pos < endLimit && tagText[pos] !== q) pos += 1;
+        attrValUnquoted = tagText.slice(innerStart, pos);
+        if (pos < endLimit && tagText[pos] === q) pos += 1;
+        rawAttrSlice = `${attrName}=${tagText.slice(valStart, pos)}`;
+      } else {
+        while (pos < endLimit && !isHtmlSpace(tagText.charCodeAt(pos))) pos += 1;
+        attrValUnquoted = tagText.slice(valStart, pos);
+        rawAttrSlice = `${attrName}=${attrValUnquoted}`;
+      }
+    }
+
+    // Drop inline event handlers (on*), dangerous URI schemes, and embedded script tags in attribute values
+    if (attrNameLower.startsWith('on')) continue;
+    if (attrValUnquoted && hasDangerousUriScheme(attrValUnquoted)) continue;
+    if (attrValUnquoted && attrValUnquoted.toLowerCase().includes('<script')) continue;
+    keptAttrs.push(rawAttrSlice);
+  }
+
+  const suffix = tagText.endsWith('/>') ? ' />' : '>';
+  return keptAttrs.length > 0 ? `<${tagName} ${keptAttrs.join(' ')}${suffix}` : `<${tagName}${suffix}`;
+}
+
+function stripScriptTagsOnce(html: string): string {
+  const lower = html.toLowerCase();
+  const out: string[] = [];
+  let i = 0;
+
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      out.push(html.slice(i));
+      break;
+    }
+    if (lt > i) {
+      out.push(html.slice(i, lt));
+    }
+
+    // Check for `<script` open tag (followed by delimiter or EOF)
+    if (lower.startsWith('<script', lt)) {
+      const afterName = lt + 7;
+      const nextCode = afterName < lower.length ? lower.charCodeAt(afterName) : 0;
+      const isScriptOpen =
+        afterName >= lower.length || !isHtmlNameChar(nextCode);
+      if (isScriptOpen) {
+        const openEnd = findTagCloseIndex(html, afterName);
+        if (openEnd === -1) {
+          // Unclosed `<script...` extends to end of input
+          break;
+        }
+        const isSelfClosing = html.slice(lt, openEnd + 1).trimEnd().endsWith('/>');
+        // Scan forward for a matching `</script` closing tag (allowing arbitrary attrs/whitespace before `>`)
+        let searchPos = openEnd + 1;
+        let closedAt = -1;
+        while (searchPos < lower.length) {
+          const closeIdx = lower.indexOf('</script', searchPos);
+          if (closeIdx === -1) break;
+          const afterCloseName = closeIdx + 8;
+          const closeNextCode = afterCloseName < lower.length ? lower.charCodeAt(afterCloseName) : 0;
+          if (afterCloseName >= lower.length || !isHtmlNameChar(closeNextCode)) {
+            const closeGt = html.indexOf('>', afterCloseName);
+            closedAt = closeGt === -1 ? html.length : closeGt + 1;
+            break;
+          }
+          searchPos = afterCloseName;
+        }
+        if (closedAt !== -1) {
+          i = closedAt;
+        } else if (isSelfClosing) {
+          i = openEnd + 1;
+        } else {
+          // Unclosed `<script>...` with no closing tag — strip remainder safely
+          break;
+        }
+        continue;
+      }
+    }
+
+    // Check for stray `</script...>` closing tags (with arbitrary whitespace/attributes)
+    if (lower.startsWith('</script', lt)) {
+      const afterCloseName = lt + 8;
+      const nextCode = afterCloseName < lower.length ? lower.charCodeAt(afterCloseName) : 0;
+      if (afterCloseName >= lower.length || !isHtmlNameChar(nextCode)) {
+        const closeGt = html.indexOf('>', afterCloseName);
+        if (closeGt === -1) break;
+        i = closeGt + 1;
+        continue;
+      }
+    }
+
+    const gt = findTagCloseIndex(html, lt + 1);
+    if (gt === -1) {
+      const nextLt = html.indexOf('<', lt + 1);
+      if (nextLt !== -1) {
+        out.push(html.slice(lt, nextLt));
+        i = nextLt;
+        continue;
+      }
+      out.push(html.slice(lt));
+      break;
+    }
+    // If another unquoted '<' appears before '>', this '<' is not a valid complete tag
+    // (e.g. nested smuggling like `<scr<script>ipt>`). Emit up to the inner '<' and re-parse from there.
+    let innerLt = -1;
+    let quoteChar = 0;
+    for (let k = lt + 1; k < gt; k += 1) {
+      const code = html.charCodeAt(k);
+      if (quoteChar !== 0) {
+        if (code === quoteChar) quoteChar = 0;
+        continue;
+      }
+      if (code === 34 || code === 39) {
+        quoteChar = code;
+      } else if (code === 60) {
+        innerLt = k;
+        break;
+      }
+    }
+    if (innerLt !== -1) {
+      out.push(html.slice(lt, innerLt));
+      i = innerLt;
+      continue;
+    }
+    out.push(sanitizeHtmlTagAttributes(html.slice(lt, gt + 1)));
+    i = gt + 1;
+  }
+
+  return out.join('');
+}
+
+/**
+ * Strictly linear, zero-regex fixed-point HTML backdrop sanitizer (#96, #97, #98).
+ * Strips all `<script...>` / `</script...>` blocks (including nested smuggling and
+ * arbitrary closing-tag attributes), inline `on*` event handlers, and `javascript:` URIs.
+ */
+export function stripScriptTags(html: string): string {
+  let current = String(html ?? '');
+  let prev = '';
+  let passes = 0;
+  do {
+    prev = current;
+    current = stripScriptTagsOnce(prev);
+    passes += 1;
+  } while (current !== prev && passes < 16);
+  return current;
+}
+
+function trimEdgeDashes(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 45) start += 1;
+  while (end > start && value.charCodeAt(end - 1) === 45) end -= 1;
+  return value.slice(start, end);
+}
+
+// ============================================================================
+// Linear-Time Thompson NFA Regex Engine for `workspace_search` (CodeQL #104)
+// Zero `new RegExp(userInput)` calls — guaranteed O(pattern * line) time.
+// ============================================================================
+
+type NfaNode =
+  | { kind: 'match' }
+  | { kind: 'split'; out1: number; out2: number }
+  | { kind: 'anchor_start'; out: number }
+  | { kind: 'anchor_end'; out: number }
+  | { kind: 'char'; test: (ch: string) => boolean; out: number };
+
+const MAX_SAFE_REGEX_PATTERN_LEN = 200;
+const MAX_SAFE_REGEX_STATES = 384;
+const MAX_SAFE_REGEX_REPEAT = 64;
+
+function makeEscapeCharPredicate(escaped: string): (ch: string) => boolean {
+  switch (escaped) {
+    case 'd':
+      return (c) => c >= '0' && c <= '9';
+    case 'D':
+      return (c) => !(c >= '0' && c <= '9');
+    case 'w':
+      return (c) =>
+        (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c === '_';
+    case 'W':
+      return (c) =>
+        !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c === '_');
+    case 's':
+      return (c) => c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '\f' || c === '\v';
+    case 'S':
+      return (c) => !(c === ' ' || c === '\t' || c === '\r' || c === '\n' || c === '\f' || c === '\v');
+    case 't':
+      return (c) => c === '\t';
+    case 'n':
+      return (c) => c === '\n';
+    case 'r':
+      return (c) => c === '\r';
+    default: {
+      const target = escaped.toLowerCase();
+      return (c) => c === target;
+    }
+  }
+}
+
+export function compileSafeLinearRegex(pattern: string): (line: string) => boolean {
+  if (pattern.length === 0) {
+    return () => true;
+  }
+  if (pattern.length > MAX_SAFE_REGEX_PATTERN_LEN) {
+    throw new Error(
+      `Regex pattern exceeds maximum length of ${MAX_SAFE_REGEX_PATTERN_LEN} characters.`,
+    );
+  }
+
+  const nodes: NfaNode[] = [];
+  const addNode = (node: NfaNode): number => {
+    if (nodes.length >= MAX_SAFE_REGEX_STATES) {
+      throw new Error('Regex pattern is too complex (exceeds linear NFA state limit).');
+    }
+    const id = nodes.length;
+    nodes.push(node);
+    return id;
+  };
+
+  interface Fragment {
+    start: number;
+    outs: Array<{ nodeId: number; field: 'out' | 'out1' | 'out2' }>;
+  }
+
+  const patch = (outs: Fragment['outs'], target: number): void => {
+    for (const ref of outs) {
+      const node = nodes[ref.nodeId];
+      if (ref.field === 'out' && 'out' in node) node.out = target;
+      else if (ref.field === 'out1' && node.kind === 'split') node.out1 = target;
+      else if (ref.field === 'out2' && node.kind === 'split') node.out2 = target;
+    }
+  };
+
+  let pos = 0;
+
+  const parseCharClass = (): (ch: string) => boolean => {
+    pos += 1; // skip '['
+    let negated = false;
+    if (pos < pattern.length && pattern[pos] === '^') {
+      negated = true;
+      pos += 1;
+    }
+    const predicates: Array<(ch: string) => boolean> = [];
+    let first = true;
+    while (pos < pattern.length && (first || pattern[pos] !== ']')) {
+      first = false;
+      let startChar: string | null = null;
+      if (pattern[pos] === '\\') {
+        pos += 1;
+        if (pos >= pattern.length) throw new Error('Trailing backslash inside character class.');
+        const esc = pattern[pos];
+        pos += 1;
+        if ('dDwWsS'.includes(esc)) {
+          predicates.push(makeEscapeCharPredicate(esc));
+          continue;
+        }
+        startChar =
+          esc === 't' ? '\t' : esc === 'n' ? '\n' : esc === 'r' ? '\r' : esc.toLowerCase();
+      } else {
+        startChar = pattern[pos].toLowerCase();
+        pos += 1;
+      }
+
+      if (pos + 1 < pattern.length && pattern[pos] === '-' && pattern[pos + 1] !== ']') {
+        pos += 1; // skip '-'
+        let endChar: string;
+        if (pattern[pos] === '\\') {
+          pos += 1;
+          if (pos >= pattern.length) throw new Error('Trailing backslash in character range.');
+          endChar = pattern[pos].toLowerCase();
+          pos += 1;
+        } else {
+          endChar = pattern[pos].toLowerCase();
+          pos += 1;
+        }
+        const lo = Math.min(startChar.charCodeAt(0), endChar.charCodeAt(0));
+        const hi = Math.max(startChar.charCodeAt(0), endChar.charCodeAt(0));
+        predicates.push((c) => {
+          const code = c.charCodeAt(0);
+          return code >= lo && code <= hi;
+        });
+      } else {
+        const lit = startChar;
+        predicates.push((c) => c === lit);
+      }
+    }
+    if (pos >= pattern.length || pattern[pos] !== ']') {
+      throw new Error('Unterminated character class "[".');
+    }
+    pos += 1; // skip ']'
+    return (c) => {
+      const matched = predicates.some((fn) => fn(c));
+      return negated ? !matched : matched;
+    };
+  };
+
+  // AST nodes so bounded `{m,n}` repetition can clone sub-expressions cleanly without mutating shared states
+  type Ast =
+    | { type: 'empty' }
+    | { type: 'anchor_start' }
+    | { type: 'anchor_end' }
+    | { type: 'char'; test: (ch: string) => boolean }
+    | { type: 'seq'; items: Ast[] }
+    | { type: 'alt'; branches: Ast[] }
+    | { type: 'star'; inner: Ast }
+    | { type: 'plus'; inner: Ast }
+    | { type: 'opt'; inner: Ast }
+    | { type: 'repeat'; inner: Ast; min: number; max: number | null };
+
+  const parseAtom = (): Ast => {
+    const ch = pattern[pos];
+    if (ch === '(') {
+      pos += 1;
+      if (pattern.startsWith('?:', pos)) pos += 2;
+      const inner = parseAlt();
+      if (pos >= pattern.length || pattern[pos] !== ')') {
+        throw new Error('Unmatched "(" in regex pattern.');
+      }
+      pos += 1;
+      return inner;
+    }
+    if (ch === '[') {
+      return { type: 'char', test: parseCharClass() };
+    }
+    if (ch === '^') {
+      pos += 1;
+      return { type: 'anchor_start' };
+    }
+    if (ch === '$') {
+      pos += 1;
+      return { type: 'anchor_end' };
+    }
+    if (ch === '.') {
+      pos += 1;
+      return { type: 'char', test: (c) => c !== '\n' && c !== '\r' };
+    }
+    if (ch === '\\') {
+      pos += 1;
+      if (pos >= pattern.length) throw new Error('Trailing backslash in regex pattern.');
+      const esc = pattern[pos];
+      pos += 1;
+      return { type: 'char', test: makeEscapeCharPredicate(esc) };
+    }
+    if (ch === '*' || ch === '+' || ch === '?' || ch === ')') {
+      throw new Error(`Unexpected token "${ch}" at position ${pos} in regex pattern.`);
+    }
+    pos += 1;
+    const lowerCh = ch.toLowerCase();
+    return { type: 'char', test: (c) => c === lowerCh };
+  };
+
+  const parseQuantified = (): Ast => {
+    let node = parseAtom();
+    while (pos < pattern.length) {
+      const q = pattern[pos];
+      if (q === '*') {
+        pos += 1;
+        if (pos < pattern.length && pattern[pos] === '?') pos += 1;
+        node = { type: 'star', inner: node };
+      } else if (q === '+') {
+        pos += 1;
+        if (pos < pattern.length && pattern[pos] === '?') pos += 1;
+        node = { type: 'plus', inner: node };
+      } else if (q === '?') {
+        pos += 1;
+        if (pos < pattern.length && pattern[pos] === '?') pos += 1;
+        node = { type: 'opt', inner: node };
+      } else if (q === '{') {
+        const closeBrace = pattern.indexOf('}', pos + 1);
+        if (closeBrace === -1) break;
+        const inner = pattern.slice(pos + 1, closeBrace);
+        const m = inner.match(/^(\d{1,3})(?:,(\d{0,3}))?$/);
+        if (!m) break;
+        const min = Number(m[1]);
+        const max = m[2] === undefined ? min : m[2] === '' ? null : Number(m[2]);
+        if (min > MAX_SAFE_REGEX_REPEAT || (max !== null && (max > MAX_SAFE_REGEX_REPEAT || max < min))) {
+          throw new Error(`Invalid or excessive quantifier "{${inner}}" (max ${MAX_SAFE_REGEX_REPEAT}).`);
+        }
+        pos = closeBrace + 1;
+        if (pos < pattern.length && pattern[pos] === '?') pos += 1;
+        node = { type: 'repeat', inner: node, min, max };
+      } else {
+        break;
+      }
+    }
+    return node;
+  };
+
+  const parseSeq = (): Ast => {
+    const items: Ast[] = [];
+    while (pos < pattern.length && pattern[pos] !== '|' && pattern[pos] !== ')') {
+      items.push(parseQuantified());
+    }
+    if (items.length === 0) return { type: 'empty' };
+    if (items.length === 1) return items[0];
+    return { type: 'seq', items };
+  };
+
+  const parseAlt = (): Ast => {
+    const branches: Ast[] = [parseSeq()];
+    while (pos < pattern.length && pattern[pos] === '|') {
+      pos += 1;
+      branches.push(parseSeq());
+    }
+    if (branches.length === 1) return branches[0];
+    return { type: 'alt', branches };
+  };
+
+  const ast = parseAlt();
+  if (pos !== pattern.length) {
+    throw new Error(`Unexpected "${pattern[pos]}" at position ${pos} in regex pattern.`);
+  }
+
+  const compileAst = (node: Ast): Fragment => {
+    switch (node.type) {
+      case 'empty': {
+        const id = addNode({ kind: 'split', out1: -1, out2: -1 });
+        // Degenerate epsilon pass-through via single out1; set out2 to -1 (ignored)
+        return { start: id, outs: [{ nodeId: id, field: 'out1' }] };
+      }
+      case 'anchor_start': {
+        const id = addNode({ kind: 'anchor_start', out: -1 });
+        return { start: id, outs: [{ nodeId: id, field: 'out' }] };
+      }
+      case 'anchor_end': {
+        const id = addNode({ kind: 'anchor_end', out: -1 });
+        return { start: id, outs: [{ nodeId: id, field: 'out' }] };
+      }
+      case 'char': {
+        const id = addNode({ kind: 'char', test: node.test, out: -1 });
+        return { start: id, outs: [{ nodeId: id, field: 'out' }] };
+      }
+      case 'seq': {
+        let cur = compileAst(node.items[0]);
+        for (let i = 1; i < node.items.length; i += 1) {
+          const next = compileAst(node.items[i]);
+          patch(cur.outs, next.start);
+          cur = { start: cur.start, outs: next.outs };
+        }
+        return cur;
+      }
+      case 'alt': {
+        let cur = compileAst(node.branches[0]);
+        for (let i = 1; i < node.branches.length; i += 1) {
+          const rhs = compileAst(node.branches[i]);
+          const sp = addNode({ kind: 'split', out1: cur.start, out2: rhs.start });
+          cur = { start: sp, outs: [...cur.outs, ...rhs.outs] };
+        }
+        return cur;
+      }
+      case 'opt': {
+        const inner = compileAst(node.inner);
+        const sp = addNode({ kind: 'split', out1: inner.start, out2: -1 });
+        return { start: sp, outs: [...inner.outs, { nodeId: sp, field: 'out2' }] };
+      }
+      case 'star': {
+        const inner = compileAst(node.inner);
+        const sp = addNode({ kind: 'split', out1: inner.start, out2: -1 });
+        patch(inner.outs, sp);
+        return { start: sp, outs: [{ nodeId: sp, field: 'out2' }] };
+      }
+      case 'plus': {
+        const inner = compileAst(node.inner);
+        const sp = addNode({ kind: 'split', out1: inner.start, out2: -1 });
+        patch(inner.outs, sp);
+        return { start: inner.start, outs: [{ nodeId: sp, field: 'out2' }] };
+      }
+      case 'repeat': {
+        const parts: Ast[] = [];
+        for (let i = 0; i < node.min; i += 1) parts.push(node.inner);
+        if (node.max === null) {
+          parts.push({ type: 'star', inner: node.inner });
+        } else {
+          for (let i = node.min; i < node.max; i += 1) {
+            parts.push({ type: 'opt', inner: node.inner });
+          }
+        }
+        if (parts.length === 0) return compileAst({ type: 'empty' });
+        if (parts.length === 1) return compileAst(parts[0]);
+        return compileAst({ type: 'seq', items: parts });
+      }
+    }
+  };
+
+  const frag = compileAst(ast);
+  const matchId = addNode({ kind: 'match' });
+  patch(frag.outs, matchId);
+  const startId = frag.start;
+
+  const stateCount = nodes.length;
+  const visitedMark = new Int32Array(stateCount);
+  let markToken = 0;
+
+  return (line: string): boolean => {
+    const lower = line.toLowerCase();
+    const len = lower.length;
+    let currentStates: number[] = [];
+
+    const addClosure = (initial: number[], atPos: number): number[] => {
+      markToken += 1;
+      if (markToken >= 0x7fffffff) {
+        visitedMark.fill(0);
+        markToken = 1;
+      }
+      const out: number[] = [];
+      const stack = [...initial];
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        if (id < 0 || id >= stateCount || visitedMark[id] === markToken) continue;
+        visitedMark[id] = markToken;
+        const n = nodes[id];
+        if (n.kind === 'split') {
+          if (n.out1 >= 0) stack.push(n.out1);
+          if (n.out2 >= 0) stack.push(n.out2);
+        } else if (n.kind === 'anchor_start') {
+          if (atPos === 0 && n.out >= 0) stack.push(n.out);
+        } else if (n.kind === 'anchor_end') {
+          if (atPos === len && n.out >= 0) stack.push(n.out);
+        } else {
+          out.push(id);
+        }
+      }
+      return out;
+    };
+
+    for (let idx = 0; idx <= len; idx += 1) {
+      currentStates.push(startId);
+      const active = addClosure(currentStates, idx);
+      for (let k = 0; k < active.length; k += 1) {
+        if (active[k] === matchId) return true;
+      }
+      if (idx === len) break;
+      const ch = lower[idx];
+      const next: number[] = [];
+      for (let k = 0; k < active.length; k += 1) {
+        const n = nodes[active[k]];
+        if (n.kind === 'char' && n.test(ch) && n.out >= 0) {
+          next.push(n.out);
+        }
+      }
+      currentStates = next;
+    }
+    return false;
+  };
+}
+
+// ============================================================================
+// Built-in Native Web Search Helpers (#108) — Zero-API-Key, Zero-ReDoS
+// ============================================================================
+
+const DUCKDUCKGO_HTML_ENDPOINT = 'https://html.duckduckgo.com/html/';
+const WEB_SEARCH_TIMEOUT_MS = 10_000;
+const SITE_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+function decodeHtmlEntitiesLinear(input: string): string {
+  if (!input.includes('&')) return input;
+  const out: string[] = [];
+  let i = 0;
+  while (i < input.length) {
+    const amp = input.indexOf('&', i);
+    if (amp === -1) {
+      out.push(input.slice(i));
+      break;
+    }
+    if (amp > i) out.push(input.slice(i, amp));
+    const semi = input.indexOf(';', amp + 1);
+    if (semi === -1 || semi - amp > 12) {
+      out.push('&');
+      i = amp + 1;
+      continue;
+    }
+    const entity = input.slice(amp + 1, semi);
+    let decoded: string | null = null;
+    if (entity === 'amp') decoded = '&';
+    else if (entity === 'lt') decoded = '<';
+    else if (entity === 'gt') decoded = '>';
+    else if (entity === 'quot') decoded = '"';
+    else if (entity === 'apos' || entity === '#39' || entity === '#x27' || entity === '#X27') decoded = "'";
+    else if (entity === 'nbsp') decoded = ' ';
+    else if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const cp = Number.parseInt(entity.slice(2), 16);
+      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) decoded = String.fromCodePoint(cp);
+    } else if (entity.startsWith('#')) {
+      const cp = Number.parseInt(entity.slice(1), 10);
+      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) decoded = String.fromCodePoint(cp);
+    }
+    if (decoded !== null) {
+      out.push(decoded);
+      i = semi + 1;
+    } else {
+      out.push('&');
+      i = amp + 1;
+    }
+  }
+  return out.join('');
+}
+
+function stripAllHtmlTagsLinear(input: string): string {
+  const out: string[] = [];
+  let inTag = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === '<') {
+      inTag = true;
+    } else if (ch === '>') {
+      inTag = false;
+    } else if (!inTag) {
+      out.push(ch);
+    }
+  }
+  return decodeHtmlEntitiesLinear(out.join('')).replace(/\s+/g, ' ').trim();
+}
+
+function extractAttrValueLinear(tagHtml: string, attrName: string): string | null {
+  const lower = tagHtml.toLowerCase();
+  const needle = `${attrName.toLowerCase()}=`;
+  let pos = 0;
+  while (pos < lower.length) {
+    const idx = lower.indexOf(needle, pos);
+    if (idx === -1) return null;
+    if (idx > 0 && !isHtmlSpace(lower.charCodeAt(idx - 1))) {
+      pos = idx + needle.length;
+      continue;
+    }
+    let valStart = idx + needle.length;
+    while (valStart < tagHtml.length && isHtmlSpace(tagHtml.charCodeAt(valStart))) valStart += 1;
+    if (valStart >= tagHtml.length) return null;
+    const q = tagHtml[valStart];
+    if (q === '"' || q === "'") {
+      const endQ = tagHtml.indexOf(q, valStart + 1);
+      if (endQ === -1) return null;
+      return decodeHtmlEntitiesLinear(tagHtml.slice(valStart + 1, endQ));
+    }
+    let endPos = valStart;
+    while (endPos < tagHtml.length && !isHtmlSpace(tagHtml.charCodeAt(endPos)) && tagHtml[endPos] !== '>') {
+      endPos += 1;
+    }
+    return decodeHtmlEntitiesLinear(tagHtml.slice(valStart, endPos));
+  }
+  return null;
+}
+
+function unwrapDuckDuckGoResultUrl(rawHref: string): { url: string; domain: string } | null {
+  let candidate = rawHref.trim();
+  if (!candidate) return null;
+  if (candidate.startsWith('//')) candidate = `https:${candidate}`;
+  if (candidate.startsWith('/l/?')) candidate = `https://duckduckgo.com${candidate}`;
+
+  try {
+    let parsed = new URL(candidate);
+    if (
+      (parsed.hostname === 'duckduckgo.com' || parsed.hostname.endsWith('.duckduckgo.com')) &&
+      parsed.pathname === '/l/'
+    ) {
+      const uddg = parsed.searchParams.get('uddg');
+      if (!uddg) return null;
+      parsed = new URL(uddg);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (
+      (parsed.hostname === 'duckduckgo.com' || parsed.hostname.endsWith('.duckduckgo.com')) &&
+      parsed.pathname.startsWith('/y.js')
+    ) {
+      return null;
+    }
+    const domain = parsed.hostname.replace(/^www\./i, '');
+    return { url: parsed.toString(), domain };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strictly linear O(n) HTML parser for DuckDuckGo HTML/Lite search results (#108).
+ * Zero polynomial regexes; unwraps redirect URLs and validates http(s) schemes.
+ */
+export function parseDuckDuckGoHtmlResults(html: string, maxResults = 5): WebSearchResult[] {
+  const cappedMax = Math.max(1, Math.min(20, Math.round(maxResults)));
+  const lower = html.toLowerCase();
+  const results: WebSearchResult[] = [];
+  const seenUrls = new Set<string>();
+
+  const anchorIndices: number[] = [];
+  let scanPos = 0;
+  while (scanPos < lower.length && anchorIndices.length < cappedMax * 4) {
+    const aIdx = lower.indexOf('<a ', scanPos);
+    if (aIdx === -1) break;
+    const tagEnd = lower.indexOf('>', aIdx + 3);
+    if (tagEnd === -1) break;
+    const tagSlice = lower.slice(aIdx, tagEnd + 1);
+    if (tagSlice.includes('result__a') || tagSlice.includes('result-link')) {
+      anchorIndices.push(aIdx);
+    }
+    scanPos = tagEnd + 1;
+  }
+
+  for (let i = 0; i < anchorIndices.length && results.length < cappedMax; i += 1) {
+    const aStart = anchorIndices[i];
+    const tagEnd = html.indexOf('>', aStart + 3);
+    if (tagEnd === -1) continue;
+    const closeA = lower.indexOf('</a>', tagEnd + 1);
+    if (closeA === -1) continue;
+
+    const openTag = html.slice(aStart, tagEnd + 1);
+    const rawHref = extractAttrValueLinear(openTag, 'href') ?? '';
+    const unwrapped = unwrapDuckDuckGoResultUrl(rawHref);
+    if (!unwrapped) continue;
+
+    const dedupeKey = unwrapped.url.toLowerCase();
+    if (seenUrls.has(dedupeKey)) continue;
+
+    const title = stripAllHtmlTagsLinear(html.slice(tagEnd + 1, closeA));
+    if (!title) continue;
+
+    const nextAnchorStart =
+      i + 1 < anchorIndices.length ? anchorIndices[i + 1] : Math.min(html.length, closeA + 3000);
+    const snippetWindowEnd = Math.min(html.length, nextAnchorStart, closeA + 3000);
+    const windowLower = lower.slice(closeA + 4, snippetWindowEnd);
+    let snippet = '';
+    const snipMarkerIdx =
+      windowLower.indexOf('result__snippet') !== -1
+        ? windowLower.indexOf('result__snippet')
+        : windowLower.indexOf('result-snippet');
+    if (snipMarkerIdx !== -1) {
+      const absMarker = closeA + 4 + snipMarkerIdx;
+      const snipOpenEnd = html.indexOf('>', absMarker);
+      if (snipOpenEnd !== -1 && snipOpenEnd < snippetWindowEnd) {
+        const nextCloseTag = Math.min(
+          ...[
+            lower.indexOf('</a>', snipOpenEnd + 1),
+            lower.indexOf('</div>', snipOpenEnd + 1),
+            lower.indexOf('</td>', snipOpenEnd + 1),
+            lower.indexOf('</span>', snipOpenEnd + 1),
+            lower.indexOf('</p>', snipOpenEnd + 1),
+          ].filter((n) => n !== -1 && n <= snippetWindowEnd),
+        );
+        const snipEnd = Number.isFinite(nextCloseTag) ? nextCloseTag : Math.min(snippetWindowEnd, snipOpenEnd + 600);
+        snippet = stripAllHtmlTagsLinear(html.slice(snipOpenEnd + 1, snipEnd)).slice(0, 400);
+      }
+    }
+
+    seenUrls.add(dedupeKey);
+    results.push({
+      rank: results.length + 1,
+      title: title.slice(0, 240),
+      url: unwrapped.url,
+      snippet,
+      domain: unwrapped.domain,
+      source: 'duckduckgo',
+    });
+  }
+
+  return results;
+}
+
+export async function executeWebSearch(
+  rawInput: Partial<WebSearchInput>,
+  opts?: {
+    signal?: AbortSignal;
+    fetchFn?: typeof fetch;
+    privacyStrict?: boolean;
+  },
+): Promise<WebSearchResponse> {
+  const parsed = WebSearchInputSchema.parse(rawInput);
+  const fetchedAt = new Date().toISOString();
+
+  if (opts?.privacyStrict) {
+    return WebSearchResponseSchema.parse({
+      query: parsed.query,
+      engine: 'duckduckgo_html',
+      fetchedAt,
+      tainted: true,
+      resultCount: 0,
+      results: [],
+      warning:
+        'Web search blocked because Privacy Strict (Local Only) is enabled for this agent.',
+    });
+  }
+
+  let effectiveQuery = parsed.query;
+  if (parsed.site) {
+    const cleanedSite = parsed.site
+      .replace(/^https?:\/\//i, '')
+      .split('/')[0]
+      .trim()
+      .toLowerCase();
+    if (!SITE_HOST_RE.test(cleanedSite)) {
+      throw new Error(`Invalid site filter "${parsed.site}". Provide a valid domain name (e.g. "docs.python.org").`);
+    }
+    effectiveQuery = `site:${cleanedSite} ${parsed.query}`;
+  }
+
+  const dfMap: Record<WebSearchInput['recency'], string> = {
+    any: '',
+    day: 'd',
+    week: 'w',
+    month: 'm',
+    year: 'y',
+  };
+  const form = new URLSearchParams();
+  form.set('q', effectiveQuery);
+  const df = dfMap[parsed.recency];
+  if (df) form.set('df', df);
+
+  const timeoutCtrl = new AbortController();
+  const onParentAbort = () => timeoutCtrl.abort(opts?.signal?.reason);
+  if (opts?.signal) {
+    if (opts.signal.aborted) {
+      timeoutCtrl.abort(opts.signal.reason);
+    } else {
+      opts.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => timeoutCtrl.abort(new Error('Web search timed out')), WEB_SEARCH_TIMEOUT_MS);
+  timer.unref?.();
+
+  const fetchImpl = opts?.fetchFn ?? fetch;
+  try {
+    const res = await fetchImpl(DUCKDUCKGO_HTML_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html,application/xhtml+xml',
+        'User-Agent': `CommandCenter/${APP_VERSION} (Local-First Workspace)`,
+      },
+      body: form.toString(),
+      redirect: 'manual',
+      signal: timeoutCtrl.signal,
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      return WebSearchResponseSchema.parse({
+        query: parsed.query,
+        engine: 'duckduckgo_html',
+        fetchedAt,
+        tainted: true,
+        resultCount: 0,
+        results: [],
+        warning: `Search endpoint returned redirect HTTP ${res.status}; try again shortly or use browser tools if needed.`,
+      });
+    }
+
+    if (res.status === 202 || res.status === 403 || res.status === 429) {
+      return WebSearchResponseSchema.parse({
+        query: parsed.query,
+        engine: 'duckduckgo_html',
+        fetchedAt,
+        tainted: true,
+        resultCount: 0,
+        results: [],
+        warning: `Search endpoint rate-limited or challenged the request (HTTP ${res.status}). Retry later or use interactive browser tools.`,
+      });
+    }
+
+    if (!res.ok) {
+      return WebSearchResponseSchema.parse({
+        query: parsed.query,
+        engine: 'duckduckgo_html',
+        fetchedAt,
+        tainted: true,
+        resultCount: 0,
+        results: [],
+        warning: `Search endpoint returned HTTP ${res.status}.`,
+      });
+    }
+
+    const html = await res.text();
+    const lowerHtml = html.toLowerCase();
+    if (
+      lowerHtml.includes('anomaly-modal') ||
+      lowerHtml.includes('bots use duckduckgo') ||
+      lowerHtml.includes('please complete the following challenge')
+    ) {
+      return WebSearchResponseSchema.parse({
+        query: parsed.query,
+        engine: 'duckduckgo_html',
+        fetchedAt,
+        tainted: true,
+        resultCount: 0,
+        results: [],
+        warning:
+          'Search provider presented an anti-bot challenge; automatic search declined to bypass it. Retry later or ask the operator to browse interactively.',
+      });
+    }
+
+    const results = parseDuckDuckGoHtmlResults(html, parsed.maxResults);
+    return WebSearchResponseSchema.parse({
+      query: parsed.query,
+      engine: 'duckduckgo_html',
+      fetchedAt,
+      tainted: true,
+      resultCount: results.length,
+      results,
+      ...(results.length === 0
+        ? { warning: 'No search results matched this query (or search HTML format returned zero entries).' }
+        : {}),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return WebSearchResponseSchema.parse({
+      query: parsed.query,
+      engine: 'duckduckgo_html',
+      fetchedAt,
+      tainted: true,
+      resultCount: 0,
+      results: [],
+      warning: `Web search unavailable: ${msg}`,
+    });
+  } finally {
+    clearTimeout(timer);
+    opts?.signal?.removeEventListener('abort', onParentAbort);
+  }
 }
 
 const TABLE_COLUMNS_JSON_SCHEMA = {
@@ -1087,7 +2097,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   },
   {
     name: 'agent_create',
-    description: 'Propose creating a new agent with full customization options (name, team/division, role, icon, provider, fallback provider, model, reasoning effort, isolated browser or shared profile, privacy strict lock, auto-approve benign clicks, native vs isolated_desktop environment, context compaction policy, and SOUL/AGENTS/MEMORY markdown). Always pauses for explicit operator approval via an Approval card.',
+    description: 'Propose creating a new agent with full customization options (name, team/division, role, icon, provider, fallback provider, model, reasoning effort, isolated browser or shared profile, privacy strict lock, auto-approve benign clicks, native vs isolated_desktop environment, context compaction policy, and SOUL/AGENTS/MEMORY markdown). Pauses for explicit operator approval in Manual and Smart Auto-Approve modes (auto-runs in Unrestricted mode).',
     riskTier: 'SETTINGS_CHANGE',
     tainted: false,
     inputSchema: {
@@ -1764,7 +2774,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   },
   {
     name: 'agent_update',
-    description: 'Update safe profile metadata (name, division, role, icon, modelOverride, reasoningEffort, soulMd, agentsMd) for an agent. Refuses to alter approvalMode or toolPolicy. Always pauses for operator approval.',
+    description: 'Update safe profile metadata (name, division, role, icon, modelOverride, reasoningEffort, soulMd, agentsMd) for an agent. Refuses to alter approvalMode or toolPolicy. Pauses for operator approval in Manual and Smart Auto-Approve modes (auto-runs in Unrestricted mode).',
     riskTier: 'SETTINGS_CHANGE',
     tainted: false,
     inputSchema: {
@@ -2091,6 +3101,98 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       additionalProperties: false,
     },
   },
+  // ── Wave 8 Tools (#101, #108) ───────────────────────────────────────────
+  {
+    name: 'app_get_changelog',
+    description:
+      'Inspect Command Center\'s built-in app version, runtime build info, and release changelog entries (filterable by version, keyword/issue query, and limit). Read-only with zero approval needed.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        version: {
+          type: 'string',
+          description: 'Optional exact or prefix version filter (e.g. "0.21.0")',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          description: 'Maximum changelog entries to return (default 5, max 50)',
+        },
+        query: {
+          type: 'string',
+          description: 'Optional keyword or issue filter (e.g. "#101", "portraits", "sandbox")',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'web_search',
+    description:
+      'Built-in native web search (works out-of-the-box with zero API keys or external connectors). Returns ranked titles, URLs, domains, and snippets. Output is always tagged as untrusted external data.',
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search query (1–500 characters)',
+        },
+        maxResults: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 20,
+          description: 'Maximum number of ranked results to return (default 5, max 20)',
+        },
+        recency: {
+          type: 'string',
+          enum: ['any', 'day', 'week', 'month', 'year'],
+          description: 'Optional recency filter (default "any")',
+        },
+        site: {
+          type: 'string',
+          description: 'Optional domain filter (e.g. "developer.mozilla.org")',
+        },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'taught_skill_replay',
+    description:
+      'Replay one of this agent\'s saved Teach a Task workflow skills (Browser or Isolated Desktop VM) step-by-step by skill filename or workflow ID, recording the run summary to lastRun. Set dryRun=true to validate steps without executing live interactions.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        skillName: {
+          type: 'string',
+          description: 'Saved taught skill filename (e.g. "weekly-export.md") or workflow ID',
+        },
+        dryRun: {
+          type: 'boolean',
+          description: 'Validate workflow steps without executing live browser or desktop actions (default false)',
+        },
+        startStepOrder: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional 0-indexed step order to resume replay from (default 0)',
+        },
+        stopOnError: {
+          type: 'boolean',
+          description: 'Stop replay immediately on the first failed step (default true)',
+        },
+      },
+      required: ['skillName'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function formatCompactBrowserSnapshot(snap: BrowserSnapshotResult): {
@@ -2147,7 +3249,7 @@ export function truncateToolOutputForLlm(
   }
   const keptChars = safeHead + tailChars;
   return {
-    text: `${safeText.slice(0, safeHead)}\n\n... [${omittedChars} characters omitted for token efficiency] ...\n\n${safeText.slice(totalChars - tailChars)}`,
+    text: `${safeText.slice(0, safeHead)}\n\n... [${omittedChars} characters omitted for token efficiency | [OUTPUT_ELIDED: tool_output_truncated | omittedChars=${omittedChars} — re-verify before claiming success]] ...\n\n${safeText.slice(totalChars - tailChars)}`,
     truncated: true,
     totalChars,
     keptChars,
@@ -2203,6 +3305,7 @@ export interface BuiltInExecutionContext {
   router?: ModelRouter;
   composioService?: ComposioService;
   routineScheduler?: RoutineScheduler;
+  teachRecorder?: TeachRecorder;
   availableToolsForSearch?: ToolDescriptor[];
   onActivateTools?: (toolNames: string[]) => void;
 }
@@ -2324,9 +3427,13 @@ async function awaitInboxReply(params: {
     }
     pollTimer = setInterval(check, 200);
     pollTimer.unref?.();
+    const clampedTimeoutMs = Math.min(
+      30_000,
+      Math.max(100, Math.trunc(Number(params.timeoutMs) || 5_000)),
+    );
     timeoutTimer = setTimeout(() => {
       finish(findReply());
-    }, params.timeoutMs);
+    }, clampedTimeoutMs);
     timeoutTimer.unref?.();
 
     check();
@@ -2953,17 +4060,17 @@ export async function executeBuiltInTool(
       }
       const hasExplicitSlug = typeof args.slug === 'string' && args.slug.trim().length > 0;
       const requestedSlug = hasExplicitSlug
-        ? String(args.slug)
-            .trim()
-            .toLowerCase()
-            .replace(/[^a-z0-9-]+/g, '-')
-            .replace(/^-+|-+$/g, '')
-            .slice(0, 64)
-        : title
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-+|-+$/g, '')
-            .slice(0, 48);
+        ? trimEdgeDashes(
+            String(args.slug)
+              .trim()
+              .toLowerCase()
+              .replace(/[^a-z0-9-]+/g, '-'),
+          ).slice(0, 64)
+        : trimEdgeDashes(
+            title
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-'),
+          ).slice(0, 48);
       let slug = requestedSlug.length >= 2 ? requestedSlug : `tbl-${requestedSlug || crypto.randomUUID().slice(0, 6)}`;
       let slugRenamed = false;
       if (ctx.store.getSharedTable(slug)) {
@@ -3203,17 +4310,17 @@ export async function executeBuiltInTool(
       if (!title) throw new Error('Dashboard title is required');
       const hasExplicitSlug = typeof args.slug === 'string' && args.slug.trim().length > 0;
       const requestedSlug = hasExplicitSlug
-        ? String(args.slug)
-            .trim()
-            .toLowerCase()
-            .replace(/[^a-z0-9-]+/g, '-')
-            .replace(/^-+|-+$/g, '')
-            .slice(0, 60)
-        : title
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, '-')
-            .replace(/^-+|-+$/g, '')
-            .slice(0, 48);
+        ? trimEdgeDashes(
+            String(args.slug)
+              .trim()
+              .toLowerCase()
+              .replace(/[^a-z0-9-]+/g, '-'),
+          ).slice(0, 60)
+        : trimEdgeDashes(
+            title
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, '-'),
+          ).slice(0, 48);
       let slug = requestedSlug || `dashboard-${crypto.randomUUID().slice(0, 6)}`;
       let slugRenamed = false;
       if (ctx.store.getDashboard(slug)) {
@@ -4552,7 +5659,7 @@ export async function executeBuiltInTool(
       const rootInfo = prefix
         ? ctx.workspaces.resolveFilesPath(ctx.agent.workspacePath, prefix, { allowRoot: true })
         : ctx.workspaces.resolveFilesPath(ctx.agent.workspacePath, '', { allowRoot: true });
-      const re = isRegex ? new RegExp(query, 'i') : null;
+      const linearMatcher = isRegex ? compileSafeLinearRegex(query) : null;
       const needle = query.toLowerCase();
       const matches: Array<{ path: string; line: number; text: string }> = [];
       const walk = (dir: string, relBase: string): void => {
@@ -4573,7 +5680,7 @@ export async function executeBuiltInTool(
             if (buf.subarray(0, 512).includes(0)) continue;
             const lines = buf.toString('utf-8').split(/\r?\n/);
             for (let i = 0; i < lines.length; i += 1) {
-              const hit = re ? re.test(lines[i]) : lines[i].toLowerCase().includes(needle);
+              const hit = linearMatcher ? linearMatcher(lines[i]) : lines[i].toLowerCase().includes(needle);
               if (hit) {
                 matches.push({ path: rel, line: i + 1, text: lines[i].slice(0, 240) });
                 if (matches.length >= maxResults) break;
@@ -5320,6 +6427,86 @@ export async function executeBuiltInTool(
         signal: ctx.signal,
       });
       return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'app_get_changelog': {
+      const parsed = AppChangelogQuerySchema.parse({
+        ...(typeof args.version === 'string' && args.version.trim() ? { version: args.version.trim() } : {}),
+        ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+        ...(typeof args.query === 'string' && args.query.trim() ? { query: args.query.trim() } : {}),
+      });
+      const response = queryAppChangelog(parsed);
+      return {
+        output: JSON.stringify({
+          ...response,
+          buildInfo: {
+            appVersion: APP_VERSION,
+            nodeVersion: process.version,
+            platform: process.platform,
+            arch: process.arch,
+          },
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'web_search': {
+      const result = await executeWebSearch(
+        {
+          query: typeof args.query === 'string' ? args.query : '',
+          ...(typeof args.maxResults === 'number' ? { maxResults: args.maxResults } : {}),
+          ...(typeof args.recency === 'string' ? { recency: args.recency as WebSearchInput['recency'] } : {}),
+          ...(typeof args.site === 'string' && args.site.trim() ? { site: args.site.trim() } : {}),
+        },
+        {
+          signal: ctx.signal,
+          privacyStrict: ctx.agent.privacyStrict === true,
+        },
+      );
+      return {
+        output: JSON.stringify(result),
+        tainted: true,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'taught_skill_replay': {
+      const skillName = typeof args.skillName === 'string' ? args.skillName.trim() : '';
+      if (!skillName) {
+        throw new Error('skillName is required (pass the saved taught skill filename or workflow ID).');
+      }
+      const parsedInput = ReplayTaughtSkillInputSchema.parse({
+        ...(typeof args.dryRun === 'boolean' ? { dryRun: args.dryRun } : {}),
+        ...(typeof args.startStepOrder === 'number' ? { startStepOrder: args.startStepOrder } : {}),
+        ...(typeof args.stopOnError === 'boolean' ? { stopOnError: args.stopOnError } : {}),
+      });
+
+      let recorder = ctx.teachRecorder;
+      let ownsTempRecorder = false;
+      if (!recorder) {
+        if (!ctx.browserManager || !ctx.eventBus) {
+          throw new Error('TeachRecorder / BrowserManager is unavailable on this daemon.');
+        }
+        recorder = new TeachRecorder(ctx.store, ctx.workspaces, ctx.browserManager, ctx.eventBus);
+        if (ctx.desktopRuntime) {
+          recorder.attachDesktopRuntime(ctx.desktopRuntime);
+        }
+        ownsTempRecorder = true;
+      }
+
+      try {
+        const result = await recorder.replayTaughtSkill(ctx.agent.id, skillName, parsedInput);
+        return {
+          output: JSON.stringify(result),
+          tainted: !parsedInput.dryRun,
+          mutatedBrain: true,
+        };
+      } finally {
+        if (ownsTempRecorder) {
+          recorder.dispose();
+        }
+      }
     }
 
     default:

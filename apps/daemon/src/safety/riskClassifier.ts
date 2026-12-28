@@ -126,6 +126,9 @@ export const BUILTIN_RISK_MAP: Record<string, RiskTier> = {
   host_desktop_click: 'EXTERNAL_SIDE_EFFECT',
   host_desktop_type: 'EXTERNAL_SIDE_EFFECT',
   host_desktop_hotkey: 'EXTERNAL_SIDE_EFFECT',
+  app_get_changelog: 'READ_ONLY',
+  web_search: 'READ_ONLY',
+  taught_skill_replay: 'EXTERNAL_SIDE_EFFECT',
 };
 
 const FINANCIAL_RE = /\b(pay|payment|charge|transfer|wire|refund|checkout|purchase|buy|invoice_pay|funds|bank|card|billing|stripe|wallet|crypto|withdraw)\b/i;

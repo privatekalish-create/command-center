@@ -3,8 +3,59 @@ import { generateTotpWindow } from './totp.js';
 const SENSITIVE_KEY_RE =
   /(password|passwd|secret|api[_-]?key|apikey|token|cookie|cvv|cvc|card[_-]?number|pan|totp|private[_-]?key|authorization)/i;
 
-const PEM_PRIVATE_KEY_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PEM_BEGIN_PREFIX = '-----BEGIN ';
+const PEM_END_PREFIX = '-----END ';
+const PEM_KEY_SUFFIX = 'PRIVATE KEY-----';
+
+function firstInvalidPemLabelIndex(s: string, start: number, end: number): number {
+  for (let i = start; i < end; i += 1) {
+    const code = s.charCodeAt(i);
+    const isUpper = code >= 65 && code <= 90;
+    const isDigit = code >= 48 && code <= 57;
+    const isSpace = code === 32;
+    if (!isUpper && !isDigit && !isSpace) return i;
+  }
+  return -1;
+}
+
+function findPemMarker(input: string, prefix: string, fromIndex: number): { start: number; end: number } | null {
+  let pos = fromIndex;
+  while (pos < input.length) {
+    const start = input.indexOf(prefix, pos);
+    if (start === -1) return null;
+    const labelStart = start + prefix.length;
+    const suffixIdx = input.indexOf(PEM_KEY_SUFFIX, labelStart);
+    if (suffixIdx === -1) return null;
+    const badIdx = firstInvalidPemLabelIndex(input, labelStart, suffixIdx);
+    if (badIdx === -1) {
+      return { start, end: suffixIdx + PEM_KEY_SUFFIX.length };
+    }
+    pos = badIdx;
+  }
+  return null;
+}
+
+function redactPemPrivateKeys(input: string): string {
+  if (!input.includes(PEM_BEGIN_PREFIX)) return input;
+  let result = '';
+  let cursor = 0;
+  while (cursor < input.length) {
+    const begin = findPemMarker(input, PEM_BEGIN_PREFIX, cursor);
+    if (!begin) {
+      result += input.slice(cursor);
+      break;
+    }
+    const end = findPemMarker(input, PEM_END_PREFIX, begin.end);
+    if (!end) {
+      result += input.slice(cursor);
+      break;
+    }
+    result += input.slice(cursor, begin.start);
+    result += '[REDACTED:PRIVATE_KEY]';
+    cursor = end.end;
+  }
+  return result;
+}
 
 const AUTH_HEADER_RE =
   /(\bAuthorization\s*:\s*)(?:Bearer|Basic)\s+[^\s"',;]+/gi;
@@ -30,8 +81,7 @@ const ENV_SENSITIVE_KV_RE =
  */
 export function redactSensitiveText(input: string): string {
   if (!input) return input;
-  let out = input;
-  out = out.replace(PEM_PRIVATE_KEY_RE, '[REDACTED:PRIVATE_KEY]');
+  let out = redactPemPrivateKeys(input);
   out = out.replace(AUTH_HEADER_RE, '$1[REDACTED:TOKEN]');
   out = out.replace(STANDALONE_BEARER_RE, '$1 [REDACTED:TOKEN]');
   out = out.replace(KNOWN_API_KEY_RE, '[REDACTED:API_KEY]');

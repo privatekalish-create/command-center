@@ -3,11 +3,14 @@ import {
   APP_VERSION,
   CHANGELOG,
   GlobalSettingsSchema,
+  countUnseenCompletedFeedbackReports,
+  shouldNotifyOnAgentTaskCompletion,
   type AgentActivityPhase,
   type AgentBrainSnapshot,
   type AgentCompactionStatus,
   type AgentRecord,
   type AgentSessionsSnapshot,
+  type AgentTaskCompletionStatus,
   type ApprovalRecord,
   type AuditLogRecord,
   type BackgroundAssetRecord,
@@ -29,8 +32,10 @@ import {
   type ProviderTelemetry,
   type QueuedMessageMode,
   type QueuedMessageRecord,
+  type RecordedStep,
   type ResolveApprovalInput,
   type SseEvent,
+  type TaughtSkillTargetKind,
   type TeachRecordingRecord,
   type TerminalSessionState,
   type ThemeMode,
@@ -39,7 +44,9 @@ import {
   Activity,
   BarChart3,
   Bell,
+  BellOff,
   Bug,
+  CheckCircle2,
   Clock,
   FileCode2,
   Globe,
@@ -56,11 +63,12 @@ import {
   Settings,
   Table2,
   TerminalSquare,
+  Video,
   X,
 } from 'lucide-react';
 import { BackgroundLayer } from './components/chrome/BackgroundLayer.js';
 import { TopStatusBar, type ActiveContextInfo } from './components/chrome/TopStatusBar.js';
-import { RosterRail } from './components/chrome/RosterRail.js';
+import { RosterRail, type AgentCompletionIndicator } from './components/chrome/RosterRail.js';
 import { CommandPalette, type CommandItem } from './components/ui/CommandPalette.js';
 import { SkeletonCard } from './components/ui/Skeleton.js';
 import { AgentAvatarIcon } from './components/icons/AgentAvatarIcon.js';
@@ -88,6 +96,7 @@ import { McpHubModal, type McpHubTab } from './components/modals/McpHubModal.js'
 import { ProvidersModal } from './components/modals/ProvidersModal.js';
 import { SessionHistoryModal } from './components/modals/SessionHistoryModal.js';
 import { TablesModal } from './components/modals/TablesModal.js';
+import { TeachTaskModal } from './components/modals/TeachTaskModal.js';
 import { TelemetryModal } from './components/modals/TelemetryModal.js';
 import { VaultModal } from './components/modals/VaultModal.js';
 import { useDevicePosture } from './hooks/useDevicePosture.js';
@@ -236,13 +245,31 @@ export function App() {
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
   const [agentModalSection, setAgentModalSection] = useState<'general' | 'portrait'>('general');
   const [agentModalInitialMode, setAgentModalInitialMode] = useState<'create' | 'edit' | 'import'>('create');
+  const [teachModalOpen, setTeachModalOpen] = useState(false);
+  const [teachModalReRecord, setTeachModalReRecord] = useState<{
+    name: string;
+    targetKind: TaughtSkillTargetKind;
+  } | null>(null);
+  const [latestLiveTeachStep, setLatestLiveTeachStep] = useState<{
+    recordingId: string;
+    step: RecordedStep;
+  } | null>(null);
   const [unreadByAgent, setUnreadByAgent] = useState<Record<string, number>>({});
+  const [completedUnreadByAgent, setCompletedUnreadByAgent] = useState<
+    Record<string, AgentCompletionIndicator>
+  >({});
   const selectedAgentIdRef = useRef<string | null>(null);
   selectedAgentIdRef.current = selectedAgentId;
   const selectedRoomIdRef = useRef<string | null>(null);
   selectedRoomIdRef.current = selectedRoomId;
+  const selectedDashboardIdRef = useRef<string | null>(null);
+  selectedDashboardIdRef.current = selectedDashboardId;
+  const agentsRef = useRef<AgentRecord[]>([]);
+  agentsRef.current = agents;
 
   const [globalSettings, setGlobalSettings] = useState<GlobalSettings>(() => GlobalSettingsSchema.parse({}));
+  const globalSettingsRef = useRef<GlobalSettings>(globalSettings);
+  globalSettingsRef.current = globalSettings;
   const [settingsBackgrounds, setSettingsBackgrounds] = useState<BackgroundAssetRecord[]>([]);
   const [compactionStatus, setCompactionStatus] = useState<AgentCompactionStatus[]>([]);
   const [sessionsByAgent, setSessionsByAgent] = useState<Record<string, AgentSessionsSnapshot>>({});
@@ -601,6 +628,7 @@ export function App() {
         if (tablesModalOpen) { setTablesModalOpen(false); return true; }
         if (telemetryModalOpen) { setTelemetryModalOpen(false); return true; }
         if (sessionHistoryOpen) { setSessionHistoryOpen(false); return true; }
+        if (teachModalOpen) { setTeachModalOpen(false); setTeachModalReRecord(null); return true; }
         if (feedbackModalOpen) { setFeedbackModalOpen(false); return true; }
         if (changelogModalOpen) { setChangelogModalOpen(false); return true; }
         if (typeof document !== 'undefined' && document.fullscreenElement) {
@@ -631,6 +659,7 @@ export function App() {
     tablesModalOpen,
     telemetryModalOpen,
     sessionHistoryOpen,
+    teachModalOpen,
     feedbackModalOpen,
     changelogModalOpen,
     rosterMobileOpen,
@@ -1228,6 +1257,7 @@ export function App() {
           break;
 
         case 'teach_step_recorded':
+          setLatestLiveTeachStep({ recordingId: ev.data.recordingId, step: ev.data.step });
           setTeachRecordings((prev) =>
             prev.map((r) =>
               r.id === ev.data.recordingId
@@ -1251,15 +1281,93 @@ export function App() {
           setTeachRecordings((prev) => prev.filter((r) => r.id !== ev.data.recordingId));
           break;
 
-        case 'notification':
-          setToasts((prev) => [ev.data, ...prev].slice(0, 4));
-          setTimeout(() => {
-            setToasts((prev) => prev.filter((t) => t.id !== ev.data.id));
-          }, 7000);
+        case 'notification': {
+          const notif = ev.data;
+          const notifSettings = globalSettingsRef.current.notificationsBackup;
+          const toastsEnabled = notifSettings.desktopToastsEnabled !== false;
+
+          if (notif.kind === 'feedback_resolved' || notif.feedbackCompletion) {
+            void refreshFeedback();
+            if (notifSettings.notifyOnFeedbackResolved === false) {
+              break;
+            }
+            if (toastsEnabled) {
+              setToasts((prev) => [notif, ...prev.filter((x) => x.id !== notif.id)].slice(0, 4));
+              setTimeout(() => {
+                setToasts((prev) => prev.filter((t) => t.id !== notif.id));
+              }, 9000);
+            }
+            if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
+              new Notification(notif.title, { body: notif.body });
+            }
+            break;
+          }
+
+          if (notif.kind === 'task_completed' || notif.taskCompletion) {
+            const tc = notif.taskCompletion;
+            const targetAgentId = tc?.agentId ?? notif.agentId ?? null;
+            const targetAgent = targetAgentId
+              ? agentsRef.current.find((a) => a.id === targetAgentId) ?? null
+              : null;
+
+            const allowed = targetAgent
+              ? shouldNotifyOnAgentTaskCompletion({
+                  agent: targetAgent,
+                  notifications: notifSettings,
+                })
+              : notifSettings.notifyOnComplete !== false &&
+                !(targetAgentId && notifSettings.mutedAgentIds?.includes(targetAgentId));
+
+            if (!allowed) {
+              break;
+            }
+
+            const isBackgroundAgent =
+              !targetAgentId ||
+              targetAgentId !== selectedAgentIdRef.current ||
+              selectedRoomIdRef.current !== null ||
+              selectedDashboardIdRef.current !== null ||
+              (typeof document !== 'undefined' && document.hidden);
+
+            if (!isBackgroundAgent) {
+              break;
+            }
+
+            if (targetAgentId) {
+              const status: AgentTaskCompletionStatus = tc?.status ?? 'completed';
+              setCompletedUnreadByAgent((prev) => ({
+                ...prev,
+                [targetAgentId]: {
+                  count: (prev[targetAgentId]?.count ?? 0) + 1,
+                  status,
+                  summary: tc?.summary || notif.body,
+                },
+              }));
+            }
+
+            if (toastsEnabled) {
+              setToasts((prev) => [notif, ...prev.filter((x) => x.id !== notif.id)].slice(0, 4));
+              setTimeout(() => {
+                setToasts((prev) => prev.filter((t) => t.id !== notif.id));
+              }, 9000);
+            }
+            if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
+              new Notification(notif.title, { body: tc?.summary || notif.body });
+            }
+            break;
+          }
+
+          if (toastsEnabled) {
+            setToasts((prev) => [notif, ...prev.filter((x) => x.id !== notif.id)].slice(0, 4));
+            setTimeout(() => {
+              setToasts((prev) => prev.filter((t) => t.id !== notif.id));
+            }, 7000);
+          }
           if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
-            new Notification(ev.data.title, { body: ev.data.body });
+            new Notification(notif.title, { body: notif.body });
           }
           break;
+        }
 
         case 'audit_logged':
           setAuditLogs((prev) => [ev.data, ...prev].slice(0, 80));
@@ -1385,7 +1493,7 @@ export function App() {
       pendingDeltas = [];
       unsubscribe();
     };
-  }, [authState, authEpoch, refreshBrain, refreshRoutinesCount, refreshAgentSessions, refreshMessages]);
+  }, [authState, authEpoch, refreshBrain, refreshRoutinesCount, refreshAgentSessions, refreshMessages, refreshFeedback]);
 
   const handleSendMessage = async (content: string, attachmentIds: string[] = []) => {
     if (!activeChannelId) return;
@@ -1495,6 +1603,83 @@ export function App() {
   }
   const hasRateLimitedProvider = providerTelemetry.some((p) => p.enabled && p.healthStatus === 'rate_limited');
   const openFeedbackCount = feedbackReports.filter((r) => r.status === 'open').length;
+  const unseenCompletedFeedbackCount = countUnseenCompletedFeedbackReports(feedbackReports);
+
+  const clearAgentUnreadIndicators = useCallback((agentId: string) => {
+    setUnreadByAgent((prev) => {
+      if (!(agentId in prev)) return prev;
+      const next = { ...prev };
+      delete next[agentId];
+      return next;
+    });
+    setCompletedUnreadByAgent((prev) => {
+      if (!(agentId in prev)) return prev;
+      const next = { ...prev };
+      delete next[agentId];
+      return next;
+    });
+  }, []);
+
+  const openAgentSession = useCallback(
+    (agentId: string) => {
+      setSelectedDashboardId(null);
+      setSelectedRoomId(null);
+      setSelectedAgentId(agentId);
+      clearAgentUnreadIndicators(agentId);
+      setMobileTab('chats');
+      setRosterMobileOpen(false);
+    },
+    [clearAgentUnreadIndicators],
+  );
+
+  const handleMuteAgentCompletions = useCallback(async (agentId: string) => {
+    const currentMuted = globalSettingsRef.current.notificationsBackup.mutedAgentIds ?? [];
+    if (currentMuted.includes(agentId)) return;
+    const nextMuted = [...currentMuted, agentId];
+    setGlobalSettings((prev) => ({
+      ...prev,
+      notificationsBackup: { ...prev.notificationsBackup, mutedAgentIds: nextMuted },
+    }));
+    try {
+      const res = await api.patchGlobalSettings({
+        notificationsBackup: { mutedAgentIds: nextMuted },
+      });
+      setGlobalSettings(res.settings);
+      setCompactionStatus(res.compactionStatus);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const handleMarkFeedbackCompletionSeen = useCallback(async (reportId: string) => {
+    const nowIso = new Date().toISOString();
+    setFeedbackReports((prev) =>
+      prev.map((r) => (r.id === reportId ? { ...r, completionSeenAt: r.completionSeenAt ?? nowIso } : r)),
+    );
+    try {
+      const res = await api.markFeedbackCompletionSeen(reportId);
+      if (res?.report) {
+        setFeedbackReports((prev) => prev.map((r) => (r.id === res.report.id ? res.report : r)));
+      }
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const handleMarkAllFeedbackCompletionsSeen = useCallback(async () => {
+    const nowIso = new Date().toISOString();
+    setFeedbackReports((prev) =>
+      prev.map((r) =>
+        r.status === 'resolved' && !r.completionSeenAt ? { ...r, completionSeenAt: nowIso } : r,
+      ),
+    );
+    try {
+      await api.markAllFeedbackCompletionsSeen({ markAll: true });
+      await refreshFeedback();
+    } catch {
+      // ignore transient error
+    }
+  }, [refreshFeedback]);
 
   const commandItems: CommandItem[] = useMemo(() => {
     if (!commandPaletteOpen) return [];
@@ -1522,9 +1707,7 @@ export function App() {
               ? ('offline' as const)
               : undefined,
       onSelect: () => {
-        setSelectedDashboardId(null);
-        setSelectedRoomId(null);
-        setSelectedAgentId(a.id);
+        openAgentSession(a.id);
       },
     })),
     ...channels
@@ -1687,15 +1870,29 @@ export function App() {
       onSelect: () => setTelemetryModalOpen(true),
     },
     {
+      id: 'tool-teach',
+      group: 'Tools & Settings',
+      label: 'Teach a Task & Recorded Skills',
+      subtitle: 'Record, inspect, edit steps, and replay Browser or VM workflows',
+      icon: <Video className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        setTeachModalReRecord(null);
+        setTeachModalOpen(true);
+      },
+    },
+    {
       id: 'tool-feedback',
       group: 'Tools & Settings',
       label: 'Feedback Hub',
-      subtitle: `${openFeedbackCount} open report${openFeedbackCount === 1 ? '' : 's'}`,
+      subtitle:
+        unseenCompletedFeedbackCount > 0
+          ? `${unseenCompletedFeedbackCount} completed · ${openFeedbackCount} open`
+          : `${openFeedbackCount} open report${openFeedbackCount === 1 ? '' : 's'}`,
       icon: <Bug className="w-3.5 h-3.5" />,
       onSelect: () => setFeedbackModalOpen(true),
     },
   ];
-  }, [commandPaletteOpen, agents, channels, dashboards, selectedAgent, activeRoom, intelOpen, themeMode, scheduledRoutines, openFeedbackCount, pendingApprovalsByAgent]);
+  }, [commandPaletteOpen, agents, channels, dashboards, selectedAgent, activeRoom, intelOpen, themeMode, scheduledRoutines, openFeedbackCount, unseenCompletedFeedbackCount, pendingApprovalsByAgent, openAgentSession]);
 
   const hasActiveBackground =
     globalSettings.appearance.backgroundSource === 'preset' ||
@@ -1924,24 +2121,16 @@ export function App() {
       selectedDashboardId={selectedDashboardId}
       queuedCountByChannel={queuedCountByChannel}
       unreadByAgent={unreadByAgent}
+      completedUnreadByAgent={completedUnreadByAgent}
       pendingApprovalsByAgent={pendingApprovalsByAgent}
       scheduledRoutines={scheduledRoutines}
       openFeedbackCount={openFeedbackCount}
+      unseenCompletedFeedbackCount={unseenCompletedFeedbackCount}
       outdatedCliCount={outdatedCliCount}
       hasRateLimitedProvider={hasRateLimitedProvider}
       inDrawer={inDrawer}
       onSelectAgent={(id) => {
-        setSelectedDashboardId(null);
-        setSelectedRoomId(null);
-        setSelectedAgentId(id);
-        setUnreadByAgent((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        setMobileTab('chats');
-        setRosterMobileOpen(false);
+        openAgentSession(id);
       }}
       onSelectRoom={(chId) => {
         setSelectedDashboardId(null);
@@ -1983,17 +2172,7 @@ export function App() {
             target?.dmChannelId ? refreshMessages(target.dmChannelId) : Promise.resolve(),
           ]),
         );
-        setSelectedDashboardId(null);
-        setSelectedRoomId(null);
-        setSelectedAgentId(agentId);
-        setUnreadByAgent((prev) => {
-          if (!(agentId in prev)) return prev;
-          const next = { ...prev };
-          delete next[agentId];
-          return next;
-        });
-        setMobileTab('chats');
-        setRosterMobileOpen(false);
+        openAgentSession(agentId);
       }}
       onEditAgent={(ag) => {
         setEditingAgent(ag);
@@ -2252,6 +2431,7 @@ export function App() {
       }
       onOpenSessionHistory={!activeRoom && selectedAgent ? () => setSessionHistoryOpen(true) : undefined}
       globalDefaultApprovalMode={globalSettings.security.defaultApprovalMode ?? 'manual'}
+      approvalStrictness={globalSettings.security}
       onSetAgentApprovalMode={async (agentId, nextMode) => {
         const res = await api.setAgentApprovalMode(agentId, nextMode);
         setAgents((prev) => prev.map((a) => (a.id === res.agent.id ? res.agent : a)));
@@ -2466,6 +2646,14 @@ export function App() {
       onRefreshBrain={refreshBrain}
       onCancelJob={handleCancelJob}
       onResolveApproval={handleResolveApproval}
+      onOpenTeachModal={() => {
+        setTeachModalReRecord(null);
+        setTeachModalOpen(true);
+      }}
+      onReRecordTaughtSkill={(wf) => {
+        setTeachModalReRecord({ name: wf.name, targetKind: wf.targetKind });
+        setTeachModalOpen(true);
+      }}
     />
   );
 
@@ -2484,9 +2672,7 @@ export function App() {
         recentJobs={recentFleetJobs}
         outdatedCliCount={outdatedCliCount}
         onJumpToAgent={(aId) => {
-          setSelectedDashboardId(null);
-          setSelectedRoomId(null);
-          setSelectedAgentId(aId);
+          openAgentSession(aId);
         }}
         onCancelJob={handleCancelJob}
         pendingApprovals={pendingApprovals.length}
@@ -2665,19 +2851,49 @@ export function App() {
 
       {/* Live Toast Notifications */}
       {toasts.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-50 space-y-2 w-80 max-w-[90vw] pointer-events-none">
+        <div
+          data-testid="live-toast-stack"
+          className="fixed bottom-4 right-4 z-50 space-y-2 w-88 max-w-[92vw] pointer-events-none"
+        >
           {toasts.map((t) => {
-            const stripeColor =
-              t.level === 'approval'
-                ? 'var(--status-warning)'
-                : t.level === 'error'
+            const isTaskCompleted = t.kind === 'task_completed' || Boolean(t.taskCompletion);
+            const isFeedbackResolved = t.kind === 'feedback_resolved' || Boolean(t.feedbackCompletion);
+            const tc = t.taskCompletion;
+            const fc = t.feedbackCompletion;
+            const taskAgentId = tc?.agentId ?? t.agentId ?? null;
+            const taskStatus = tc?.status ?? 'completed';
+            const stripeColor = isFeedbackResolved
+              ? 'var(--status-success)'
+              : isTaskCompleted
+                ? taskStatus === 'failed'
                   ? 'var(--status-danger)'
-                  : t.level === 'warning'
+                  : taskStatus === 'cancelled'
                     ? 'var(--status-warning)'
-                    : 'var(--status-success)';
+                    : 'var(--status-success)'
+                : t.level === 'approval'
+                  ? 'var(--status-warning)'
+                  : t.level === 'error'
+                    ? 'var(--status-danger)'
+                    : t.level === 'warning'
+                      ? 'var(--status-warning)'
+                      : 'var(--status-success)';
+            const dismissToast = () => {
+              setToasts((prev) => prev.filter((x) => x.id !== t.id));
+              if (isFeedbackResolved && fc?.reportId) {
+                void handleMarkFeedbackCompletionSeen(fc.reportId);
+              }
+            };
+
             return (
               <div
                 key={t.id}
+                data-testid={
+                  isTaskCompleted
+                    ? 'toast-task-completed'
+                    : isFeedbackResolved
+                      ? 'toast-feedback-resolved'
+                      : 'toast-general'
+                }
                 className="pointer-events-auto border rounded-xl overflow-hidden flex cc-toast-in"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
@@ -2686,28 +2902,155 @@ export function App() {
                 }}
               >
                 <div className="w-[3px] shrink-0" style={{ backgroundColor: stripeColor }} />
-                <div className="flex-1 min-w-0 p-3 space-y-1">
+                <div className="flex-1 min-w-0 p-3 space-y-1.5">
                   <div className="flex items-start justify-between gap-2">
-                    <span
-                      className="text-[12px] font-semibold flex items-center gap-1.5"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      <Bell className="w-3.5 h-3.5 shrink-0" style={{ color: stripeColor }} />
-                      <span className="truncate">{t.title}</span>
-                    </span>
+                    <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                      {isFeedbackResolved || (isTaskCompleted && taskStatus === 'completed') ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" style={{ color: stripeColor }} />
+                      ) : (
+                        <Bell className="w-3.5 h-3.5 shrink-0" style={{ color: stripeColor }} />
+                      )}
+                      <span
+                        className="text-[12px] font-semibold truncate"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {isTaskCompleted
+                          ? tc?.agentName || t.agentName || t.title
+                          : isFeedbackResolved
+                            ? fc?.title || t.title
+                            : t.title}
+                      </span>
+                      {isTaskCompleted && (
+                        <span
+                          className="px-1.5 py-0.5 border rounded font-mono-tech text-[8.5px] font-semibold uppercase"
+                          style={{
+                            borderColor: stripeColor,
+                            color: stripeColor,
+                            backgroundColor:
+                              taskStatus === 'failed'
+                                ? 'var(--status-danger-bg)'
+                                : 'var(--status-success-bg)',
+                          }}
+                        >
+                          {taskStatus.replace('_', ' ')}
+                        </span>
+                      )}
+                      {isFeedbackResolved && fc?.resolvedIssueNumber && (
+                        <span
+                          className="px-1.5 py-0.5 border rounded font-mono-tech text-[8.5px] font-semibold"
+                          style={{
+                            borderColor: 'var(--border-default)',
+                            color: 'var(--accent-primary)',
+                          }}
+                        >
+                          #{fc.resolvedIssueNumber}
+                        </span>
+                      )}
+                      {isFeedbackResolved && fc?.resolvedVersion && (
+                        <span
+                          className="px-1.5 py-0.5 border rounded font-mono-tech text-[8.5px] font-semibold"
+                          style={{
+                            borderColor: 'var(--status-success-muted)',
+                            backgroundColor: 'var(--status-success-bg)',
+                            color: 'var(--status-success)',
+                          }}
+                        >
+                          v{fc.resolvedVersion}
+                        </span>
+                      )}
+                    </div>
                     <button
                       type="button"
+                      data-testid="toast-dismiss-btn"
                       aria-label="Dismiss notification"
-                      onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+                      onClick={dismissToast}
                       className="w-5 h-5 rounded flex items-center justify-center cursor-pointer cc-hover-surface shrink-0"
                       style={{ color: 'var(--text-muted)' }}
                     >
                       <X className="w-3 h-3" />
                     </button>
                   </div>
-                  <p className="text-[12px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
-                    {t.body}
+
+                  <p className="text-[12px] leading-snug line-clamp-2" style={{ color: 'var(--text-secondary)' }}>
+                    {isTaskCompleted ? tc?.summary || t.body : t.body}
                   </p>
+
+                  {isTaskCompleted && taskAgentId && (
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        data-testid="toast-open-agent-btn"
+                        onClick={() => {
+                          openAgentSession(taskAgentId);
+                          setToasts((prev) => prev.filter((x) => x.id !== t.id));
+                        }}
+                        className="px-2 py-0.5 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer hover:brightness-115"
+                        style={{
+                          backgroundColor: 'var(--accent-bg)',
+                          borderColor: 'var(--accent-primary)',
+                          color: 'var(--accent-primary)',
+                        }}
+                      >
+                        Open
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="toast-mute-agent-btn"
+                        onClick={() => {
+                          void handleMuteAgentCompletions(taskAgentId);
+                          setToasts((prev) => prev.filter((x) => x.id !== t.id));
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 border control-radius font-mono-tech text-[9.5px] cursor-pointer hover:brightness-115"
+                        style={{
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        <BellOff className="w-2.5 h-2.5" />
+                        Mute
+                      </button>
+                      <button
+                        type="button"
+                        onClick={dismissToast}
+                        className="px-2 py-0.5 font-mono-tech text-[9.5px] cursor-pointer"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  {isFeedbackResolved && (
+                    <div className="flex items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        data-testid="toast-open-feedback-btn"
+                        onClick={() => {
+                          setFeedbackModalOpen(true);
+                          setToasts((prev) => prev.filter((x) => x.id !== t.id));
+                          if (fc?.reportId) {
+                            void handleMarkFeedbackCompletionSeen(fc.reportId);
+                          }
+                        }}
+                        className="px-2 py-0.5 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer hover:brightness-115"
+                        style={{
+                          backgroundColor: 'var(--status-success-bg)',
+                          borderColor: 'var(--status-success-muted)',
+                          color: 'var(--status-success)',
+                        }}
+                      >
+                        View in Feedback Hub
+                      </button>
+                      <button
+                        type="button"
+                        onClick={dismissToast}
+                        className="px-2 py-0.5 font-mono-tech text-[9.5px] cursor-pointer"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -2728,6 +3071,9 @@ export function App() {
         initialMode={agentModalInitialMode}
         providers={providers}
         browserProfiles={browserProfiles}
+        globalDefaultApprovalMode={globalSettings.security.defaultApprovalMode ?? 'manual'}
+        securitySettings={globalSettings.security}
+        globallyMutedAgentIds={globalSettings.notificationsBackup.mutedAgentIds ?? []}
         onClose={() => {
           setAgentModalOpen(false);
           setAgentModalSection('general');
@@ -2923,6 +3269,24 @@ export function App() {
         onReportDeleted={(id) =>
           setFeedbackReports((prev) => prev.filter((r) => r.id !== id))
         }
+        onMarkCompletionSeen={handleMarkFeedbackCompletionSeen}
+        onMarkAllCompletionsSeen={handleMarkAllFeedbackCompletionsSeen}
+      />
+
+      <TeachTaskModal
+        open={teachModalOpen}
+        agents={agents}
+        selectedAgentId={selectedAgent?.id ?? null}
+        liveStep={latestLiveTeachStep}
+        initialReRecord={teachModalReRecord}
+        onClose={() => {
+          setTeachModalOpen(false);
+          setTeachModalReRecord(null);
+        }}
+        onSkillSaved={async (aId) => {
+          await refreshBrain(aId);
+          await refreshRoutinesCount();
+        }}
       />
 
       <ChangelogModal

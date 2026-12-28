@@ -39,6 +39,7 @@ import { api, buildAuthenticatedAssetUrl } from '../../lib/api.js';
 import { optimizeBase64Image, optimizeImage } from '../../lib/imageOptimizer.js';
 import { captureNativePhoto, isCapacitorNative, triggerHaptic } from '../../lib/mobileBridge.js';
 import { ApprovalModeSwitcher } from './ApprovalModeSwitcher.js';
+import type { ApprovalStrictnessFlags } from './ApprovalPolicyMatrixPanel.js';
 import { ComposerActionMenu } from './ComposerActionMenu.js';
 import { WebcamCaptureModal } from './WebcamCaptureModal.js';
 
@@ -187,6 +188,7 @@ interface ChatComposerProps {
   activeTeachRecording: TeachRecordingRecord | null;
   queuedMessages: QueuedMessageRecord[];
   globalDefaultApprovalMode: EffectiveApprovalMode;
+  approvalStrictness?: ApprovalStrictnessFlags;
   verboseMode: boolean;
   onSendMessage: (content: string, attachmentIds?: string[]) => Promise<void>;
   onQueueOrSteer?: (content: string, attachmentIds: string[], mode: QueuedMessageMode) => Promise<void>;
@@ -219,6 +221,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
     activeTeachRecording,
     queuedMessages,
     globalDefaultApprovalMode,
+    approvalStrictness,
     verboseMode,
     onSendMessage,
     onQueueOrSteer,
@@ -1653,6 +1656,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
                 agentName={agent.name}
                 mode={agent.approvalMode ?? 'inherit_global'}
                 globalDefault={globalDefaultApprovalMode}
+                strictness={approvalStrictness}
                 onChange={onSetAgentApprovalMode}
               />
             )}

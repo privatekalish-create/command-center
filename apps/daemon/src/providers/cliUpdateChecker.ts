@@ -213,7 +213,7 @@ export class CliUpdateChecker {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
       timeout.unref?.();
-      const encodedPkg = encodeURIComponent(spec.packageName).replace('%40', '@');
+      const encodedPkg = encodeURIComponent(spec.packageName).replaceAll('%40', '@');
       const url = `https://registry.npmjs.org/${encodedPkg}/latest`;
       let res: Response;
       try {

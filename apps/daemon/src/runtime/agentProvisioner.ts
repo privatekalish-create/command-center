@@ -48,11 +48,12 @@ export class AgentProvisionError extends Error {
 }
 
 export function slugifyAgentName(raw: string): string {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
+  const replaced = raw.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  let start = 0;
+  let end = replaced.length;
+  while (start < end && replaced[start] === '-') start += 1;
+  while (end > start && replaced[end - 1] === '-') end -= 1;
+  const cleaned = replaced.slice(start, end).slice(0, 48);
   return cleaned || `agent-${Date.now().toString(36).slice(-4)}`;
 }
 

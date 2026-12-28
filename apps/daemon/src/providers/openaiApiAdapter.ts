@@ -7,6 +7,7 @@ import {
   resolveProviderApiKey,
 } from './providerCatalog.js';
 import { SlotSemaphore } from './slotSemaphore.js';
+import { parseToolCallArguments } from './toolCallValidation.js';
 import type {
   AgentTurnRequest,
   HealthCheckResult,
@@ -362,17 +363,16 @@ export class OpenAIApiAdapter implements ModelProviderAdapter {
             } else if (ev.type === 'response.output_item.done') {
               const item = ev.item as { id?: string; call_id?: string; type?: string; name?: string; arguments?: string } | undefined;
               if (item?.type === 'function_call' && item.name) {
-                let args: Record<string, unknown> = {};
                 const rawArgs = item.arguments ?? callBuffers.get(item.id ?? '')?.argsRaw ?? '';
-                if (rawArgs.trim()) {
-                  try {
-                    args = JSON.parse(rawArgs) as Record<string, unknown>;
-                  } catch {
-                    args = { _raw: rawArgs };
-                  }
-                }
+                const parsed = parseToolCallArguments(rawArgs);
                 if (item.id) callBuffers.delete(item.id);
-                yield { type: 'tool_call_requested', callId: item.call_id || item.id || `call_${Date.now()}`, name: item.name, args };
+                yield {
+                  type: 'tool_call_requested',
+                  callId: item.call_id || item.id || `call_${Date.now()}`,
+                  name: item.name,
+                  args: parsed.args,
+                  ...(parsed.parseError ? { argsParseError: parsed.parseError, rawArgsText: rawArgs } : {}),
+                };
               }
             } else if (ev.type === 'response.completed') {
               const resp = ev.response as {

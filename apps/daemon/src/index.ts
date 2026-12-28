@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
+import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -203,6 +204,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
   toolRegistry.setDefaultInboxWakeHandler((req) => orchestrator.wakeAgentForInboxMessage(req));
   const routineScheduler = new RoutineScheduler(store, orchestrator, eventBus);
   toolRegistry.setRoutineScheduler(routineScheduler);
+  toolRegistry.setTeachRecorder(teachRecorder);
 
   const app = Fastify({ logger: options?.logger ?? false, bodyLimit: 32 * 1024 * 1024 });
   const extraAllowedOrigins = parseAllowedOriginsEnv();
@@ -215,6 +217,11 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
   await app.register(websocket);
+  await app.register(rateLimit, {
+    global: true,
+    max: 600,
+    timeWindow: '1 minute',
+  });
   acpToolBridge.registerRoutes(app);
 
   registerApiRoutes(app, {

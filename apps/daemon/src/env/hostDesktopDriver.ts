@@ -140,7 +140,7 @@ const WIN32_VK_MAP: Record<string, number> = {
 function resolveWin32VirtualKeys(keys: string): number[] {
   const parts = keys
     .trim()
-    .split(/\s*\+\s*/)
+    .split('+')
     .map((p) => p.trim())
     .filter(Boolean);
   if (parts.length === 0) {
@@ -165,7 +165,7 @@ function resolveWin32VirtualKeys(keys: string): number[] {
 function normalizeLinuxXdoKeys(keys: string): string {
   const parts = keys
     .trim()
-    .split(/\s*\+\s*/)
+    .split('+')
     .map((p) => p.trim())
     .filter(Boolean);
   if (parts.length === 0) {

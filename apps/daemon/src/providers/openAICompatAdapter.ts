@@ -2,6 +2,7 @@ import { OpenAICompatConfigSchema, type ModelCatalogEntry, type ProviderRuntimeP
 import type { VaultService } from '../vault/vaultService.js';
 import { classifyProviderHttpError, getFamilyMeta, resolveProviderApiKey } from './providerCatalog.js';
 import { SlotSemaphore } from './slotSemaphore.js';
+import { parseToolCallArguments } from './toolCallValidation.js';
 import type {
   AgentTurnRequest,
   HealthCheckResult,
@@ -364,22 +365,13 @@ export class OpenAICompatAdapter implements ModelProviderAdapter {
       // Emit assembled tool calls cleanly once stream completes
       for (const [, tc] of Array.from(toolCallBuffers.entries()).sort((a, b) => a[0] - b[0])) {
         if (!tc.name) continue;
-        let parsedArgs: Record<string, unknown> = {};
-        if (tc.argsRaw.trim()) {
-          try {
-            const raw = JSON.parse(tc.argsRaw);
-            if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-              parsedArgs = raw as Record<string, unknown>;
-            }
-          } catch {
-            parsedArgs = { _raw: tc.argsRaw };
-          }
-        }
+        const parsed = parseToolCallArguments(tc.argsRaw);
         yield {
           type: 'tool_call_requested',
           callId: tc.id,
           name: tc.name,
-          args: parsedArgs,
+          args: parsed.args,
+          ...(parsed.parseError ? { argsParseError: parsed.parseError, rawArgsText: tc.argsRaw } : {}),
         };
       }
 

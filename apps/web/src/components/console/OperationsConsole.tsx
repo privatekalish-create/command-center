@@ -130,10 +130,62 @@ import { AgentAvatarIcon } from '../icons/AgentAvatarIcon.js';
 import { MemoryIcon, SoulIcon } from '../icons/BrandIcons.js';
 import { AgentActivityBox } from './AgentActivityBox.js';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal.js';
+import type { ApprovalStrictnessFlags } from './ApprovalPolicyMatrixPanel.js';
 import { BrowserTakeoverCard } from './BrowserTakeoverCard.js';
 import { ApprovalCard } from './ApprovalCard.js';
 import { ChatComposer, type ChatComposerHandle } from './ChatComposer.js';
 import { TeachDraftCard } from './TeachDraftCard.js';
+
+function toSafeAssetUrl(rawUrl: string): string | undefined {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/\\')) return undefined;
+  if (!trimmed.startsWith('/') && !/^https?:\/\//i.test(trimmed)) {
+    return undefined;
+  }
+  try {
+    const baseOrigin =
+      typeof window !== 'undefined' &&
+      window.location?.origin &&
+      window.location.origin !== 'null'
+        ? window.location.origin
+        : 'http://127.0.0.1';
+    const parsed = new URL(trimmed, baseOrigin);
+    const protocol =
+      parsed.protocol === 'https:'
+        ? 'https:'
+        : parsed.protocol === 'http:'
+          ? 'http:'
+          : null;
+    if (!protocol || parsed.username || parsed.password) return undefined;
+    const host = parsed.host;
+    if (!host) return undefined;
+    if (/["'&<>\\]/.test(host)) return undefined;
+    const safePath = parsed.pathname
+      .split('/')
+      .map((seg) => {
+        try {
+          return encodeURIComponent(decodeURIComponent(seg));
+        } catch {
+          return encodeURIComponent(seg);
+        }
+      })
+      .join('/');
+    if (!safePath.startsWith('/') || safePath.startsWith('//')) {
+      return undefined;
+    }
+    const queryParts: string[] = [];
+    parsed.searchParams.forEach((value, key) => {
+      queryParts.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+    });
+    const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+    if (trimmed.startsWith('/')) {
+      return parsed.origin === baseOrigin ? `${safePath}${query}` : undefined;
+    }
+    return `${protocol}//${host}${safePath}${query}`;
+  } catch {
+    return undefined;
+  }
+}
 
 interface StreamingState {
   messageId: string;
@@ -203,6 +255,7 @@ interface OperationsConsoleProps {
   onDeleteCurrentSession?: () => Promise<void>;
   onOpenSessionHistory?: () => void;
   globalDefaultApprovalMode?: EffectiveApprovalMode;
+  approvalStrictness?: ApprovalStrictnessFlags;
   onSetAgentApprovalMode?: (agentId: string, mode: AgentApprovalMode) => Promise<void>;
   verboseMode?: boolean;
   onToggleVerboseMode?: () => void;
@@ -315,6 +368,7 @@ export const OperationsConsole = memo(function OperationsConsole({
   onDeleteCurrentSession,
   onOpenSessionHistory,
   globalDefaultApprovalMode = 'manual',
+  approvalStrictness,
   onSetAgentApprovalMode,
   verboseMode = false,
   onToggleVerboseMode,
@@ -1792,7 +1846,9 @@ export const OperationsConsole = memo(function OperationsConsole({
                       style={{ borderColor: 'var(--border-subtle)' }}
                     >
                       <img
-                        src={buildAuthenticatedAssetUrl(`/api/attachments/${encodeURIComponent(img.id)}/content`)}
+                        src={toSafeAssetUrl(
+                          buildAuthenticatedAssetUrl(`/api/attachments/${encodeURIComponent(img.id)}/content`),
+                        )}
                         alt={img.filename}
                         className="max-w-[220px] max-h-[160px] object-cover block"
                       />
@@ -1830,7 +1886,9 @@ export const OperationsConsole = memo(function OperationsConsole({
                           <Eye className="w-3.5 h-3.5" />
                         </button>
                         <a
-                          href={buildAuthenticatedAssetUrl(`/api/attachments/${encodeURIComponent(file.id)}/content?download=1`)}
+                          href={toSafeAssetUrl(
+                            buildAuthenticatedAssetUrl(`/api/attachments/${encodeURIComponent(file.id)}/content?download=1`),
+                          )}
                           download={file.filename}
                           className="p-1 border hover:brightness-125"
                           style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
@@ -2098,6 +2156,7 @@ export const OperationsConsole = memo(function OperationsConsole({
           activeTeachRecording={activeTeachRecording}
           queuedMessages={visibleQueuedMessages}
           globalDefaultApprovalMode={globalDefaultApprovalMode}
+          approvalStrictness={approvalStrictness}
           verboseMode={verboseMode}
           onSendMessage={onSendMessage}
           onQueueOrSteer={onQueueOrSteer}

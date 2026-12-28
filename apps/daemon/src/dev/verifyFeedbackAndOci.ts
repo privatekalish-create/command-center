@@ -672,54 +672,92 @@ async function main(): Promise<void> {
       assert.equal(secretDec.action, 'require_approval');
       assert.equal(secretDec.riskCategory, 'PRIVILEGE_SECRETS');
 
-      // Zero-setup relay test: ONLY feedbackRelayUrl set (zero repo, zero Vault PAT, zero gh CLI)
-      daemon6.store.patchGlobalSettings({
-        advanced: {
-          feedbackRelayUrl: `http://127.0.0.1:${relayPort}`,
-          feedbackGithubRepo: '',
-          feedbackGithubSubmitMode: 'auto',
-        },
-      });
-      const relayOutcome = await daemon6.toolRegistry.executeToolCall({
-        agent: { ...agent, approvalMode: 'manual' },
-        jobId: 'job-fb-relay',
-        channelId: agent.dmChannelId ?? 'ch-none',
-        callId: 'call-fb-relay',
-        qualifiedName: 'feedback_submit_report',
-        args: {
+      // Fail-closed SSRF check: an explicit invalid feedbackRelayUrl MUST fail closed
+      // and NEVER silently fall back to the public DEFAULT_FEEDBACK_RELAY_URL!
+      const prevAllowLocalRelay = process.env.CC_ALLOW_LOCAL_FEEDBACK_RELAY;
+      try {
+        delete process.env.CC_ALLOW_LOCAL_FEEDBACK_RELAY;
+        const { resolveEffectiveRelayUrl, submitFeedbackToGitHub } = await import('../runtime/feedbackService.js');
+        daemon6.store.patchGlobalSettings({
+          advanced: {
+            feedbackRelayUrl: 'http://169.254.169.254/latest/meta-data',
+            feedbackGithubRepo: '',
+            feedbackGithubSubmitMode: 'auto',
+          },
+        });
+        assert.equal(resolveEffectiveRelayUrl(daemon6.store), '', 'Invalid custom relay URL must not fall back to default relay');
+        const dummyReport = daemon6.store.createFeedbackReport({
           kind: 'bug',
-          title: 'Zero-setup relay test',
-          summary: 'Sent automatically with zero tester configuration.',
-          severity: 'high',
-          component: 'feedback',
-        },
-        turnTainted: false,
-        signal: new AbortController().signal,
-      });
-      const relayJson = JSON.parse(relayOutcome.output) as {
-        ok: boolean;
-        githubSubmitted: boolean;
-        transport?: string;
-        issueNumber?: number;
-        issueUrl?: string;
-        report: FeedbackReportRecord;
-      };
-      assert.equal(relayJson.ok, true);
-      assert.equal(relayJson.githubSubmitted, true);
-      assert.equal(relayJson.transport, 'relay');
-      assert.equal(relayJson.issueNumber, 99);
-      assert.equal(relayJson.report.githubIssueNumber, 99);
-      assert.ok(relayCapturedBody.includes('Zero-setup relay test'));
-      await new Promise((r) => setTimeout(r, 120));
-      assert.ok(events.some((e) => e.type === 'feedback_created' && e.data.id === relayJson.report.id));
-      assert.ok(events.some((e) => e.type === 'feedback_updated' && e.data.id === relayJson.report.id));
+          title: 'SSRF fail-closed check',
+          summary: 'Must reject invalid custom relay URL without hitting public relay.',
+          source: 'user',
+        });
+        await assert.rejects(
+          () => submitFeedbackToGitHub({ report: dummyReport, store: daemon6.store }),
+          /https:\/\/|public HTTPS/i,
+          'submitFeedbackToGitHub must fail closed on invalid custom feedbackRelayUrl',
+        );
+        daemon6.store.deleteFeedbackReport(dummyReport.id);
 
-      // Secret redaction & pre-filled GitHub link fallback
-      const { buildPrefilledGitHubIssueUrl, sanitizeFeedbackField } = await import('../runtime/feedbackService.js');
-      const scrubbed = sanitizeFeedbackField('Bad key sk-secret1234567890abcdef');
-      assert.ok(scrubbed && !scrubbed.includes('sk-secret1234567890abcdef'));
-      const prefill = buildPrefilledGitHubIssueUrl(relayJson.report, 'demo-org/command-center');
-      assert.ok(prefill?.startsWith('https://github.com/demo-org/command-center/issues/new?'));
+        // Also verify loopback relay is rejected when CC_ALLOW_LOCAL_FEEDBACK_RELAY is not set
+        daemon6.store.patchGlobalSettings({
+          advanced: {
+            feedbackRelayUrl: `http://127.0.0.1:${relayPort}`,
+            feedbackGithubRepo: '',
+            feedbackGithubSubmitMode: 'auto',
+          },
+        });
+        assert.equal(resolveEffectiveRelayUrl(daemon6.store), '', 'Loopback relay must fail closed without CC_ALLOW_LOCAL_FEEDBACK_RELAY=1');
+
+        // Zero-setup relay test (with explicit local test harness flag): ONLY feedbackRelayUrl set
+        process.env.CC_ALLOW_LOCAL_FEEDBACK_RELAY = '1';
+        const relayOutcome = await daemon6.toolRegistry.executeToolCall({
+          agent: { ...agent, approvalMode: 'manual' },
+          jobId: 'job-fb-relay',
+          channelId: agent.dmChannelId ?? 'ch-none',
+          callId: 'call-fb-relay',
+          qualifiedName: 'feedback_submit_report',
+          args: {
+            kind: 'bug',
+            title: 'Zero-setup relay test',
+            summary: 'Sent automatically with zero tester configuration.',
+            severity: 'high',
+            component: 'feedback',
+          },
+          turnTainted: false,
+          signal: new AbortController().signal,
+        });
+        const relayJson = JSON.parse(relayOutcome.output) as {
+          ok: boolean;
+          githubSubmitted: boolean;
+          transport?: string;
+          issueNumber?: number;
+          issueUrl?: string;
+          report: FeedbackReportRecord;
+        };
+        assert.equal(relayJson.ok, true);
+        assert.equal(relayJson.githubSubmitted, true);
+        assert.equal(relayJson.transport, 'relay');
+        assert.equal(relayJson.issueNumber, 99);
+        assert.equal(relayJson.report.githubIssueNumber, 99);
+        assert.ok(relayCapturedBody.includes('Zero-setup relay test'));
+        await new Promise((r) => setTimeout(r, 120));
+        assert.ok(events.some((e) => e.type === 'feedback_created' && e.data.id === relayJson.report.id));
+        assert.ok(events.some((e) => e.type === 'feedback_updated' && e.data.id === relayJson.report.id));
+
+        // Secret redaction & pre-filled GitHub link fallback
+        const { buildPrefilledGitHubIssueUrl, sanitizeFeedbackField } = await import('../runtime/feedbackService.js');
+        const scrubbed = sanitizeFeedbackField('Bad key sk-secret1234567890abcdef');
+        assert.ok(scrubbed && !scrubbed.includes('sk-secret1234567890abcdef'));
+        const prefill = buildPrefilledGitHubIssueUrl(relayJson.report, 'demo-org/command-center');
+        assert.ok(prefill?.startsWith('https://github.com/demo-org/command-center/issues/new?'));
+      } finally {
+        if (prevAllowLocalRelay === undefined) {
+          delete process.env.CC_ALLOW_LOCAL_FEEDBACK_RELAY;
+        } else {
+          process.env.CC_ALLOW_LOCAL_FEEDBACK_RELAY = prevAllowLocalRelay;
+        }
+      }
 
       // REST CRUD with skipGithubAuto
       const postRes = await fetch(`${daemon6.url}/api/feedback`, {

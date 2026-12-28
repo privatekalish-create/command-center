@@ -7,6 +7,7 @@ import {
   resolveProviderApiKey,
 } from './providerCatalog.js';
 import { SlotSemaphore } from './slotSemaphore.js';
+import { parseToolCallArguments } from './toolCallValidation.js';
 import type {
   AgentTurnRequest,
   HealthCheckResult,
@@ -683,15 +684,14 @@ export class FireworksApiAdapter implements ModelProviderAdapter {
 
       for (const [, tc] of Array.from(toolCallBuffers.entries()).sort((a, b) => a[0] - b[0])) {
         if (!tc.name) continue;
-        let args: Record<string, unknown> = {};
-        if (tc.argsRaw.trim()) {
-          try {
-            args = JSON.parse(tc.argsRaw) as Record<string, unknown>;
-          } catch {
-            args = { _raw: tc.argsRaw };
-          }
-        }
-        yield { type: 'tool_call_requested', callId: tc.id, name: tc.name, args };
+        const parsed = parseToolCallArguments(tc.argsRaw);
+        yield {
+          type: 'tool_call_requested',
+          callId: tc.id,
+          name: tc.name,
+          args: parsed.args,
+          ...(parsed.parseError ? { argsParseError: parsed.parseError, rawArgsText: tc.argsRaw } : {}),
+        };
       }
 
       yield { type: 'completed', finishReason: req.signal.aborted ? 'cancelled' : 'stop', model };

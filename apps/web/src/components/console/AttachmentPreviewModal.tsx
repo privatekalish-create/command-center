@@ -41,6 +41,57 @@ function touchCenter(a: React.Touch, b: React.Touch): { x: number; y: number } {
   return { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 };
 }
 
+function toSafeAssetUrl(rawUrl: string): string | undefined {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/\\')) return undefined;
+  if (!trimmed.startsWith('/') && !/^https?:\/\//i.test(trimmed)) {
+    return undefined;
+  }
+  try {
+    const baseOrigin =
+      typeof window !== 'undefined' &&
+      window.location?.origin &&
+      window.location.origin !== 'null'
+        ? window.location.origin
+        : 'http://127.0.0.1';
+    const parsed = new URL(trimmed, baseOrigin);
+    const protocol =
+      parsed.protocol === 'https:'
+        ? 'https:'
+        : parsed.protocol === 'http:'
+          ? 'http:'
+          : null;
+    if (!protocol || parsed.username || parsed.password) return undefined;
+    const host = parsed.host;
+    if (!host) return undefined;
+    if (/["'&<>\\]/.test(host)) return undefined;
+    const safePath = parsed.pathname
+      .split('/')
+      .map((seg) => {
+        try {
+          return encodeURIComponent(decodeURIComponent(seg));
+        } catch {
+          return encodeURIComponent(seg);
+        }
+      })
+      .join('/');
+    if (!safePath.startsWith('/') || safePath.startsWith('//')) {
+      return undefined;
+    }
+    const queryParts: string[] = [];
+    parsed.searchParams.forEach((value, key) => {
+      queryParts.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+    });
+    const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+    if (trimmed.startsWith('/')) {
+      return parsed.origin === baseOrigin ? `${safePath}${query}` : undefined;
+    }
+    return `${protocol}//${host}${safePath}${query}`;
+  } catch {
+    return undefined;
+  }
+}
+
 export function AttachmentPreviewModal({ attachment, onClose }: AttachmentPreviewModalProps) {
   const [textContent, setTextContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -164,8 +215,8 @@ export function AttachmentPreviewModal({ attachment, onClose }: AttachmentPrevie
   if (!attachment) return null;
 
   const contentPath = `/api/attachments/${encodeURIComponent(attachment.id)}/content`;
-  const contentUrl = buildAuthenticatedAssetUrl(contentPath);
-  const downloadUrl = buildAuthenticatedAssetUrl(`${contentPath}?download=1`);
+  const contentUrl = toSafeAssetUrl(buildAuthenticatedAssetUrl(contentPath));
+  const downloadUrl = toSafeAssetUrl(buildAuthenticatedAssetUrl(`${contentPath}?download=1`));
   const displayText = textContent ?? attachment.textPreview;
   const isImage = attachment.kind === 'image';
   const isZoomed = scale > 1.01;

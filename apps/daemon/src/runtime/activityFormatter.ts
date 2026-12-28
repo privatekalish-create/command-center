@@ -113,6 +113,9 @@ const TOOL_LABELS: Record<string, string> = {
   agent_update: 'Update agent',
   tool_search: 'Search tools',
   report_quiet_exit: 'Quiet exit',
+  app_get_changelog: 'Inspect app changelog',
+  web_search: 'Search the web',
+  taught_skill_replay: 'Replay taught skill',
 };
 
 function scrub(text: string, redactor?: SecretRedactor): string {
@@ -187,6 +190,7 @@ export function summarizeToolTarget(
     args.relPath,
     args.filePath,
     args.filename,
+    args.skillName,
     args.url,
     args.command,
     args.cmd,

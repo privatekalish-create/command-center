@@ -8,6 +8,7 @@ import {
   resolveProviderApiKey,
 } from './providerCatalog.js';
 import { SlotSemaphore } from './slotSemaphore.js';
+import { parseToolCallArguments } from './toolCallValidation.js';
 import type {
   AgentTurnRequest,
   HealthCheckResult,
@@ -433,15 +434,14 @@ export class AnthropicApiAdapter implements ModelProviderAdapter {
       }
 
       for (const [, tb] of Array.from(toolBlocks.entries()).sort((a, b) => a[0] - b[0])) {
-        let args: Record<string, unknown> = {};
-        if (tb.jsonBuf.trim()) {
-          try {
-            args = JSON.parse(tb.jsonBuf) as Record<string, unknown>;
-          } catch {
-            args = { _raw: tb.jsonBuf };
-          }
-        }
-        yield { type: 'tool_call_requested', callId: tb.id, name: tb.name, args };
+        const parsed = parseToolCallArguments(tb.jsonBuf);
+        yield {
+          type: 'tool_call_requested',
+          callId: tb.id,
+          name: tb.name,
+          args: parsed.args,
+          ...(parsed.parseError ? { argsParseError: parsed.parseError, rawArgsText: tb.jsonBuf } : {}),
+        };
       }
 
       yield { type: 'completed', finishReason: req.signal.aborted ? 'cancelled' : 'stop', model };

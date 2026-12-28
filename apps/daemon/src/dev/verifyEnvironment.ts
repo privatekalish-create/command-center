@@ -55,6 +55,15 @@ async function waitForPendingApproval(baseUrl: string, jobId: string, timeoutMs 
   throw new Error(`Timed out waiting for approval on job ${jobId}`);
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function startLocalTestSite(): Promise<{ url: string; close: () => Promise<void> }> {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
@@ -64,18 +73,18 @@ function startLocalTestSite(): Promise<{ url: string; close: () => Promise<void>
       if (reqUrl.pathname === '/set-cookie') {
         const tag = reqUrl.searchParams.get('tag') ?? 'none';
         res.writeHead(200, {
-          'Content-Type': 'text/html',
+          'Content-Type': 'text/html; charset=utf-8',
           'Set-Cookie': `cc_env_cookie=${encodeURIComponent(tag)}; Path=/; Max-Age=86400`,
         });
-        res.end(`<html><head><title>Cookie Set</title></head><body><h1>SET:${tag}</h1></body></html>`);
+        res.end('<html><head><title>Cookie Set</title></head><body><h1>COOKIE_SET</h1></body></html>');
         return;
       }
 
       if (reqUrl.pathname === '/whoami') {
         const m = cookies.match(/(?:^|;\s*)cc_env_cookie=([^;]+)/);
         const tag = m ? decodeURIComponent(m[1]) : 'NONE';
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end(`<html><head><title>WhoAmI</title></head><body><h1>TAG:${tag}</h1></body></html>`);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<html><head><title>WhoAmI</title></head><body><h1>TAG:${escapeHtml(tag)}</h1></body></html>`);
         return;
       }
 

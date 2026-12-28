@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  APPROVAL_TIER_METADATA,
   GlobalSettingsSchema,
+  resolveApprovalModeWithSource,
   type AgentCompactionStatus,
   type AgentRecord,
   type AvatarMotion,
@@ -14,6 +16,7 @@ import {
   type DesktopContainerState,
   type DesktopImageBuildStatus,
   type DiskUsageBreakdown,
+  type EffectiveApprovalMode,
   type GlobalSettings,
   type GlobalSettingsSection,
   type MemoryCapBehavior,
@@ -50,6 +53,11 @@ import {
 } from 'lucide-react';
 import { api, buildAuthenticatedAssetUrl, clearAuthToken, setAuthToken } from '../../lib/api.js';
 import { ACCENT_PRESETS, BACKGROUND_PRESETS, applyAppearanceSettings } from '../../lib/themeEngine.js';
+import {
+  ApprovalPolicyMatrixTable,
+  ApprovalSourceBadge,
+  ApprovalTierDiffPreview,
+} from '../console/ApprovalPolicyMatrixPanel.js';
 import { MobilePairingCard } from './MobilePairingCard.js';
 
 export type SettingsTabId = GlobalSettingsSection;
@@ -102,6 +110,57 @@ function fileToBase64(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
     reader.readAsDataURL(file);
   });
+}
+
+function toSafeAssetUrl(rawUrl: string): string | undefined {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/\\')) return undefined;
+  if (!trimmed.startsWith('/') && !/^https?:\/\//i.test(trimmed)) {
+    return undefined;
+  }
+  try {
+    const baseOrigin =
+      typeof window !== 'undefined' &&
+      window.location?.origin &&
+      window.location.origin !== 'null'
+        ? window.location.origin
+        : 'http://127.0.0.1';
+    const parsed = new URL(trimmed, baseOrigin);
+    const protocol =
+      parsed.protocol === 'https:'
+        ? 'https:'
+        : parsed.protocol === 'http:'
+          ? 'http:'
+          : null;
+    if (!protocol || parsed.username || parsed.password) return undefined;
+    const host = parsed.host;
+    if (!host) return undefined;
+    if (/["'&<>\\]/.test(host)) return undefined;
+    const safePath = parsed.pathname
+      .split('/')
+      .map((seg) => {
+        try {
+          return encodeURIComponent(decodeURIComponent(seg));
+        } catch {
+          return encodeURIComponent(seg);
+        }
+      })
+      .join('/');
+    if (!safePath.startsWith('/') || safePath.startsWith('//')) {
+      return undefined;
+    }
+    const queryParts: string[] = [];
+    parsed.searchParams.forEach((value, key) => {
+      queryParts.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+    });
+    const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+    if (trimmed.startsWith('/')) {
+      return parsed.origin === baseOrigin ? `${safePath}${query}` : undefined;
+    }
+    return `${protocol}//${host}${safePath}${query}`;
+  } catch {
+    return undefined;
+  }
 }
 
 export function GlobalSettingsModal({
@@ -799,8 +858,10 @@ export function GlobalSettingsModal({
                                   className="block w-full text-left cursor-pointer"
                                 >
                                   <img
-                                    src={buildAuthenticatedAssetUrl(
-                                      `/api/settings/backgrounds/${encodeURIComponent(bg.id)}/content`,
+                                    src={toSafeAssetUrl(
+                                      buildAuthenticatedAssetUrl(
+                                        `/api/settings/backgrounds/${encodeURIComponent(bg.id)}/content`,
+                                      ),
                                     )}
                                     alt={bg.filename}
                                     className="w-full h-20 object-cover block"
@@ -1675,63 +1736,129 @@ export function GlobalSettingsModal({
                   </label>
                 </div>
 
-                <div className="p-3 border control-radius space-y-3" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
-                  <div className="font-mono-tech text-[10.5px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
-                    DEFAULT APPROVAL MODE
-                  </div>
-                  <label className="block space-y-1 max-w-md">
-                    <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>DEFAULT FOR NEW & INHERITING AGENTS</span>
-                    <select
-                      data-testid="settings-default-approval-mode"
-                      value={draft.security.defaultApprovalMode ?? 'manual'}
-                      onChange={(e) =>
-                        updateSection('security', {
-                          defaultApprovalMode: e.target.value as 'manual' | 'smart_auto' | 'unrestricted',
-                        })
-                      }
-                      className="w-full px-2.5 py-1.5 border outline-none"
-                      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-                    >
-                      <option value="manual">Manual (ask before every mutating action)</option>
-                      <option value="smart_auto">Smart Auto-Approve (auto-run safe work; pause on unsafe rules)</option>
-                      <option value="unrestricted">
-                        Unrestricted (auto-run all allowed tools; payment cards stay gated)
-                      </option>
-                    </select>
-                  </label>
-                  <div className="space-y-1.5 pt-1">
-                    <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                      SMART AUTO-APPROVE STRICTNESS RULES
+                {(() => {
+                  const savedDefault: EffectiveApprovalMode = settings.security.defaultApprovalMode ?? 'manual';
+                  const draftDefault: EffectiveApprovalMode = draft.security.defaultApprovalMode ?? 'manual';
+                  const inheritingAgents = agents.filter(
+                    (a) => resolveApprovalModeWithSource(a.approvalMode, draftDefault).source === 'global',
+                  );
+                  const overriddenAgents = agents.filter(
+                    (a) => resolveApprovalModeWithSource(a.approvalMode, draftDefault).source === 'override',
+                  );
+                  return (
+                    <div className="p-3 border control-radius space-y-3" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono-tech text-[10.5px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+                            DEFAULT APPROVAL MODE
+                          </span>
+                          <ApprovalSourceBadge source="global" globalDefault={draftDefault} testId="settings-approval-global-badge" />
+                        </div>
+                        <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                          {inheritingAgents.length} inheriting · {overriddenAgents.length} per-agent override{overriddenAgents.length === 1 ? '' : 's'}
+                        </span>
+                      </div>
+
+                      <label className="block space-y-1">
+                        <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>DEFAULT FOR NEW &amp; INHERITING AGENTS</span>
+                        <select
+                          data-testid="settings-default-approval-mode"
+                          value={draftDefault}
+                          onChange={(e) =>
+                            updateSection('security', {
+                              defaultApprovalMode: e.target.value as EffectiveApprovalMode,
+                            })
+                          }
+                          className="w-full px-2.5 py-1.5 border outline-none"
+                          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                        >
+                          <option value="manual">Manual — {APPROVAL_TIER_METADATA.manual.summary}</option>
+                          <option value="smart_auto">Smart Auto-Approve — {APPROVAL_TIER_METADATA.smart_auto.summary}</option>
+                          <option value="unrestricted">Unrestricted — {APPROVAL_TIER_METADATA.unrestricted.summary}</option>
+                        </select>
+                      </label>
+
+                      {savedDefault !== draftDefault && (
+                        <ApprovalTierDiffPreview
+                          currentMode={savedDefault}
+                          targetMode={draftDefault}
+                          testId="settings-approval-tier-diff"
+                        />
+                      )}
+
+                      <div className="space-y-1.5 pt-1">
+                        <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                          SMART AUTO-APPROVE STRICTNESS RULES
+                        </div>
+                        <label className="flex items-center gap-2 text-[11.5px] cursor-pointer" style={{ color: 'var(--text-secondary)' }}>
+                          <input
+                            type="checkbox"
+                            data-testid="settings-always-ask-shell"
+                            checked={Boolean(draft.security.smartAutoAlwaysAskShell)}
+                            onChange={(e) => updateSection('security', { smartAutoAlwaysAskShell: e.target.checked })}
+                          />
+                          <span>Always ask before any shell command</span>
+                        </label>
+                        <label className="flex items-center gap-2 text-[11.5px] cursor-pointer" style={{ color: 'var(--text-secondary)' }}>
+                          <input
+                            type="checkbox"
+                            data-testid="settings-always-ask-browser-click"
+                            checked={draft.security.smartAutoAlwaysAskBrowserClick !== false}
+                            onChange={(e) => updateSection('security', { smartAutoAlwaysAskBrowserClick: e.target.checked })}
+                          />
+                          <span>Always ask before any browser click/submit</span>
+                        </label>
+                        <label className="flex items-center gap-2 text-[11.5px] cursor-pointer" style={{ color: 'var(--text-secondary)' }}>
+                          <input
+                            type="checkbox"
+                            data-testid="settings-always-ask-outside-workspace"
+                            checked={draft.security.smartAutoAlwaysAskOutsideWorkspace !== false}
+                            onChange={(e) => updateSection('security', { smartAutoAlwaysAskOutsideWorkspace: e.target.checked })}
+                          />
+                          <span>Always ask before editing or accessing files outside workspace</span>
+                        </label>
+                      </div>
+
+                      <ApprovalPolicyMatrixTable
+                        mode={draftDefault}
+                        strictness={draft.security}
+                        defaultExpanded
+                        testId="settings-approval-policy-matrix"
+                      />
+
+                      {overriddenAgents.length > 0 && (
+                        <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                          <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                            AGENTS WITH PER-AGENT OVERRIDES ({overriddenAgents.length})
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {overriddenAgents.map((ag) => {
+                              const agResolved = resolveApprovalModeWithSource(ag.approvalMode, draftDefault);
+                              return (
+                                <button
+                                  key={ag.id}
+                                  type="button"
+                                  onClick={() => onEditAgent(ag)}
+                                  className="inline-flex items-center gap-1.5 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-115"
+                                  style={{
+                                    backgroundColor: 'var(--bg-input)',
+                                    borderColor: 'var(--status-warning-border)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                >
+                                  <span>{ag.name}</span>
+                                  <span style={{ color: 'var(--status-warning-text)' }}>
+                                    {agResolved.tierMeta.label}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    <label className="flex items-center gap-2 text-[11.5px] cursor-pointer" style={{ color: 'var(--text-secondary)' }}>
-                      <input
-                        type="checkbox"
-                        data-testid="settings-always-ask-shell"
-                        checked={Boolean(draft.security.smartAutoAlwaysAskShell)}
-                        onChange={(e) => updateSection('security', { smartAutoAlwaysAskShell: e.target.checked })}
-                      />
-                      <span>Always ask before any shell command</span>
-                    </label>
-                    <label className="flex items-center gap-2 text-[11.5px] cursor-pointer" style={{ color: 'var(--text-secondary)' }}>
-                      <input
-                        type="checkbox"
-                        data-testid="settings-always-ask-browser-click"
-                        checked={draft.security.smartAutoAlwaysAskBrowserClick !== false}
-                        onChange={(e) => updateSection('security', { smartAutoAlwaysAskBrowserClick: e.target.checked })}
-                      />
-                      <span>Always ask before any browser click/submit</span>
-                    </label>
-                    <label className="flex items-center gap-2 text-[11.5px] cursor-pointer" style={{ color: 'var(--text-secondary)' }}>
-                      <input
-                        type="checkbox"
-                        data-testid="settings-always-ask-outside-workspace"
-                        checked={draft.security.smartAutoAlwaysAskOutsideWorkspace !== false}
-                        onChange={(e) => updateSection('security', { smartAutoAlwaysAskOutsideWorkspace: e.target.checked })}
-                      />
-                      <span>Always ask before editing or accessing files outside workspace</span>
-                    </label>
-                  </div>
-                </div>
+                  );
+                })()}
 
                 <label className="block space-y-1 max-w-md">
                   <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>DEFAULT APPROVAL STRICTNESS</span>
@@ -1947,7 +2074,71 @@ export function GlobalSettingsModal({
                       <input type="checkbox" checked={draft.notificationsBackup.notifyOnError} onChange={(e) => updateSection('notificationsBackup', { notifyOnError: e.target.checked })} />
                       <span>Notify on failures / errors</span>
                     </label>
+                    <label className="flex items-center gap-2 cursor-pointer sm:col-span-2">
+                      <input
+                        type="checkbox"
+                        data-testid="settings-notify-feedback-resolved"
+                        checked={draft.notificationsBackup.notifyOnFeedbackResolved !== false}
+                        onChange={(e) => updateSection('notificationsBackup', { notifyOnFeedbackResolved: e.target.checked })}
+                      />
+                      <span>Notify when submitted bug reports or feature requests are resolved</span>
+                    </label>
                   </div>
+
+                  {agents.length > 0 && (
+                    <div
+                      data-testid="settings-muted-agents-list"
+                      className="p-3 border control-radius space-y-2"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-mono-tech text-[10px] font-semibold tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+                          PER-AGENT BACKGROUND COMPLETION ALERTS
+                        </span>
+                        <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                          {(draft.notificationsBackup.mutedAgentIds ?? []).length} muted
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {agents.map((ag) => {
+                          const mutedIds = draft.notificationsBackup.mutedAgentIds ?? [];
+                          const isMuted = mutedIds.includes(ag.id);
+                          const agentDisabled =
+                            ag.notifyOnCompletion === false ||
+                            ag.toolPolicy?.notifyOnCompletion === false;
+                          return (
+                            <button
+                              key={ag.id}
+                              type="button"
+                              data-testid={`settings-mute-agent-${ag.id}`}
+                              onClick={() => {
+                                const next = isMuted
+                                  ? mutedIds.filter((id) => id !== ag.id)
+                                  : [...mutedIds, ag.id];
+                                updateSection('notificationsBackup', { mutedAgentIds: next });
+                              }}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-115"
+                              style={{
+                                backgroundColor: isMuted ? 'var(--status-warning-bg)' : 'var(--bg-input)',
+                                borderColor: isMuted ? 'var(--status-warning-border)' : 'var(--border-subtle)',
+                                color: isMuted ? 'var(--status-warning-text)' : 'var(--text-primary)',
+                              }}
+                              title={
+                                isMuted
+                                  ? `Click to unmute ${ag.name} completion notifications`
+                                  : `Click to mute ${ag.name} completion notifications`
+                              }
+                            >
+                              <span>{ag.name}</span>
+                              <span className="text-[9px] uppercase opacity-80">
+                                {isMuted ? 'MUTED' : agentDisabled ? 'AGENT OFF' : 'ON'}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                     <label className="space-y-1">
                       <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>MOBILE PUSH ADAPTER</span>

@@ -57,6 +57,57 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+function toSafeAssetUrl(rawUrl: string): string | undefined {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('/\\')) return undefined;
+  if (!trimmed.startsWith('/') && !/^https?:\/\//i.test(trimmed)) {
+    return undefined;
+  }
+  try {
+    const baseOrigin =
+      typeof window !== 'undefined' &&
+      window.location?.origin &&
+      window.location.origin !== 'null'
+        ? window.location.origin
+        : 'http://127.0.0.1';
+    const parsed = new URL(trimmed, baseOrigin);
+    const protocol =
+      parsed.protocol === 'https:'
+        ? 'https:'
+        : parsed.protocol === 'http:'
+          ? 'http:'
+          : null;
+    if (!protocol || parsed.username || parsed.password) return undefined;
+    const host = parsed.host;
+    if (!host) return undefined;
+    if (/["'&<>\\]/.test(host)) return undefined;
+    const safePath = parsed.pathname
+      .split('/')
+      .map((seg) => {
+        try {
+          return encodeURIComponent(decodeURIComponent(seg));
+        } catch {
+          return encodeURIComponent(seg);
+        }
+      })
+      .join('/');
+    if (!safePath.startsWith('/') || safePath.startsWith('//')) {
+      return undefined;
+    }
+    const queryParts: string[] = [];
+    parsed.searchParams.forEach((value, key) => {
+      queryParts.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`);
+    });
+    const query = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
+    if (trimmed.startsWith('/')) {
+      return parsed.origin === baseOrigin ? `${safePath}${query}` : undefined;
+    }
+    return `${protocol}//${host}${safePath}${query}`;
+  } catch {
+    return undefined;
+  }
+}
+
 export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
   const [scope, setScope] = useState<'workspace' | 'shared' | 'agent_workspace'>('workspace');
   const [currentDir, setCurrentDir] = useState<string>('');
@@ -207,8 +258,10 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
   };
 
   const downloadUrl = (entry: EnvironmentFileEntry) =>
-    buildAuthenticatedAssetUrl(
-      `/api/env/${encodeURIComponent(agent.id)}/files/content?scope=${scope}&path=${encodeURIComponent(entry.path)}&download=1`,
+    toSafeAssetUrl(
+      buildAuthenticatedAssetUrl(
+        `/api/env/${encodeURIComponent(agent.id)}/files/content?scope=${encodeURIComponent(scope)}&path=${encodeURIComponent(entry.path)}&download=1`,
+      ),
     );
 
   const isIsolated = agent.environment?.mode === 'isolated_desktop';
@@ -459,8 +512,10 @@ export function FilesPanel({ agent, fileChangeTick }: FilesPanelProps) {
           <div className="flex-1 overflow-auto p-2.5">
             {preview.isImage ? (
               <img
-                src={buildAuthenticatedAssetUrl(
-                  `/api/env/${encodeURIComponent(agent.id)}/files/content?scope=${preview.entry.scope}&path=${encodeURIComponent(preview.entry.path)}`,
+                src={toSafeAssetUrl(
+                  buildAuthenticatedAssetUrl(
+                    `/api/env/${encodeURIComponent(agent.id)}/files/content?scope=${encodeURIComponent(preview.entry.scope)}&path=${encodeURIComponent(preview.entry.path)}`,
+                  ),
                 )}
                 alt={preview.entry.name}
                 className="max-w-full max-h-[320px] object-contain mx-auto"

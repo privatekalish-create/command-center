@@ -40,7 +40,7 @@ export interface BrowserTargetInspection {
 }
 
 const FINANCIAL_LABEL_RE =
-  /\b(checkout|place\s*order|pay\s*now|complete\s*purchase|buy\s*now|confirm\s*payment|submit\s*order|authorize\s*payment|transfer\s*funds|wire\s*transfer|send\s*money|send\s*payment|zelle|venmo|ach\s*transfer|make\s*a?\s*payment|pay\s*bill|confirm\s*transfer|withdraw|deposit\s*funds|trade|buy\s*shares|sell\s*shares)\b/i;
+  /\b(checkout|place\s*order|pay\s*now|complete\s*purchase|buy\s*now|confirm\s*payment|submit\s*order|authorize\s*payment|transfer\s*funds|wire\s*transfer|send\s*money|send\s*payment|zelle|venmo|ach\s*transfer|make(?:\s+a\s+|\s*)payment|pay\s*bill|confirm\s*transfer|withdraw|deposit\s*funds|trade|buy\s*shares|sell\s*shares)\b/i;
 
 const DESTRUCTIVE_LABEL_RE =
   /\b(delete|remove|close\s*account|terminate|cancel\s*subscription|permanently\s*delete|wipe|erase|purge|revoke|destroy|deactivate)\b/i;
@@ -246,7 +246,7 @@ export async function captureSnapshotWithRefs(page: Page): Promise<BrowserSnapsh
       return true;
     };
 
-    const escapeAttr = (v) => String(v || '').replace(/"/g, '\\\\"');
+    const escapeAttr = (v) => String(v || '').replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"');
 
     const pickSelector = (el) => {
       if (el.id) return '#' + CSS.escape(el.id);
@@ -464,7 +464,8 @@ export async function inspectLocatorRisk(
       const inputType = tag === 'input' ? ((h as HTMLInputElement).type || 'text').toLowerCase() : '';
       const buttonType = tag === 'button' ? (h.getAttribute('type') || '').toLowerCase() : '';
       const aria = h.getAttribute('aria-label') || '';
-      const labelEl = h.id ? document.querySelector('label[for="' + h.id.replace(/"/g, '\\"') + '"]') : null;
+      const escapedId = h.id ? h.id.replace(/\\/g, '\\\\').replace(/"/g, '\\"') : '';
+      const labelEl = escapedId ? document.querySelector('label[for="' + escapedId + '"]') : null;
       const rawLabel =
         aria ||
         (labelEl ? labelEl.textContent || '' : '') ||

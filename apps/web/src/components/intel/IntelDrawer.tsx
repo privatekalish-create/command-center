@@ -1,36 +1,46 @@
-import { memo, useEffect, useRef, useState } from 'react';
-import type {
-  AgentBrainSnapshot,
-  AgentRecord,
-  ApprovalRecord,
-  AuditLogRecord,
-  BrowserProfileRecord,
-  DesktopContainerState,
-  EnvActivityItem,
-  JobRecord,
-  MemoryItem,
-  MemoryTier,
-  ResolveApprovalInput,
-  SkillFile,
-  TerminalSessionState,
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  normalizeTaughtSkillSteps,
+  parseTaughtSkillWorkflowBlock,
+  type AgentBrainSnapshot,
+  type AgentRecord,
+  type ApprovalRecord,
+  type AuditLogRecord,
+  type BrowserProfileRecord,
+  type DesktopContainerState,
+  type EnvActivityItem,
+  type JobRecord,
+  type MemoryItem,
+  type MemoryTier,
+  type ReplayTaughtSkillResult,
+  type ResolveApprovalInput,
+  type SkillFile,
+  type TaughtSkillStep,
+  type TaughtSkillWorkflow,
+  type TerminalSessionState,
 } from '@command-center/shared';
 import {
   Activity,
   Check,
   ChevronDown,
+  ChevronRight,
   FileCode2,
   FolderOpen,
   Globe,
   History,
+  Loader2,
   Monitor,
   Pencil,
   Pin,
+  Play,
   Plus,
+  RotateCcw,
   Save,
   Search,
   Square,
   TerminalSquare,
   Trash2,
+  Video,
   X,
 } from 'lucide-react';
 import { api } from '../../lib/api.js';
@@ -39,6 +49,11 @@ import { ActivityPanel } from '../env/ActivityPanel.js';
 import { FilesPanel } from '../env/FilesPanel.js';
 import { LiveDesktopPanel } from '../env/LiveDesktopPanel.js';
 import { TerminalPanel } from '../env/TerminalPanel.js';
+import {
+  TaughtSkillLastRunBadge,
+  TaughtSkillStepEditor,
+  TaughtSkillTargetBadge,
+} from '../teach/TaughtSkillStepEditor.js';
 import { BrowserPanel } from './BrowserPanel.js';
 
 export type IntelTab = 'desktop' | 'browser' | 'terminal' | 'files' | 'activity' | 'soul' | 'memory' | 'orders' | 'ops';
@@ -70,6 +85,8 @@ interface IntelDrawerProps {
   onRefreshBrain: (agentId: string) => Promise<void>;
   onCancelJob: (jobId: string) => void;
   onResolveApproval: (approvalId: string, input: ResolveApprovalInput) => Promise<void>;
+  onReRecordTaughtSkill?: (workflow: TaughtSkillWorkflow) => void;
+  onOpenTeachModal?: () => void;
 }
 
 const SOUL_PRESETS = [
@@ -117,6 +134,8 @@ export const IntelDrawer = memo(function IntelDrawer({
   onRefreshBrain,
   onCancelJob,
   onResolveApproval,
+  onReRecordTaughtSkill,
+  onOpenTeachModal,
 }: IntelDrawerProps) {
   const [soulDraft, setSoulDraft] = useState('');
   const [agentsDraft, setAgentsDraft] = useState('');
@@ -138,6 +157,18 @@ export const IntelDrawer = memo(function IntelDrawer({
   const [skillDraftContent, setSkillDraftContent] = useState('');
   const [skillActionBusy, setSkillActionBusy] = useState<string | null>(null);
   const [skillActionError, setSkillActionError] = useState<string | null>(null);
+
+  // Taught skills (durable replayable workflows) state
+  const [taughtSkills, setTaughtSkills] = useState<TaughtSkillWorkflow[]>([]);
+  const [expandedTaughtId, setExpandedTaughtId] = useState<string | null>(null);
+  const [editingTaughtId, setEditingTaughtId] = useState<string | null>(null);
+  const [editTaughtName, setEditTaughtName] = useState('');
+  const [editTaughtDesc, setEditTaughtDesc] = useState('');
+  const [editTaughtSteps, setEditTaughtSteps] = useState<TaughtSkillStep[]>([]);
+  const [replayingTaughtId, setReplayingTaughtId] = useState<string | null>(null);
+  const [savingTaughtId, setSavingTaughtId] = useState<string | null>(null);
+  const [taughtReplayResults, setTaughtReplayResults] = useState<Record<string, ReplayTaughtSkillResult>>({});
+  const [taughtError, setTaughtError] = useState<string | null>(null);
   const [drawerWidthMode, setDrawerWidthMode] = useState<'normal' | 'wide' | 'fullscreen'>('normal');
   const [splitPct, setSplitPct] = useState<number>(() => {
     try {
@@ -241,7 +272,25 @@ export const IntelDrawer = memo(function IntelDrawer({
   useEffect(() => {
     setEditingSkillFilename(null);
     setSkillDraftContent('');
+    setExpandedTaughtId(null);
+    setEditingTaughtId(null);
+    setTaughtError(null);
   }, [brain?.agentId]);
+
+  const loadTaughtSkills = useCallback(async (agentIdToLoad: string) => {
+    try {
+      const list = await api.listTaughtSkills(agentIdToLoad);
+      setTaughtSkills(list);
+    } catch {
+      // Fall back to workflows parsed directly from brain.skills
+      setTaughtSkills([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open || !agent?.id || activeTab !== 'orders') return;
+    void loadTaughtSkills(agent.id);
+  }, [open, agent?.id, activeTab, brain?.skills, loadTaughtSkills]);
 
   useEffect(() => {
     if (!saveNotice) return;
@@ -391,6 +440,96 @@ export const IntelDrawer = memo(function IntelDrawer({
       setSkillActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSkillActionBusy(null);
+    }
+  };
+
+  // Merge API taught skills with any structured workflows parsed from brain.skills
+  const mergedTaughtSkills: TaughtSkillWorkflow[] = (() => {
+    const byKey = new Map<string, TaughtSkillWorkflow>();
+    for (const wf of taughtSkills) {
+      byKey.set(wf.filename || wf.id, wf);
+    }
+    for (const s of brain?.skills ?? []) {
+      const parsed = s.workflow ?? parseTaughtSkillWorkflowBlock(s.content);
+      if (parsed) {
+        const key = parsed.filename || s.filename || parsed.id;
+        if (!byKey.has(key)) {
+          byKey.set(key, { ...parsed, filename: parsed.filename || s.filename });
+        }
+      }
+    }
+    return Array.from(byKey.values());
+  })();
+
+  const handleStartEditTaughtSkill = (wf: TaughtSkillWorkflow) => {
+    setExpandedTaughtId(wf.id);
+    setEditingTaughtId(wf.id);
+    setEditTaughtName(wf.name);
+    setEditTaughtDesc(wf.description ?? '');
+    setEditTaughtSteps(normalizeTaughtSkillSteps(wf.steps));
+    setTaughtError(null);
+  };
+
+  const handleSaveTaughtSkill = async (wf: TaughtSkillWorkflow) => {
+    if (!agent || savingTaughtId) return;
+    setSavingTaughtId(wf.id);
+    setTaughtError(null);
+    try {
+      const skillKey = wf.filename || wf.name || wf.id;
+      const updated = await api.updateTaughtSkill(agent.id, skillKey, {
+        name: editTaughtName.trim() || wf.name,
+        description: editTaughtDesc.trim(),
+        steps: normalizeTaughtSkillSteps(editTaughtSteps),
+      });
+      setTaughtSkills((prev) => {
+        const exists = prev.some((x) => x.id === wf.id || (x.filename && x.filename === wf.filename));
+        if (exists) {
+          return prev.map((x) =>
+            x.id === wf.id || (x.filename && x.filename === wf.filename)
+              ? updated ?? { ...wf, name: editTaughtName.trim() || wf.name, description: editTaughtDesc.trim(), steps: editTaughtSteps }
+              : x,
+          );
+        }
+        return [updated ?? { ...wf, steps: editTaughtSteps }, ...prev];
+      });
+      setEditingTaughtId(null);
+      await onRefreshBrain(agent.id);
+      setSaveNotice(`Saved taught skill "${editTaughtName.trim() || wf.name}"`);
+    } catch (err) {
+      setTaughtError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingTaughtId(null);
+    }
+  };
+
+  const handleReplayTaughtSkill = async (wf: TaughtSkillWorkflow) => {
+    if (!agent || replayingTaughtId) return;
+    setReplayingTaughtId(wf.id);
+    setExpandedTaughtId(wf.id);
+    setTaughtError(null);
+    try {
+      const skillKey = wf.filename || wf.name || wf.id;
+      const result = await api.replayTaughtSkill(agent.id, skillKey);
+      setTaughtReplayResults((prev) => ({ ...prev, [wf.id]: result }));
+      setTaughtSkills((prev) => {
+        const exists = prev.some((x) => x.id === wf.id || (x.filename && x.filename === wf.filename));
+        if (exists) {
+          return prev.map((x) =>
+            x.id === wf.id || (x.filename && x.filename === wf.filename)
+              ? { ...x, lastRun: result.lastRun }
+              : x,
+          );
+        }
+        return [{ ...wf, lastRun: result.lastRun }, ...prev];
+      });
+      await onRefreshBrain(agent.id);
+      setSaveNotice(
+        `Replayed "${wf.name}" (${result.lastRun.status}: ${result.lastRun.stepsExecuted} steps)`,
+      );
+    } catch (err) {
+      setTaughtError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setReplayingTaughtId(null);
     }
   };
 
@@ -946,6 +1085,275 @@ export const IntelDrawer = memo(function IntelDrawer({
                   color: 'var(--text-primary)',
                 }}
               />
+            </div>
+
+            {/* Taught Skills — Inspect, Edit & Replay (#103, #105) */}
+            <div
+              data-testid="rules-taught-skills-section"
+              className="flex flex-col gap-2 pt-2 border-t min-w-0"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="font-mono-tech text-[10px] font-semibold tracking-[0.14em]" style={{ color: 'var(--accent-primary)' }}>
+                  TAUGHT SKILLS ({mergedTaughtSkills.length})
+                </span>
+                {onOpenTeachModal && (
+                  <button
+                    type="button"
+                    data-testid="rules-open-teach-modal-btn"
+                    onClick={onOpenTeachModal}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer hover:brightness-115"
+                    style={{
+                      borderColor: 'var(--border-default)',
+                      backgroundColor: 'var(--accent-bg)',
+                      color: 'var(--accent-primary)',
+                    }}
+                  >
+                    <Video className="w-3 h-3" />
+                    Teach / Record
+                  </button>
+                )}
+              </div>
+
+              {taughtError && (
+                <div
+                  className="px-2.5 py-1.5 border control-radius text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--status-danger-bg)',
+                    borderColor: 'var(--status-danger)',
+                    color: 'var(--status-danger-text)',
+                  }}
+                >
+                  {taughtError}
+                </div>
+              )}
+
+              {mergedTaughtSkills.length === 0 ? (
+                <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  No replayable taught skills recorded yet. Use <strong>Teach a Task</strong> in the composer or click <strong>Teach / Record</strong> to capture a workflow.
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2 min-w-0">
+                  {mergedTaughtSkills.map((wf) => {
+                    const isExpanded = expandedTaughtId === wf.id;
+                    const isEditing = editingTaughtId === wf.id;
+                    const isReplaying = replayingTaughtId === wf.id;
+                    const isSaving = savingTaughtId === wf.id;
+                    const replayRes = taughtReplayResults[wf.id];
+                    return (
+                      <div
+                        key={wf.id}
+                        data-testid={`taught-skill-card-${wf.filename || wf.id}`}
+                        className="p-2.5 border control-radius flex flex-col gap-2 min-w-0"
+                        style={{
+                          borderColor: isExpanded ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                          backgroundColor: 'var(--bg-elevated)',
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setExpandedTaughtId(isExpanded ? null : wf.id)}
+                          className="w-full text-left flex items-start gap-1.5 cursor-pointer min-w-0"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="w-3.5 h-3.5 mt-0.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 mt-0.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+                          )}
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+                              <span className="text-[11.5px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                                {wf.name}
+                              </span>
+                              <TaughtSkillTargetBadge targetKind={wf.targetKind} />
+                              <span
+                                className="px-1.5 py-0.5 border rounded font-mono-tech text-[8.5px]"
+                                style={{
+                                  borderColor: 'var(--border-subtle)',
+                                  color: 'var(--text-muted)',
+                                }}
+                              >
+                                {wf.steps.length} step{wf.steps.length === 1 ? '' : 's'}
+                              </span>
+                            </div>
+                            <div className="flex items-center flex-wrap gap-1.5">
+                              <TaughtSkillLastRunBadge lastRun={wf.lastRun} replaying={isReplaying} />
+                            </div>
+                            {wf.lastRun?.summary && (
+                              <div className="text-[10.5px] break-words" style={{ color: 'var(--text-secondary)' }}>
+                                {wf.lastRun.summary}
+                              </div>
+                            )}
+                          </div>
+                        </button>
+
+                        <div className="flex items-center flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`replay-taught-skill-${wf.filename || wf.id}`}
+                            disabled={isReplaying || isSaving}
+                            onClick={() => void handleReplayTaughtSkill(wf)}
+                            className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-45"
+                            style={{
+                              borderColor: 'var(--status-success)',
+                              backgroundColor: 'var(--status-success-bg)',
+                              color: 'var(--status-success)',
+                            }}
+                          >
+                            {isReplaying ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Play className="w-3 h-3 fill-current" />
+                            )}
+                            {isReplaying ? 'Replaying…' : 'Replay'}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`edit-taught-skill-${wf.filename || wf.id}`}
+                            disabled={isReplaying || isSaving}
+                            onClick={() => handleStartEditTaughtSkill(wf)}
+                            className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-45"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-input)',
+                              color: 'var(--accent-primary)',
+                            }}
+                          >
+                            <Pencil className="w-3 h-3" />
+                            Edit Steps
+                          </button>
+                          {onReRecordTaughtSkill && (
+                            <button
+                              type="button"
+                              data-testid={`rerecord-taught-skill-${wf.filename || wf.id}`}
+                              disabled={isReplaying || isSaving}
+                              onClick={() => onReRecordTaughtSkill(wf)}
+                              className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-45"
+                              style={{
+                                borderColor: 'var(--border-subtle)',
+                                backgroundColor: 'var(--bg-input)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              Re-record
+                            </button>
+                          )}
+                        </div>
+
+                        {isExpanded && (
+                          <div className="pt-2 border-t space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
+                            {isEditing ? (
+                              <div className="space-y-2">
+                                <input
+                                  value={editTaughtName}
+                                  onChange={(e) => setEditTaughtName(e.target.value)}
+                                  placeholder="Skill name"
+                                  className="w-full px-2 py-1 border text-[11px] outline-none"
+                                  style={{
+                                    backgroundColor: 'var(--bg-input)',
+                                    borderColor: 'var(--border-subtle)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                />
+                                <input
+                                  value={editTaughtDesc}
+                                  onChange={(e) => setEditTaughtDesc(e.target.value)}
+                                  placeholder="Description"
+                                  className="w-full px-2 py-1 border text-[11px] outline-none"
+                                  style={{
+                                    backgroundColor: 'var(--bg-input)',
+                                    borderColor: 'var(--border-subtle)',
+                                    color: 'var(--text-primary)',
+                                  }}
+                                />
+                                <TaughtSkillStepEditor
+                                  steps={editTaughtSteps}
+                                  targetKind={wf.targetKind}
+                                  onChange={setEditTaughtSteps}
+                                  compact
+                                />
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingTaughtId(null)}
+                                    className="px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer"
+                                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`save-taught-skill-${wf.filename || wf.id}`}
+                                    disabled={isSaving}
+                                    onClick={() => void handleSaveTaughtSkill(wf)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-45"
+                                    style={{
+                                      borderColor: 'var(--accent-primary)',
+                                      backgroundColor: 'var(--accent-bg-strong)',
+                                      color: 'var(--accent-primary)',
+                                    }}
+                                  >
+                                    <Save className="w-3 h-3" />
+                                    {isSaving ? 'Saving…' : 'Save Steps'}
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <TaughtSkillStepEditor
+                                steps={wf.steps}
+                                targetKind={wf.targetKind}
+                                onChange={() => {}}
+                                readOnly
+                                compact
+                              />
+                            )}
+
+                            {replayRes && replayRes.stepResults.length > 0 && (
+                              <div
+                                className="p-2 border control-radius space-y-1"
+                                style={{
+                                  backgroundColor: 'var(--bg-input)',
+                                  borderColor: 'var(--border-subtle)',
+                                }}
+                              >
+                                <div className="font-mono-tech text-[9.5px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                                  REPLAY STEPS ({replayRes.lastRun.stepsExecuted}/{replayRes.stepResults.length})
+                                </div>
+                                {replayRes.stepResults.map((sr) => (
+                                  <div
+                                    key={`${sr.stepId}-${sr.order}`}
+                                    className="flex items-center justify-between gap-2 font-mono-tech text-[9.5px]"
+                                  >
+                                    <span className="truncate" style={{ color: 'var(--text-primary)' }}>
+                                      #{sr.order + 1} {sr.action}
+                                      {sr.detail ? ` · ${sr.detail}` : ''}
+                                      {sr.error ? ` — ${sr.error}` : ''}
+                                    </span>
+                                    <span
+                                      className="shrink-0 uppercase font-semibold"
+                                      style={{
+                                        color:
+                                          sr.status === 'success'
+                                            ? 'var(--status-success)'
+                                            : sr.status === 'failed'
+                                              ? 'var(--status-danger-text)'
+                                              : 'var(--text-muted)',
+                                      }}
+                                    >
+                                      {sr.status}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="flex flex-col gap-2 pt-2 border-t min-w-0" style={{ borderColor: 'var(--border-subtle)' }}>

@@ -186,7 +186,17 @@ async function main(): Promise<void> {
       assert.ok(session1.pairCode.startsWith('ccpair_'));
       assert.match(session1.manualCode, /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/);
       assert.equal(session1.remoteAuthEnabled, true);
-      assert.ok(session1.urls.includes('https://my-host.tail1234.ts.net'));
+      assert.ok(
+        session1.urls.some((candidate) => {
+          try {
+            const parsed = new URL(candidate);
+            return parsed.origin === 'https://my-host.tail1234.ts.net';
+          } catch {
+            return false;
+          }
+        }),
+        `Expected https://my-host.tail1234.ts.net in pairing URLs: ${JSON.stringify(session1.urls)}`,
+      );
 
       const decoded = decodeQrPayload(session1.qrPayload);
       assert.equal(decoded.v, 1);

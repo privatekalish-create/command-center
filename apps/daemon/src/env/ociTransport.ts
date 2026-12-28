@@ -642,8 +642,14 @@ export class OciHttpEngineClient implements OciEngineTransport {
   }
 
   async execCommand(containerId: string, opts: OciExecOptions): Promise<OciExecResult> {
+    const MIN_EXEC_TIMEOUT_MS = 1_000;
+    const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
+    const MAX_EXEC_TIMEOUT_MS = 300_000;
     const maxBytes = opts.maxOutputBytes ?? 128 * 1024;
-    const timeoutMs = Math.min(Math.max(opts.timeoutMs ?? 60_000, 1_000), 300_000);
+    const rawTimeout = Number(opts.timeoutMs);
+    const timeoutMs = Number.isFinite(rawTimeout)
+      ? Math.min(Math.max(MIN_EXEC_TIMEOUT_MS, Math.trunc(rawTimeout)), MAX_EXEC_TIMEOUT_MS)
+      : DEFAULT_EXEC_TIMEOUT_MS;
     const wrappedCmd = opts.pidTag
       ? ['/bin/sh', '-c', `echo $$ > /tmp/cc-exec-${opts.pidTag}.pid; exec "$@"`, '_', ...opts.cmd]
       : opts.cmd;
@@ -768,7 +774,17 @@ export class OciHttpEngineClient implements OciEngineTransport {
       };
 
       opts.signal?.addEventListener('abort', abortHandler, { once: true });
-      const timeoutTimer = setTimeout(abortHandler, timeoutMs);
+      const boundedTimeoutMs = Math.min(
+        Math.max(
+          MIN_EXEC_TIMEOUT_MS,
+          Number.isFinite(timeoutMs) ? Math.trunc(timeoutMs) : DEFAULT_EXEC_TIMEOUT_MS,
+        ),
+        MAX_EXEC_TIMEOUT_MS,
+      );
+      if (boundedTimeoutMs > MAX_EXEC_TIMEOUT_MS) {
+        throw new RangeError(`Exec timeout exceeds maximum (${MAX_EXEC_TIMEOUT_MS}ms)`);
+      }
+      const timeoutTimer = setTimeout(abortHandler, boundedTimeoutMs);
       timeoutTimer.unref?.();
 
       req = http.request(

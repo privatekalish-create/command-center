@@ -519,30 +519,37 @@ export function computeAgentContextUsage(
     session.lastProviderInputTokens > 0;
   if (hasProviderUsage && hasContext) {
     const usageAtMs = session.lastUsageAt ? new Date(session.lastUsageAt).getTime() : 0;
-    const postUsageMessages = usageAtMs
-      ? uncompacted.filter((m) => new Date(m.createdAt).getTime() > usageAtMs)
-      : [];
+    const postUsageMessages =
+      usageAtMs && Number.isFinite(usageAtMs)
+        ? uncompacted.filter((m) => new Date(m.createdAt).getTime() > usageAtMs)
+        : [];
     const postDelta =
       postUsageMessages.length > 0
-        ? estimateSessionTokens(postUsageMessages, null, { stepsByMessageId })
+        ? estimateSessionTokens(postUsageMessages, null, {
+            stepsByMessageId,
+            systemBaselineTokens: 0,
+            includeHistoricalSteps,
+          })
         : 0;
-    currentTokens = session.lastProviderInputTokens! + postDelta;
+    currentTokens = Math.max(0, Math.round(session.lastProviderInputTokens! + postDelta));
     usageSource = 'provider';
   }
 
-  let bdSystem = systemBaselineTokens;
-  let bdSummary = compactedSummaryTokens;
-  let bdMessages = messagesAndMediaTokens;
+  currentTokens = Math.max(0, Math.round(currentTokens));
+  let bdSystem = Math.max(0, Math.round(systemBaselineTokens));
+  let bdSummary = Math.max(0, Math.round(compactedSummaryTokens));
+  let bdMessages = Math.max(0, Math.round(messagesAndMediaTokens));
   let providerOverheadTokens = 0;
+  const reconciledEstimated = bdSystem + bdSummary + bdMessages;
 
   if (usageSource === 'provider') {
-    if (currentTokens >= estimatedTotalTokens) {
-      providerOverheadTokens = Math.max(0, currentTokens - estimatedTotalTokens);
-    } else if (estimatedTotalTokens > 0) {
-      const ratio = currentTokens / estimatedTotalTokens;
-      bdSystem = Math.max(0, Math.floor(systemBaselineTokens * ratio));
-      bdSummary = Math.max(0, Math.floor(compactedSummaryTokens * ratio));
-      bdMessages = Math.max(0, Math.floor(messagesAndMediaTokens * ratio));
+    if (currentTokens >= reconciledEstimated) {
+      providerOverheadTokens = currentTokens - reconciledEstimated;
+    } else if (reconciledEstimated > 0) {
+      const ratio = currentTokens / reconciledEstimated;
+      bdSystem = Math.max(0, Math.floor(bdSystem * ratio));
+      bdSummary = Math.max(0, Math.floor(bdSummary * ratio));
+      bdMessages = Math.max(0, Math.floor(bdMessages * ratio));
       const remainder = currentTokens - (bdSystem + bdSummary + bdMessages);
       if (remainder !== 0) {
         if (messagesAndMediaTokens > 0 && bdMessages + remainder >= 0) {
@@ -557,6 +564,12 @@ export function computeAgentContextUsage(
       }
       providerOverheadTokens = 0;
     }
+  }
+
+  // Hard invariant (#110): totalTokens === sum of the 4 breakdown buckets (exact integer sum)
+  const breakdownSum = bdSystem + bdSummary + bdMessages + providerOverheadTokens;
+  if (breakdownSum !== currentTokens) {
+    currentTokens = breakdownSum;
   }
 
   const maxContextTokens = effective.maxContextTokens ?? providerCtx;

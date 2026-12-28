@@ -345,19 +345,28 @@ class MockOciTransport implements OciEngineTransport {
   }
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 async function startFixtureWebServer(): Promise<{ baseUrl: string; close: () => Promise<void> }> {
   const srv = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (url.pathname === '/set-cookie') {
       const val = url.searchParams.get('v') ?? 'none';
       res.setHeader('Set-Cookie', `cc_iso=${encodeURIComponent(val)}; Path=/; Max-Age=86400; HttpOnly`);
-      res.setHeader('Content-Type', 'text/html');
-      res.end(`<html><body>COOKIE_SET:${val}</body></html>`);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end('<html><body>COOKIE_SET</body></html>');
       return;
     }
     if (url.pathname === '/read-cookie') {
-      res.setHeader('Content-Type', 'text/html');
-      res.end(`<html><body>COOKIE_VAL:${req.headers.cookie ?? ''}</body></html>`);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end(`<html><body>COOKIE_VAL:${escapeHtml(req.headers.cookie ?? '')}</body></html>`);
       return;
     }
     if (url.pathname === '/login') {

@@ -317,33 +317,68 @@ function resolveProviderAndModel(params: {
   return { primaryProviderId: pool[0].id, modelOverride };
 }
 
+function extractMarkdownFrontmatter(rawContent: string): { frontmatter: string; bodyStart: number } | null {
+  let start = 0;
+  if (rawContent.startsWith('---\r\n')) {
+    start = 5;
+  } else if (rawContent.startsWith('---\n')) {
+    start = 4;
+  } else {
+    return null;
+  }
+  let idx = start;
+  while (idx < rawContent.length) {
+    const nl = rawContent.indexOf('\n', idx);
+    if (nl === -1) return null;
+    const lineEnd = nl > start && rawContent[nl - 1] === '\r' ? nl - 1 : nl;
+    const afterNl = nl + 1;
+    if (rawContent.startsWith('---', afterNl)) {
+      const frontmatter = rawContent.slice(start, lineEnd);
+      let bodyStart = afterNl + 3;
+      if (rawContent.startsWith('\r\n', bodyStart)) bodyStart += 2;
+      else if (rawContent.startsWith('\n', bodyStart)) bodyStart += 1;
+      return { frontmatter, bodyStart };
+    }
+    idx = afterNl;
+  }
+  return null;
+}
+
 function parseMarkdownDefinition(rawContent: string): {
   meta: Record<string, unknown>;
   body: string;
 } {
-  const fmMatch = rawContent.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  const fm = extractMarkdownFrontmatter(rawContent);
   const meta: Record<string, unknown> = {};
   let body = rawContent;
 
-  if (fmMatch) {
-    body = rawContent.slice(fmMatch[0].length);
-    const lines = fmMatch[1].split(/\r?\n/);
+  if (fm) {
+    body = rawContent.slice(fm.bodyStart);
+    const lines = fm.frontmatter.split(/\r?\n/);
     let currentListKey: string | null = null;
     for (const line of lines) {
-      const listItem = line.match(/^\s*-\s+(.+)$/);
-      if (listItem && currentListKey) {
-        const arr = Array.isArray(meta[currentListKey]) ? (meta[currentListKey] as unknown[]) : [];
-        arr.push(listItem[1].trim().replace(/^["']|["']$/g, ''));
-        meta[currentListKey] = arr;
-        continue;
+      const trimmedLeft = line.trimStart();
+      if (
+        currentListKey &&
+        trimmedLeft.startsWith('-') &&
+        trimmedLeft.length > 1 &&
+        (trimmedLeft[1] === ' ' || trimmedLeft[1] === '\t')
+      ) {
+        const listVal = trimmedLeft.slice(1).trim();
+        if (listVal) {
+          const arr = Array.isArray(meta[currentListKey]) ? (meta[currentListKey] as unknown[]) : [];
+          arr.push(listVal.replace(/^["']|["']$/g, ''));
+          meta[currentListKey] = arr;
+          continue;
+        }
       }
-      const kv = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
-      if (!kv) {
+      const colonIdx = line.indexOf(':');
+      const key = colonIdx > 0 ? line.slice(0, colonIdx) : '';
+      if (!key || !/^[a-zA-Z0-9_-]+$/.test(key)) {
         currentListKey = null;
         continue;
       }
-      const key = kv[1];
-      const rawVal = kv[2].trim();
+      const rawVal = line.slice(colonIdx + 1).trim();
       if (!rawVal) {
         currentListKey = key;
         meta[key] = [];
@@ -381,14 +416,38 @@ function splitMarkdownSections(body: string): {
   memories: ImportedMemorySeed[];
 } {
   let title: string | null = null;
-  const h1 = body.match(/^#\s+(.+)$/m);
-  if (h1) title = h1[1].trim();
+  const lines = body.split(/\r?\n/);
+  for (const line of lines) {
+    if (line.startsWith('#') && line.length > 1 && (line[1] === ' ' || line[1] === '\t')) {
+      const h1Text = line.slice(1).trim();
+      if (h1Text) {
+        title = h1Text;
+        break;
+      }
+    }
+  }
 
-  const sections: Array<{ heading: string; content: string }> = [];
-  const headingRe = /^##\s+(.+)$/gm;
-  const matches = Array.from(body.matchAll(headingRe));
+  const preambleLines: string[] = [];
+  const rawSections: Array<{ heading: string; contentLines: string[] }> = [];
+  let currentSection: { heading: string; contentLines: string[] } | null = null;
 
-  if (matches.length === 0) {
+  for (const line of lines) {
+    if (line.startsWith('##') && line.length > 2 && (line[2] === ' ' || line[2] === '\t')) {
+      const headingText = line.slice(2).trim();
+      if (headingText) {
+        currentSection = { heading: headingText.toLowerCase(), contentLines: [] };
+        rawSections.push(currentSection);
+        continue;
+      }
+    }
+    if (currentSection) {
+      currentSection.contentLines.push(line);
+    } else {
+      preambleLines.push(line);
+    }
+  }
+
+  if (rawSections.length === 0) {
     return {
       title,
       soulMd: '',
@@ -398,15 +457,11 @@ function splitMarkdownSections(body: string): {
     };
   }
 
-  const preamble = body.slice(0, matches[0].index ?? 0).trim();
-  for (let i = 0; i < matches.length; i += 1) {
-    const start = (matches[i].index ?? 0) + matches[i][0].length;
-    const end = i + 1 < matches.length ? (matches[i + 1].index ?? body.length) : body.length;
-    sections.push({
-      heading: matches[i][1].trim().toLowerCase(),
-      content: body.slice(start, end).trim(),
-    });
-  }
+  const preamble = preambleLines.join('\n').trim();
+  const sections = rawSections.map((sec) => ({
+    heading: sec.heading,
+    content: sec.contentLines.join('\n').trim(),
+  }));
 
   const soulParts: string[] = [];
   const agentParts: string[] = preamble ? [preamble] : [];
@@ -419,9 +474,16 @@ function splitMarkdownSections(body: string): {
     } else if (/(memory|memories|facts|knowledge)/i.test(sec.heading)) {
       memoryParts.push(`## ${sec.heading}\n${sec.content}`);
       for (const line of sec.content.split(/\r?\n/)) {
-        const bullet = line.match(/^\s*[-*]\s+(.+)$/);
-        if (bullet && bullet[1].trim()) {
-          memories.push({ category: 'imported', content: bullet[1].trim().slice(0, 4000) });
+        const trimmedLine = line.trimStart();
+        if (
+          (trimmedLine.startsWith('-') || trimmedLine.startsWith('*')) &&
+          trimmedLine.length > 1 &&
+          (trimmedLine[1] === ' ' || trimmedLine[1] === '\t')
+        ) {
+          const bulletText = trimmedLine.slice(1).trim();
+          if (bulletText) {
+            memories.push({ category: 'imported', content: bulletText.slice(0, 4000) });
+          }
         }
       }
     } else {

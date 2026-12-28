@@ -365,7 +365,21 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
   public getHomeHostDir(agentId: string): string {
     const safeId = agentId.replace(/[^a-zA-Z0-9._-]/g, '_');
-    return path.join(this.agentsDir, safeId, 'desktop-home');
+    if (!safeId || safeId === '.' || safeId === '..') {
+      throw new SandboxViolationError(`Invalid agentId for desktop home: ${agentId}`);
+    }
+    const agentsRoot = fs.existsSync(this.agentsDir)
+      ? fs.realpathSync(this.agentsDir)
+      : path.resolve(this.agentsDir);
+    const agentRoot = path.resolve(agentsRoot, safeId);
+    if (!agentRoot.startsWith(agentsRoot + path.sep)) {
+      throw new SandboxViolationError(`Desktop home escape rejected: ${agentId}`);
+    }
+    const homeDir = path.resolve(agentRoot, 'desktop-home');
+    if (!homeDir.startsWith(agentRoot + path.sep)) {
+      throw new SandboxViolationError(`Desktop home escape rejected: ${agentId}`);
+    }
+    return homeDir;
   }
 
   public ensureHomeDirs(agentId: string): string {
@@ -1615,13 +1629,24 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     this.terminalSessions.delete(agentId);
     this.activityByAgent.delete(agentId);
     if (opts?.removeHomeDir) {
-      const agentRoot = path.dirname(this.getHomeHostDir(agentId));
-      try {
-        if (fs.existsSync(agentRoot)) {
-          fs.rmSync(agentRoot, { recursive: true, force: true });
+      const safeId = agentId.replace(/[^a-zA-Z0-9._-]/g, '_');
+      if (safeId && safeId !== '.' && safeId !== '..') {
+        const agentsRoot = fs.existsSync(this.agentsDir)
+          ? fs.realpathSync(this.agentsDir)
+          : path.resolve(this.agentsDir);
+        const agentRoot = path.resolve(agentsRoot, safeId);
+        if (agentRoot.startsWith(agentsRoot + path.sep)) {
+          try {
+            if (fs.existsSync(agentRoot)) {
+              const realAgentRoot = fs.realpathSync(agentRoot);
+              if (realAgentRoot.startsWith(agentsRoot + path.sep)) {
+                fs.rmSync(realAgentRoot, { recursive: true, force: true });
+              }
+            }
+          } catch {
+            // ignore locked files
+          }
         }
-      } catch {
-        // ignore locked files
       }
     }
   }
@@ -2281,8 +2306,9 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     if (!state.containerId) throw new Error('Container unavailable');
     const xdoKeys = keys
       .trim()
-      .split(/\s*\+\s*/)
-      .map((k) => {
+      .split('+')
+      .map((rawKey) => {
+        const k = rawKey.trim();
         const lk = k.toLowerCase();
         if (lk === 'ctrl' || lk === 'control') return 'ctrl';
         if (lk === 'alt') return 'alt';

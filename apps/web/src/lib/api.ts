@@ -54,6 +54,7 @@ import type {
   ImportAgentInput,
   ImportAgentReport,
   JobRecord,
+  MarkFeedbackCompletionSeenInput,
   McpServerRecord,
   MemoryItem,
   MessageActivityStep,
@@ -63,6 +64,8 @@ import type {
   PairDeviceResponse,
   PairedDeviceRecord,
   PairingSessionResponse,
+  ReplayTaughtSkillInput,
+  ReplayTaughtSkillResult,
   SandboxPolicySettings,
   SandboxRegistrySnapshot,
   ModelCatalogEntry,
@@ -87,6 +90,7 @@ import type {
   SubscriptionUsageSummary,
   SweepTablesInput,
   SweepTablesResult,
+  TaughtSkillWorkflow,
   TeachRecordingRecord,
   TelemetryAnalytics,
   AgentApprovalMode,
@@ -107,6 +111,7 @@ import type {
   UpdateRemoteAccessInput,
   UpdateRoutineInput,
   UpdateSharedTableInput,
+  UpdateTaughtSkillWorkflowInput,
   UpdateVaultEntryInput,
   UpdateWebhookInput,
   UploadAttachmentInput,
@@ -156,14 +161,18 @@ export function normalizeHostBaseUrl(raw: string): string {
     const cleanPath = parsed.pathname.replace(/\/+$/, '');
     return `${parsed.protocol}//${parsed.host}${cleanPath}`;
   } catch {
-    return trimmed.replace(/\/+$/, '');
+    return '';
   }
 }
 
 export function isAllowedHostUrl(url: string): { ok: boolean; reason?: string } {
-  const normalized = normalizeHostBaseUrl(url);
-  if (!normalized) {
+  const trimmed = url.trim();
+  if (!trimmed) {
     return { ok: false, reason: 'Host URL is required.' };
+  }
+  const normalized = normalizeHostBaseUrl(trimmed);
+  if (!normalized) {
+    return { ok: false, reason: 'Invalid host URL format.' };
   }
   let parsed: URL;
   try {
@@ -880,6 +889,26 @@ export const api = {
     ),
   deleteTeachRecording: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/teach/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listTaughtSkills: (agentId: string) =>
+    apiFetch<{ skills: TaughtSkillWorkflow[] }>(
+      `/api/agents/${encodeURIComponent(agentId)}/taught-skills`,
+    ).then((r) => r.skills),
+  updateTaughtSkill: (agentId: string, skillName: string, patch: UpdateTaughtSkillWorkflowInput) =>
+    apiFetch<{ skill: SkillFile; workflow: TaughtSkillWorkflow }>(
+      `/api/agents/${encodeURIComponent(agentId)}/taught-skills/${encodeURIComponent(skillName)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ).then((r) => r.workflow),
+  replayTaughtSkill: (agentId: string, skillName: string, input?: ReplayTaughtSkillInput) =>
+    apiFetch<ReplayTaughtSkillResult>(
+      `/api/agents/${encodeURIComponent(agentId)}/taught-skills/${encodeURIComponent(skillName)}/replay`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input ?? {}),
+      },
+    ),
 
   // Shared Structured Tables
   listTables: () => apiFetch<{ tables: SharedTableRecord[] }>('/api/tables').then((r) => r.tables),
@@ -1107,6 +1136,22 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify({ repo }),
+      },
+    ),
+  markFeedbackCompletionSeen: (id: string) =>
+    apiFetch<{ ok: boolean; report: FeedbackReportRecord; unseenCompletedCount: number }>(
+      `/api/feedback/${encodeURIComponent(id)}/mark-seen`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    ),
+  markAllFeedbackCompletionsSeen: (input?: MarkFeedbackCompletionSeenInput) =>
+    apiFetch<{ ok: boolean; markedCount: number; unseenCompletedCount: number }>(
+      '/api/feedback/mark-all-seen',
+      {
+        method: 'POST',
+        body: JSON.stringify(input ?? { markAll: true }),
       },
     ),
 

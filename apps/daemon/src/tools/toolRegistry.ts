@@ -10,6 +10,7 @@ import {
 } from '@command-center/shared';
 import type { RoutineScheduler } from '../automation/routineScheduler.js';
 import type { BrowserManager } from '../browser/browserManager.js';
+import type { TeachRecorder } from '../browser/teachRecorder.js';
 import type { ComposioService } from '../connectors/composioService.js';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
@@ -38,6 +39,7 @@ import {
   BUILTIN_TOOL_CATALOG,
   executeBuiltInTool,
   getBuiltInToolMeta,
+  type BuiltInExecutionContext,
   type DelegateTaskHandler,
   type InboxWakeHandler,
 } from './builtinTools.js';
@@ -85,7 +87,9 @@ const LAZY_INTENT_GROUPS: ReadonlyArray<{ match: RegExp; prefixes: string[] }> =
   { match: /\b(composio|oauth|gmail|slack|notion|github|linear|jira|calendar|toolkit)\b/i, prefixes: ['composio_'] },
   { match: /\b(dashboard|widget|chart|kpi)\b/i, prefixes: ['dashboard_'] },
   { match: /\b(table|tables|row|column|schema|spreadsheet|scratch|sweep|cleanup)\b/i, prefixes: ['table_'] },
-  { match: /\b(skill|skills|procedure|learned|taught|propose)\b/i, prefixes: ['skill_'] },
+  { match: /\b(skill|skills|procedure|learned|taught|propose|replay|workflow)\b/i, prefixes: ['skill_', 'taught_skill_'] },
+  { match: /\b(search|lookup|look up|google|duckduckgo|internet|online|web|news|current|latest|find online)\b/i, prefixes: ['web_search'] },
+  { match: /\b(changelog|version|release|releases|whats new|what's new|shipped|upgrade|update notes)\b/i, prefixes: ['app_get_changelog'] },
   { match: /\b(bug|feature|feedback|report|issue)\b/i, prefixes: ['feedback_'] },
   { match: /\b(routine|cron|schedule|webhook|automation)\b/i, prefixes: ['routine_', 'webhook_'] },
   { match: /\b(theme|appearance|wallpaper|background|color|accent|density)\b/i, prefixes: ['ui_'] },
@@ -112,10 +116,24 @@ export function capToolOutputWithOverflow(
   const relPath = `.tool-overflow/${safeCall}-${safeTool}.txt`;
   let savedPath: string | undefined;
   try {
-    const filesDir = path.join(opts.workspaceDir, 'files');
-    const overflowDir = path.join(filesDir, '.tool-overflow');
+    const baseReal = fs.realpathSync(opts.workspaceDir);
+    const filesDir = path.resolve(baseReal, 'files');
+    if (!filesDir.startsWith(baseReal + path.sep)) {
+      throw new Error('Overflow files directory outside workspace');
+    }
+    const overflowDir = path.resolve(filesDir, '.tool-overflow');
+    if (!overflowDir.startsWith(filesDir + path.sep)) {
+      throw new Error('Overflow directory outside files root');
+    }
     fs.mkdirSync(overflowDir, { recursive: true });
-    const target = path.join(filesDir, relPath);
+    const overflowReal = fs.realpathSync(overflowDir);
+    if (!overflowReal.startsWith(baseReal + path.sep)) {
+      throw new Error('Overflow directory symlink escape rejected');
+    }
+    const target = path.resolve(overflowReal, `${safeCall}-${safeTool}.txt`);
+    if (!target.startsWith(overflowReal + path.sep)) {
+      throw new Error('Overflow file path escape rejected');
+    }
     fs.writeFileSync(target, output, 'utf-8');
     savedPath = relPath;
   } catch {
@@ -126,11 +144,12 @@ export function capToolOutputWithOverflow(
   const buf = Buffer.from(output, 'utf-8');
   const head = buf.subarray(0, headBytes).toString('utf-8');
   const tail = buf.subarray(Math.max(headBytes, buf.length - tailBytes)).toString('utf-8');
+  const omittedBytes = Math.max(0, totalBytes - headBytes - tailBytes);
   const pointer = savedPath
     ? `Full output (${totalBytes.toLocaleString()} bytes) saved to \`${savedPath}\` — inspect with workspace_read_file (startLine/endLine or byteOffset).`
     : `Output truncated from ${totalBytes.toLocaleString()} bytes.`;
   return {
-    output: `${head}\n\n... [${Math.max(0, totalBytes - headBytes - tailBytes).toLocaleString()} bytes omitted — ${pointer}] ...\n\n${tail}`,
+    output: `${head}\n\n... [OUTPUT_ELIDED: ${omittedBytes.toLocaleString()} bytes omitted — ${pointer} Re-verify before claiming success.] ...\n\n${tail}`,
     overflowPath: savedPath,
   };
 }
@@ -138,6 +157,7 @@ export function capToolOutputWithOverflow(
 export class ToolRegistry {
   private defaultInboxWakeHandler?: InboxWakeHandler;
   private routineScheduler?: RoutineScheduler;
+  private teachRecorder?: TeachRecorder;
 
   constructor(
     private readonly store: CommandCenterStore,
@@ -162,6 +182,10 @@ export class ToolRegistry {
 
   setRoutineScheduler(scheduler: RoutineScheduler): void {
     this.routineScheduler = scheduler;
+  }
+
+  setTeachRecorder(recorder: TeachRecorder): void {
+    this.teachRecorder = recorder;
   }
 
   filterToolsForTurn(
@@ -896,7 +920,7 @@ export class ToolRegistry {
       let quietExitReason: string | undefined;
 
       if (source === 'builtin') {
-        const res = await executeBuiltInTool(rawToolName, executedArgs, {
+        const execCtx: BuiltInExecutionContext & { teachRecorder?: TeachRecorder } = {
           agent,
           store: this.store,
           workspaces: this.workspaces,
@@ -916,13 +940,15 @@ export class ToolRegistry {
           router: this.router,
           composioService: this.composioService,
           routineScheduler: this.routineScheduler,
+          teachRecorder: this.teachRecorder,
           availableToolsForSearch: this.listAllowedToolsForAgent(agent, {
             channelKind,
             quietExitEnabled: turnQuietExitEnabled,
           }),
           onActivateTools,
           onInboxMessageSent: onInboxMessageSent ?? this.defaultInboxWakeHandler,
-        });
+        };
+        const res = await executeBuiltInTool(rawToolName, executedArgs, execCtx);
         rawOutput = res.output;
         isTainted = res.tainted;
         mutatedBrain = res.mutatedBrain;

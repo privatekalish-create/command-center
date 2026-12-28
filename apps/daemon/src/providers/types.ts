@@ -20,6 +20,8 @@ export interface ToolCallRef {
   callId: string;
   name: string;
   args: Record<string, unknown>;
+  argsParseError?: string;
+  rawArgsText?: string;
 }
 
 export interface MessageImagePart {
@@ -105,6 +107,8 @@ export type TurnEvent =
       kind?: string;
       title?: string;
       args: Record<string, unknown>;
+      argsParseError?: string;
+      rawArgsText?: string;
     }
   | {
       type: 'tool_call_updated';

@@ -1,3 +1,19 @@
+import { z } from 'zod';
+
+export const ChangelogChangesSchema = z.object({
+  added: z.array(z.string()).optional(),
+  changed: z.array(z.string()).optional(),
+  fixed: z.array(z.string()).optional(),
+});
+export type ChangelogChanges = z.infer<typeof ChangelogChangesSchema>;
+
+export const ChangelogEntrySchema = z.object({
+  version: z.string(),
+  date: z.string(),
+  title: z.string(),
+  changes: ChangelogChangesSchema,
+});
+
 export interface ChangelogEntry {
   version: string;
   date: string;
@@ -8,6 +24,22 @@ export interface ChangelogEntry {
     fixed?: string[];
   };
 }
+
+export const AppChangelogQuerySchema = z.object({
+  version: z.string().trim().min(1).max(40).optional(),
+  limit: z.number().int().min(1).max(50).default(5),
+  query: z.string().trim().max(200).optional(),
+});
+export type AppChangelogQuery = z.infer<typeof AppChangelogQuerySchema>;
+
+export const AppChangelogResponseSchema = z.object({
+  currentVersion: z.string(),
+  version: z.string(),
+  totalEntries: z.number().int().min(0),
+  returnedEntries: z.number().int().min(0),
+  entries: z.array(ChangelogEntrySchema),
+});
+export type AppChangelogResponse = z.infer<typeof AppChangelogResponseSchema>;
 
 export const APP_VERSION = '0.21.0';
 
@@ -884,3 +916,81 @@ export const CHANGELOG: ChangelogEntry[] = [
     },
   },
 ];
+
+/**
+ * Queries the built-in app changelog cleanly for both REST routes and agent tools (#101).
+ */
+export function queryAppChangelog(opts?: {
+  version?: string;
+  limit?: number;
+  query?: string;
+}): AppChangelogResponse {
+  const normalizedVersion = opts?.version?.trim().replace(/^[vV]/, '') ?? '';
+  const needle = opts?.query?.trim().toLowerCase() ?? '';
+  const limit =
+    typeof opts?.limit === 'number' && Number.isFinite(opts.limit)
+      ? Math.min(50, Math.max(1, Math.trunc(opts.limit)))
+      : 5;
+
+  let filtered: ChangelogEntry[] = CHANGELOG;
+  if (normalizedVersion) {
+    filtered = filtered.filter((entry) => entry.version === normalizedVersion);
+  }
+  if (needle) {
+    filtered = filtered.filter((entry) => {
+      if (entry.version.toLowerCase().includes(needle)) return true;
+      if (entry.title.toLowerCase().includes(needle)) return true;
+      const buckets = [
+        ...(entry.changes.added ?? []),
+        ...(entry.changes.changed ?? []),
+        ...(entry.changes.fixed ?? []),
+      ];
+      return buckets.some((line) => line.toLowerCase().includes(needle));
+    });
+  }
+
+  const entries = normalizedVersion ? filtered : filtered.slice(0, limit);
+  return {
+    currentVersion: APP_VERSION,
+    version: APP_VERSION,
+    totalEntries: CHANGELOG.length,
+    returnedEntries: entries.length,
+    entries,
+  };
+}
+
+/**
+ * Finds the most recent built-in changelog entry that references `#<issueNumber>`.
+ */
+export function findChangelogEntryForIssue(issueNumber: number): ChangelogEntry | null {
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) return null;
+  const tag = `#${issueNumber}`;
+  const isWordChar = (ch: string | undefined): boolean =>
+    Boolean(ch && /[0-9a-zA-Z_]/.test(ch));
+
+  const containsIssueTag = (text: string): boolean => {
+    let idx = text.indexOf(tag);
+    while (idx !== -1) {
+      const before = idx > 0 ? text[idx - 1] : undefined;
+      const after = text[idx + tag.length];
+      if (!isWordChar(before) && !isWordChar(after)) {
+        return true;
+      }
+      idx = text.indexOf(tag, idx + tag.length);
+    }
+    return false;
+  };
+
+  for (const entry of CHANGELOG) {
+    if (containsIssueTag(entry.title)) return entry;
+    const lines = [
+      ...(entry.changes.added ?? []),
+      ...(entry.changes.changed ?? []),
+      ...(entry.changes.fixed ?? []),
+    ];
+    if (lines.some(containsIssueTag)) {
+      return entry;
+    }
+  }
+  return null;
+}

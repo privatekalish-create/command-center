@@ -92,7 +92,11 @@ export function normalizeHost(raw: string): string {
   } catch {
     // fall through
   }
-  return cleaned.replace(/^\/+|\/+$/g, '').split('/')[0].split(':')[0];
+  let start = 0;
+  let end = cleaned.length;
+  while (start < end && cleaned[start] === '/') start += 1;
+  while (end > start && cleaned[end - 1] === '/') end -= 1;
+  return cleaned.slice(start, end).split('/')[0].split(':')[0];
 }
 
 export function domainMatchesScope(hostname: string, domainScope: string | null): boolean {

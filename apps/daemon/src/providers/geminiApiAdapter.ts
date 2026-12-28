@@ -13,6 +13,7 @@ import {
   resolveProviderApiKey,
 } from './providerCatalog.js';
 import { SlotSemaphore } from './slotSemaphore.js';
+import { parseToolCallArguments } from './toolCallValidation.js';
 import type {
   AgentTurnRequest,
   HealthCheckResult,
@@ -305,11 +306,30 @@ export class GeminiApiAdapter implements ModelProviderAdapter {
         if (Array.isArray(chunk.functionCalls)) {
           for (const fc of chunk.functionCalls) {
             if (!fc.name) continue;
+            const rawFcArgs = fc.args as unknown;
+            let parsedArgs: Record<string, unknown> = {};
+            let argsParseError: string | undefined;
+            let rawArgsText: string | undefined;
+            if (rawFcArgs === undefined || rawFcArgs === null) {
+              parsedArgs = {};
+            } else if (typeof rawFcArgs === 'string') {
+              const p = parseToolCallArguments(rawFcArgs);
+              parsedArgs = p.args;
+              argsParseError = p.parseError;
+              rawArgsText = rawFcArgs;
+            } else if (typeof rawFcArgs === 'object' && !Array.isArray(rawFcArgs)) {
+              parsedArgs = rawFcArgs as Record<string, unknown>;
+            } else {
+              parsedArgs = { _raw: rawFcArgs };
+              argsParseError = 'Tool arguments must be a JSON object.';
+              rawArgsText = JSON.stringify(rawFcArgs);
+            }
             yield {
               type: 'tool_call_requested',
               callId: fc.id ?? `gfc-${Date.now()}-${fcIdx++}`,
               name: fc.name,
-              args: (fc.args as Record<string, unknown>) ?? {},
+              args: parsedArgs,
+              ...(argsParseError ? { argsParseError, rawArgsText } : {}),
             };
           }
         }

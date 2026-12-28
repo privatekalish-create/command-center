@@ -56,12 +56,19 @@ function sanitizeSkillFilename(filename: string): string {
   return clean;
 }
 
+function trimChar(input: string, ch: string): string {
+  let start = 0;
+  let end = input.length;
+  while (start < end && input[start] === ch) start += 1;
+  while (end > start && input[end - 1] === ch) end -= 1;
+  return input.slice(start, end);
+}
+
 function deriveSkillFilename(name: string): string {
-  const slug = name
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 64);
+  const slug = trimChar(
+    name.toLowerCase().replace(/[^a-z0-9._-]+/g, '-'),
+    '-',
+  ).slice(0, 64);
   return `${slug || 'skill'}.md`;
 }
 
@@ -71,6 +78,41 @@ function cleanFrontmatterScalar(raw: string): string {
 
 function unquoteYamlScalar(raw: string): string {
   return raw.trim().replace(/^["']|["']$/g, '');
+}
+
+function extractFrontmatter(content: string): { frontmatter: string; bodyStart: number } | null {
+  let start = 0;
+  if (content.startsWith('---\r\n')) {
+    start = 5;
+  } else if (content.startsWith('---\n')) {
+    start = 4;
+  } else {
+    return null;
+  }
+  let idx = start;
+  while (idx < content.length) {
+    const nl = content.indexOf('\n', idx);
+    if (nl === -1) return null;
+    const lineEnd = nl > start && content[nl - 1] === '\r' ? nl - 1 : nl;
+    const afterNl = nl + 1;
+    if (content.startsWith('---', afterNl)) {
+      const frontmatter = content.slice(start, lineEnd);
+      let bodyStart = afterNl + 3;
+      if (content.startsWith('\r\n', bodyStart)) bodyStart += 2;
+      else if (content.startsWith('\n', bodyStart)) bodyStart += 1;
+      return { frontmatter, bodyStart };
+    }
+    idx = afterNl;
+  }
+  return null;
+}
+
+function parseFrontmatterLine(line: string): { key: string; value: string } | null {
+  const colonIdx = line.indexOf(':');
+  if (colonIdx <= 0) return null;
+  const key = line.slice(0, colonIdx);
+  if (!/^[a-zA-Z0-9_-]+$/.test(key)) return null;
+  return { key, value: line.slice(colonIdx + 1).trim() };
 }
 
 function parseSkillMetadata(
@@ -84,37 +126,62 @@ function parseSkillMetadata(
   triggerSummary?: string;
 } {
   const fallbackName = filename.replace(/\.md$/i, '').replace(/[-_]+/g, ' ');
-  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-  if (fmMatch) {
-    const body = fmMatch[1];
-    const nameMatch = body.match(/^name:\s*(.+)$/m);
-    const descMatch = body.match(/^description:\s*(.+)$/m);
-    const provMatch = body.match(/^provenance:\s*(.+)$/m);
-    const statusMatch = body.match(/^status:\s*(.+)$/m);
-    const triggerMatch = body.match(/^(?:trigger|triggerSummary):\s*(.+)$/m);
+  const fm = extractFrontmatter(content);
+  if (fm) {
+    let nameVal: string | undefined;
+    let descVal: string | undefined;
+    let provVal: string | undefined;
+    let statusVal: string | undefined;
+    let triggerVal: string | undefined;
 
-    const rawProv = provMatch ? unquoteYamlScalar(provMatch[1]).toLowerCase() : '';
+    for (const line of fm.frontmatter.split(/\r?\n/)) {
+      const parsed = parseFrontmatterLine(line);
+      if (!parsed || !parsed.value) continue;
+      if (parsed.key === 'name' && nameVal === undefined) {
+        nameVal = parsed.value;
+      } else if (parsed.key === 'description' && descVal === undefined) {
+        descVal = parsed.value;
+      } else if (parsed.key === 'provenance' && provVal === undefined) {
+        provVal = parsed.value;
+      } else if (parsed.key === 'status' && statusVal === undefined) {
+        statusVal = parsed.value;
+      } else if ((parsed.key === 'trigger' || parsed.key === 'triggerSummary') && triggerVal === undefined) {
+        triggerVal = parsed.value;
+      }
+    }
+
+    const rawProv = provVal ? unquoteYamlScalar(provVal).toLowerCase() : '';
     const provenance: SkillProvenance | undefined =
       rawProv === 'manual' || rawProv === 'taught' || rawProv === 'learned'
         ? rawProv
         : undefined;
 
-    const rawStatus = statusMatch ? unquoteYamlScalar(statusMatch[1]).toLowerCase() : '';
+    const rawStatus = statusVal ? unquoteYamlScalar(statusVal).toLowerCase() : '';
     const status: SkillStatus = rawStatus === 'proposed' ? 'proposed' : 'active';
 
-    const triggerRaw = triggerMatch ? unquoteYamlScalar(triggerMatch[1]) : '';
+    const triggerRaw = triggerVal ? unquoteYamlScalar(triggerVal) : '';
 
     return {
-      name: nameMatch ? unquoteYamlScalar(nameMatch[1]) : fallbackName,
-      description: descMatch ? unquoteYamlScalar(descMatch[1]) : 'Agent procedure file',
+      name: nameVal ? unquoteYamlScalar(nameVal) : fallbackName,
+      description: descVal ? unquoteYamlScalar(descVal) : 'Agent procedure file',
       ...(provenance ? { provenance } : {}),
       status,
       ...(triggerRaw ? { triggerSummary: triggerRaw } : {}),
     };
   }
-  const headingMatch = content.match(/^#\s+(.+)$/m);
+
+  let heading: string | null = null;
+  for (const line of content.split(/\r?\n/)) {
+    if (line.startsWith('#') && line.length > 1 && (line[1] === ' ' || line[1] === '\t')) {
+      const text = line.slice(1).trim();
+      if (text) {
+        heading = text;
+        break;
+      }
+    }
+  }
   return {
-    name: headingMatch ? headingMatch[1].trim() : fallbackName,
+    name: heading ?? fallbackName,
     description: 'Reusable SKILL.md procedure',
     status: 'active',
   };
@@ -134,20 +201,19 @@ function serializeSkillContent(
   );
   if (!hasOverrides) return rawContent;
 
-  const fmMatch = rawContent.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  const fm = extractFrontmatter(rawContent);
   const existingFields = new Map<string, string>();
   const extraLines: string[] = [];
   let body = rawContent;
 
-  if (fmMatch) {
-    body = rawContent.slice(fmMatch[0].length);
-    for (const line of fmMatch[1].split(/\r?\n/)) {
-      const m = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
-      if (m) {
-        const key = m[1];
-        const normKey = key === 'triggerSummary' ? 'trigger' : key;
+  if (fm) {
+    body = rawContent.slice(fm.bodyStart);
+    for (const line of fm.frontmatter.split(/\r?\n/)) {
+      const parsed = parseFrontmatterLine(line);
+      if (parsed) {
+        const normKey = parsed.key === 'triggerSummary' ? 'trigger' : parsed.key;
         if (['name', 'description', 'provenance', 'status', 'trigger'].includes(normKey)) {
-          existingFields.set(normKey, unquoteYamlScalar(m[2]));
+          existingFields.set(normKey, unquoteYamlScalar(parsed.value));
         } else {
           extraLines.push(line);
         }
@@ -179,7 +245,13 @@ function serializeSkillContent(
   }
   fmLines.push(...extraLines);
 
-  const trimmedBody = body.replace(/^\r?\n+/, '');
+  let bodyIdx = 0;
+  while (bodyIdx < body.length) {
+    if (body[bodyIdx] === '\r' && body[bodyIdx + 1] === '\n') bodyIdx += 2;
+    else if (body[bodyIdx] === '\n') bodyIdx += 1;
+    else break;
+  }
+  const trimmedBody = body.slice(bodyIdx);
   return `---\n${fmLines.join('\n')}\n---\n\n${trimmedBody}`;
 }
 
@@ -290,9 +362,9 @@ export class WorkspaceManager {
     if (!/^[a-z0-9-]+$/.test(slug)) {
       throw new SandboxViolationError(`Invalid workspace slug: ${slug}`);
     }
-    const candidate = path.resolve(this.workspacesRoot, slug);
     const rootReal = fs.realpathSync(this.workspacesRoot);
-    if (!isWithinBase(rootReal, candidate)) {
+    const candidate = path.resolve(rootReal, slug);
+    if (!candidate.startsWith(rootReal + path.sep) || !isWithinBase(rootReal, candidate)) {
       throw new SandboxViolationError(`Workspace escape rejected: ${slug}`);
     }
     return candidate;
@@ -344,7 +416,10 @@ export class WorkspaceManager {
 
   hasWorkspaceDir(slug: string): boolean {
     if (!/^[a-z0-9-]+$/.test(slug)) return false;
-    return fs.existsSync(path.resolve(this.workspacesRoot, slug));
+    const rootReal = fs.realpathSync(this.workspacesRoot);
+    const candidate = path.resolve(rootReal, slug);
+    if (!candidate.startsWith(rootReal + path.sep)) return false;
+    return fs.existsSync(candidate);
   }
 
   deleteAgentWorkspace(workspaceDir: string): boolean {
@@ -360,36 +435,60 @@ export class WorkspaceManager {
   }
 
   ensureAgentWorkspace(slug: string, defaults: WorkspaceDefaults): string {
+    const rootReal = fs.realpathSync(this.workspacesRoot);
     const dir = this.getWorkspaceDir(slug);
-    const skillsDir = path.join(dir, 'skills');
-    const filesDir = path.join(dir, 'files');
+    const resolvedDir = path.resolve(dir);
+    if (!resolvedDir.startsWith(rootReal + path.sep)) {
+      throw new SandboxViolationError(`Workspace escape rejected: ${slug}`);
+    }
+
+    const skillsDir = path.resolve(resolvedDir, 'skills');
+    if (!skillsDir.startsWith(rootReal + path.sep) || !skillsDir.startsWith(resolvedDir + path.sep)) {
+      throw new SandboxViolationError('Skills directory escape rejected');
+    }
+    const filesDir = path.resolve(resolvedDir, 'files');
+    if (!filesDir.startsWith(rootReal + path.sep) || !filesDir.startsWith(resolvedDir + path.sep)) {
+      throw new SandboxViolationError('Files directory escape rejected');
+    }
     fs.mkdirSync(skillsDir, { recursive: true });
     fs.mkdirSync(filesDir, { recursive: true });
 
-    const soulPath = path.join(dir, 'SOUL.md');
+    const soulPath = path.resolve(resolvedDir, 'SOUL.md');
+    if (!soulPath.startsWith(rootReal + path.sep) || !soulPath.startsWith(resolvedDir + path.sep)) {
+      throw new SandboxViolationError('SOUL.md path escape rejected');
+    }
     if (!fs.existsSync(soulPath)) {
       fs.writeFileSync(soulPath, defaults.soulMd, 'utf-8');
     }
 
-    const agentsPath = path.join(dir, 'AGENTS.md');
+    const agentsPath = path.resolve(resolvedDir, 'AGENTS.md');
+    if (!agentsPath.startsWith(rootReal + path.sep) || !agentsPath.startsWith(resolvedDir + path.sep)) {
+      throw new SandboxViolationError('AGENTS.md path escape rejected');
+    }
     if (!fs.existsSync(agentsPath)) {
       fs.writeFileSync(agentsPath, defaults.agentsMd, 'utf-8');
     }
 
-    const memoryPath = path.join(dir, 'MEMORY.md');
+    const memoryPath = path.resolve(resolvedDir, 'MEMORY.md');
+    if (!memoryPath.startsWith(rootReal + path.sep) || !memoryPath.startsWith(resolvedDir + path.sep)) {
+      throw new SandboxViolationError('MEMORY.md path escape rejected');
+    }
     if (!fs.existsSync(memoryPath)) {
       fs.writeFileSync(memoryPath, defaults.memoryMd, 'utf-8');
     }
 
     if (defaults.starterSkill) {
       const safeName = this.sanitizeFilename(defaults.starterSkill.filename);
-      const skillPath = path.join(skillsDir, safeName);
+      const skillPath = path.resolve(skillsDir, safeName);
+      if (!skillPath.startsWith(rootReal + path.sep) || !skillPath.startsWith(skillsDir + path.sep)) {
+        throw new SandboxViolationError(`Starter skill path escape rejected: ${safeName}`);
+      }
       if (!fs.existsSync(skillPath)) {
         fs.writeFileSync(skillPath, defaults.starterSkill.content, 'utf-8');
       }
     }
 
-    return dir;
+    return resolvedDir;
   }
 
   private sanitizeFilename(filename: string): string {
@@ -696,7 +795,11 @@ export class WorkspaceManager {
       err.statusCode = 413;
       throw err;
     }
-    const maxBytes = Math.max(1024, Math.min(262_144, Math.round(opts?.maxBytes ?? 65_536)));
+    const MAX_RANGE_READ_BYTES = 262_144;
+    const rawMaxBytes = Number(opts?.maxBytes);
+    const maxBytes = Number.isFinite(rawMaxBytes)
+      ? Math.min(Math.max(1024, Math.round(rawMaxBytes)), MAX_RANGE_READ_BYTES)
+      : 65_536;
     const useLineMode = opts?.startLine !== undefined || opts?.endLine !== undefined;
 
     if (useLineMode && opts?.byteOffset === undefined) {
@@ -732,8 +835,18 @@ export class WorkspaceManager {
       };
     }
 
-    const byteOffset = Math.max(0, Math.min(stat.size, Math.round(opts?.byteOffset ?? 0)));
-    const toRead = Math.max(0, Math.min(maxBytes, stat.size - byteOffset));
+    const rawByteOffset = Number(opts?.byteOffset);
+    const byteOffset = Number.isFinite(rawByteOffset)
+      ? Math.max(0, Math.min(stat.size, Math.round(rawByteOffset)))
+      : 0;
+    const remainingBytes = Math.max(0, stat.size - byteOffset);
+    const toRead = Math.min(
+      Math.max(0, Math.trunc(Math.min(maxBytes, remainingBytes))),
+      MAX_RANGE_READ_BYTES,
+    );
+    if (!Number.isFinite(toRead) || toRead < 0 || toRead > MAX_RANGE_READ_BYTES) {
+      throw new RangeError(`Ranged read size out of bounds: ${toRead}`);
+    }
     const buf = Buffer.alloc(toRead);
     let bytesRead = 0;
     if (toRead > 0) {
@@ -922,11 +1035,13 @@ export class WorkspaceManager {
   ): { storedName: string; workspaceRelPath: string; fullPath: string; sizeBytes: number } {
     const baseName = path.basename(rawFilename.replace(/\\/g, '/')).replace(/\0/g, '').trim() || 'file';
     const ext = path.extname(baseName).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 16);
-    const stem = path
-      .basename(baseName, path.extname(baseName))
-      .replace(/[^a-zA-Z0-9._-]+/g, '_')
-      .replace(/^_+|_+$/g, '')
-      .slice(0, 80) || 'attachment';
+    const stem =
+      trimChar(
+        path
+          .basename(baseName, path.extname(baseName))
+          .replace(/[^a-zA-Z0-9._-]+/g, '_'),
+        '_',
+      ).slice(0, 80) || 'attachment';
     const safeId = attachmentId.replace(/[^a-zA-Z0-9_-]/g, '');
     const storedName = `${safeId}-${stem}${ext}`;
     const workspaceRelPath = `attachments/${storedName}`;

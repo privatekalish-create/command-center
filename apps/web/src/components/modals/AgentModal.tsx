@@ -8,16 +8,19 @@ import {
   type BrowserProfileRecord,
   type ComposioStatusSnapshot,
   type ContainerEngineHealthStatus,
+  type EffectiveApprovalMode,
   type EnvironmentMode,
   type ImportAgentReport,
   type ModelCatalogEntry,
   type Portrait3dModelId,
   type ProviderRecord,
   type ReasoningEffort,
+  type SecuritySettings,
   type SharedFolderMountMode,
 } from '@command-center/shared';
-import { AlertTriangle, FileUp, Globe, Lock, Monitor, MousePointerClick, RefreshCw, ShieldAlert, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Bell, FileUp, Globe, Lock, Monitor, MousePointerClick, RefreshCw, ShieldAlert, Trash2, X } from 'lucide-react';
 import { api } from '../../lib/api.js';
+import { AgentApprovalPolicyControl } from '../console/ApprovalPolicyMatrixPanel.js';
 import {
   buildMirroredPortrait3dPayload,
   deleteSavedAgentPortrait3d,
@@ -38,6 +41,16 @@ interface AgentModalProps {
   editingAgent: AgentRecord | null;
   providers: ProviderRecord[];
   browserProfiles?: BrowserProfileRecord[];
+  globalDefaultApprovalMode?: EffectiveApprovalMode;
+  securitySettings?: Partial<
+    Pick<
+      SecuritySettings,
+      | 'smartAutoAlwaysAskShell'
+      | 'smartAutoAlwaysAskBrowserClick'
+      | 'smartAutoAlwaysAskOutsideWorkspace'
+    >
+  >;
+  globallyMutedAgentIds?: string[];
   initialSection?: 'general' | 'portrait';
   initialMode?: 'create' | 'edit' | 'import';
   onClose: () => void;
@@ -72,6 +85,9 @@ function AgentModalInner({
   editingAgent,
   providers,
   browserProfiles = [],
+  globalDefaultApprovalMode = 'manual',
+  securitySettings,
+  globallyMutedAgentIds = [],
   initialSection = 'general',
   initialMode,
   onClose,
@@ -120,6 +136,15 @@ function AgentModalInner({
   const [approvalMode, setApprovalMode] = useState<AgentApprovalMode>(
     () => editingAgent?.approvalMode ?? 'inherit_global',
   );
+  const [notifyOnCompletion, setNotifyOnCompletion] = useState<boolean>(() => {
+    if (typeof editingAgent?.notifyOnCompletion === 'boolean') {
+      return editingAgent.notifyOnCompletion;
+    }
+    if (typeof editingAgent?.toolPolicy?.notifyOnCompletion === 'boolean') {
+      return editingAgent.toolPolicy.notifyOnCompletion;
+    }
+    return true;
+  });
   const [maxToolSteps, setMaxToolSteps] = useState(() => {
     const rawMaxSteps = editingAgent?.toolPolicy?.maxToolSteps;
     return typeof rawMaxSteps === 'number' && Number.isFinite(rawMaxSteps)
@@ -293,6 +318,7 @@ function AgentModalInner({
           browserProfileId: browserProfileId || null,
           privacyStrict,
           approvalMode,
+          notifyOnCompletion,
           allowHostDesktopControl,
           environment: {
             mode: envMode,
@@ -305,6 +331,7 @@ function AgentModalInner({
             ...(editingAgent.toolPolicy ?? {}),
             ...(savedPortrait3d ? { portrait3d: savedPortrait3d } : {}),
             portrait3d: mirrored,
+            notifyOnCompletion,
             autoApproveBenignBrowserClicks,
             allowHostDesktopControl,
             maxToolSteps: Math.max(1, Math.min(100, Math.round(maxToolSteps || 20))),
@@ -339,6 +366,7 @@ function AgentModalInner({
           browserProfileId: browserProfileId || null,
           privacyStrict,
           approvalMode,
+          notifyOnCompletion,
           createIsolatedBrowser: browserProfileId ? false : createIsolatedBrowser,
           autoApproveBenignBrowserClicks,
           allowHostDesktopControl,
@@ -1290,28 +1318,45 @@ function AgentModalInner({
             </label>
           )}
 
-          <label className="block space-y-1">
-            <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
-              APPROVAL MODE (PER AGENT)
-            </span>
-            <select
-              data-testid="agent-approval-mode-select"
-              value={approvalMode}
-              onChange={(e) => setApprovalMode(e.target.value as AgentApprovalMode)}
-              className="w-full px-2 py-1.5 border outline-none text-[11px]"
-              style={{
-                backgroundColor: 'var(--bg-input)',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              <option value="inherit_global">Inherit Global Default</option>
-              <option value="manual">Manual (Ask before every mutating action)</option>
-              <option value="smart_auto">Smart Auto-Approve (Safe work auto-runs; unsafe always pauses)</option>
-              <option value="unrestricted">
-                Unrestricted (Auto-run all allowed tools; payment cards stay gated)
-              </option>
-            </select>
+          <AgentApprovalPolicyControl
+            configuredMode={approvalMode}
+            savedConfiguredMode={editingAgent?.approvalMode ?? 'inherit_global'}
+            globalDefault={globalDefaultApprovalMode}
+            strictness={securitySettings}
+            onChange={setApprovalMode}
+          />
+
+          <label
+            className="flex items-start gap-2.5 p-2.5 border control-radius cursor-pointer"
+            style={{
+              backgroundColor: notifyOnCompletion ? 'var(--bg-panel)' : 'var(--bg-input)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <input
+              type="checkbox"
+              data-testid="agent-notify-completion-toggle"
+              checked={notifyOnCompletion}
+              onChange={(e) => setNotifyOnCompletion(e.target.checked)}
+              className="mt-0.5"
+            />
+            <div>
+              <div
+                className="flex items-center gap-1.5 font-mono-tech text-[10px] font-semibold"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <Bell className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
+                NOTIFY ON BACKGROUND TASK COMPLETION
+              </div>
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Show an in-app toast and sidebar completion badge when this agent finishes a task while you are viewing another agent or channel.
+                {editingAgent && globallyMutedAgentIds.includes(editingAgent.id) && (
+                  <span style={{ color: 'var(--status-warning-text)' }}>
+                    {' '}Currently muted in Global Settings &gt; Alerts &amp; Backups.
+                  </span>
+                )}
+              </div>
+            </div>
           </label>
 
           <div

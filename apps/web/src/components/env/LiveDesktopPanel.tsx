@@ -58,6 +58,55 @@ const X11_MOD_KEYSYMS: Array<{ key: keyof StickyModifiers; sym: number }> = [
   { key: 'meta', sym: 0xffeb },
 ];
 
+const BASE64_FRAME_RE = /^[A-Za-z0-9+/=]+$/;
+
+function createSafeDesktopFrameUrl(mime: unknown, data: unknown): string | null {
+  if (typeof data !== 'string') return null;
+  const compact = data.replace(/\s+/g, '');
+  if (!compact || !BASE64_FRAME_RE.test(compact)) return null;
+  const normalizedMime = typeof mime === 'string' ? mime.trim().toLowerCase() : 'image/png';
+  let safeMime: 'image/png' | 'image/jpeg' | 'image/webp' | null = null;
+  if (normalizedMime === 'image/png' || mime === undefined || mime === null || mime === '') {
+    safeMime = 'image/png';
+  } else if (normalizedMime === 'image/jpeg' || normalizedMime === 'image/jpg') {
+    safeMime = 'image/jpeg';
+  } else if (normalizedMime === 'image/webp') {
+    safeMime = 'image/webp';
+  }
+  if (!safeMime) return null;
+  try {
+    const binary = window.atob(compact);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: safeMime });
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}
+
+function toSafeBlobFrameUrl(rawUrl: string | null): string | null {
+  if (!rawUrl || !rawUrl.startsWith('blob:')) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'blob:') return null;
+    const expectedOrigin =
+      typeof window !== 'undefined' &&
+      window.location?.origin &&
+      window.location.origin !== 'null'
+        ? window.location.origin
+        : null;
+    if (expectedOrigin && parsed.origin !== 'null' && parsed.origin !== expectedOrigin) {
+      return null;
+    }
+    return rawUrl;
+  } catch {
+    return null;
+  }
+}
+
 export function LiveDesktopPanel({
   agent,
   desktopState,
@@ -99,8 +148,26 @@ export function LiveDesktopPanel({
   const draggingRef = useRef(false);
   const lastMoveSentRef = useRef(0);
   const prevTakeOverRef = useRef(false);
+  const activeFrameUrlRef = useRef<string | null>(null);
   const stateUpdatedRef = useRef(onDesktopStateUpdated);
   stateUpdatedRef.current = onDesktopStateUpdated;
+
+  const updateFrameSrc = useCallback((nextUrl: string | null) => {
+    const prev = activeFrameUrlRef.current;
+    activeFrameUrlRef.current = nextUrl;
+    setFrameSrc(nextUrl);
+    if (prev && prev !== nextUrl) {
+      window.setTimeout(() => URL.revokeObjectURL(prev), 0);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      const cur = activeFrameUrlRef.current;
+      activeFrameUrlRef.current = null;
+      if (cur) URL.revokeObjectURL(cur);
+    };
+  }, []);
 
   const { isFullscreen, controlsVisible, toggleFullscreen, revealControls } = useFullscreenLandscape(rootRef);
 
@@ -117,7 +184,7 @@ export function LiveDesktopPanel({
   // Control WebSocket with exponential backoff + online/visibilitychange resume
   useEffect(() => {
     if (!isIsolated) return;
-    setFrameSrc(null);
+    updateFrameSrc(null);
     setWsReconnecting(false);
 
     let disposed = false;
@@ -171,7 +238,10 @@ export function LiveDesktopPanel({
           if (msg.type === 'state' && msg.state) {
             stateUpdatedRef.current(msg.state as DesktopContainerState);
           } else if (msg.type === 'frame' && typeof msg.data === 'string') {
-            setFrameSrc(`data:${String(msg.mime ?? 'image/png')};base64,${msg.data}`);
+            const nextFrameUrl = createSafeDesktopFrameUrl(msg.mime, msg.data);
+            if (nextFrameUrl) {
+              updateFrameSrc(nextFrameUrl);
+            }
           } else if (msg.type === 'input_ignored' && typeof msg.reason === 'string') {
             setError(msg.reason);
           } else if (msg.type === 'error' && typeof msg.message === 'string') {
@@ -223,7 +293,7 @@ export function LiveDesktopPanel({
       wsRef.current = null;
       cur?.close();
     };
-  }, [agent.id, isIsolated]);
+  }, [agent.id, isIsolated, updateFrameSrc]);
 
   // Auto-connect low-latency RFC 6143 RFB/VNC WebSocket stream with resume/network resilience
   useEffect(() => {
@@ -569,7 +639,7 @@ export function LiveDesktopPanel({
     setError(null);
     try {
       const next = await api.sleepDesktop(agent.id);
-      setFrameSrc(null);
+      updateFrameSrc(null);
       if (next) onDesktopStateUpdated(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -681,6 +751,7 @@ export function LiveDesktopPanel({
   };
   const pill = statusMeta[status] ?? statusMeta.asleep;
   const anyReconnecting = wsReconnecting || (status === 'running' && vncReconnecting && !vncConnected);
+  const safeFrameSrc = toSafeBlobFrameUrl(frameSrc);
 
   if (!isIsolated) {
     return (
@@ -1057,7 +1128,7 @@ export function LiveDesktopPanel({
       >
         <div
           className={
-            status === 'running' && (vncConnected || frameSrc)
+            status === 'running' && (vncConnected || safeFrameSrc)
               ? 'relative max-w-full max-h-full flex items-center justify-center will-change-transform'
               : 'hidden'
           }
@@ -1106,10 +1177,10 @@ export function LiveDesktopPanel({
             }}
           />
 
-          {status === 'running' && !vncConnected && frameSrc && (
+          {status === 'running' && !vncConnected && safeFrameSrc && (
             <img
               ref={imgRef}
-              src={frameSrc}
+              src={safeFrameSrc}
               alt={`${agent.name} isolated desktop`}
               draggable={false}
               className="max-w-full max-h-full w-auto h-auto block select-none"
@@ -1251,7 +1322,7 @@ export function LiveDesktopPanel({
               )}
             </div>
           </div>
-        ) : !(status === 'running' && (vncConnected || frameSrc)) ? (
+        ) : !(status === 'running' && (vncConnected || safeFrameSrc)) ? (
           <div className="p-4 max-w-sm text-center space-y-2">
             <Moon className="w-8 h-8 mx-auto opacity-60" style={{ color: 'var(--accent-primary)' }} />
             <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
@@ -1270,7 +1341,7 @@ export function LiveDesktopPanel({
         <LongPressRingIndicator ring={longPressRing} />
 
         {/* Floating Mobile Takeover Pill */}
-        {status === 'running' && (vncConnected || frameSrc) && (isTakeOver || isFullscreen) && (
+        {status === 'running' && (vncConnected || safeFrameSrc) && (isTakeOver || isFullscreen) && (
           <MobileTakeoverPill
             inputMode={inputMode}
             onInputModeChange={(next) => {

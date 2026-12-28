@@ -1,9 +1,17 @@
 import {
   AgentToolPolicySchema,
+  HOST_DESKTOP_TOOL_SET,
+  classifyActionClassForTool,
+  getApprovalDisposition,
+  getApprovalPolicyRule,
+  isHardFloorActionClass,
+  isHardFloorTool,
   normalizeAgentEnvironmentConfig,
+  resolveApprovalModeWithSource,
   type AgentMcpBindingRecord,
   type AgentRecord,
   type AgentToolPolicy,
+  type ApprovalActionClass,
   type RiskCategory,
   type RiskTier,
   type SecuritySettings,
@@ -11,7 +19,7 @@ import {
 import { HARD_APPROVAL_TIERS } from './riskClassifier.js';
 import { classifyToolSafety, resolveEffectiveApprovalMode } from './safetyClassifier.js';
 
-export { resolveEffectiveApprovalMode };
+export { resolveEffectiveApprovalMode, resolveApprovalModeWithSource };
 
 export const DEFAULT_BUILTIN_TOOLS = [
   'workspace_list_files',
@@ -122,14 +130,12 @@ export const DEFAULT_BUILTIN_TOOLS = [
   'skill_update',
   'skill_delete',
   'table_sweep_scratch',
+  'app_get_changelog',
+  'web_search',
+  'taught_skill_replay',
 ];
 
-export const HOST_DESKTOP_TOOLS: ReadonlySet<string> = new Set<string>([
-  'host_desktop_move',
-  'host_desktop_click',
-  'host_desktop_type',
-  'host_desktop_hotkey',
-]);
+export const HOST_DESKTOP_TOOLS: ReadonlySet<string> = HOST_DESKTOP_TOOL_SET;
 
 export const STANDING_GRANT_FORBIDDEN_TIERS: ReadonlySet<RiskTier> = new Set<RiskTier>([
   'FINANCIAL',
@@ -176,6 +182,7 @@ export function normalizeAgentToolPolicy(raw: Record<string, unknown> | undefine
     autoApproveBenignBrowserClicks:
       typeof raw?.autoApproveBenignBrowserClicks === 'boolean' ? raw.autoApproveBenignBrowserClicks : false,
     allowHostDesktopControl,
+    ...(typeof raw?.notifyOnCompletion === 'boolean' ? { notifyOnCompletion: raw.notifyOnCompletion } : {}),
     maxToolSteps:
       typeof raw?.maxToolSteps === 'number'
         ? Math.max(1, Math.min(100, Math.round(raw.maxToolSteps)))
@@ -191,6 +198,7 @@ export function normalizeAgentToolPolicy(raw: Record<string, unknown> | undefine
     autoApproveWorkspaceWrites: false,
     autoApproveBenignBrowserClicks: false,
     allowHostDesktopControl,
+    ...(typeof raw?.notifyOnCompletion === 'boolean' ? { notifyOnCompletion: raw.notifyOnCompletion } : {}),
     maxToolSteps: 20,
   };
 }
@@ -200,6 +208,7 @@ export type PolicyDecision =
       action: 'allow';
       reason: string;
       autoApproved?: boolean;
+      actionClass?: ApprovalActionClass;
       riskCategory?: RiskCategory;
       riskReason?: string;
       neverPermanentBypass?: boolean;
@@ -208,6 +217,7 @@ export type PolicyDecision =
       action: 'require_approval';
       reason: string;
       autoApproved?: false;
+      actionClass?: ApprovalActionClass;
       riskCategory: RiskCategory;
       riskReason: string;
       neverPermanentBypass: boolean;
@@ -256,7 +266,11 @@ const DEFAULT_SECURITY_POLICY: Pick<
 export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
   const policy = normalizeAgentToolPolicy(input.agent.toolPolicy);
   const security = input.security ?? DEFAULT_SECURITY_POLICY;
-  const effectiveMode = resolveEffectiveApprovalMode(input.agent, security);
+  const resolvedMode = resolveApprovalModeWithSource(
+    input.agent.approvalMode,
+    security.defaultApprovalMode,
+  );
+  const effectiveMode = resolvedMode.effectiveMode;
 
   // 1. Strict allowlist checks
   if (input.source === 'builtin') {
@@ -304,7 +318,7 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
     }
   }
 
-  // 2. Deterministic fail-closed safety classification
+  // 2. Deterministic fail-closed safety classification + canonical action class (#107, #111)
   const safety = classifyToolSafety({
     agent: input.agent,
     rawToolName: input.rawToolName,
@@ -317,81 +331,51 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
     sharedRoot: input.sharedRoot ?? null,
   });
 
-  // 2b. Explicit per-tool approval override on MCP binding always pauses
-  if (input.source === 'mcp' && input.binding?.requireApprovalOverrides?.[input.rawToolName] === true) {
-    return {
-      action: 'require_approval',
-      reason: `Per-agent binding requires operator approval for "${input.rawToolName}".`,
-      riskCategory: safety.safeToAutoApprove ? 'MANUAL_APPROVAL' : safety.riskCategory,
-      riskReason: `Per-agent MCP binding requires operator approval for "${input.rawToolName}".`,
-      neverPermanentBypass: safety.neverPermanentBypass,
-    };
-  }
+  const actionClass = classifyActionClassForTool({
+    rawToolName: input.rawToolName,
+    source: input.source,
+    riskTier: input.riskTier,
+    hasSecretOrVaultAccess:
+      safety.riskCategory === 'PRIVILEGE_SECRETS' || safety.riskCategory === 'PAYMENT_VAULT',
+    isConfigFileWrite: safety.riskCategory === 'CONFIG_CHANGE',
+  });
+  const policyRule = getApprovalPolicyRule(effectiveMode, actionClass);
+  const disposition = getApprovalDisposition(effectiveMode, actionClass);
 
-  // 2c. Global Feedback GitHub Submission Mode (auto by default vs. manual Approval Card)
-  if (input.source === 'builtin' && input.rawToolName === 'feedback_submit_report') {
-    if (safety.riskCategory === 'PRIVILEGE_SECRETS' || input.turnTainted) {
-      return {
-        action: 'require_approval',
-        reason: safety.riskReason,
-        riskCategory: safety.riskCategory,
-        riskReason: safety.riskReason,
-        neverPermanentBypass: true,
-      };
-    }
-    if ((input.feedbackSubmitMode ?? 'auto') === 'manual') {
-      if (effectiveMode === 'unrestricted') {
+  // 3. Unrestricted Mode FIRST: auto-run ALL allowed tools across all 8 non-hard-floor classes
+  // (including tainted turns, feedback_submit_report, MCP bindings, config/agent updates,
+  // workspace deletes, shell, browser, and non-card Vault fills). ONLY hard security floors
+  // (`hard_floor_destructive`: vault_fill_card/FINANCIAL, dashboard_delete, table_delete;
+  // and `host_desktop`: host_desktop_*) stay explicitly gated (AGENTS.md invariant).
+  if (effectiveMode === 'unrestricted') {
+    if (
+      disposition === 'hard_prompt' ||
+      isHardFloorActionClass(actionClass) ||
+      isHardFloorTool(input.rawToolName, input.riskTier)
+    ) {
+      if (actionClass === 'host_desktop' || (input.source === 'builtin' && HOST_DESKTOP_TOOLS.has(input.rawToolName))) {
+        const reason =
+          'Direct host desktop input always requires explicit operator approval even in Unrestricted mode.';
         return {
-          action: 'allow',
-          autoApproved: true,
-          riskCategory: 'MANUAL_APPROVAL',
-          riskReason: 'Auto-approved (Unrestricted mode).',
-          neverPermanentBypass: false,
-          reason: 'Auto-approved (Unrestricted mode).',
+          action: 'require_approval',
+          reason,
+          actionClass,
+          riskCategory: 'EXTERNAL_SEND',
+          riskReason: reason,
+          neverPermanentBypass: true,
         };
       }
-      return {
-        action: 'require_approval',
-        reason: 'Feedback submission mode is set to Manual — approve this card to save and submit the report.',
-        riskCategory: 'EXTERNAL_SEND',
-        riskReason: 'Global Feedback GitHub Mode is Manual — operator Approval Card required before sending.',
-        neverPermanentBypass: false,
-      };
-    }
-    return {
-      action: 'allow',
-      autoApproved: true,
-      riskCategory: 'MANUAL_APPROVAL',
-      riskReason: 'Auto-approved by Global Feedback Auto-Submit setting.',
-      neverPermanentBypass: false,
-      reason: 'Auto-approved by Global Feedback Auto-Submit setting.',
-    };
-  }
-
-  // 3. Unrestricted Mode: auto-run all allowed tools except payment cards / FINANCIAL, irreversible deletes, and host desktop input
-  if (effectiveMode === 'unrestricted') {
-    if (input.source === 'builtin' && HOST_DESKTOP_TOOLS.has(input.rawToolName)) {
-      const reason =
-        'Direct host desktop input always requires explicit operator approval even in Unrestricted mode.';
-      return {
-        action: 'require_approval',
-        reason,
-        riskCategory: 'EXTERNAL_SEND',
-        riskReason: reason,
-        neverPermanentBypass: true,
-      };
-    }
-    if (input.riskTier === 'FINANCIAL' || input.rawToolName === 'vault_fill_card') {
-      const reason = `Payment/Financial action "${input.rawToolName}" always requires Payment Approval even in Unrestricted mode.`;
-      return {
-        action: 'require_approval',
-        reason,
-        riskCategory: 'PAYMENT_VAULT',
-        riskReason: reason,
-        neverPermanentBypass: true,
-      };
-    }
-    if (input.source === 'builtin' && (input.rawToolName === 'table_delete' || input.rawToolName === 'dashboard_delete')) {
+      if (input.riskTier === 'FINANCIAL' || input.rawToolName === 'vault_fill_card') {
+        const reason = `Payment/Financial action "${input.rawToolName}" always requires Payment Approval even in Unrestricted mode.`;
+        return {
+          action: 'require_approval',
+          reason,
+          actionClass,
+          riskCategory: 'PAYMENT_VAULT',
+          riskReason: reason,
+          neverPermanentBypass: true,
+        };
+      }
       const reason =
         input.rawToolName === 'dashboard_delete'
           ? 'Permanently deleting a dashboard and all of its widgets always requires explicit operator approval.'
@@ -399,18 +383,21 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
       return {
         action: 'require_approval',
         reason,
+        actionClass,
         riskCategory: 'DESTRUCTIVE',
         riskReason: reason,
         neverPermanentBypass: true,
       };
     }
+
     const isReadOnly =
-      input.riskTier === 'READ_ONLY' &&
+      actionClass === 'read_only' &&
       input.rawToolName !== 'terminal_exec' &&
       input.rawToolName !== 'desktop_exec';
     return {
       action: 'allow',
       autoApproved: !isReadOnly,
+      actionClass,
       riskCategory: safety.riskCategory,
       riskReason: isReadOnly
         ? 'Allowed by read-only policy.'
@@ -422,17 +409,72 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
     };
   }
 
-  // 4. Smart Auto-Approve Mode: auto-run safe reversible work, fail closed on unsafe rules
+  // 3b. Explicit per-tool approval override on MCP binding pauses in Manual & Smart Auto-Approve
+  if (input.source === 'mcp' && input.binding?.requireApprovalOverrides?.[input.rawToolName] === true) {
+    return {
+      action: 'require_approval',
+      reason: `Per-agent binding requires operator approval for "${input.rawToolName}".`,
+      actionClass,
+      riskCategory: safety.safeToAutoApprove ? 'MANUAL_APPROVAL' : safety.riskCategory,
+      riskReason: `Per-agent MCP binding requires operator approval for "${input.rawToolName}".`,
+      neverPermanentBypass: safety.neverPermanentBypass || policyRule.neverPermanentBypass,
+    };
+  }
+
+  // 3c. Global Feedback GitHub Submission Mode (auto by default vs. manual Approval Card) in Manual / Smart Auto-Approve
+  if (input.source === 'builtin' && input.rawToolName === 'feedback_submit_report') {
+    if (safety.riskCategory === 'PRIVILEGE_SECRETS' || input.turnTainted) {
+      return {
+        action: 'require_approval',
+        reason: safety.riskReason,
+        actionClass,
+        riskCategory: safety.riskCategory,
+        riskReason: safety.riskReason,
+        neverPermanentBypass: true,
+      };
+    }
+    if ((input.feedbackSubmitMode ?? 'auto') === 'manual') {
+      return {
+        action: 'require_approval',
+        reason: 'Feedback submission mode is set to Manual — approve this card to save and submit the report.',
+        actionClass,
+        riskCategory: 'EXTERNAL_SEND',
+        riskReason: 'Global Feedback GitHub Mode is Manual — operator Approval Card required before sending.',
+        neverPermanentBypass: false,
+      };
+    }
+    return {
+      action: 'allow',
+      autoApproved: true,
+      actionClass,
+      riskCategory: 'MANUAL_APPROVAL',
+      riskReason: 'Auto-approved by Global Feedback Auto-Submit setting.',
+      neverPermanentBypass: false,
+      reason: 'Auto-approved by Global Feedback Auto-Submit setting.',
+    };
+  }
+
+  // 4. Smart Auto-Approve Mode: auto-run safe reversible work, fail closed on unsafe rules & hard_prompt classes
   if (effectiveMode === 'smart_auto') {
+    if (disposition === 'hard_prompt') {
+      return {
+        action: 'require_approval',
+        reason: safety.riskReason,
+        actionClass,
+        riskCategory: safety.riskCategory,
+        riskReason: safety.riskReason,
+        neverPermanentBypass: true,
+      };
+    }
     if (safety.safeToAutoApprove) {
-      // Distinguish pure read-only allowed vs mutating/shell auto_approved
       const isReadOnly =
-        input.riskTier === 'READ_ONLY' &&
+        actionClass === 'read_only' &&
         input.rawToolName !== 'terminal_exec' &&
         input.rawToolName !== 'desktop_exec';
       return {
         action: 'allow',
         autoApproved: !isReadOnly,
+        actionClass,
         riskCategory: safety.riskCategory,
         riskReason: safety.riskReason,
         neverPermanentBypass: false,
@@ -444,13 +486,14 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
     return {
       action: 'require_approval',
       reason: safety.riskReason,
+      actionClass,
       riskCategory: safety.riskCategory,
       riskReason: safety.riskReason,
-      neverPermanentBypass: safety.neverPermanentBypass,
+      neverPermanentBypass: safety.neverPermanentBypass || policyRule.neverPermanentBypass,
     };
   }
 
-  // 4. Manual Mode (default)
+  // 5. Manual Mode (default)
   // Optional per-agent auto-approve for verified benign browsing clicks/drags ONLY.
   // Never applies to FINANCIAL, DESTRUCTIVE, SETTINGS_CHANGE, form submits, Vault fills, or canvas clicks.
   if (
@@ -462,12 +505,13 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
   ) {
     return {
       action: 'allow',
+      actionClass,
       reason: `Allowed verified benign browser interaction (autoApproveBenignBrowserClicks is on for ${input.agent.name}).`,
     };
   }
 
-  // Hard approval floor for risky tiers
-  if (HARD_APPROVAL_TIERS.has(input.riskTier)) {
+  // Hard approval floor for risky tiers & hard_prompt classes
+  if (HARD_APPROVAL_TIERS.has(input.riskTier) || disposition === 'hard_prompt') {
     const category = safety.safeToAutoApprove ? 'MANUAL_APPROVAL' : safety.riskCategory;
     const reason = safety.safeToAutoApprove
       ? `Manual approval mode: ${input.riskTier} action requires operator approval.`
@@ -475,9 +519,10 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
     return {
       action: 'require_approval',
       reason,
+      actionClass,
       riskCategory: category,
       riskReason: reason,
-      neverPermanentBypass: safety.neverPermanentBypass,
+      neverPermanentBypass: safety.neverPermanentBypass || policyRule.neverPermanentBypass,
     };
   }
 
@@ -488,6 +533,7 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
       return {
         action: 'require_approval',
         reason,
+        actionClass,
         riskCategory: 'UNTRUSTED_CONTENT',
         riskReason: reason,
         neverPermanentBypass: true,
@@ -497,25 +543,27 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
       return {
         action: 'require_approval',
         reason: safety.riskReason,
+        actionClass,
         riskCategory: safety.riskCategory,
         riskReason: safety.riskReason,
-        neverPermanentBypass: safety.neverPermanentBypass,
+        neverPermanentBypass: safety.neverPermanentBypass || policyRule.neverPermanentBypass,
       };
     }
     if (input.source === 'builtin' && input.rawToolName === 'ui_update_appearance') {
-      return { action: 'allow', reason: 'Allowed UI appearance update on clean user-initiated turn.' };
+      return { action: 'allow', actionClass, reason: 'Allowed UI appearance update on clean user-initiated turn.' };
     }
     if (!policy.autoApproveWorkspaceWrites) {
       const reason = `Manual approval mode: workspace write requires operator approval for ${input.agent.name}.`;
       return {
         action: 'require_approval',
         reason,
+        actionClass,
         riskCategory: 'MANUAL_APPROVAL',
         riskReason: reason,
         neverPermanentBypass: false,
       };
     }
-    return { action: 'allow', reason: 'Allowed by workspace write policy (clean untainted turn).' };
+    return { action: 'allow', actionClass, reason: 'Allowed by workspace write policy (clean untainted turn).' };
   }
 
   // Safety check even on read-only tools if accessing secret files or outside workspace
@@ -523,14 +571,15 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
     return {
       action: 'require_approval',
       reason: safety.riskReason,
+      actionClass,
       riskCategory: safety.riskCategory,
       riskReason: safety.riskReason,
-      neverPermanentBypass: safety.neverPermanentBypass,
+      neverPermanentBypass: safety.neverPermanentBypass || policyRule.neverPermanentBypass,
     };
   }
 
   // Read-only tools allowed once allowlist & safety checks pass
-  return { action: 'allow', reason: 'Allowed by read-only policy.' };
+  return { action: 'allow', actionClass, reason: 'Allowed by read-only policy.' };
 }
 
 export function buildScopeSummary(params: {

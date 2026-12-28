@@ -2,8 +2,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ApprovalRecord, AuditLogRecord, AgentRecord, EnvActivityItem } from '@command-center/shared';
+import {
+  resolveApprovalModeWithSource,
+  type ApprovalRecord,
+  type AuditLogRecord,
+  type AgentRecord,
+  type EnvActivityItem,
+} from '@command-center/shared';
 import { createDaemonApp } from '../index.js';
+import { evaluateToolCall } from '../safety/policyEngine.js';
 import { classifyToolSafety, resolveEffectiveApprovalMode } from '../safety/safetyClassifier.js';
 
 function makeTmpDir(): string {
@@ -550,7 +557,85 @@ async function run(): Promise<void> {
     );
     console.log('[PASS] Check 9: Approval mode is controlled directly without deploymentProfile clamping');
 
-    console.log('ALL VERIFY APPROVAL MODES CHECKS PASSED (9/9)');
+    // ------------------------------------------------------------------
+    // CHECK 10 (#107/#111): Canonical shared policy source & unrestricted fixes
+    // ------------------------------------------------------------------
+    const resolvedGlobal = resolveApprovalModeWithSource('inherit_global', 'smart_auto');
+    assert.equal(resolvedGlobal.sourceBadge, 'GLOBAL');
+    assert.equal(resolvedGlobal.effectiveMode, 'smart_auto');
+    const resolvedOverride = resolveApprovalModeWithSource('unrestricted', 'manual');
+    assert.equal(resolvedOverride.sourceBadge, 'OVERRIDE');
+    assert.equal(resolvedOverride.effectiveMode, 'unrestricted');
+
+    // Unrestricted auto-runs tainted feedback_submit_report, agent_update, and tainted ui_update_appearance
+    const unresFb = evaluateToolCall({
+      agent: unresA,
+      qualifiedToolName: 'feedback_submit_report',
+      rawToolName: 'feedback_submit_report',
+      source: 'builtin',
+      riskTier: 'WORKSPACE_WRITE',
+      args: { kind: 'bug', title: 'Tainted fb', summary: 'Found via web_search' },
+      turnTainted: true,
+      feedbackSubmitMode: 'manual',
+    });
+    assert.equal(unresFb.action, 'allow', 'Unrestricted must auto-run tainted feedback_submit_report');
+
+    const unresAgentUpdate = evaluateToolCall({
+      agent: unresA,
+      qualifiedToolName: 'agent_update',
+      rawToolName: 'agent_update',
+      source: 'builtin',
+      riskTier: 'SETTINGS_CHANGE',
+      args: { role: 'Lead Coder' },
+      turnTainted: true,
+    });
+    assert.equal(unresAgentUpdate.action, 'allow', 'Unrestricted must auto-run agent_update');
+
+    const unresUi = evaluateToolCall({
+      agent: unresA,
+      qualifiedToolName: 'ui_update_appearance',
+      rawToolName: 'ui_update_appearance',
+      source: 'builtin',
+      riskTier: 'WORKSPACE_WRITE',
+      args: { accentPreset: 'emerald' },
+      turnTainted: true,
+    });
+    assert.equal(unresUi.action, 'allow', 'Unrestricted must auto-run tainted ui_update_appearance');
+
+    // Hard security floors STAY gated even in unrestricted (dashboard_delete & opt-in host_desktop_click)
+    const unresDashDel = evaluateToolCall({
+      agent: unresA,
+      qualifiedToolName: 'dashboard_delete',
+      rawToolName: 'dashboard_delete',
+      source: 'builtin',
+      riskTier: 'DESTRUCTIVE',
+      args: { dashboardSlug: 'demo' },
+      turnTainted: false,
+    });
+    assert.equal(unresDashDel.action, 'require_approval');
+    if (unresDashDel.action === 'require_approval') {
+      assert.equal(unresDashDel.neverPermanentBypass, true);
+    }
+
+    const unresHostDesktop = evaluateToolCall({
+      agent: {
+        ...unresA,
+        toolPolicy: { ...unresA.toolPolicy, allowHostDesktopControl: true },
+      },
+      qualifiedToolName: 'host_desktop_click',
+      rawToolName: 'host_desktop_click',
+      source: 'builtin',
+      riskTier: 'EXTERNAL_SIDE_EFFECT',
+      args: { x: 10, y: 20 },
+      turnTainted: false,
+    });
+    assert.equal(unresHostDesktop.action, 'require_approval');
+    if (unresHostDesktop.action === 'require_approval') {
+      assert.equal(unresHostDesktop.neverPermanentBypass, true);
+    }
+    console.log('[PASS] Check 10 (#107/#111): Canonical shared policy matrix, GLOBAL/OVERRIDE source & unrestricted fixes verified');
+
+    console.log('ALL VERIFY APPROVAL MODES CHECKS PASSED (10/10)');
   } finally {
     await daemon.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

@@ -19,7 +19,9 @@ export function wrapUntrustedOutput(params: {
   let body = params.output.replace(/<\/?\s*untrusted_tool_output/gi, '&lt;untrusted_tool_output');
   const bytes = Buffer.byteLength(body, 'utf-8');
   if (bytes > MAX_UNTRUSTED_BYTES) {
-    body = Buffer.from(body, 'utf-8').subarray(0, MAX_UNTRUSTED_BYTES).toString('utf-8') + '\n...[truncated at 24 KB]';
+    body =
+      Buffer.from(body, 'utf-8').subarray(0, MAX_UNTRUSTED_BYTES).toString('utf-8') +
+      `\n...[truncated at 24 KB | [OUTPUT_ELIDED: untrusted_output_truncated | originalBytes=${bytes} — re-verify before claiming success]]`;
   }
 
   const scopeAttr = params.accountScope ? ` account_scope="${escapeAttr(params.accountScope)}"` : '';

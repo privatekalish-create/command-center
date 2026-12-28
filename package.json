@@ -13,7 +13,7 @@
     "build:daemon": "npm run build -w apps/daemon",
     "build:web": "npm run build -w apps/web",
     "build": "npm run build -w packages/shared && npm run build -w apps/daemon && npm run build -w apps/web",
-    "typecheck": "npm run build -w packages/shared && npm run typecheck -w apps/daemon && npm run typecheck -w apps/web && npm run typecheck -w apps/desktop",
+    "typecheck": "npm run build -w packages/shared && npm run build -w apps/daemon && npm run typecheck -w apps/web && npm run typecheck -w apps/desktop",
     "dev": "npm run build -w packages/shared && concurrently -k -n shared,daemon,web -c yellow,green,cyan \"npm run dev -w packages/shared\" \"npm run dev -w apps/daemon\" \"npm run dev -w apps/web\"",
     "desktop:dev": "npm run build && npm run dev -w apps/desktop",
     "desktop:build": "npm run build && npm run pack:win -w apps/desktop",

@@ -51,7 +51,7 @@ Per-agent **Stop** and global **Stop All** trigger backend `AbortController` can
 - **Metadata Separation:** SQLite (`vault_handles`) stores non-secret metadata only (label, allowed domain scope, masked last-4 digits, permitted agents). Raw passwords, full PANs, CVVs, TOTP seeds, and API keys are never stored in SQLite.
 
 ### Blind Autofill & Domain Guard
-- `vault_list_items` returns safe metadata only.
+- `vault_list_handles` returns safe metadata only.
 - Injection tools (`vault_fill_login`, `vault_fill_totp`, `vault_fill_card`, `vault_fill_contact`, `vault_use_api_key`) verify the active page hostname against the entry's allowed domain scope (`domainMatchesScope`) before injecting values straight into Playwright/CDP or HTTP headers.
 - Raw secrets are never returned to the LLM context, chat messages, or desktop containers.
 
@@ -103,4 +103,4 @@ All pre-public hardening items are implemented:
 
 If you discover a security issue in Command Center:
 - Do **not** open a public issue containing exploit details, credentials, or sensitive data.
-- Report privately via **GitHub Security Advisories** (once hosted on GitHub) or directly to the repository maintainer with reproduction steps, affected version, and impact assessment.
+- Report privately via [GitHub Security Advisories](https://github.com/privatekalish-create/command-center/security/advisories/new) with reproduction steps, affected version, and impact assessment.

@@ -53,7 +53,7 @@ jobs:
         id: meta
         env:
           SP_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SP_ORG: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SP_ORG: ${{ secrets.SIGNPATH_ORGANIZATION_ID || vars.SIGNPATH_ORGANIZATION_ID }}
           INPUT_ENABLE_SIGNING: ${{ inputs.enable_signing }}
         run: |
           $pkg = Get-Content package.json -Raw | ConvertFrom-Json
@@ -103,10 +103,10 @@ jobs:
 
       - name: Stage 1b — Sign Command Center.exe via SignPath
         if: steps.meta.outputs.sign_enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID || vars.SIGNPATH_ORGANIZATION_ID }}
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'command-center' }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'windows-zip-pe' }}
@@ -144,10 +144,10 @@ jobs:
 
       - name: Stage 2b — Sign NSIS Setup and Portable executables via SignPath
         if: steps.meta.outputs.sign_enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID || vars.SIGNPATH_ORGANIZATION_ID }}
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'command-center' }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'windows-zip-pe' }}
@@ -179,6 +179,7 @@ jobs:
         run: node apps/desktop/scripts/buildWin.mjs --finalize-feed
 
       - name: Stage 4 — Generate GitHub Build Provenance Attestations
+        continue-on-error: ${{ github.event.repository.private == true }}
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |

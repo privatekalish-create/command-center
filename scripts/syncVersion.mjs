@@ -49,3 +49,16 @@ if (fs.existsSync(changelogMdPath)) {
     console.warn(`[VERSION] Reminder: CHANGELOG.md does not yet contain a "## [${version}]" section.`);
   }
 }
+
+const readmeMdPath = path.join(repoRoot, 'README.md');
+if (fs.existsSync(readmeMdPath)) {
+  const readme = fs.readFileSync(readmeMdPath, 'utf8');
+  const nextReadme = readme.replace(
+    /> \*\*Version:\*\* `[^`]+`/,
+    `> **Version:** \`${version}\``,
+  );
+  if (nextReadme !== readme) {
+    fs.writeFileSync(readmeMdPath, nextReadme, 'utf8');
+    console.log(`[VERSION] Updated README.md -> ${version}`);
+  }
+}

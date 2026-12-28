@@ -35,7 +35,7 @@ Inside your SignPath organization:
 
 1. **Project:** Create a project with slug **`command-center`** (or set GitHub repository variable `SIGNPATH_PROJECT_SLUG`).
 2. **Signing Policy:** Create a policy with slug **`release-signing`** linked to the **SignPath Foundation** certificate, with yourself listed as an **Approver** (manual approval recommended).
-3. **Trusted Build System:** Connect **GitHub Actions** for `privatekalish-create/command-center` and allow `.github/workflows/release-win.yml`.
+3. **Trusted Build System:** Connect **GitHub Actions** for `privatekalish-create/command-center`, install/authorize the **SignPath GitHub App** on the repository (required for `@v3`), and allow `.github/workflows/release-win.yml`.
 4. **Artifact Configuration:** Create an artifact configuration with slug **`windows-zip-pe`** (GitHub Actions `actions/upload-artifact@v4` wraps uploaded files in a `.zip` archive). Use this XML:
 
 ```xml
@@ -61,7 +61,7 @@ In GitHub: **Settings → Secrets and variables → Actions**
 | Name | Value |
 | --- | --- |
 | `SIGNPATH_API_TOKEN` | API token created in SignPath |
-| `SIGNPATH_ORGANIZATION_ID` | Organization UUID from SignPath (**Settings → Organization**) |
+| `SIGNPATH_ORGANIZATION_ID` | Organization UUID from SignPath (**Settings → Organization** — accepted as either a Secret or a Variable) |
 
 ### Optional Variables (defaults shown)
 | Name | Default |
@@ -76,9 +76,9 @@ In GitHub: **Settings → Secrets and variables → Actions**
 
 ```powershell
 # Update version + CHANGELOG.md, commit, and push a release tag
-git tag v0.15.11
+git tag v0.18.1
 git push origin main
-git push origin v0.15.11
+git push origin v0.18.1
 ```
 
 1. GitHub Actions runs **Release Windows (SignPath)** on `windows-latest`:

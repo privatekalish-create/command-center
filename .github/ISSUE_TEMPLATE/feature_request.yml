@@ -1,0 +1,32 @@
+name: Feature Request
+description: Propose a new feature or enhancement for Command Center
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What problem would this solve or what capability would you like added?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the ideal UX, tool, or behavior.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Area
+      options:
+        - agent-runtime
+        - providers
+        - ui
+        - desktop-vm
+        - browser
+        - vault-security
+        - tables-dashboards
+        - composio-mcp
+        - installer-updater
+        - other

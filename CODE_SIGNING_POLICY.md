@@ -42,7 +42,7 @@ Only official Windows release binaries built by this repository's automated GitH
 | **Reviewer** | `@privatekalish-create` (plus designated open-source reviewers as added) | Reviews changes prior to tagging release commits |
 | **Approver** | `@privatekalish-create` | Approves release signing requests in the SignPath dashboard |
 
-All release signing requests are submitted through the authenticated SignPath GitHub Actions connector (`signpath/github-action-submit-signing-request@v2`). Production release signing requires manual approval in the SignPath dashboard before a signature is applied.
+All release signing requests are submitted through the authenticated SignPath GitHub Actions connector (`signpath/github-action-submit-signing-request@v3`). Production release signing requires manual approval in the SignPath dashboard before a signature is applied.
 
 ---
 

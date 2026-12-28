@@ -15,9 +15,3 @@ audited isolation engines under their respective Apache-2.0 licenses:
    - Repository: https://github.com/containers/podman
    - Supported as the primary Tier 2 rootless OCI container runner for
      optional local containers and isolated Linux desktop environments.
-
-3. Firecracker (Amazon Web Services)
-   - License: Apache License, Version 2.0
-   - Repository: https://github.com/firecracker-microvm/firecracker
-   - Supported as an optional Tier 3 remote enterprise microVM runner
-     target over authenticated HTTPS/gRPC.

@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a bug or regression in Command Center
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: App Version
+      placeholder: "e.g. 0.18.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Windows 11 (x64)
+        - Linux
+        - Web UI (dev server)
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - agent-runtime
+        - providers
+        - ui
+        - desktop-vm
+        - browser
+        - vault-security
+        - tables-dashboards
+        - composio-mcp
+        - installer-updater
+        - other
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Clear description of what went wrong. Do NOT include API keys, tokens, or private Vault data.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. ...
+        2. ...
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior / Error Output
+      description: Paste sanitized logs or screenshots if helpful.

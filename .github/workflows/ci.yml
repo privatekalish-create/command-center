@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Build & Verify (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck all workspaces
+        run: npm run typecheck
+
+      - name: Build shared, daemon, and web packages
+        run: npm run build
+
+      - name: Verify settings & auth
+        run: npm run verify:settings
+
+      - name: Verify desktop updater
+        run: npm run verify:updater
+
+      - name: Verify approval modes & SafetyClassifier
+        run: npm run verify:approval-modes
+
+      - name: Verify token efficiency
+        run: npm run verify:tokens
+
+      - name: Verify Wave 5 bug regressions
+        run: npm run verify:wave5-bugs
+
+      - name: Verify Wave 5 features
+        run: npm run verify:wave5-features

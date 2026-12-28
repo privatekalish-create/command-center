@@ -2,7 +2,7 @@
 
 **Command Center** is a self-hosted, locally run multi-agent workspace for Windows 11 (primary) and Linux. It ships as both a local web app and a packaged Electron desktop application (`.exe`), storing all chats, agent workspaces, memory, tool audit logs, dashboards, and encrypted credentials on your own disk in SQLite with zero telemetry and no external control plane.
 
-> **Version:** `0.15.11` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
+> **Version:** `0.18.0` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
 
 ---
 
@@ -41,11 +41,23 @@ Switch approval strictness per agent directly from the composer footer (with glo
 - **Unrestricted:** Auto-runs mutations without prompts while keeping hard payment / `vault_fill_card` approvals enforced in code.
 - **Kill Switch:** Per-agent **Stop** and global **Stop All** buttons immediately abort active LLM streams, CLI subprocesses, browser actions, and terminal commands.
 
-### Pluggable 3-Tier Sandbox Providers & Personal / Enterprise Setup Profiles
-- **Personal vs. Enterprise Setup Profiles:** Choose **Personal** (local-first Tier 1 + optional Tier 2 Podman / `containerd` isolated desktops; full approval mode choices) or **Enterprise** (hardened zero-VM Tier 1 baseline or Tier 3 Remote microVMs; skips local Tier 2 containers and disables `Unrestricted` approval mode) globally in **Global Settings > Environments** and per agent during creation/editing.
+### Obsidian Dark UI, Command Palette & Lazy Activity Traces
+- **Stepped Obsidian Dark Design System:** Clean Linear/Raycast-inspired dark theme (plus Light and High-Contrast modes with automatic WCAG contrast checks across 6 accent presets and custom backgrounds/opacity sliders).
+- **Global Command Palette (`Ctrl+K` / `Cmd+K`):** Jump instantly between agents, channels, dashboards, settings modals, and quick actions.
+- **High-Performance Transcript:** Isolated composer, memoized markdown, transcript windowing, rAF-batched SSE streaming, and lazy SQLite `message_steps` loading.
+
+### 92 Built-In Agent Tools, File Suite & CLI MCP Bridge
+- Full CRUD parity across dashboards (hard-gated `dashboard_delete`), shared SQLite tables, memory, Feedback Hub reports, cron routines, webhooks (metadata-only), channels, agents, browser controls (`switch_tab`, `press_key`, `back`, `reload`), and isolated desktop controls (`scroll`, `drag`, `double_click`, `right_click`).
+- File-handling suite with ranged line/byte reads up to 50 MB (`workspace_read_file`), atomic edits (`workspace_edit_file`), safe moves (`workspace_move_file`), text/regex search (`workspace_search`), shared folder tools respecting `mountSharedFolder`, and chat attachment inspection (`attachment_list`, `attachment_read`).
+- HTTP MCP bridge wired into `ClaudeCliAdapter`, `CodexCliAdapter`, and probe-gated `GrokCliAdapter`, alongside Google Antigravity ACP bridge.
+
+### Token Efficiency & Semantic Context Compaction
+- **Tiered Compaction:** Observation masking (`pruneStaleToolOutputsInLoop`), >24 KB tool-output overflow files (`files/.tool-overflow/`), token-budgeted `keepRecentMaxTokens`, presets (`balanced`, `aggressive`, `lossless`), LLM semantic compaction with heuristic fallback, and Core Memory fact distillation.
+- **Prompt Caching & Lazy Tool Schemas:** Static/dynamic system prompt splitting (`buildPromptParts`), explicit Anthropic `cache_control: { type: "ephemeral" }` breakpoints, ACP static-prompt fingerprinting, and on-demand `tool_search` schema loading (~85% default schema byte reduction).
+
+### Pluggable 2-Tier Sandbox Providers (Zero Docker Desktop)
 - **Tier 1 — Built-in Sandbox (Default, Zero-Install):** Works out of the box with zero external container engine, WSL2, or VM required. Combines WebAssembly/WASI execution (**Wasmtime** Apache 2.0 when installed, or built-in Node `worker_threads` + `node:wasi` Preview1 worker) with native OS isolation (`bubblewrap` on Linux, Seatbelt on macOS, secret-scrubbed scoped subprocess + process-tree Kill Switch on Windows).
-- **Tier 2 — Local OCI Runner (Podman-First, Optional):** Runs `isolated_desktop` Linux desktop VMs using rootless **Podman** (Apache 2.0) by default, with optional `containerd` (`nerdctl`) detection.
-- **Tier 3 — Remote Linux microVM Runner (Enterprise, Optional):** Connects over authenticated HTTPS/NDJSON (Bearer via host-only Vault handle or mTLS) to a company-hosted **Firecracker** microVM (Apache 2.0) or remote Podman runner, enforcing read-only enterprise policy files (`sandbox-policy.json`). See [docs/REMOTE-SANDBOX-PROTOCOL.md](./docs/REMOTE-SANDBOX-PROTOCOL.md) and [NOTICE](./NOTICE).
+- **Tier 2 — Local OCI Runner (Podman-First, Optional):** Runs opt-in `isolated_desktop` Linux desktop VMs using rootless **Podman** (Apache 2.0) by default, with optional `containerd` (`nerdctl`) detection and optional read-only host policy locks (`sandbox-policy.json`). See [NOTICE](./NOTICE).
 - **VM-Only Engine Wake:** Agents granted an `isolated_desktop` environment get `desktop_start_engine`, strictly hidden and blocked for Tier 1 agents.
 
 ### Encrypted Local Vault
@@ -57,7 +69,7 @@ Switch approval strictness per agent directly from the composer footer (with glo
 - **MCP Hub:** Attach external Model Context Protocol servers per agent with tool allowlists and explicit account scoping.
 - **Cron Routines & Local Webhooks:** Scheduled runs with **Test Run / Dry Run**, run history logs, and quiet `"nothing to report"` exits.
 - **Composer `+` Menu:** Multi-image/file uploads (also drag-and-drop & `Ctrl+V` paste) plus **Teach a Task** workflow recording that drafts reusable skills or routines from live browser/desktop demonstrations.
-- **Global Settings (`Ctrl+,`):** Appearance (themes, custom colors, uploaded/animated wallpapers, dim/blur sliders, Verbose Mode), Context & Memory (global/per-agent auto-compact, memory caps), Providers & Local, Skills & Learning, Vault & Security, Alerts & Backups (desktop toasts, Web Push / `ntfy` / Discord / Telegram, online SQLite backups), Environments (Personal/Enterprise setup profile, Podman/WSL2 health, desktop image builder, Tier 3 remote microVM), and Advanced.
+- **Global Settings (`Ctrl+,`):** Appearance (themes, custom colors, uploaded/animated wallpapers, dim/blur sliders, chat opacity/glass controls, Verbose Mode), Context & Memory (presets, LLM compaction, lazy tool schemas, memory caps), Providers & Local, Skills & Learning, Vault & Security, Alerts & Backups (desktop toasts, Web Push / `ntfy` / Discord / Telegram, online SQLite backups), Environments (Tier 1/2 sandbox policy, Podman/WSL2 health, desktop image builder), and Advanced.
 - **Local Auto-Updater:** Packaged Windows `.exe` builds (portable + NSIS installer) check a SHA-256-verified local build feed on startup.
 
 ---
@@ -77,7 +89,7 @@ Licensed under the [Apache License 2.0](./LICENSE).
 - **Node.js `>= 22.5.0`** (uses built-in `node:sqlite`)
 - **npm** (workspaces enabled)
 - **Optional — Official Provider CLIs:** Install and sign in to whichever subscriptions you use (`agy`, `claude`, `codex`, `grok`), or provide official API keys inside **Settings > Providers & Local**.
-- **Optional — Podman (Apache 2.0) / WSL2 (Windows):** Required only if you enable local Tier 2 `isolated_desktop` VM environments for Personal agents (built-in 1-Click Podman installer available inside **Global Settings > Environments**).
+- **Optional — Podman (Apache 2.0) / WSL2 (Windows):** Required only if you enable local Tier 2 `isolated_desktop` VM environments for agents (built-in 1-Click Podman installer available inside **Global Settings > Environments**).
 
 ---
 
@@ -147,6 +159,11 @@ All backend subsystems ship with standalone verification scripts runnable via `n
 | `verify:approval-modes` | `Manual` / `Smart Auto-Approve` / `Unrestricted` and `SafetyClassifier` rules |
 | `verify:activity` | Activity streaming events, SQLite `message_steps`, redaction, and abort handling |
 | `verify:tokens` | Prompt-cache prefix stability, context-gated tool schemas, compact snapshots, truncation |
+| `verify:sessions` | Per-agent fresh chats, carry-over handoff summaries, manual compaction, context meter |
+| `verify:wave3` | Strict table validation, token accounting, multi-step loop wrap-up, resend, spell check |
+| `verify:wave4` | Appearance enum validation, `maxToolSteps`, Podman recovery, inbox messaging, DM handoffs |
+| `verify:wave5-bugs` | Token accuracy, lazy steps, AF_UNIX recovery, risk-map parity, file sandbox, room CRUD |
+| `verify:wave5-features` | Tool parity, CLI MCP flags, ranged/atomic file tools, split prompt, caching, lazy schemas |
 | `verify:updater` | Desktop updater feed validation and SHA-256 verification |
 
 ---
@@ -154,7 +171,8 @@ All backend subsystems ship with standalone verification scripts runnable via `n
 ## Documentation
 
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — System design, monorepo layout, provider abstraction, token-efficiency pipeline, execution runtimes, and SQLite schema.
-- [SECURITY.md](./SECURITY.md) — Approval modes, `SafetyClassifier`, Encrypted Vault, 3-tier sandbox isolation, network boundaries, and pre-public hardening checklist.
-- [docs/REMOTE-SANDBOX-PROTOCOL.md](./docs/REMOTE-SANDBOX-PROTOCOL.md) — Tier 3 HTTPS/NDJSON remote microVM runner protocol & enterprise policy JSON spec.
-- [NOTICE](./NOTICE) — Apache-2.0 attributions for Wasmtime, Podman, and Firecracker.
+- [SECURITY.md](./SECURITY.md) — Approval modes, `SafetyClassifier`, Encrypted Vault, 2-tier sandbox isolation, network boundaries, and distribution hardening.
+- [CONTRIBUTING.md](./CONTRIBUTING.md) — Local setup, verification suites, and pull request guidelines.
+- [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — Community standards.
+- [NOTICE](./NOTICE) — Apache-2.0 attributions for Wasmtime and Podman.
 - [CHANGELOG.md](./CHANGELOG.md) — Release-by-release changelog.

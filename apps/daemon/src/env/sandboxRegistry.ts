@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import {
+  SandboxPolicySettingsPatchSchema,
   SandboxPolicySettingsSchema,
   networkPolicyExceedsCeiling,
   normalizeAgentEnvironmentConfig,
@@ -47,7 +48,7 @@ function loadEnterprisePolicy(): EnterprisePolicyFile | null {
   if (!fs.existsSync(target)) return null;
   try {
     const raw = JSON.parse(fs.readFileSync(target, 'utf-8')) as Record<string, unknown>;
-    const parsed = SandboxPolicySettingsSchema.partial().safeParse(raw);
+    const parsed = SandboxPolicySettingsPatchSchema.safeParse(raw);
     if (!parsed.success) return null;
     const lockedFields = Object.keys(raw).filter((k) => k in SandboxPolicySettingsSchema.shape);
     return {

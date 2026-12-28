@@ -35,7 +35,7 @@ import {
   ProviderFamilySchema,
   ResolveApprovalInputSchema,
   resolveEffectiveCompactionPolicy,
-  SandboxPolicySettingsSchema,
+  SandboxPolicySettingsPatchSchema,
   SaveTeachSkillInputSchema,
   SendMessageInputSchema,
   SetAgentApprovalModeInputSchema,
@@ -2920,7 +2920,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
 
   app.patch('/api/sandboxes/policy', async (req, reply) => {
     if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
-    const patch = SandboxPolicySettingsSchema.partial().parse(req.body ?? {});
+    const patch = SandboxPolicySettingsPatchSchema.parse(req.body ?? {});
     try {
       sandboxRegistry.assertPatchAllowed(patch);
     } catch (err) {

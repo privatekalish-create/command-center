@@ -4,7 +4,7 @@ import path from 'node:path';
 import {
   ACCENT_PRESET_IDS,
   AGENT_ICON_IDS,
-  AppearanceSettingsSchema,
+  AppearanceSettingsPatchSchema,
   BACKGROUND_PRESET_IDS,
   BackgroundSourceSchema,
   CreateRoutineInputSchema,
@@ -2971,7 +2971,7 @@ export async function executeBuiltInTool(
         patch.backgroundImageId = uploadedAsset.id;
       }
 
-      const validatedPatch = AppearanceSettingsSchema.partial().parse(patch);
+      const validatedPatch = AppearanceSettingsPatchSchema.parse(patch);
       const updated = ctx.store.patchGlobalSettings({ appearance: validatedPatch });
       ctx.eventBus?.emitEvent({ type: 'settings_updated', data: updated });
 

@@ -1,5 +1,39 @@
 import { z } from 'zod';
 
+/**
+ * Zod v4's `.partial()` wraps each field in `z.optional(...)`, which still runs
+ * `.default()` / `.prefault()` when a key is omitted. For PATCH/merge schemas we
+ * unwrap defaults/prefaults/optionals (including inside `z.preprocess` pipes)
+ * before making each field optional so omitted keys stay `undefined`.
+ */
+function stripSchemaDefaults(schema: z.ZodTypeAny): z.ZodTypeAny {
+  if (
+    schema instanceof z.ZodDefault ||
+    schema instanceof z.ZodPrefault ||
+    schema instanceof z.ZodOptional
+  ) {
+    return stripSchemaDefaults(schema.unwrap() as z.ZodTypeAny);
+  }
+  if (schema instanceof z.ZodPipe) {
+    const inSchema = schema.def.in as z.ZodTypeAny;
+    const outSchema = schema.def.out as z.ZodTypeAny;
+    return inSchema.pipe(stripSchemaDefaults(outSchema));
+  }
+  return schema;
+}
+
+function partialWithoutDefaults<T extends z.ZodRawShape>(
+  schema: z.ZodObject<T>,
+): z.ZodObject<{ [K in keyof T]: z.ZodOptional<z.ZodType<z.output<T[K]>>> }> {
+  const nextShape: Record<string, z.ZodTypeAny> = {};
+  for (const [key, field] of Object.entries(schema.shape)) {
+    nextShape[key] = stripSchemaDefaults(field as z.ZodTypeAny).optional();
+  }
+  return z.object(nextShape) as unknown as z.ZodObject<{
+    [K in keyof T]: z.ZodOptional<z.ZodType<z.output<T[K]>>>;
+  }>;
+}
+
 // ============================================================================
 // Providers
 // ============================================================================
@@ -291,7 +325,7 @@ export const CreateProviderInputSchema = z.object({
   id: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
   name: z.string().min(1).max(120),
   kind: ProviderKindSchema,
-  config: z.record(z.unknown()),
+  config: z.record(z.string(), z.unknown()),
   maxSlots: z.number().int().min(1).max(64).default(2),
   enabled: z.boolean().default(true),
 });
@@ -300,7 +334,7 @@ export type CreateProviderInput = z.infer<typeof CreateProviderInputSchema>;
 export const UpdateProviderInputSchema = z.object({
   name: z.string().min(1).max(120).optional(),
   kind: ProviderKindSchema.optional(),
-  config: z.record(z.unknown()).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
   maxSlots: z.number().int().min(1).max(64).optional(),
   enabled: z.boolean().optional(),
 });
@@ -441,6 +475,7 @@ export const AgentEnvironmentConfigSchema = z.object({
   cpuCores: z.number().min(0.5).max(16).nullable().default(null),
 });
 export type AgentEnvironmentConfig = z.infer<typeof AgentEnvironmentConfigSchema>;
+export const AgentEnvironmentConfigPatchSchema = partialWithoutDefaults(AgentEnvironmentConfigSchema);
 
 export function normalizeAgentEnvironmentConfig(raw: unknown): AgentEnvironmentConfig {
   const parsed = AgentEnvironmentConfigSchema.safeParse(raw && typeof raw === 'object' ? raw : {});
@@ -533,6 +568,7 @@ export const SandboxPolicySettingsSchema = z.object({
   wasmTimeoutMs: z.number().int().min(1000).max(300000).default(30000),
 });
 export type SandboxPolicySettings = z.infer<typeof SandboxPolicySettingsSchema>;
+export const SandboxPolicySettingsPatchSchema = partialWithoutDefaults(SandboxPolicySettingsSchema);
 
 export type SandboxHealthStatus =
   | 'ready'
@@ -719,8 +755,8 @@ export const UpdateAgentInputSchema = z.object({
   privacyStrict: z.boolean().optional(),
   approvalMode: AgentApprovalModeSchema.optional(),
   status: AgentStatusSchema.optional(),
-  toolPolicy: z.record(z.unknown()).optional(),
-  environment: AgentEnvironmentConfigSchema.partial().optional(),
+  toolPolicy: z.record(z.string(), z.unknown()).optional(),
+  environment: AgentEnvironmentConfigPatchSchema.optional(),
 });
 export type UpdateAgentInput = z.infer<typeof UpdateAgentInputSchema>;
 
@@ -1018,7 +1054,7 @@ export interface ApprovalRecord {
 
 export const ResolveApprovalInputSchema = z.object({
   decision: z.enum(['approve', 'edit_approve', 'deny']),
-  editedPayload: z.record(z.unknown()).optional(),
+  editedPayload: z.record(z.string(), z.unknown()).optional(),
   note: z.string().max(1000).optional(),
   rememberGrant: z
     .object({
@@ -1144,7 +1180,7 @@ export const CreateMcpServerInputSchema = z.object({
   id: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
   name: z.string().min(1).max(120),
   transport: McpTransportSchema,
-  config: z.record(z.unknown()),
+  config: z.record(z.string(), z.unknown()),
   accountLabel: z.string().min(1).max(80).default('default'),
   enabled: z.boolean().default(true),
 });
@@ -1153,7 +1189,7 @@ export type CreateMcpServerInput = z.infer<typeof CreateMcpServerInputSchema>;
 export const UpdateMcpServerInputSchema = z.object({
   name: z.string().min(1).max(120).optional(),
   transport: McpTransportSchema.optional(),
-  config: z.record(z.unknown()).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
   accountLabel: z.string().min(1).max(80).optional(),
   enabled: z.boolean().optional(),
 });
@@ -1173,7 +1209,7 @@ export interface AgentMcpBindingRecord {
 export const UpsertAgentMcpBindingInputSchema = z.object({
   accountScope: z.string().min(1).max(80),
   allowedTools: z.array(z.string()).default([]),
-  requireApprovalOverrides: z.record(z.boolean()).default({}),
+  requireApprovalOverrides: z.record(z.string(), z.boolean()).default({}),
 });
 export type UpsertAgentMcpBindingInput = z.infer<typeof UpsertAgentMcpBindingInputSchema>;
 
@@ -1783,7 +1819,7 @@ export type UpdateSharedTableInput = z.infer<typeof UpdateSharedTableInputSchema
 
 export const UpsertSharedRowInputSchema = z.object({
   rowId: z.string().optional(),
-  data: z.record(z.unknown()),
+  data: z.record(z.string(), z.unknown()),
   createdBy: z.string().default('user'),
 });
 export type UpsertSharedRowInput = z.infer<typeof UpsertSharedRowInputSchema>;
@@ -2475,6 +2511,7 @@ export const AppearanceSettingsSchema = z.object({
   spellCheckLanguages: z.array(z.string().min(2).max(20)).max(5).default([]),
 });
 export type AppearanceSettings = z.infer<typeof AppearanceSettingsSchema>;
+export const AppearanceSettingsPatchSchema = partialWithoutDefaults(AppearanceSettingsSchema);
 
 export const ProviderCompactionDefaultSchema = z.object({
   enabled: z.boolean().default(false),
@@ -2597,7 +2634,7 @@ export const DesktopEnvironmentsSettingsSchema = z.object({
   vncMaxFps: z.number().int().min(1).max(30).default(15),
   screenWidth: z.number().int().min(800).max(1920).default(1280),
   screenHeight: z.number().int().min(600).max(1200).default(800),
-  sandboxPolicy: SandboxPolicySettingsSchema.default({}),
+  sandboxPolicy: SandboxPolicySettingsSchema.prefault({}),
 });
 export type DesktopEnvironmentsSettings = z.infer<typeof DesktopEnvironmentsSettingsSchema>;
 
@@ -2699,15 +2736,15 @@ export interface ComposioBrowserAuthSession {
 }
 
 export const GlobalSettingsSchema = z.object({
-  appearance: AppearanceSettingsSchema.default({}),
-  contextMemory: ContextMemorySettingsSchema.default({}),
-  providers: ProvidersGlobalSettingsSchema.default({}),
-  composio: ComposioSettingsSchema.default({}),
-  skills: SkillsSettingsSchema.default({}),
-  security: SecuritySettingsSchema.default({}),
-  notificationsBackup: NotificationsBackupSettingsSchema.default({}),
-  desktopEnvironments: DesktopEnvironmentsSettingsSchema.default({}),
-  advanced: AdvancedSettingsSchema.default({}),
+  appearance: AppearanceSettingsSchema.prefault({}),
+  contextMemory: ContextMemorySettingsSchema.prefault({}),
+  providers: ProvidersGlobalSettingsSchema.prefault({}),
+  composio: ComposioSettingsSchema.prefault({}),
+  skills: SkillsSettingsSchema.prefault({}),
+  security: SecuritySettingsSchema.prefault({}),
+  notificationsBackup: NotificationsBackupSettingsSchema.prefault({}),
+  desktopEnvironments: DesktopEnvironmentsSettingsSchema.prefault({}),
+  advanced: AdvancedSettingsSchema.prefault({}),
   updatedAt: z.string().optional(),
 });
 export type GlobalSettings = z.infer<typeof GlobalSettingsSchema>;
@@ -2726,7 +2763,7 @@ export const GlobalSettingsSectionSchema = z.enum([
 export type GlobalSettingsSection = z.infer<typeof GlobalSettingsSectionSchema>;
 
 export const GlobalSettingsPatchSchema = z.object({
-  appearance: AppearanceSettingsSchema.partial().optional(),
+  appearance: AppearanceSettingsPatchSchema.optional(),
   contextMemory: z
     .object({
       autoCompactEnabled: z.boolean().optional(),
@@ -2735,8 +2772,8 @@ export const GlobalSettingsPatchSchema = z.object({
       keepRecentTurns: z.number().int().min(2).max(50).optional(),
       providerDefaults: z
         .object({
-          cloud: ProviderCompactionDefaultSchema.partial().optional(),
-          local: ProviderCompactionDefaultSchema.partial().optional(),
+          cloud: partialWithoutDefaults(ProviderCompactionDefaultSchema).optional(),
+          local: partialWithoutDefaults(ProviderCompactionDefaultSchema).optional(),
         })
         .optional(),
       maxMemoriesPerAgent: z.number().int().min(20).max(2000).optional(),
@@ -2746,17 +2783,17 @@ export const GlobalSettingsPatchSchema = z.object({
       memoryExtractorModel: z.string().max(120).optional(),
     })
     .optional(),
-  providers: ProvidersGlobalSettingsSchema.partial().optional(),
-  composio: ComposioSettingsSchema.partial().optional(),
-  skills: SkillsSettingsSchema.partial().optional(),
-  security: SecuritySettingsSchema.partial().optional(),
-  notificationsBackup: NotificationsBackupSettingsSchema.partial().optional(),
-  desktopEnvironments: DesktopEnvironmentsSettingsSchema.partial()
+  providers: partialWithoutDefaults(ProvidersGlobalSettingsSchema).optional(),
+  composio: partialWithoutDefaults(ComposioSettingsSchema).optional(),
+  skills: partialWithoutDefaults(SkillsSettingsSchema).optional(),
+  security: partialWithoutDefaults(SecuritySettingsSchema).optional(),
+  notificationsBackup: partialWithoutDefaults(NotificationsBackupSettingsSchema).optional(),
+  desktopEnvironments: partialWithoutDefaults(DesktopEnvironmentsSettingsSchema)
     .extend({
-      sandboxPolicy: SandboxPolicySettingsSchema.partial().optional(),
+      sandboxPolicy: SandboxPolicySettingsPatchSchema.optional(),
     })
     .optional(),
-  advanced: AdvancedSettingsSchema.partial().optional(),
+  advanced: partialWithoutDefaults(AdvancedSettingsSchema).optional(),
 });
 export type GlobalSettingsPatch = z.infer<typeof GlobalSettingsPatchSchema>;
 

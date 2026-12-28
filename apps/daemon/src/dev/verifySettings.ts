@@ -2,13 +2,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type {
-  AgentCompactionStatus,
-  AgentRecord,
-  BackgroundAssetRecord,
-  DiskUsageBreakdown,
-  GlobalSettings,
-  MemoryItem,
+import {
+  GlobalSettingsPatchSchema,
+  GlobalSettingsSchema,
+  SandboxPolicySettingsPatchSchema,
+  UpdateAgentInputSchema,
+  type AgentCompactionStatus,
+  type AgentRecord,
+  type BackgroundAssetRecord,
+  type DiskUsageBreakdown,
+  type GlobalSettings,
+  type MemoryItem,
 } from '@command-center/shared';
 import { createDaemonApp } from '../index.js';
 import { startMockOpenAIServer } from './mockOpenAIServer.js';
@@ -715,7 +719,58 @@ async function main(): Promise<void> {
     assert.equal(corsEvil.headers.get('access-control-allow-origin'), null, 'Arbitrary web origin must not receive CORS allow header');
     pass('10. CORS origin allowlist', 'loopback & Tailscale allowed; evil.example.com blocked');
 
-    console.log('\nALL 10/10 GLOBAL SETTINGS VERIFICATION CHECKS PASSED');
+    // 11. Zod v4 .prefault({}) & partialWithoutDefaults regression guard
+    const parsedDefaults = GlobalSettingsSchema.parse({});
+    assert.equal(parsedDefaults.appearance.accentPreset, 'slate-blue');
+    assert.equal(parsedDefaults.desktopEnvironments.sandboxPolicy.preferredOciEngine, 'auto_podman_first');
+    assert.equal(parsedDefaults.contextMemory.providerDefaults.local.enabled, true);
+
+    assert.deepEqual(GlobalSettingsPatchSchema.parse({ appearance: {} }), { appearance: {} });
+    assert.deepEqual(
+      GlobalSettingsPatchSchema.parse({ desktopEnvironments: { sandboxPolicy: { wasmMemoryLimitMb: 512 } } }),
+      { desktopEnvironments: { sandboxPolicy: { wasmMemoryLimitMb: 512 } } },
+    );
+    assert.deepEqual(UpdateAgentInputSchema.parse({ environment: {} }), { environment: {} });
+    assert.deepEqual(SandboxPolicySettingsPatchSchema.parse({}), {});
+    assert.deepEqual(
+      SandboxPolicySettingsPatchSchema.parse({ blockedProviders: ['oci-docker'], forceTier: 'tier3_remote_microvm' }),
+      { blockedProviders: [], forceTier: null },
+    );
+
+    // Partial patches must preserve existing non-default settings rather than resetting omitted fields
+    const beforePatchPreset = daemon.store.getGlobalSettings().appearance.accentPreset;
+    assert.equal(beforePatchPreset, 'violet', 'Expected accentPreset=violet before partial appearance patch');
+    const patchedTextScale = daemon.store.patchGlobalSettings({ appearance: { textScale: 110 } });
+    assert.equal(patchedTextScale.appearance.textScale, 110);
+    assert.equal(patchedTextScale.appearance.accentPreset, 'violet', 'Partial appearance patch must preserve accentPreset');
+
+    const policySet = await jsonFetch<{ effectivePolicy: { preferredOciEngine: string; wasmMemoryLimitMb: number } }>(
+      `${daemon.url}/api/sandboxes/policy`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ preferredOciEngine: 'podman' }),
+      },
+    );
+    assert.equal(policySet.status, 200);
+    assert.equal(policySet.data.effectivePolicy.preferredOciEngine, 'podman');
+
+    const policyPartial = await jsonFetch<{ effectivePolicy: { preferredOciEngine: string; wasmMemoryLimitMb: number } }>(
+      `${daemon.url}/api/sandboxes/policy`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ wasmMemoryLimitMb: 512 }),
+      },
+    );
+    assert.equal(policyPartial.status, 200);
+    assert.equal(policyPartial.data.effectivePolicy.wasmMemoryLimitMb, 512);
+    assert.equal(
+      policyPartial.data.effectivePolicy.preferredOciEngine,
+      'podman',
+      'Partial sandbox policy patch must preserve preferredOciEngine',
+    );
+    pass('11. Zod v4 partialWithoutDefaults & prefault regression guard', 'nested defaults populated; partial patches preserve omitted keys');
+
+    console.log('\nALL 11/11 GLOBAL SETTINGS VERIFICATION CHECKS PASSED');
   } finally {
     await daemon.close();
     await mockLlm.close();

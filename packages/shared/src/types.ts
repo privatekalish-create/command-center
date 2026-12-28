@@ -454,43 +454,9 @@ export function normalizeAgentEnvironmentConfig(raw: unknown): AgentEnvironmentC
   };
 }
 
-export const DeploymentProfileSchema = z.enum(['personal', 'enterprise']);
-export type DeploymentProfile = z.infer<typeof DeploymentProfileSchema>;
-
-export interface DeploymentProfileDefaults {
-  defaultApprovalMode: AgentApprovalMode;
-  allowUnrestricted: boolean;
-  autoApproveBenignBrowserClicks: boolean;
-  defaultMountSharedFolder: SharedFolderMountMode;
-  defaultNetworkPolicy: NetworkPolicyMode;
-  preferredIsolatedTier: SandboxTier;
-}
-
-export function getDeploymentProfileDefaults(profile: DeploymentProfile): DeploymentProfileDefaults {
-  if (profile === 'enterprise') {
-    return {
-      defaultApprovalMode: 'manual',
-      allowUnrestricted: false,
-      autoApproveBenignBrowserClicks: false,
-      defaultMountSharedFolder: 'none',
-      defaultNetworkPolicy: 'loopback-only',
-      preferredIsolatedTier: 'tier3_remote_microvm',
-    };
-  }
-  return {
-    defaultApprovalMode: 'inherit_global',
-    allowUnrestricted: true,
-    autoApproveBenignBrowserClicks: false,
-    defaultMountSharedFolder: 'none',
-    defaultNetworkPolicy: 'loopback-only',
-    preferredIsolatedTier: 'tier2_local_oci',
-  };
-}
-
 export const SandboxTierSchema = z.enum([
   'tier1_builtin',
   'tier2_local_oci',
-  'tier3_remote_microvm',
 ]);
 export type SandboxTier = z.infer<typeof SandboxTierSchema>;
 
@@ -498,8 +464,6 @@ export const SandboxProviderIdSchema = z.enum([
   'builtin-native-wasm',
   'oci-podman',
   'oci-containerd',
-  'remote-firecracker',
-  'remote-podman',
 ]);
 export type SandboxProviderId = z.infer<typeof SandboxProviderIdSchema>;
 
@@ -517,12 +481,6 @@ export const PreferredOciEngineSchema = z.preprocess(
   z.enum(['auto_podman_first', 'podman', 'containerd']),
 );
 export type PreferredOciEngine = z.infer<typeof PreferredOciEngineSchema>;
-
-export const RemoteRunnerKindSchema = z.enum(['remote-firecracker', 'remote-podman']);
-export type RemoteRunnerKind = z.infer<typeof RemoteRunnerKindSchema>;
-
-export const RemoteRunnerAuthModeSchema = z.enum(['bearer', 'mtls']);
-export type RemoteRunnerAuthMode = z.infer<typeof RemoteRunnerAuthModeSchema>;
 
 const NETWORK_POLICY_RANK: Record<NetworkPolicyMode, number> = {
   none: 0,
@@ -555,47 +513,24 @@ export function networkPolicyExceedsCeiling(
   return NETWORK_POLICY_RANK[mode] > NETWORK_POLICY_RANK[ceiling];
 }
 
-/**
- * Verifies a remote runner URL against enterprise `allowedRemoteEndpoints`.
- * Empty allowlist accepts any valid http:// or https:// URL; non-empty requires a prefix match.
- */
-export function isRemoteEndpointAllowed(url: string, allowedPrefixes: string[]): boolean {
-  const trimmed = url.trim();
-  if (!trimmed) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-  const normalizedPrefixes = allowedPrefixes.map((p) => p.trim()).filter(Boolean);
-  if (normalizedPrefixes.length === 0) return true;
-  const lowerUrl = trimmed.toLowerCase();
-  return normalizedPrefixes.some((prefix) => lowerUrl.startsWith(prefix.toLowerCase()));
-}
-
 export const SandboxPolicySettingsSchema = z.object({
-  deploymentProfile: DeploymentProfileSchema.default('personal'),
   preferredOciEngine: PreferredOciEngineSchema.default('auto_podman_first'),
   fallbackToTier1: z.boolean().default(true),
   blockedProviders: z.preprocess(
-    (arr) => (Array.isArray(arr) ? arr.filter((x) => x !== 'oci-docker') : arr),
+    (arr) =>
+      Array.isArray(arr)
+        ? arr.filter((x) => x !== 'oci-docker' && x !== 'remote-firecracker' && x !== 'remote-podman')
+        : arr,
     z.array(SandboxProviderIdSchema).default([]),
   ),
-  forceTier: SandboxTierSchema.nullable().default(null),
+  forceTier: z.preprocess(
+    (v) => (v === 'tier3_remote_microvm' ? null : v),
+    SandboxTierSchema.nullable().default(null),
+  ),
   defaultNetworkPolicy: NetworkPolicyModeSchema.default('loopback-only'),
   maxNetworkPolicy: NetworkPolicyModeSchema.default('full'),
   wasmMemoryLimitMb: z.number().int().min(16).max(2048).default(256),
   wasmTimeoutMs: z.number().int().min(1000).max(300000).default(30000),
-  remoteRunnerKind: RemoteRunnerKindSchema.default('remote-firecracker'),
-  remoteRunnerUrl: z.string().max(500).default(''),
-  remoteRunnerAuthMode: RemoteRunnerAuthModeSchema.default('bearer'),
-  remoteRunnerVaultHandle: z.string().max(120).default(''),
-  remoteRunnerTlsCaPath: z.string().max(500).default(''),
-  remoteRunnerTlsCertPath: z.string().max(500).default(''),
-  remoteRunnerTlsKeyPath: z.string().max(500).default(''),
-  allowedRemoteEndpoints: z.array(z.string().min(1).max(255)).max(50).default([]),
 });
 export type SandboxPolicySettings = z.infer<typeof SandboxPolicySettingsSchema>;
 
@@ -642,7 +577,6 @@ export interface SandboxRegistrySnapshot {
   providers: SandboxProviderSummary[];
   activeTier1ProviderId: SandboxProviderId;
   activeTier2ProviderId: SandboxProviderId | null;
-  activeTier3ProviderId: SandboxProviderId | null;
   effectivePolicy: SandboxPolicySettings;
   enterprisePolicyLocked: boolean;
   lockedFields: string[];
@@ -733,7 +667,6 @@ export interface AgentRecord {
   privacyStrict: boolean;
   status: AgentStatus;
   approvalMode?: AgentApprovalMode;
-  deploymentProfile: DeploymentProfile;
   toolPolicy: Record<string, unknown>;
   environment?: AgentEnvironmentConfig;
   dmChannelId: string | null;
@@ -754,7 +687,6 @@ export const CreateAgentInputSchema = z.object({
   browserProfileId: z.string().nullable().optional(),
   privacyStrict: z.boolean().default(false),
   approvalMode: AgentApprovalModeSchema.optional(),
-  deploymentProfile: DeploymentProfileSchema.optional(),
   createIsolatedBrowser: z.boolean().default(true),
   autoApproveBenignBrowserClicks: z.boolean().default(false),
   maxToolSteps: z.number().int().min(1).max(100).optional(),
@@ -786,7 +718,6 @@ export const UpdateAgentInputSchema = z.object({
   browserProfileId: z.string().nullable().optional(),
   privacyStrict: z.boolean().optional(),
   approvalMode: AgentApprovalModeSchema.optional(),
-  deploymentProfile: DeploymentProfileSchema.optional(),
   status: AgentStatusSchema.optional(),
   toolPolicy: z.record(z.unknown()).optional(),
   environment: AgentEnvironmentConfigSchema.partial().optional(),
@@ -1126,9 +1057,20 @@ export const CreateApprovalGrantInputSchema = z.object({
 });
 export type CreateApprovalGrantInput = z.infer<typeof CreateApprovalGrantInputSchema>;
 
+export const CompactionPresetSchema = z.enum(['balanced', 'aggressive', 'lossless']);
+export type CompactionPreset = z.infer<typeof CompactionPresetSchema>;
+
+export const ToolSchemaModeSchema = z.enum(['lazy', 'full']);
+export type ToolSchemaMode = z.infer<typeof ToolSchemaModeSchema>;
+
 export const AgentContextCompactionPolicySchema = z.object({
   mode: z.enum(['inherit', 'custom']).default('inherit'),
   autoCompactEnabled: z.boolean().optional(),
+  compactionPreset: CompactionPresetSchema.optional(),
+  useLlmCompaction: z.boolean().optional(),
+  keepRecentMaxTokens: z.number().int().min(500).max(200_000).optional(),
+  distillToCoreMemory: z.boolean().optional(),
+  toolSchemaMode: ToolSchemaModeSchema.optional(),
   maxContextTokens: z.number().int().min(1024).max(2_000_000).optional(),
   compactThresholdPercent: z.number().int().min(15).max(95).optional(),
   compactThresholdTokens: z.number().int().min(256).max(1_900_000).nullable().optional(),
@@ -2478,6 +2420,11 @@ export type ProviderCompactionDefault = z.infer<typeof ProviderCompactionDefault
 
 export const ContextMemorySettingsSchema = z.object({
   autoCompactEnabled: z.boolean().default(true),
+  compactionPreset: CompactionPresetSchema.default('balanced'),
+  useLlmCompaction: z.boolean().default(true),
+  keepRecentMaxTokens: z.number().int().min(500).max(200_000).default(12_000),
+  distillToCoreMemory: z.boolean().default(true),
+  toolSchemaMode: ToolSchemaModeSchema.default('lazy'),
   compactThresholdPercent: z.number().int().min(15).max(95).default(60),
   compactThresholdTokens: z.number().int().min(256).max(1_900_000).nullable().default(null),
   keepRecentTurns: z.number().int().min(2).max(50).default(8),
@@ -2783,7 +2730,6 @@ export interface FeedbackDiagnostics {
   modelId?: string | null;
   activeTier1ProviderId?: string | null;
   activeTier2ProviderId?: string | null;
-  activeTier3ProviderId?: string | null;
   engineKind?: string | null;
   engineName?: string | null;
   engineAvailable?: boolean | null;
@@ -2854,6 +2800,11 @@ export interface DiskUsageBreakdown {
 export interface EffectiveCompactionPolicy {
   source: 'global' | 'global_provider' | 'custom';
   autoCompactEnabled: boolean;
+  compactionPreset: CompactionPreset;
+  useLlmCompaction: boolean;
+  keepRecentMaxTokens: number;
+  distillToCoreMemory: boolean;
+  toolSchemaMode: ToolSchemaMode;
   maxContextTokens: number | null;
   compactThresholdPercent: number;
   compactThresholdTokens: number | null;
@@ -2949,6 +2900,8 @@ export interface CompactSessionResult {
   beforeTokens: number;
   afterTokens: number;
   summary: string | null;
+  compactionMethod?: 'llm' | 'heuristic';
+  distilledFactsCount?: number;
   contextUsage: AgentContextUsage;
 }
 
@@ -2961,37 +2914,71 @@ export function resolveEffectiveCompactionPolicy(
   const globalCm = settings.contextMemory;
   const provDefault = isLocalProvider ? globalCm.providerDefaults.local : globalCm.providerDefaults.cloud;
 
+  const applyPreset = (base: Omit<EffectiveCompactionPolicy, 'compactionPreset'> & { compactionPreset: CompactionPreset }): EffectiveCompactionPolicy => {
+    if (base.compactionPreset === 'aggressive') {
+      return {
+        ...base,
+        compactThresholdPercent: Math.min(base.compactThresholdPercent, 45),
+        keepRecentMaxTokens: Math.min(base.keepRecentMaxTokens, 4_000),
+        keepRecentTurns: Math.min(base.keepRecentTurns, 4),
+      };
+    }
+    if (base.compactionPreset === 'lossless') {
+      return {
+        ...base,
+        compactThresholdPercent: Math.max(base.compactThresholdPercent, 75),
+        keepRecentMaxTokens: Math.max(base.keepRecentMaxTokens, 24_000),
+      };
+    }
+    return base;
+  };
+
   if (raw?.mode === 'custom') {
-    return {
+    return applyPreset({
       source: 'custom',
       autoCompactEnabled: raw.autoCompactEnabled ?? globalCm.autoCompactEnabled,
+      compactionPreset: raw.compactionPreset ?? globalCm.compactionPreset ?? 'balanced',
+      useLlmCompaction: raw.useLlmCompaction ?? globalCm.useLlmCompaction ?? true,
+      keepRecentMaxTokens: raw.keepRecentMaxTokens ?? globalCm.keepRecentMaxTokens ?? 12_000,
+      distillToCoreMemory: raw.distillToCoreMemory ?? globalCm.distillToCoreMemory ?? true,
+      toolSchemaMode: raw.toolSchemaMode ?? globalCm.toolSchemaMode ?? 'lazy',
       maxContextTokens: raw.maxContextTokens ?? null,
       compactThresholdPercent: raw.compactThresholdPercent ?? globalCm.compactThresholdPercent,
       compactThresholdTokens: raw.compactThresholdTokens !== undefined ? raw.compactThresholdTokens : globalCm.compactThresholdTokens,
       keepRecentTurns: raw.keepRecentTurns ?? globalCm.keepRecentTurns,
       excludeFromAutoReset: Boolean(raw.excludeFromAutoReset),
-    };
+    });
   }
 
   if (provDefault?.enabled) {
-    return {
+    return applyPreset({
       source: 'global_provider',
       autoCompactEnabled: globalCm.autoCompactEnabled,
+      compactionPreset: globalCm.compactionPreset ?? 'balanced',
+      useLlmCompaction: globalCm.useLlmCompaction ?? true,
+      keepRecentMaxTokens: globalCm.keepRecentMaxTokens ?? 12_000,
+      distillToCoreMemory: globalCm.distillToCoreMemory ?? true,
+      toolSchemaMode: globalCm.toolSchemaMode ?? 'lazy',
       maxContextTokens: null,
       compactThresholdPercent: provDefault.compactThresholdPercent,
       compactThresholdTokens: provDefault.compactThresholdTokens,
       keepRecentTurns: provDefault.keepRecentTurns,
       excludeFromAutoReset: Boolean(raw?.excludeFromAutoReset),
-    };
+    });
   }
 
-  return {
+  return applyPreset({
     source: 'global',
     autoCompactEnabled: globalCm.autoCompactEnabled,
+    compactionPreset: globalCm.compactionPreset ?? 'balanced',
+    useLlmCompaction: globalCm.useLlmCompaction ?? true,
+    keepRecentMaxTokens: globalCm.keepRecentMaxTokens ?? 12_000,
+    distillToCoreMemory: globalCm.distillToCoreMemory ?? true,
+    toolSchemaMode: globalCm.toolSchemaMode ?? 'lazy',
     maxContextTokens: null,
     compactThresholdPercent: globalCm.compactThresholdPercent,
     compactThresholdTokens: globalCm.compactThresholdTokens,
     keepRecentTurns: globalCm.keepRecentTurns,
     excludeFromAutoReset: Boolean(raw?.excludeFromAutoReset),
-  };
+  });
 }

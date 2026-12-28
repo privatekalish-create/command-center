@@ -355,7 +355,7 @@ export class Tier2OciSelector {
 
   getCandidateOrder(policy?: SandboxPolicySettings): OciEngineKind[] {
     const p = policy ?? this.getPolicy();
-    if (p.forceTier === 'tier1_builtin' || p.forceTier === 'tier3_remote_microvm') {
+    if (p.forceTier === 'tier1_builtin') {
       return [];
     }
     const base: OciEngineKind[] =

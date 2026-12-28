@@ -220,8 +220,22 @@ export class LocalEnvironmentRuntime implements EnvironmentRuntime {
     return dir;
   }
 
-  private getScopeRoot(agent: AgentRecord, scope: 'workspace' | 'shared'): string {
-    return scope === 'shared' ? this.sharedDir : this.getWorkspaceFilesDir(agent);
+  private getScopeRoot(agent: AgentRecord, scope: 'workspace' | 'shared', write = false): string {
+    if (scope === 'shared') {
+      const mode = agent.environment?.mountSharedFolder;
+      if (mode === 'none') {
+        throw new SandboxViolationError(
+          `Shared folder access is disabled for ${agent.name} (mountSharedFolder=none).`,
+        );
+      }
+      if (write && mode === 'read-only') {
+        throw new SandboxViolationError(
+          `Shared folder is mounted read-only for ${agent.name} (mountSharedFolder=read-only).`,
+        );
+      }
+      return this.sharedDir;
+    }
+    return this.getWorkspaceFilesDir(agent);
   }
 
   private ensureSession(agent: AgentRecord): TerminalSessionInternal {
@@ -619,7 +633,15 @@ export class LocalEnvironmentRuntime implements EnvironmentRuntime {
       out.push(...this.walkFiles(this.getWorkspaceFilesDir(agent), 'workspace', agent.id));
     }
     if (scope === 'shared' || scope === 'all') {
-      out.push(...this.walkFiles(this.sharedDir, 'shared', agent.id));
+      const mode = agent.environment?.mountSharedFolder;
+      if (scope === 'shared' && mode === 'none') {
+        throw new SandboxViolationError(
+          `Shared folder access is disabled for ${agent.name} (mountSharedFolder=none).`,
+        );
+      }
+      if (mode !== 'none') {
+        out.push(...this.walkFiles(this.sharedDir, 'shared', agent.id));
+      }
     }
     return out;
   }
@@ -659,7 +681,7 @@ export class LocalEnvironmentRuntime implements EnvironmentRuntime {
   }
 
   writeFile(agent: AgentRecord, scope: 'workspace' | 'shared', relPath: string, bytes: Buffer): EnvironmentFileEntry {
-    const root = this.getScopeRoot(agent, scope);
+    const root = this.getScopeRoot(agent, scope, true);
     const rootReal = fs.realpathSync(root);
     const target = resolveContainedPath(root, relPath);
     if (path.resolve(target) === rootReal) {
@@ -696,7 +718,7 @@ export class LocalEnvironmentRuntime implements EnvironmentRuntime {
   }
 
   deleteFile(agent: AgentRecord, scope: 'workspace' | 'shared', relPath: string): boolean {
-    const root = this.getScopeRoot(agent, scope);
+    const root = this.getScopeRoot(agent, scope, true);
     const target = resolveContainedPath(root, relPath);
     if (path.resolve(target) === path.resolve(fs.realpathSync(root))) {
       throw new SandboxViolationError('Cannot delete root directory');

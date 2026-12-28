@@ -817,7 +817,14 @@ export class BrowserManager {
     return { tab, profile };
   }
 
-  async switchTab(profileId: string, tabId: string): Promise<BrowserProfileRecord> {
+  async switchTab(
+    profileId: string,
+    tabId: string,
+    opts?: { agentId?: string; signal?: AbortSignal },
+  ): Promise<BrowserProfileRecord> {
+    if (opts?.agentId) {
+      await this.waitUntilAgentControl(profileId, opts.agentId, opts.signal);
+    }
     const session = this.sessions.get(profileId);
     if (!session) throw new Error('Browser profile is stopped');
     const target = session.tabs.find((t) => t.tabId === tabId);
@@ -861,11 +868,18 @@ export class BrowserManager {
     return targets.length;
   }
 
-  async goBack(profileId: string): Promise<BrowserProfileRecord> {
+  async goBack(
+    profileId: string,
+    opts?: { agentId?: string; signal?: AbortSignal },
+  ): Promise<BrowserProfileRecord> {
     const session = await this.ensureSession(profileId, true);
+    if (opts?.agentId) {
+      await this.waitUntilAgentControl(profileId, opts.agentId, opts.signal);
+    }
     const active = this.getActiveTab(session);
     if (active) {
       await active.page.goBack({ waitUntil: 'domcontentloaded', timeout: 10_000 }).catch(() => {});
+      session.refMap.clear();
       await this.syncPageMeta(profileId, session);
     }
     return this.getProfile(profileId)!;
@@ -881,14 +895,43 @@ export class BrowserManager {
     return this.getProfile(profileId)!;
   }
 
-  async reload(profileId: string): Promise<BrowserProfileRecord> {
+  async reload(
+    profileId: string,
+    opts?: { agentId?: string; signal?: AbortSignal },
+  ): Promise<BrowserProfileRecord> {
     const session = await this.ensureSession(profileId, true);
+    if (opts?.agentId) {
+      await this.waitUntilAgentControl(profileId, opts.agentId, opts.signal);
+    }
     const active = this.getActiveTab(session);
     if (active) {
       await active.page.reload({ waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(() => {});
+      session.refMap.clear();
       await this.syncPageMeta(profileId, session);
     }
     return this.getProfile(profileId)!;
+  }
+
+  async pressKey(
+    profileId: string,
+    key: string,
+    opts?: { agentId?: string; signal?: AbortSignal },
+  ): Promise<{ ok: boolean; key: string; url: string | null; title: string | null }> {
+    const cleanKey = key.trim();
+    if (!cleanKey) throw new Error('key is required (e.g. "Enter", "Escape", "Tab", "Control+k")');
+    const session = await this.ensureSession(profileId, true);
+    await this.waitUntilAgentControl(profileId, opts?.agentId, opts?.signal);
+    const active = this.getActiveTab(session);
+    if (!active) throw new Error('No active browser tab');
+    await active.page.keyboard.press(cleanKey);
+    session.refMap.clear();
+    await this.syncPageMeta(profileId, session);
+    return {
+      ok: true,
+      key: cleanKey,
+      url: session.currentUrl ?? null,
+      title: session.title ?? null,
+    };
   }
 
   // -------------------------------------------------------------------------

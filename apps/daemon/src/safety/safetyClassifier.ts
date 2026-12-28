@@ -33,15 +33,9 @@ export interface ClassifyToolSafetyInput {
 }
 
 export function resolveEffectiveApprovalMode(
-  agent: Pick<AgentRecord, 'approvalMode' | 'deploymentProfile'>,
+  agent: Pick<AgentRecord, 'approvalMode'>,
   security?: Pick<SecuritySettings, 'defaultApprovalMode'> | null,
 ): EffectiveApprovalMode {
-  if (agent.deploymentProfile === 'enterprise') {
-    if (agent.approvalMode === 'manual') return 'manual';
-    if (agent.approvalMode === 'smart_auto') return 'smart_auto';
-    if (agent.approvalMode === 'unrestricted') return 'manual';
-    return security?.defaultApprovalMode === 'smart_auto' ? 'smart_auto' : 'manual';
-  }
   if (agent.approvalMode === 'manual') return 'manual';
   if (agent.approvalMode === 'smart_auto') return 'smart_auto';
   if (agent.approvalMode === 'unrestricted') return 'unrestricted';
@@ -76,6 +70,19 @@ const ALWAYS_SAFE_READ_ONLY_TOOLS = new Set<string>([
   'composio_list_toolkits',
   'composio_search_tools',
   'composio_get_connect_link',
+  'memory_list',
+  'routine_list',
+  'webhook_list',
+  'workspace_search',
+  'env_list_shared_files',
+  'attachment_list',
+  'vault_list_handles',
+  'browser_switch_tab',
+  'browser_back',
+  'browser_reload',
+  'desktop_scroll',
+  'channel_list',
+  'tool_search',
 ]);
 
 const VAULT_PAYMENT_TOOLS = new Set<string>([
@@ -335,6 +342,9 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     rawToolName === 'workspace_delete_file' ||
     rawToolName === 'delete_chat' ||
     rawToolName === 'dashboard_delete_widget' ||
+    rawToolName === 'dashboard_delete' ||
+    rawToolName === 'memory_delete' ||
+    rawToolName === 'routine_delete' ||
     rawToolName === 'table_delete_row' ||
     rawToolName === 'table_delete'
   ) {
@@ -347,7 +357,7 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
   }
 
   // 4. Configuration / settings / agent provisioning changes always require approval
-  if (riskTier === 'SETTINGS_CHANGE' || rawToolName === 'agent_create') {
+  if (riskTier === 'SETTINGS_CHANGE' || rawToolName === 'agent_create' || rawToolName === 'agent_update') {
     return {
       safeToAutoApprove: false,
       riskCategory: 'CONFIG_CHANGE',

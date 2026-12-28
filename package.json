@@ -1,6 +1,6 @@
 {
   "name": "command-center",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
@@ -34,7 +34,6 @@
     "verify:desktop-env": "tsx apps/daemon/src/dev/verifyIsolatedDesktop.ts",
     "verify:sandbox-tier1": "tsx apps/daemon/src/dev/verifySandboxTier1.ts",
     "verify:sandbox-tier2": "tsx apps/daemon/src/dev/verifySandboxTier2.ts",
-    "verify:sandbox-tier3": "tsx apps/daemon/src/dev/verifySandboxTier3.ts",
     "verify:feedback-oci": "tsx apps/daemon/src/dev/verifyFeedbackAndOci.ts",
     "verify:sessions": "tsx apps/daemon/src/dev/verifySessions.ts",
     "verify:settings": "tsx apps/daemon/src/dev/verifySettings.ts",
@@ -45,6 +44,7 @@
     "verify:wave3": "tsx apps/daemon/src/dev/verifyWave3Issues.ts",
     "verify:wave4": "tsx apps/daemon/src/dev/verifyWave4Issues.ts",
     "verify:wave5-bugs": "tsx apps/daemon/src/dev/verifyWave5Bugs.ts",
+    "verify:wave5-features": "tsx apps/daemon/src/dev/verifyWave5Features.ts",
     "verify:updater": "tsx apps/desktop/scripts/verifyUpdater.ts",
     "drive:stage": "node scripts/driveSyncHelper.mjs stage",
     "drive:clean": "node scripts/driveSyncHelper.mjs clean"

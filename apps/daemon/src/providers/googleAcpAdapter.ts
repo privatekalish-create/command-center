@@ -1253,7 +1253,7 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
     let turnErrored = false;
 
     const fingerprint = computeFingerprint({
-      systemPrompt: req.systemPrompt,
+      systemPrompt: req.systemPromptStatic || req.systemPrompt,
       workspaceDir: req.workspaceDir,
       model: req.modelOverride || this.defaultModel,
       reasoningEffort: req.reasoningEffort ?? '',

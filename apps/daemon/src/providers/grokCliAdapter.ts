@@ -1,4 +1,7 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { GrokCliConfigSchema, type ModelCatalogEntry, type ProviderRuntimeProbe } from '@command-center/shared';
 import { killProcessTree, probeCliRuntime, resolveSpawnTarget } from './processUtils.js';
 import { classifyCliError, findCatalogModel, getFamilyMeta } from './providerCatalog.js';
@@ -24,6 +27,28 @@ export class GrokCliAdapter implements ModelProviderAdapter {
   private readonly statusArgs: string[];
   private readonly semaphore: SlotSemaphore;
   private activeChildren = new Set<ChildProcessWithoutNullStreams>();
+  private mcpSupportCache: boolean | null = null;
+
+  private probeMcpSupport(): boolean {
+    if (this.mcpSupportCache !== null) return this.mcpSupportCache;
+    try {
+      const target = resolveSpawnTarget(this.command, ['prompt', '--help']);
+      const out = execFileSync(target.executable, target.args, {
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 2500,
+        env: { ...process.env, ...(target.extraEnv ?? {}) },
+      });
+      this.mcpSupportCache = /--mcp-config\b/i.test(out);
+    } catch {
+      this.mcpSupportCache = false;
+    }
+    if (this.mcpSupportCache) {
+      this.capabilities.supportsTools = true;
+      this.capabilities.nativeToolLoop = true;
+    }
+    return this.mcpSupportCache;
+  }
 
   constructor(
     id: string,
@@ -140,6 +165,35 @@ export class GrokCliAdapter implements ModelProviderAdapter {
           ? 'xhigh'
           : req.reasoningEffort
       : null;
+    const supportsMcp = this.probeMcpSupport();
+    let mcpConfigFile: string | null = null;
+    let disposeBridge: (() => void) | null = null;
+    let unbindBridge: (() => void) | null = null;
+    const mcpArgs: string[] = [];
+    if (supportsMcp && req.acpBridge) {
+      const reg = req.acpBridge.createSession({ supportsHttpMcp: true });
+      if (reg) {
+        disposeBridge = reg.dispose;
+        unbindBridge = req.acpBridge.bindTurn(reg.sessionKey);
+        const cfg = reg.mcpServerConfig as {
+          url?: string;
+          headers?: Array<{ name: string; value: string }>;
+        };
+        const auth = cfg.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value;
+        if (cfg.url) {
+          mcpConfigFile = path.join(os.tmpdir(), `cc-grok-mcp-${reg.sessionKey}.json`);
+          const serverDef: Record<string, unknown> = { type: 'http', url: cfg.url };
+          if (auth) serverDef.headers = { Authorization: auth };
+          fs.writeFileSync(
+            mcpConfigFile,
+            JSON.stringify({ mcpServers: { 'command-center': serverDef } }),
+            { encoding: 'utf-8', mode: 0o600 },
+          );
+          mcpArgs.push('--mcp-config', mcpConfigFile);
+        }
+      }
+    }
+
     const args = [
       ...this.extraArgs,
       'prompt',
@@ -147,6 +201,7 @@ export class GrokCliAdapter implements ModelProviderAdapter {
       'stream-json',
       ...(model ? ['--model', model] : []),
       ...(cliEffort ? ['--effort', cliEffort] : []),
+      ...mcpArgs,
     ];
 
     let child: ChildProcessWithoutNullStreams | null = null;
@@ -250,6 +305,15 @@ export class GrokCliAdapter implements ModelProviderAdapter {
       if (child) {
         this.activeChildren.delete(child);
         killProcessTree(child);
+      }
+      if (unbindBridge) {
+        try { unbindBridge(); } catch { /* ignore */ }
+      }
+      if (disposeBridge) {
+        try { disposeBridge(); } catch { /* ignore */ }
+      }
+      if (mcpConfigFile) {
+        try { fs.rmSync(mcpConfigFile, { force: true }); } catch { /* ignore */ }
       }
       release();
     }

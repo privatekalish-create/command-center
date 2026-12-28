@@ -3,7 +3,6 @@ import {
   type AgentRecord,
   type BrowserProfileRecord,
   type CreateAgentInput,
-  type DeploymentProfile,
 } from '@command-center/shared';
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { CommandCenterStore } from '../db/database.js';
@@ -64,32 +63,7 @@ export function provisionAgent(
 ): ProvisionAgentResult {
   const input = CreateAgentInputSchema.parse(rawInput);
 
-  const effectivePolicy = deps.sandboxRegistry
-    ? deps.sandboxRegistry.getEffectivePolicy()
-    : deps.store.getGlobalSettings().desktopEnvironments.sandboxPolicy;
-  const ep = deps.sandboxRegistry?.getEnterprisePolicyMeta();
-  const hostForcesEnterprise = Boolean(
-    ep?.locked &&
-      ((ep.lockedFields.includes('deploymentProfile') && effectivePolicy.deploymentProfile === 'enterprise') ||
-        (ep.lockedFields.includes('forceTier') && effectivePolicy.forceTier === 'tier3_remote_microvm')),
-  );
-  const deploymentProfile: DeploymentProfile =
-    input.deploymentProfile ?? (hostForcesEnterprise ? 'enterprise' : effectivePolicy.deploymentProfile ?? 'personal');
-
-  if (hostForcesEnterprise && deploymentProfile === 'personal') {
-    throw new AgentProvisionError(
-      'Enterprise host policy locks agents to the Enterprise setup profile.',
-      403,
-    );
-  }
-  if (deploymentProfile === 'enterprise' && input.approvalMode === 'unrestricted') {
-    throw new AgentProvisionError(
-      'Unrestricted approval mode is disabled for Enterprise agents.',
-      400,
-    );
-  }
-  const resolvedApprovalMode =
-    input.approvalMode ?? (deploymentProfile === 'enterprise' ? 'manual' : 'inherit_global');
+  const resolvedApprovalMode = input.approvalMode ?? 'inherit_global';
 
   if (input.primaryProviderId && !deps.store.getProvider(input.primaryProviderId)) {
     throw new AgentProvisionError(`Primary provider "${input.primaryProviderId}" not found.`, 400);
@@ -132,7 +106,6 @@ export function provisionAgent(
         autoApproveWorkspaceWrites: false,
         autoApproveBenignBrowserClicks: Boolean(input.autoApproveBenignBrowserClicks),
         maxToolSteps: input.maxToolSteps ?? 20,
-        deploymentProfile,
       }
     : {
         allowedBuiltInTools: DEFAULT_BUILTIN_TOOLS.filter((t) => !t.startsWith('browser_')),
@@ -140,7 +113,6 @@ export function provisionAgent(
         autoApproveBenignBrowserClicks: Boolean(input.autoApproveBenignBrowserClicks),
         maxToolSteps: input.maxToolSteps ?? 20,
         isolatedBrowser: false,
-        deploymentProfile,
       };
   if (input.environment) {
     toolPolicy.environment = {

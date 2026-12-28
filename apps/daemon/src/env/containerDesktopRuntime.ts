@@ -2125,6 +2125,59 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     return { ok: true, keys: xdoKeys };
   }
 
+  async desktopScroll(
+    agent: AgentRecord,
+    params: { x: number; y: number; direction: 'up' | 'down' | 'left' | 'right'; amount?: number },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; x: number; y: number; direction: string; amount: number }> {
+    await this.waitForAgentControl(agent, signal);
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const btnMap: Record<string, string> = { up: '4', down: '5', left: '6', right: '7' };
+    const btn = btnMap[params.direction] ?? '5';
+    const amount = Math.max(1, Math.min(20, Math.round(params.amount ?? 3)));
+    const x = Math.round(params.x);
+    const y = Math.round(params.y);
+    await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
+      cmd: ['xdotool', 'mousemove', '--sync', String(x), String(y), 'click', '--repeat', String(amount), btn],
+      env: ['DISPLAY=:1'],
+      signal,
+      timeoutMs: 10_000,
+    });
+    this.touch(agent.id);
+    return { ok: true, x, y, direction: params.direction, amount };
+  }
+
+  async desktopDrag(
+    agent: AgentRecord,
+    params: { fromX: number; fromY: number; toX: number; toY: number; button?: 'left' | 'right' | 'middle' },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; fromX: number; fromY: number; toX: number; toY: number; button: string }> {
+    await this.waitForAgentControl(agent, signal);
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const button = params.button === 'right' || params.button === 'middle' ? params.button : 'left';
+    const btn = button === 'right' ? '3' : button === 'middle' ? '2' : '1';
+    const fx = Math.round(params.fromX);
+    const fy = Math.round(params.fromY);
+    const tx = Math.round(params.toX);
+    const ty = Math.round(params.toY);
+    await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
+      cmd: [
+        'xdotool',
+        'mousemove', '--sync', String(fx), String(fy),
+        'mousedown', btn,
+        'mousemove', '--sync', String(tx), String(ty),
+        'mouseup', btn,
+      ],
+      env: ['DISPLAY=:1'],
+      signal,
+      timeoutMs: 12_000,
+    });
+    this.touch(agent.id);
+    return { ok: true, fromX: fx, fromY: fy, toX: tx, toY: ty, button };
+  }
+
   // -------------------------------------------------------------------------
   // EnvironmentRuntime — Terminal via container exec
   // -------------------------------------------------------------------------

@@ -7,12 +7,14 @@ import {
   AppearanceSettingsSchema,
   BACKGROUND_PRESET_IDS,
   BackgroundSourceSchema,
+  CreateRoutineInputSchema,
   DashboardWidgetInputSchema,
   parseStrictDashboardWidgetInput,
   FeedbackKindSchema,
   FeedbackSeveritySchema,
   FeedbackStatusSchema,
   TableColumnDefSchema,
+  UpdateFeedbackReportInputSchema,
   validateSharedRowData,
   normalizeAgentEnvironmentConfig,
   type AgentRecord,
@@ -27,6 +29,9 @@ import {
   type ReasoningEffort,
   type TableColumnDef,
 } from '@command-center/shared';
+import { computeNextRun } from '../automation/cronParser.js';
+import type { RoutineScheduler } from '../automation/routineScheduler.js';
+import type { ToolDescriptor } from '../providers/types.js';
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { BrowserSnapshotResult } from '../browser/snapshotEngine.js';
 import type { ComposioService } from '../connectors/composioService.js';
@@ -244,13 +249,17 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   },
   {
     name: 'workspace_read_file',
-    description: "Read a text file from this agent's isolated workspace files/ directory (output tagged as untrusted data).",
+    description: "Read a text file from this agent's isolated workspace files/ directory (output tagged as untrusted data). Supports optional startLine/endLine or byteOffset/maxBytes ranged reads for files up to 50 MB.",
     riskTier: 'READ_ONLY',
     tainted: true,
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Relative path inside files/' },
+        startLine: { type: 'integer', minimum: 1, description: 'Optional 1-indexed start line' },
+        endLine: { type: 'integer', minimum: 1, description: 'Optional 1-indexed end line (inclusive)' },
+        byteOffset: { type: 'integer', minimum: 0, description: 'Optional byte offset for chunked reads' },
+        maxBytes: { type: 'integer', minimum: 1024, maximum: 262144, description: 'Optional max bytes to read (default 65536)' },
       },
       required: ['path'],
       additionalProperties: false,
@@ -1084,7 +1093,6 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         modelOverride: { type: ['string', 'null'], description: 'Optional model ID override' },
         reasoningEffort: { type: ['string', 'null'], enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', null], description: 'Optional reasoning/thinking effort level supported by the selected model' },
         privacyStrict: { type: 'boolean', description: 'Block failover to cloud providers if local server goes offline' },
-        deploymentProfile: { type: 'string', enum: ['personal', 'enterprise'], description: 'Setup profile: personal (local Tier 1/2) or enterprise (hardened Tier 1/3, disables unrestricted mode)' },
         createIsolatedBrowser: { type: 'boolean', description: 'Create a dedicated persistent Chromium profile (default true)' },
         browserProfileId: { type: ['string', 'null'], description: 'Optional existing shared browser profile ID' },
         autoApproveBenignBrowserClicks: { type: 'boolean', description: 'Allow verified benign browsing clicks without prompting (default false)' },
@@ -1273,6 +1281,499 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       additionalProperties: false,
     },
   },
+  // ── Wave 5 Feature Parity Tools (#60, #64, #66) ──────────────────────────
+  {
+    name: 'dashboard_update',
+    description: 'Update an existing dashboard title or description by slug or ID.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dashboardSlug: { type: 'string', description: 'Dashboard slug or ID' },
+        title: { type: 'string', description: 'New dashboard title' },
+        description: { type: 'string', description: 'New dashboard description' },
+      },
+      required: ['dashboardSlug'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dashboard_delete',
+    description: 'Permanently delete a dashboard and all of its widgets. Always requires explicit operator approval.',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dashboardSlug: { type: 'string', description: 'Dashboard slug or ID to delete' },
+      },
+      required: ['dashboardSlug'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'memory_list',
+    description: 'List structured memory items saved for this agent with optional tier/category/limit filters.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tier: { type: 'string', enum: ['core', 'archive'] },
+        category: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'memory_update',
+    description: 'Update an existing memory item belonging to this agent (content, category, tier, or pinned flag).',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        itemId: { type: 'string', description: 'Memory item ID' },
+        content: { type: 'string' },
+        category: { type: 'string' },
+        tier: { type: 'string', enum: ['core', 'archive'] },
+        pinned: { type: 'boolean' },
+      },
+      required: ['itemId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'memory_delete',
+    description: 'Delete a memory item belonging to this agent.',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        itemId: { type: 'string', description: 'Memory item ID to delete' },
+      },
+      required: ['itemId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'feedback_update_report',
+    description: 'Update an existing Feedback Hub report status, severity, summary, or component (e.g. after re-verifying a fix).',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reportId: { type: 'string', description: 'Feedback report ID (e.g. fb-...)' },
+        status: { type: 'string', enum: ['open', 'triaged', 'resolved', 'dismissed'] },
+        severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
+        title: { type: 'string' },
+        summary: { type: 'string' },
+        component: { type: ['string', 'null'] },
+      },
+      required: ['reportId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'routine_list',
+    description: 'List scheduled cron routines (optionally filtered by agentId).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: 'Optional agent ID filter' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'routine_create',
+    description: 'Create a scheduled cron routine for an agent.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Routine display name' },
+        agentId: { type: 'string', description: 'Agent ID (defaults to this agent)' },
+        channelId: { type: 'string', description: 'Target channel ID (defaults to agent DM)' },
+        cronExpr: { type: 'string', description: '5-field cron expression (e.g. "0 9 * * *")' },
+        timezone: { type: 'string', description: 'IANA timezone (default UTC)' },
+        promptMd: { type: 'string', description: 'Prompt instructions executed on each trigger' },
+        enabled: { type: 'boolean', description: 'Whether enabled immediately (default true)' },
+        quietExitEnabled: { type: 'boolean', description: 'Allow quiet exit when nothing actionable (default true)' },
+      },
+      required: ['name', 'cronExpr', 'promptMd'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'routine_update',
+    description: 'Update an existing scheduled cron routine.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        routineId: { type: 'string' },
+        name: { type: 'string' },
+        cronExpr: { type: 'string' },
+        timezone: { type: 'string' },
+        promptMd: { type: 'string' },
+        enabled: { type: 'boolean' },
+        quietExitEnabled: { type: 'boolean' },
+      },
+      required: ['routineId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'routine_delete',
+    description: 'Delete a scheduled cron routine.',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        routineId: { type: 'string' },
+      },
+      required: ['routineId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'routine_run',
+    description: 'Trigger an existing scheduled cron routine to run immediately.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        routineId: { type: 'string' },
+      },
+      required: ['routineId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'webhook_list',
+    description: 'List configured incoming webhooks (metadata only — never returns secret hashes).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'workspace_search',
+    description: "Search text inside files in this agent's workspace files/ directory.",
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Text or regex pattern to search for' },
+        isRegex: { type: 'boolean', description: 'Treat query as regular expression (default false)' },
+        pathPrefix: { type: 'string', description: 'Optional relative directory prefix inside files/' },
+        maxResults: { type: 'integer', minimum: 1, maximum: 200, description: 'Max matching lines to return (default 50)' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'workspace_edit_file',
+    description: "Atomically apply exact search-and-replace edits inside a file in this agent's workspace files/ directory.",
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside files/' },
+        edits: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            properties: {
+              target: { type: 'string', description: 'Exact existing text to replace' },
+              replacement: { type: 'string', description: 'Replacement text' },
+              replaceAll: { type: 'boolean', description: 'Replace all occurrences (default false; requires unique target)' },
+            },
+            required: ['target', 'replacement'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['path', 'edits'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'workspace_move_file',
+    description: "Move or rename a file strictly inside this agent's workspace files/ directory.",
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fromPath: { type: 'string', description: 'Source relative path inside files/' },
+        toPath: { type: 'string', description: 'Destination relative path inside files/' },
+        overwrite: { type: 'boolean', description: 'Overwrite destination if it exists (default false)' },
+      },
+      required: ['fromPath', 'toPath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'env_list_shared_files',
+    description: 'List files in the cross-agent Shared environment folder (requires mountSharedFolder != none).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'env_read_shared_file',
+    description: 'Read a text file from the cross-agent Shared environment folder (requires mountSharedFolder != none).',
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside Shared folder' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'env_write_shared_file',
+    description: 'Write a text file into the cross-agent Shared environment folder (requires mountSharedFolder == read-write).',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside Shared folder' },
+        content: { type: 'string', description: 'UTF-8 file content' },
+      },
+      required: ['path', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'attachment_list',
+    description: 'List uploaded chat attachments (defaults to the current channel).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        channelId: { type: 'string', description: 'Optional channel ID (defaults to current channel)' },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'attachment_read',
+    description: 'Inspect an uploaded chat attachment (metadata + ranged text content for text files).',
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        attachmentId: { type: 'string', description: 'Attachment ID (att-...)' },
+        startLine: { type: 'integer', minimum: 1 },
+        endLine: { type: 'integer', minimum: 1 },
+      },
+      required: ['attachmentId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'vault_list_handles',
+    description: 'List Vault handle metadata scoped to this agent (ID, handle, kind, label, domainScope — never exposes secret values).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_switch_tab',
+    description: 'Switch the active tab in this agent\'s browser profile by tabId.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'string', description: 'Tab ID from browser_list_tabs' },
+      },
+      required: ['tabId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_press_key',
+    description: 'Press a keyboard key or shortcut (e.g. "Enter", "Escape", "Tab", "Control+a") on the active browser page.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: 'Playwright key name (e.g. Enter, Escape, ArrowDown, Control+k)' },
+      },
+      required: ['key'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_back',
+    description: 'Navigate backward in the active browser tab history.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_reload',
+    description: 'Reload the active browser tab.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_scroll',
+    description: 'Scroll the mouse wheel at (x, y) inside the isolated desktop VM.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x: { type: 'number' },
+        y: { type: 'number' },
+        direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+        amount: { type: 'integer', minimum: 1, maximum: 20, description: 'Wheel ticks (default 3)' },
+      },
+      required: ['x', 'y', 'direction'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_drag',
+    description: 'Click and drag from (fromX, fromY) to (toX, toY) inside the isolated desktop VM.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fromX: { type: 'number' },
+        fromY: { type: 'number' },
+        toX: { type: 'number' },
+        toY: { type: 'number' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'] },
+      },
+      required: ['fromX', 'fromY', 'toX', 'toY'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_double_click',
+    description: 'Double-click at (x, y) inside the isolated desktop VM.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x: { type: 'number' },
+        y: { type: 'number' },
+      },
+      required: ['x', 'y'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_right_click',
+    description: 'Right-click at (x, y) inside the isolated desktop VM.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x: { type: 'number' },
+        y: { type: 'number' },
+      },
+      required: ['x', 'y'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'channel_list',
+    description: 'List available DM channels and multi-agent rooms with their member agent IDs.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_update',
+    description: 'Update safe profile metadata (name, division, role, icon, modelOverride, reasoningEffort, soulMd, agentsMd) for an agent. Refuses to alter approvalMode or toolPolicy. Always pauses for operator approval.',
+    riskTier: 'SETTINGS_CHANGE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: 'Target agent ID (defaults to this agent)' },
+        name: { type: 'string' },
+        division: { type: 'string' },
+        role: { type: 'string' },
+        icon: { type: 'string', enum: [...AGENT_ICON_IDS] },
+        modelOverride: { type: ['string', 'null'] },
+        reasoningEffort: { type: ['string', 'null'], enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', null] },
+        soulMd: { type: 'string' },
+        agentsMd: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'tool_search',
+    description: 'Search and activate deferred tools (browser_*, desktop_*, vault_*, composio_*, dashboard_*, table_*, routine_*, feedback_*, ui_*, env_*, memory_*, channel_*, agent_*, mcp__) for this turn. When lazy tool schema loading is enabled, call tool_search to load schemas for a capability before invoking it.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Keyword search across tool names and descriptions' },
+        category: { type: 'string', description: 'Optional prefix filter (e.g. browser, desktop, vault, dashboard, table, routine, feedback, composio, ui, env, memory, agent, channel, mcp)' },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function formatCompactBrowserSnapshot(snap: BrowserSnapshotResult): {
@@ -1340,6 +1841,9 @@ export interface BuiltInExecutionContext {
   redactor?: SecretRedactor;
   router?: ModelRouter;
   composioService?: ComposioService;
+  routineScheduler?: RoutineScheduler;
+  availableToolsForSearch?: ToolDescriptor[];
+  onActivateTools?: (toolNames: string[]) => void;
 }
 
 export function validateDashboardWidgetTableBinding(
@@ -1417,12 +1921,48 @@ export async function executeBuiltInTool(
 
     case 'workspace_read_file': {
       const relPath = String(args.path ?? '');
-      const file = ctx.workspaces.readWorkspaceFile(ctx.agent.workspacePath, relPath);
-      return {
-        output: truncateToolOutputForLlm(file.content, 32_000, 20_000),
-        tainted: true,
-        mutatedBrain: false,
-      };
+      const hasRange =
+        args.startLine !== undefined ||
+        args.endLine !== undefined ||
+        args.byteOffset !== undefined ||
+        args.maxBytes !== undefined;
+      if (hasRange) {
+        const ranged = ctx.workspaces.readWorkspaceFileRange(ctx.agent.workspacePath, relPath, {
+          startLine: typeof args.startLine === 'number' ? args.startLine : undefined,
+          endLine: typeof args.endLine === 'number' ? args.endLine : undefined,
+          byteOffset: typeof args.byteOffset === 'number' ? args.byteOffset : undefined,
+          maxBytes: typeof args.maxBytes === 'number' ? args.maxBytes : undefined,
+        });
+        return {
+          output: JSON.stringify(ranged),
+          tainted: true,
+          mutatedBrain: false,
+        };
+      }
+      try {
+        const file = ctx.workspaces.readWorkspaceFile(ctx.agent.workspacePath, relPath);
+        return {
+          output: truncateToolOutputForLlm(file.content, 32_000, 20_000),
+          tainted: true,
+          mutatedBrain: false,
+        };
+      } catch (err) {
+        if ((err as { statusCode?: number })?.statusCode === 413) {
+          const ranged = ctx.workspaces.readWorkspaceFileRange(ctx.agent.workspacePath, relPath, {
+            byteOffset: 0,
+            maxBytes: 65_536,
+          });
+          return {
+            output: JSON.stringify({
+              ...ranged,
+              note: 'File exceeds 512 KB full read limit; returned first chunk. Use byteOffset or startLine/endLine to read more.',
+            }),
+            tainted: true,
+            mutatedBrain: false,
+          };
+        }
+        throw err;
+      }
     }
 
     case 'workspace_write_file': {
@@ -1919,9 +2459,38 @@ export async function executeBuiltInTool(
           `Shared table not found: ${slug}. Call table_query with no arguments to list existing tables, or table_create to create a new one.`,
         );
       }
-      const rows = ctx.store.listSharedRows(table.id, 100);
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(500, Math.round(args.limit)))
+          : 50;
+      const offset =
+        typeof args.offset === 'number' && Number.isFinite(args.offset)
+          ? Math.max(0, Math.round(args.offset))
+          : 0;
+      const allRows = ctx.store.listSharedRows(table.id, Math.max(limit + offset, 500));
+      const totalRows = table.rowCount;
+      const sliced = allRows.slice(offset, offset + limit);
+      const colFilter = Array.isArray(args.columns)
+        ? args.columns.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+        : null;
+      const rows = colFilter && colFilter.length > 0
+        ? sliced.map((r) => {
+            const projected: Record<string, unknown> = {};
+            for (const key of colFilter) {
+              if (key in r.data) projected[key] = r.data[key];
+            }
+            return { ...r, data: projected };
+          })
+        : sliced;
       return {
-        output: JSON.stringify({ table, rows }),
+        output: JSON.stringify({
+          table,
+          totalRows,
+          offset,
+          limit,
+          truncated: offset + rows.length < totalRows,
+          rows,
+        }),
         tainted: false,
         mutatedBrain: false,
       };
@@ -2104,6 +2673,7 @@ export async function executeBuiltInTool(
 
     case 'dashboard_list': {
       const slug = typeof args.dashboardSlug === 'string' ? args.dashboardSlug.trim() : '';
+      const includeWidgets = args.includeWidgets === true;
       if (!slug) {
         return {
           output: JSON.stringify({
@@ -2113,7 +2683,9 @@ export async function executeBuiltInTool(
               title: d.title,
               description: d.description,
               widgetCount: d.widgets.length,
-              widgets: d.widgets.map((w) => ({ id: w.id, type: w.type, title: w.title })),
+              ...(includeWidgets
+                ? { widgets: d.widgets.map((w) => ({ id: w.id, type: w.type, title: w.title })) }
+                : {}),
               updatedAt: d.updatedAt,
             })),
           }),
@@ -2589,10 +3161,6 @@ export async function executeBuiltInTool(
           sharedBrowserProfiles,
           environmentModes: ['native', 'isolated_desktop'],
           sharedFolderMountModes: ['none', 'read-only', 'read-write'],
-          deploymentProfiles: ['personal', 'enterprise'],
-          defaultDeploymentProfile:
-            ctx.sandboxRegistry?.getEffectivePolicy().deploymentProfile ??
-            ctx.store.getGlobalSettings().desktopEnvironments.sandboxPolicy.deploymentProfile,
         }),
         tainted: false,
         mutatedBrain: false,
@@ -2678,7 +3246,6 @@ export async function executeBuiltInTool(
             modelOverride: result.agent.modelOverride,
             reasoningEffort: result.agent.reasoningEffort,
             privacyStrict: result.agent.privacyStrict,
-            deploymentProfile: result.agent.deploymentProfile,
             environment: result.agent.environment,
             dmChannelId: result.agent.dmChannelId,
           },
@@ -2960,16 +3527,53 @@ export async function executeBuiltInTool(
     }
 
     case 'feedback_list_reports': {
-      const kindParsed = args.kind ? FeedbackKindSchema.safeParse(args.kind) : null;
-      const statusParsed = args.status ? FeedbackStatusSchema.safeParse(args.status) : null;
-      const reports = ctx.store.listFeedbackReports({
-        kind: kindParsed?.success ? (kindParsed.data as FeedbackKind) : undefined,
-        status: statusParsed?.success ? (statusParsed.data as FeedbackStatus) : undefined,
+      let kind: FeedbackKind | undefined;
+      if (args.kind !== undefined && args.kind !== null && String(args.kind).trim() !== '') {
+        const parsed = FeedbackKindSchema.safeParse(args.kind);
+        if (!parsed.success) {
+          throw new Error(`Invalid kind "${String(args.kind)}". Valid values: bug, feature.`);
+        }
+        kind = parsed.data;
+      }
+      let status: FeedbackStatus | undefined;
+      if (args.status !== undefined && args.status !== null && String(args.status).trim() !== '') {
+        const parsed = FeedbackStatusSchema.safeParse(args.status);
+        if (!parsed.success) {
+          throw new Error(`Invalid status "${String(args.status)}". Valid values: open, triaged, resolved, dismissed.`);
+        }
+        status = parsed.data;
+      }
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(50, Math.round(args.limit)))
+          : 25;
+      const includeDetails = args.includeDetails === true;
+      const rawReports = ctx.store.listFeedbackReports({
+        kind,
+        status,
         query: typeof args.query === 'string' ? args.query : undefined,
-        limit: typeof args.limit === 'number' ? args.limit : 25,
+        limit,
       });
+      const reports = includeDetails
+        ? rawReports
+        : rawReports.map((r) => ({
+            id: r.id,
+            githubIssueNumber: r.githubIssueNumber,
+            kind: r.kind,
+            severity: r.severity,
+            status: r.status,
+            component: r.component,
+            title: r.title,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+          }));
       return {
-        output: JSON.stringify({ reports, openCount: ctx.store.countOpenFeedbackReports() }),
+        output: JSON.stringify({
+          reports,
+          count: reports.length,
+          openCount: ctx.store.countOpenFeedbackReports(),
+          detailsIncluded: includeDetails,
+        }),
         tainted: false,
         mutatedBrain: false,
       };
@@ -3110,6 +3714,604 @@ export async function executeBuiltInTool(
           }),
         ),
         tainted: true,
+        mutatedBrain: false,
+      };
+    }
+
+    // ── Wave 5 Feature Parity Tool Handlers (#60, #64, #66) ─────────────────
+    case 'dashboard_update': {
+      const slug = String(args.dashboardSlug ?? '').trim();
+      if (!slug) throw new Error('dashboardSlug is required.');
+      const patch: { title?: string; description?: string } = {};
+      if (typeof args.title === 'string' && args.title.trim()) patch.title = args.title.trim();
+      if (typeof args.description === 'string') patch.description = args.description;
+      if (patch.title === undefined && patch.description === undefined) {
+        throw new Error('Provide at least title or description to update.');
+      }
+      const updated = ctx.store.updateDashboard(slug, patch);
+      if (!updated) throw new Error(`Dashboard not found: ${slug}`);
+      ctx.eventBus?.emitEvent({ type: 'dashboard_updated', data: updated });
+      return { output: JSON.stringify({ ok: true, dashboard: updated }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'dashboard_delete': {
+      const slug = String(args.dashboardSlug ?? '').trim();
+      if (!slug) throw new Error('dashboardSlug is required.');
+      const existing = ctx.store.getDashboard(slug);
+      if (!existing) throw new Error(`Dashboard not found: ${slug}`);
+      ctx.store.deleteDashboard(existing.id);
+      ctx.eventBus?.emitEvent({ type: 'dashboard_deleted', data: { dashboardId: existing.id } });
+      return {
+        output: JSON.stringify({ ok: true, id: existing.id, slug: existing.slug, deleted: true }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'memory_list': {
+      let items = ctx.store.listMemoryItems(ctx.agent.id);
+      if (args.tier === 'core' || args.tier === 'archive') {
+        items = items.filter((i) => i.tier === args.tier);
+      }
+      if (typeof args.category === 'string' && args.category.trim()) {
+        const cat = args.category.trim().toLowerCase();
+        items = items.filter((i) => i.category.toLowerCase() === cat);
+      }
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(200, Math.round(args.limit)))
+          : 50;
+      const sliced = items.slice(0, limit);
+      return {
+        output: JSON.stringify({ count: sliced.length, total: items.length, items: sliced }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'memory_update': {
+      const itemId = String(args.itemId ?? '').trim();
+      if (!itemId) throw new Error('itemId is required.');
+      const patch: Partial<{ tier: MemoryTier; category: string; content: string; pinned: boolean }> = {};
+      if (typeof args.content === 'string') patch.content = args.content;
+      if (typeof args.category === 'string') patch.category = args.category;
+      if (args.tier === 'core' || args.tier === 'archive') patch.tier = args.tier;
+      if (typeof args.pinned === 'boolean') patch.pinned = args.pinned;
+      const updated = ctx.store.updateMemoryItem(ctx.agent.id, itemId, patch);
+      if (!updated) throw new Error(`Memory item not found for this agent: ${itemId}`);
+      return { output: JSON.stringify({ ok: true, item: updated }), tainted: false, mutatedBrain: true };
+    }
+
+    case 'memory_delete': {
+      const itemId = String(args.itemId ?? '').trim();
+      if (!itemId) throw new Error('itemId is required.');
+      const deleted = ctx.store.deleteMemoryItem(ctx.agent.id, itemId);
+      if (!deleted) throw new Error(`Memory item not found for this agent: ${itemId}`);
+      return { output: JSON.stringify({ ok: true, itemId, deleted: true }), tainted: false, mutatedBrain: true };
+    }
+
+    case 'feedback_update_report': {
+      const reportId = String(args.reportId ?? '').trim();
+      if (!reportId) throw new Error('reportId is required.');
+      const parsed = UpdateFeedbackReportInputSchema.parse({
+        status: args.status,
+        severity: args.severity,
+        title: args.title,
+        summary: args.summary,
+        component: args.component,
+      });
+      const updated = ctx.store.updateFeedbackReport(reportId, parsed);
+      if (!updated) throw new Error(`Feedback report not found: ${reportId}`);
+      ctx.eventBus?.emitEvent({ type: 'feedback_updated', data: updated });
+      return { output: JSON.stringify({ ok: true, report: updated }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'routine_list': {
+      let routines = ctx.store.listRoutines();
+      if (typeof args.agentId === 'string' && args.agentId.trim()) {
+        routines = routines.filter((r) => r.agentId === args.agentId);
+      }
+      return { output: JSON.stringify({ count: routines.length, routines }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'routine_create': {
+      const targetAgentId =
+        typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : ctx.agent.id;
+      const targetAgent = ctx.store.getAgent(targetAgentId);
+      if (!targetAgent) throw new Error(`Agent not found: ${targetAgentId}`);
+      const channelId =
+        typeof args.channelId === 'string' && args.channelId.trim()
+          ? args.channelId.trim()
+          : targetAgent.dmChannelId;
+      if (!channelId) throw new Error('Target agent has no DM channel; specify channelId.');
+      const parsed = CreateRoutineInputSchema.parse({
+        name: args.name,
+        agentId: targetAgentId,
+        channelId,
+        cronExpr: args.cronExpr,
+        timezone: args.timezone ?? 'UTC',
+        promptMd: args.promptMd,
+        enabled: args.enabled ?? true,
+        quietExitEnabled: args.quietExitEnabled ?? true,
+      });
+      const nextRunAt = parsed.enabled
+        ? (() => {
+            try {
+              return computeNextRun(parsed.cronExpr, new Date(), parsed.timezone);
+            } catch {
+              return null;
+            }
+          })()
+        : null;
+      const routine = ctx.store.createRoutine({
+        ...parsed,
+        channelId,
+        nextRunAt,
+      });
+      ctx.eventBus?.emitEvent({ type: 'routine_updated', data: routine });
+      return { output: JSON.stringify({ ok: true, routine }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'routine_update': {
+      const routineId = String(args.routineId ?? '').trim();
+      if (!routineId) throw new Error('routineId is required.');
+      const patch: Record<string, unknown> = {};
+      for (const k of ['name', 'cronExpr', 'timezone', 'promptMd', 'enabled', 'quietExitEnabled']) {
+        if (args[k] !== undefined) patch[k] = args[k];
+      }
+      const updated = ctx.store.updateRoutine(routineId, patch);
+      if (!updated) throw new Error(`Routine not found: ${routineId}`);
+      ctx.eventBus?.emitEvent({ type: 'routine_updated', data: updated });
+      return { output: JSON.stringify({ ok: true, routine: updated }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'routine_delete': {
+      const routineId = String(args.routineId ?? '').trim();
+      if (!routineId) throw new Error('routineId is required.');
+      const deleted = ctx.store.deleteRoutine(routineId);
+      if (!deleted) throw new Error(`Routine not found: ${routineId}`);
+      return { output: JSON.stringify({ ok: true, routineId, deleted: true }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'routine_run': {
+      const routineId = String(args.routineId ?? '').trim();
+      if (!routineId) throw new Error('routineId is required.');
+      if (!ctx.routineScheduler) {
+        throw new Error('RoutineScheduler is not available on this daemon.');
+      }
+      const job = ctx.routineScheduler.runRoutineNow(routineId);
+      return {
+        output: JSON.stringify({ ok: true, routineId, jobId: job.id, status: job.status }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'webhook_list': {
+      const webhooks = ctx.store.listWebhooks().map((w) => ({
+        id: w.id,
+        name: w.name,
+        slug: w.slug,
+        agentId: w.agentId,
+        channelId: w.channelId,
+        enabled: w.enabled,
+        quietExitEnabled: w.quietExitEnabled,
+        lastTriggeredAt: w.lastTriggeredAt,
+        triggerCount: w.triggerCount,
+      }));
+      return { output: JSON.stringify({ count: webhooks.length, webhooks }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'workspace_search': {
+      const query = String(args.query ?? '');
+      if (!query) throw new Error('query is required.');
+      const isRegex = args.isRegex === true;
+      const maxResults =
+        typeof args.maxResults === 'number' && Number.isFinite(args.maxResults)
+          ? Math.max(1, Math.min(200, Math.round(args.maxResults)))
+          : 50;
+      const prefix = typeof args.pathPrefix === 'string' && args.pathPrefix.trim()
+        ? args.pathPrefix.trim()
+        : '';
+      const rootInfo = prefix
+        ? ctx.workspaces.resolveFilesPath(ctx.agent.workspacePath, prefix, { allowRoot: true })
+        : ctx.workspaces.resolveFilesPath(ctx.agent.workspacePath, '', { allowRoot: true });
+      const re = isRegex ? new RegExp(query, 'i') : null;
+      const needle = query.toLowerCase();
+      const matches: Array<{ path: string; line: number; text: string }> = [];
+      const walk = (dir: string, relBase: string): void => {
+        if (matches.length >= maxResults || !fs.existsSync(dir)) return;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (matches.length >= maxResults) return;
+          if (entry.name.startsWith('.')) continue;
+          const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walk(full, rel);
+            continue;
+          }
+          try {
+            const st = fs.statSync(full);
+            if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
+            const buf = fs.readFileSync(full);
+            if (buf.subarray(0, 512).includes(0)) continue;
+            const lines = buf.toString('utf-8').split(/\r?\n/);
+            for (let i = 0; i < lines.length; i += 1) {
+              const hit = re ? re.test(lines[i]) : lines[i].toLowerCase().includes(needle);
+              if (hit) {
+                matches.push({ path: rel, line: i + 1, text: lines[i].slice(0, 240) });
+                if (matches.length >= maxResults) break;
+              }
+            }
+          } catch {
+            // skip unreadable files
+          }
+        }
+      };
+      walk(rootInfo.fullPath, rootInfo.normalizedPath);
+      return {
+        output: JSON.stringify({ query, count: matches.length, truncated: matches.length >= maxResults, matches }),
+        tainted: true,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'workspace_edit_file': {
+      const relPath = String(args.path ?? '');
+      const edits = Array.isArray(args.edits)
+        ? (args.edits as Array<{ target: string; replacement: string; replaceAll?: boolean }>)
+        : [];
+      const res = ctx.workspaces.editWorkspaceFile(ctx.agent.workspacePath, relPath, edits);
+      return { output: JSON.stringify({ ok: true, ...res }), tainted: false, mutatedBrain: true };
+    }
+
+    case 'workspace_move_file': {
+      const fromPath = String(args.fromPath ?? '');
+      const toPath = String(args.toPath ?? '');
+      const overwrite = args.overwrite === true;
+      const res = ctx.workspaces.moveWorkspaceFile(ctx.agent.workspacePath, fromPath, toPath, overwrite);
+      return { output: JSON.stringify({ ok: true, ...res }), tainted: false, mutatedBrain: true };
+    }
+
+    case 'env_list_shared_files': {
+      if (!ctx.environmentRuntime) throw new Error('Environment runtime unavailable.');
+      const files = ctx.environmentRuntime.listFiles(ctx.agent, 'shared');
+      return { output: JSON.stringify({ count: files.length, files }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'env_read_shared_file': {
+      if (!ctx.environmentRuntime) throw new Error('Environment runtime unavailable.');
+      const relPath = String(args.path ?? '');
+      const file = ctx.environmentRuntime.readFile(ctx.agent, 'shared', relPath);
+      if (file.isBinary) {
+        return {
+          output: JSON.stringify({
+            path: file.path,
+            name: file.name,
+            size: file.size,
+            mimeType: file.mimeType,
+            isBinary: true,
+          }),
+          tainted: true,
+          mutatedBrain: false,
+        };
+      }
+      return {
+        output: truncateToolOutputForLlm(file.content ?? '', 32_000, 20_000),
+        tainted: true,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'env_write_shared_file': {
+      if (!ctx.environmentRuntime) throw new Error('Environment runtime unavailable.');
+      const relPath = String(args.path ?? '');
+      const content = String(args.content ?? '');
+      const entry = ctx.environmentRuntime.writeFile(
+        ctx.agent,
+        'shared',
+        relPath,
+        Buffer.from(content, 'utf-8'),
+      );
+      return { output: JSON.stringify({ ok: true, entry }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'attachment_list': {
+      const targetChannelId =
+        typeof args.channelId === 'string' && args.channelId.trim()
+          ? args.channelId.trim()
+          : ctx.channelId;
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(100, Math.round(args.limit)))
+          : 50;
+      const attachments = ctx.store.listAttachments({
+        channelId: targetChannelId,
+        limit,
+      });
+      return {
+        output: JSON.stringify({
+          count: attachments.length,
+          attachments: attachments.map((a) => ({
+            id: a.id,
+            channelId: a.channelId,
+            agentId: a.agentId,
+            messageId: a.messageId,
+            kind: a.kind,
+            filename: a.filename,
+            mimeType: a.mimeType,
+            sizeBytes: a.sizeBytes,
+            workspaceRelPath: a.workspaceRelPath,
+            createdAt: a.createdAt,
+          })),
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'attachment_read': {
+      const attachmentId = String(args.attachmentId ?? '').trim();
+      if (!attachmentId) throw new Error('attachmentId is required.');
+      const att = ctx.store.getAttachment(attachmentId);
+      if (!att) throw new Error(`Attachment not found: ${attachmentId}`);
+      const owner = ctx.store.getAgent(att.agentId) ?? ctx.agent;
+      if (att.kind === 'image') {
+        return {
+          output: JSON.stringify({
+            id: att.id,
+            kind: att.kind,
+            filename: att.filename,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+            workspaceRelPath: att.workspaceRelPath,
+          }),
+          tainted: true,
+          mutatedBrain: false,
+        };
+      }
+      try {
+        const ranged = ctx.workspaces.readWorkspaceFileRange(owner.workspacePath, att.workspaceRelPath, {
+          startLine: typeof args.startLine === 'number' ? args.startLine : undefined,
+          endLine: typeof args.endLine === 'number' ? args.endLine : undefined,
+        });
+        return {
+          output: JSON.stringify({
+            id: att.id,
+            filename: att.filename,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+            ...ranged,
+          }),
+          tainted: true,
+          mutatedBrain: false,
+        };
+      } catch {
+        return {
+          output: JSON.stringify({
+            id: att.id,
+            filename: att.filename,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+            textPreview: att.textPreview,
+          }),
+          tainted: true,
+          mutatedBrain: false,
+        };
+      }
+    }
+
+    case 'vault_list_handles': {
+      if (!ctx.vaultService) {
+        return { output: JSON.stringify({ count: 0, handles: [] }), tainted: false, mutatedBrain: false };
+      }
+      const handles = ctx.vaultService.listHandlesForAgent(ctx.agent.id).map((h) => ({
+        id: h.id,
+        handle: h.handle,
+        kind: h.kind,
+        label: h.label,
+        domainScope: h.domainScope,
+      }));
+      return { output: JSON.stringify({ count: handles.length, handles }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'browser_switch_tab': {
+      if (!ctx.browserManager) throw new Error('Browser manager unavailable.');
+      const tabId = String(args.tabId ?? '').trim();
+      if (!tabId) throw new Error('tabId is required.');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const updated = await ctx.browserManager.switchTab(profile.id, tabId, {
+        agentId: ctx.agent.id,
+        signal: ctx.signal,
+      });
+      return {
+        output: JSON.stringify({ ok: true, activeTabId: updated.activeTabId, currentUrl: updated.currentUrl }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'browser_press_key': {
+      if (!ctx.browserManager) throw new Error('Browser manager unavailable.');
+      const key = String(args.key ?? '').trim();
+      if (!key) throw new Error('key is required.');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.pressKey(profile.id, key, {
+        agentId: ctx.agent.id,
+        signal: ctx.signal,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'browser_back': {
+      if (!ctx.browserManager) throw new Error('Browser manager unavailable.');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const updated = await ctx.browserManager.goBack(profile.id, {
+        agentId: ctx.agent.id,
+        signal: ctx.signal,
+      });
+      return {
+        output: JSON.stringify({ ok: true, currentUrl: updated.currentUrl, title: updated.title }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'browser_reload': {
+      if (!ctx.browserManager) throw new Error('Browser manager unavailable.');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const updated = await ctx.browserManager.reload(profile.id, {
+        agentId: ctx.agent.id,
+        signal: ctx.signal,
+      });
+      return {
+        output: JSON.stringify({ ok: true, currentUrl: updated.currentUrl, title: updated.title }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'desktop_scroll': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_scroll is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const direction = args.direction === 'up' || args.direction === 'left' || args.direction === 'right' ? args.direction : 'down';
+      const res = await ctx.desktopRuntime.desktopScroll(
+        ctx.agent,
+        {
+          x: Number(args.x ?? 0),
+          y: Number(args.y ?? 0),
+          direction,
+          amount: typeof args.amount === 'number' ? args.amount : 3,
+        },
+        ctx.signal,
+      );
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_drag': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_drag is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const button = args.button === 'right' || args.button === 'middle' ? args.button : 'left';
+      const res = await ctx.desktopRuntime.desktopDrag(
+        ctx.agent,
+        {
+          fromX: Number(args.fromX ?? 0),
+          fromY: Number(args.fromY ?? 0),
+          toX: Number(args.toX ?? 0),
+          toY: Number(args.toY ?? 0),
+          button,
+        },
+        ctx.signal,
+      );
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_double_click': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_double_click is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const res = await ctx.desktopRuntime.desktopClick(
+        ctx.agent,
+        { x: Number(args.x ?? 0), y: Number(args.y ?? 0), button: 'left', clickCount: 2 },
+        ctx.signal,
+      );
+      return { output: JSON.stringify({ ...res, clickCount: 2 }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_right_click': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_right_click is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const res = await ctx.desktopRuntime.desktopClick(
+        ctx.agent,
+        { x: Number(args.x ?? 0), y: Number(args.y ?? 0), button: 'right', clickCount: 1 },
+        ctx.signal,
+      );
+      return { output: JSON.stringify({ ...res, button: 'right' }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'channel_list': {
+      const channels = ctx.store.listChannelsWithMembers().map((c) => ({
+        id: c.id,
+        kind: c.kind,
+        name: c.name,
+        agentId: c.agentId,
+        memberAgentIds: c.memberAgentIds,
+        createdAt: c.createdAt,
+      }));
+      return { output: JSON.stringify({ count: channels.length, channels }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'agent_update': {
+      const targetId = typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : ctx.agent.id;
+      const target = ctx.store.getAgent(targetId);
+      if (!target) throw new Error(`Agent not found: ${targetId}`);
+      const patch: Record<string, unknown> = {};
+      for (const k of ['name', 'division', 'role', 'icon', 'modelOverride', 'reasoningEffort']) {
+        if (args[k] !== undefined) patch[k] = args[k];
+      }
+      const updated = Object.keys(patch).length > 0 ? ctx.store.updateAgent(target.id, patch) ?? target : target;
+      if (typeof args.soulMd === 'string') {
+        ctx.workspaces.writeSoul(target.workspacePath, args.soulMd);
+      }
+      if (typeof args.agentsMd === 'string') {
+        ctx.workspaces.writeAgentsMd(target.workspacePath, args.agentsMd);
+      }
+      ctx.eventBus?.emitEvent({ type: 'agent_updated', data: updated });
+      return {
+        output: JSON.stringify({
+          ok: true,
+          agent: {
+            id: updated.id,
+            slug: updated.slug,
+            name: updated.name,
+            division: updated.division,
+            role: updated.role,
+            icon: updated.icon,
+            modelOverride: updated.modelOverride,
+            reasoningEffort: updated.reasoningEffort,
+          },
+        }),
+        tainted: false,
+        mutatedBrain: typeof args.soulMd === 'string' || typeof args.agentsMd === 'string',
+      };
+    }
+
+    case 'tool_search': {
+      const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+      const category = typeof args.category === 'string' ? args.category.trim().toLowerCase() : '';
+      const pool = ctx.availableToolsForSearch ?? [];
+      const matches = pool.filter((t) => {
+        const nameLow = t.name.toLowerCase();
+        const descLow = (t.description ?? '').toLowerCase();
+        if (category) {
+          const catPrefix = category.endsWith('_') ? category : `${category}_`;
+          if (!nameLow.startsWith(catPrefix) && !nameLow.includes(category)) return false;
+        }
+        if (query && !nameLow.includes(query) && !descLow.includes(query)) return false;
+        return true;
+      });
+      const activated = matches.slice(0, 25).map((m) => m.name);
+      ctx.onActivateTools?.(activated);
+      return {
+        output: JSON.stringify({
+          count: matches.length,
+          activatedCount: activated.length,
+          tools: matches.slice(0, 25).map((m) => ({
+            name: m.name,
+            description: (m.description ?? '').slice(0, 140),
+          })),
+          note: activated.length > 0
+            ? 'Full schemas for these tools are now activated for the next step.'
+            : 'No matching tools found.',
+        }),
+        tainted: false,
         mutatedBrain: false,
       };
     }

@@ -42,12 +42,47 @@ import {
 } from './activityFormatter.js';
 import type { ContextBuilder } from './contextBuilder.js';
 import {
+  buildLlmCompactionSummary,
   buildStructuredCompactionSummary,
   computeAgentContextUsage,
   estimateSessionTokens,
   resolveAgentContextWindow,
+  selectMessagesToKeep,
   sliceUncompactedMessages,
 } from './sessionCompactor.js';
+
+/**
+ * Micro-compaction / observation masking (#66): replaces aged bulky tool outputs
+ * inside a multi-step tool loop with compact stubs so old payloads aren't re-sent
+ * across every remaining step. Always preserves the newest `keepRecentToolSteps`.
+ */
+export function pruneStaleToolOutputsInLoop(
+  loopMessages: NormalizedMessage[],
+  opts?: { keepRecentToolSteps?: number; minBytesToMask?: number },
+): number {
+  const keepRecent = Math.max(1, opts?.keepRecentToolSteps ?? 3);
+  const minBytes = Math.max(200, opts?.minBytesToMask ?? 1_200);
+  const toolIndices: number[] = [];
+  for (let i = 0; i < loopMessages.length; i += 1) {
+    if (loopMessages[i].role === 'tool') toolIndices.push(i);
+  }
+  const cutoff = Math.max(0, toolIndices.length - keepRecent);
+  let masked = 0;
+  for (let k = 0; k < cutoff; k += 1) {
+    const msg = loopMessages[toolIndices[k]];
+    const content = msg.content ?? '';
+    if (content.startsWith('[Output omitted —') || content.startsWith('[Earlier browser_snapshot omitted')) {
+      continue;
+    }
+    const bytes = Buffer.byteLength(content, 'utf-8');
+    if (bytes > minBytes) {
+      const preview = content.replace(/\s+/g, ' ').trim().slice(0, 160);
+      msg.content = `[Output omitted — ${bytes.toLocaleString()} bytes from ${msg.toolName ?? 'tool'}; preview: ${preview}]`;
+      masked += 1;
+    }
+  }
+  return masked;
+}
 import type { EventBus } from './eventBus.js';
 import type { WorkspaceManager } from './workspaceManager.js';
 
@@ -1222,14 +1257,12 @@ export class AgentOrchestrator {
       }
 
       const rosterPrompt = this.buildChannelRosterPrompt(channelId, agent.id);
-      const systemPrompt = [
-        this.contextBuilder.buildSystemPrompt(agent, {
-          supportsTools: selection.adapter.capabilities.supportsTools,
-        }),
-        rosterPrompt,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      const promptParts = this.contextBuilder.buildPromptParts(agent, {
+        supportsTools: selection.adapter.capabilities.supportsTools,
+      });
+      const systemPromptStatic = [promptParts.staticPrompt, rosterPrompt].filter(Boolean).join('\n\n');
+      const systemPromptDynamic = promptParts.dynamicSuffix;
+      const systemPrompt = [systemPromptStatic, systemPromptDynamic].filter(Boolean).join('\n\n');
       const quietHint = opts.quietExitEnabled
         ? '\n\n[AUTOMATION MODE: If there is nothing actionable to report, call report_quiet_exit (or output [QUIET_EXIT]) to exit silently without notifying the operator.]'
         : '';
@@ -1274,14 +1307,31 @@ export class AgentOrchestrator {
             effectiveCompact.compactThresholdTokens ?? Math.round((maxCtx * effectiveCompact.compactThresholdPercent) / 100);
 
           if (estTokens > thresholdTokens) {
-            const splitAt = Math.max(0, userAndAgent.length - effectiveCompact.keepRecentTurns);
-            const older = userAndAgent.slice(0, splitAt);
-            userAndAgent = userAndAgent.slice(splitAt);
-            const digest = buildStructuredCompactionSummary({
-              priorSummary: activeDmSession?.compactedSummary,
-              messages: older,
+            const { older, kept } = selectMessagesToKeep(userAndAgent, {
+              maxTurns: effectiveCompact.keepRecentTurns,
+              maxTokens: effectiveCompact.keepRecentMaxTokens,
             });
-            if (activeDmSession) {
+            userAndAgent = kept;
+            const compactOut = effectiveCompact.useLlmCompaction
+              ? await buildLlmCompactionSummary({
+                  agent,
+                  router: this.router,
+                  store: this.store,
+                  priorSummary: activeDmSession?.compactedSummary,
+                  messages: older,
+                  distillToCoreMemory: effectiveCompact.distillToCoreMemory,
+                  signal,
+                })
+              : {
+                  summary: buildStructuredCompactionSummary({
+                    priorSummary: activeDmSession?.compactedSummary,
+                    messages: older,
+                  }),
+                  method: 'heuristic' as const,
+                  distilledFacts: [],
+                };
+            const digest = compactOut.summary;
+            if (activeDmSession && older.length > 0) {
               const upToMsgId = older[older.length - 1]?.id ?? null;
               this.store.saveSessionCompaction(activeDmSession.id, {
                 summary: digest,
@@ -1300,13 +1350,13 @@ export class AgentOrchestrator {
             }
             compactedSummaryMessage = {
               role: 'user',
-              content: `<compacted_context_summary source="${effectiveCompact.source}" droppedTurns="${older.length}" estTokens="${estTokens}" threshold="${thresholdTokens}">\nEarlier turns summarized automatically (full transcript archived in SQLite):\n${digest}\n</compacted_context_summary>`,
+              content: `<compacted_context_summary source="${effectiveCompact.source}" method="${compactOut.method}" droppedTurns="${older.length}" estTokens="${estTokens}" threshold="${thresholdTokens}">\nEarlier turns summarized automatically (full transcript archived in SQLite):\n${digest}\n</compacted_context_summary>`,
             };
             const compactAudit = this.store.logAudit({
               jobId,
               agentId: agent.id,
               actionType: 'context_compacted',
-              inputSummary: `source=${effectiveCompact.source} estTokens=${estTokens} threshold=${thresholdTokens}`,
+              inputSummary: `source=${effectiveCompact.source} method=${compactOut.method} estTokens=${estTokens} threshold=${thresholdTokens}`,
               outputSummary: `Compacted ${older.length} older message(s), kept ${userAndAgent.length} recent turn(s) verbatim`,
               decision: 'compacted',
             });
@@ -1434,7 +1484,21 @@ export class AgentOrchestrator {
       const toolContext = { channelKind: channelRec?.kind, quietExitEnabled: opts.quietExitEnabled };
       const allowedTools = this.toolRegistry.listAllowedToolsForAgent(agent, toolContext);
       const toolSignature = allowedTools.map((t) => t.name).sort().join(',');
-      const availableTools = selection.adapter.capabilities.nativeToolLoop ? [] : allowedTools;
+      const effectiveSchemaMode = resolveEffectiveCompactionPolicy(
+        agent,
+        this.store.getGlobalSettings(),
+        selection.provider.kind === 'openai_compat',
+      ).toolSchemaMode;
+      const activatedTools = new Set<string>();
+      const initialPromptText = loopMessages.slice(-2).map((m) => m.content).join(' ');
+      const getRoundTools = () =>
+        selection.adapter.capabilities.nativeToolLoop
+          ? []
+          : this.toolRegistry.filterToolsForTurn(allowedTools, {
+              mode: effectiveSchemaMode,
+              activatedTools,
+              promptText: initialPromptText,
+            });
 
       const acpBridge: AcpBridgeHandle | undefined =
         this.acpToolBridge && selection.adapter.capabilities.nativeToolLoop
@@ -1521,8 +1585,10 @@ export class AgentOrchestrator {
           acpBridge,
           workspaceDir: agent.workspacePath,
           systemPrompt,
+          systemPromptStatic,
+          systemPromptDynamic,
           messages: loopMessages,
-          tools: availableTools,
+          tools: getRoundTools(),
           modelOverride: agent.modelOverride ?? undefined,
           reasoningEffort: agent.reasoningEffort ?? undefined,
           signal,
@@ -2028,6 +2094,11 @@ export class AgentOrchestrator {
             args: call.args,
             turnTainted,
             signal,
+            channelKind: channelRec?.kind,
+            quietExitEnabled: opts.quietExitEnabled,
+            onActivateTools: (names) => {
+              for (const n of names) activatedTools.add(n);
+            },
             activityCallbacks: toolCallbacks,
             onDelegateTask: ({ signal: callSignal, ...handoffReq }) =>
               this.executeHandoff({
@@ -2074,6 +2145,7 @@ export class AgentOrchestrator {
             toolName: call.name,
             content: outcome.output,
           });
+          pruneStaleToolOutputsInLoop(loopMessages);
         }
 
         const updatedJob = this.store.updateJob(jobId, { stepCount });

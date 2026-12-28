@@ -167,9 +167,9 @@ Every event passes through `SecretRedactor` before streaming to `AgentActivityBo
 
 ---
 
-## Execution Environments (`EnvironmentRuntime` & 3-Tier `SandboxProvider`)
+## Execution Environments (`EnvironmentRuntime` & 2-Tier `SandboxProvider`)
 
-`SandboxRegistry` (`apps/daemon/src/env/sandboxRegistry.ts`) manages three pluggable execution tiers behind a unified `SandboxProvider` contract (`apps/daemon/src/env/sandboxProvider.ts`), enforcing optional enterprise policies from `sandbox-policy.json` (`CC_SANDBOX_POLICY_PATH`):
+`SandboxRegistry` (`apps/daemon/src/env/sandboxRegistry.ts`) manages two pluggable execution tiers behind a unified `SandboxProvider` contract (`apps/daemon/src/env/sandboxProvider.ts`), enforcing optional host policy locks from `sandbox-policy.json` (`CC_SANDBOX_POLICY_PATH`):
 
 1. **Tier 1 — Built-in Sandbox (`tier1BuiltinProvider.ts`, default, zero-install):**
    - Combines `wasmRunner.ts` (**Wasmtime** CLI or built-in Node `worker_threads` + `node:wasi` Preview1 worker) with `nativeOsIsolator.ts` (`bubblewrap`, Seatbelt, or secret-scrubbed scoped Windows subprocess with process-tree Kill Switch).
@@ -177,8 +177,6 @@ Every event passes through `SecretRedactor` before streaming to `AgentActivityBo
 2. **Tier 2 — Local OCI Runner (`tier2OciProvider.ts`, Podman-first, optional):**
    - `Tier2OciSelector` probes `PodmanEngineClient` first, then optional `ContainerdEngineClient` (`nerdctl`), all implementing `OciEngineTransport` (`ociTransport.ts`).
    - Drives `ContainerDesktopRuntime` dynamically via `createDynamicTransport()` with zero restart on policy switches.
-3. **Tier 3 — Remote Linux microVM Runner (`tier3RemoteProvider.ts`, enterprise, optional):**
-   - Authenticated HTTPS/NDJSON client (Bearer via host-only Vault handle or mTLS) targeting **Firecracker** microVMs or remote Podman runners, enforcing `allowedRemoteEndpoints`, `maxNetworkPolicy` clamping, host-only Vault boundary, and scoped workspace file sync. See [docs/REMOTE-SANDBOX-PROTOCOL.md](./docs/REMOTE-SANDBOX-PROTOCOL.md).
 
 `CompositeEnvironmentRuntime` dispatches per-agent operations based on `agent.environment.mode`:
 

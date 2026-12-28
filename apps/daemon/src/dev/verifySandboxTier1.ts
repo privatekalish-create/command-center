@@ -259,7 +259,6 @@ async function run(): Promise<void> {
     assert.ok(t1 && t1.health.available && t1.health.status === 'ready', 'Tier 1 Built-in must be ready with zero Docker');
     assert.equal(snap.activeTier1ProviderId, 'builtin-native-wasm');
     assert.ok(snap.providers.some((p) => p.capabilities.providerId === 'oci-podman'), 'Podman provider must be registered');
-    assert.ok(snap.providers.some((p) => p.capabilities.providerId === 'remote-firecracker'), 'Firecracker provider must be registered');
     const resolved = await daemon.sandboxRegistry.resolveForAgent(agent);
     assert.equal(resolved.tier, 'tier1_builtin');
     assert.equal(resolved.providerId, 'builtin-native-wasm');

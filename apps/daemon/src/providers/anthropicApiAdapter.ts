@@ -278,10 +278,44 @@ export class AnthropicApiAdapter implements ModelProviderAdapter {
       const budgetTokens = hasEffort
         ? Math.max(1024, mapReasoningBudgetTokens(req.reasoningEffort) ?? 1024)
         : null;
+
+      // Explicit Anthropic prompt-cache breakpoint on penultimate history message
+      if (messages.length >= 2) {
+        const idx = messages.length - 2;
+        const target = messages[idx] as { role: string; content: unknown };
+        if (typeof target.content === 'string') {
+          if (target.content.length > 0) {
+            target.content = [
+              { type: 'text', text: target.content, cache_control: { type: 'ephemeral' } },
+            ];
+          }
+        } else if (Array.isArray(target.content) && target.content.length > 0) {
+          const lastBlock = target.content[target.content.length - 1] as Record<string, unknown>;
+          target.content[target.content.length - 1] = {
+            ...lastBlock,
+            cache_control: { type: 'ephemeral' },
+          };
+        }
+      }
+
+      const staticSystem = (req.systemPromptStatic ?? req.systemPrompt ?? '').trim();
+      const dynamicSystem = (req.systemPromptDynamic ?? '').trim();
+      const systemBlocks: Array<Record<string, unknown>> = [];
+      if (staticSystem) {
+        systemBlocks.push({
+          type: 'text',
+          text: staticSystem,
+          cache_control: { type: 'ephemeral' },
+        });
+      }
+      if (dynamicSystem) {
+        systemBlocks.push({ type: 'text', text: dynamicSystem });
+      }
+
       const bodyPayload: Record<string, unknown> = {
         model,
         max_tokens: budgetTokens ? Math.max(this.maxTokens, budgetTokens + 1024) : this.maxTokens,
-        system: req.systemPrompt,
+        system: systemBlocks.length > 0 ? systemBlocks : req.systemPrompt,
         messages,
         stream: true,
       };
@@ -292,10 +326,11 @@ export class AnthropicApiAdapter implements ModelProviderAdapter {
         bodyPayload.output_config = { effort: mappedEffort };
       }
       if (req.tools.length > 0) {
-        bodyPayload.tools = req.tools.map((t) => ({
+        bodyPayload.tools = req.tools.map((t, idx) => ({
           name: t.name,
           description: t.description,
           input_schema: t.inputSchema,
+          ...(idx === req.tools.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
         }));
       }
 

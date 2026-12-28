@@ -79,7 +79,6 @@ export async function collectSanitizedDiagnostics(params: {
       const snap = await params.sandboxRegistry.getSnapshot();
       diag.activeTier1ProviderId = snap.activeTier1ProviderId;
       diag.activeTier2ProviderId = snap.activeTier2ProviderId;
-      diag.activeTier3ProviderId = snap.activeTier3ProviderId;
     } catch {
       // ignore non-critical diagnostic failure
     }
@@ -141,7 +140,6 @@ export function formatFeedbackMarkdown(report: FeedbackReportRecord): string {
     if (d.modelId) diagLines.push(`- Model: ${d.modelId}`);
     if (d.activeTier1ProviderId) diagLines.push(`- Active Tier 1: ${d.activeTier1ProviderId}`);
     if (d.activeTier2ProviderId) diagLines.push(`- Active Tier 2: ${d.activeTier2ProviderId}`);
-    if (d.activeTier3ProviderId) diagLines.push(`- Active Tier 3: ${d.activeTier3ProviderId}`);
     if (d.engineKind || d.engineName) {
       diagLines.push(
         `- OCI Engine: ${d.engineName ?? d.engineKind} (installed=${String(d.engineInstalled ?? 'unknown')}, available=${String(d.engineAvailable ?? 'unknown')})`,

@@ -42,9 +42,9 @@ export class CodexCliAdapter implements ModelProviderAdapter {
     const meta = findCatalogModel('chatgpt', this.defaultModel);
     this.capabilities = {
       streaming: true,
-      nativeToolLoop: false,
+      nativeToolLoop: true,
       supportsVision: meta?.supportsVision ?? true,
-      supportsTools: false,
+      supportsTools: true,
       supportsReasoningEffort: meta?.supportsReasoningEffort ?? true,
       maxContextTokens: meta?.contextWindow ?? 400_000,
       isLocal: false,
@@ -145,12 +145,39 @@ export class CodexCliAdapter implements ModelProviderAdapter {
         ? 'low'
         : req.reasoningEffort
       : null;
+    let disposeBridge: (() => void) | null = null;
+    let unbindBridge: (() => void) | null = null;
+    const mcpArgs: string[] = [];
+    if (req.acpBridge) {
+      const reg = req.acpBridge.createSession({ supportsHttpMcp: true });
+      if (reg) {
+        disposeBridge = reg.dispose;
+        unbindBridge = req.acpBridge.bindTurn(reg.sessionKey);
+        const cfg = reg.mcpServerConfig as {
+          url?: string;
+          headers?: Array<{ name: string; value: string }>;
+        };
+        const auth = cfg.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value;
+        if (cfg.url) {
+          mcpArgs.push('-c', `mcp_servers.command_center.url=${JSON.stringify(cfg.url)}`);
+          if (auth) {
+            mcpArgs.push(
+              '-c',
+              `mcp_servers.command_center.http_headers.Authorization=${JSON.stringify(auth)}`,
+            );
+          }
+          mcpArgs.push('--sandbox', 'read-only');
+        }
+      }
+    }
+
     const args = [
       ...this.extraArgs,
       'exec',
       '--json',
       ...(model ? ['--model', model] : []),
       ...(cliEffort ? ['-c', `model_reasoning_effort=${cliEffort}`] : []),
+      ...mcpArgs,
       ...imageArgs,
       '-',
     ];
@@ -265,6 +292,12 @@ export class CodexCliAdapter implements ModelProviderAdapter {
       if (child) {
         this.activeChildren.delete(child);
         killProcessTree(child);
+      }
+      if (unbindBridge) {
+        try { unbindBridge(); } catch { /* ignore */ }
+      }
+      if (disposeBridge) {
+        try { disposeBridge(); } catch { /* ignore */ }
       }
       release();
     }

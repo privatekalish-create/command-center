@@ -8,15 +8,13 @@ import {
   type BrowserProfileRecord,
   type ComposioStatusSnapshot,
   type ContainerEngineHealthStatus,
-  type DeploymentProfile,
   type EnvironmentMode,
   type ModelCatalogEntry,
   type ProviderRecord,
   type ReasoningEffort,
-  type SandboxRegistrySnapshot,
   type SharedFolderMountMode,
 } from '@command-center/shared';
-import { Building2, Globe, Lock, Monitor, MousePointerClick, RefreshCw, Trash2, User, X } from 'lucide-react';
+import { Globe, Lock, Monitor, MousePointerClick, RefreshCw, Trash2, X } from 'lucide-react';
 import { api } from '../../lib/api.js';
 import { AGENT_ICON_CATALOG, AgentAvatarIcon, getAgentIconMeta } from '../icons/AgentAvatarIcon.js';
 
@@ -31,7 +29,6 @@ interface AgentModalProps {
   editingAgent: AgentRecord | null;
   providers: ProviderRecord[];
   browserProfiles?: BrowserProfileRecord[];
-  defaultDeploymentProfile?: DeploymentProfile;
   onClose: () => void;
   onSaved: (agent: AgentRecord) => Promise<void>;
   onDeleted: (agentId: string) => Promise<void>;
@@ -42,7 +39,6 @@ export function AgentModal({
   editingAgent,
   providers,
   browserProfiles = [],
-  defaultDeploymentProfile = 'personal',
   onClose,
   onSaved,
   onDeleted,
@@ -60,7 +56,6 @@ export function AgentModal({
   const [useCustomModel, setUseCustomModel] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<'' | ReasoningEffort>('');
   const [privacyStrict, setPrivacyStrict] = useState(false);
-  const [deploymentProfile, setDeploymentProfile] = useState<DeploymentProfile>(defaultDeploymentProfile);
   const [approvalMode, setApprovalMode] = useState<AgentApprovalMode>('inherit_global');
   const [maxToolSteps, setMaxToolSteps] = useState(20);
   const [createIsolatedBrowser, setCreateIsolatedBrowser] = useState(true);
@@ -75,7 +70,6 @@ export function AgentModal({
   const [envMemoryMb, setEnvMemoryMb] = useState<string>('');
   const [envCpuCores, setEnvCpuCores] = useState<string>('');
   const [envEngineHealth, setEnvEngineHealth] = useState<ContainerEngineHealthStatus | null>(null);
-  const [sandboxSnapshot, setSandboxSnapshot] = useState<SandboxRegistrySnapshot | null>(null);
   const [installingPodman, setInstallingPodman] = useState(false);
   const [podmanNotice, setPodmanNotice] = useState<string | null>(null);
   const [browserProfileId, setBrowserProfileId] = useState<string>('');
@@ -118,7 +112,6 @@ export function AgentModal({
       ]);
       setUseCustomModel(Boolean(currentEditing.modelOverride && !knownIds.has(currentEditing.modelOverride)));
       setPrivacyStrict(currentEditing.privacyStrict);
-      setDeploymentProfile(currentEditing.deploymentProfile ?? 'personal');
       setApprovalMode(currentEditing.approvalMode ?? 'inherit_global');
       const rawMaxSteps = currentEditing.toolPolicy?.maxToolSteps;
       setMaxToolSteps(
@@ -161,8 +154,7 @@ export function AgentModal({
       setUseCustomModel(false);
       setReasoningEffort('');
       setPrivacyStrict(false);
-      setDeploymentProfile(defaultDeploymentProfile);
-      setApprovalMode(defaultDeploymentProfile === 'enterprise' ? 'manual' : 'inherit_global');
+      setApprovalMode('inherit_global');
       setMaxToolSteps(20);
       setCreateIsolatedBrowser(true);
       setAutoApproveBenignBrowserClicks(false);
@@ -184,21 +176,7 @@ export function AgentModal({
       .getComposioStatus(false)
       .then(setComposioStatus)
       .catch(() => setComposioStatus(null));
-    void api
-      .getSandboxProviders()
-      .then((snap) => {
-        setSandboxSnapshot(snap);
-        const lockedEnt =
-          snap.enterprisePolicyLocked &&
-          ((snap.lockedFields.includes('deploymentProfile') && snap.effectivePolicy.deploymentProfile === 'enterprise') ||
-            (snap.lockedFields.includes('forceTier') && snap.effectivePolicy.forceTier === 'tier3_remote_microvm'));
-        if (!editingAgentRef.current && lockedEnt) {
-          setDeploymentProfile('enterprise');
-          setApprovalMode('manual');
-        }
-      })
-      .catch(() => setSandboxSnapshot(null));
-  }, [open, editingAgent?.id, defaultDeploymentProfile]);
+  }, [open, editingAgent?.id]);
 
   // Non-destructively fill initial provider when creating if list loads after modal opens
   useEffect(() => {
@@ -206,15 +184,15 @@ export function AgentModal({
     setPrimaryProviderId(providers[0].id);
   }, [open, editingAgent, primaryProviderId, providers]);
 
-  // Check Tier 2 container engine readiness when Personal Isolated Desktop is selected
+  // Check Tier 2 container engine readiness when Isolated Desktop is selected
   useEffect(() => {
-    if (!open || envMode !== 'isolated_desktop' || deploymentProfile !== 'personal') return;
+    if (!open || envMode !== 'isolated_desktop') return;
     setPodmanNotice(null);
     void api
       .getContainerEngineHealth()
       .then(setEnvEngineHealth)
       .catch(() => setEnvEngineHealth(null));
-  }, [open, envMode, deploymentProfile]);
+  }, [open, envMode]);
 
   if (!open) return null;
 
@@ -239,7 +217,6 @@ export function AgentModal({
           reasoningEffort: reasoningEffort || null,
           browserProfileId: browserProfileId || null,
           privacyStrict,
-          deploymentProfile,
           approvalMode,
           environment: {
             mode: envMode,
@@ -282,7 +259,6 @@ export function AgentModal({
           reasoningEffort: reasoningEffort || null,
           browserProfileId: browserProfileId || null,
           privacyStrict,
-          deploymentProfile,
           approvalMode,
           createIsolatedBrowser: browserProfileId ? false : createIsolatedBrowser,
           autoApproveBenignBrowserClicks,
@@ -958,97 +934,6 @@ export function AgentModal({
             </label>
           )}
 
-          {/* Setup Profile Selector (Personal vs Enterprise) */}
-          {(() => {
-            const hostLockedEnterprise = Boolean(
-              sandboxSnapshot?.enterprisePolicyLocked &&
-                ((sandboxSnapshot.lockedFields.includes('deploymentProfile') &&
-                  sandboxSnapshot.effectivePolicy.deploymentProfile === 'enterprise') ||
-                  (sandboxSnapshot.lockedFields.includes('forceTier') &&
-                    sandboxSnapshot.effectivePolicy.forceTier === 'tier3_remote_microvm')),
-            );
-            const pickProfile = (next: DeploymentProfile) => {
-              if (next === 'personal' && hostLockedEnterprise) return;
-              setDeploymentProfile(next);
-              if (next === 'enterprise') {
-                setApprovalMode((prev) =>
-                  prev === 'inherit_global' || prev === 'unrestricted' ? 'manual' : prev,
-                );
-                setAutoApproveBenignBrowserClicks(false);
-                if (!editingAgent) setMountSharedFolder('none');
-              } else if (!editingAgent) {
-                setApprovalMode((prev) => (prev === 'manual' ? 'inherit_global' : prev));
-              }
-            };
-            return (
-              <div
-                className="p-2.5 border control-radius space-y-2"
-                style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
-              >
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className="font-mono-tech text-[10px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
-                    SETUP PROFILE
-                  </span>
-                  {hostLockedEnterprise && (
-                    <span
-                      className="px-1.5 py-0.5 border font-mono-tech text-[9px] font-semibold"
-                      style={{
-                        backgroundColor: 'var(--accent-bg)',
-                        borderColor: 'var(--accent-primary)',
-                        color: 'var(--accent-primary)',
-                      }}
-                    >
-                      MANAGED BY ENTERPRISE POLICY
-                    </span>
-                  )}
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label="Agent setup profile">
-                  <button
-                    type="button"
-                    data-testid="agent-profile-personal"
-                    role="radio"
-                    aria-checked={deploymentProfile === 'personal'}
-                    disabled={hostLockedEnterprise}
-                    onClick={() => pickProfile('personal')}
-                    className="p-2.5 border control-radius text-left space-y-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                    style={{
-                      backgroundColor: deploymentProfile === 'personal' ? 'var(--accent-bg)' : 'var(--bg-input)',
-                      borderColor: deploymentProfile === 'personal' ? 'var(--border-focus)' : 'var(--border-subtle)',
-                    }}
-                  >
-                    <div className="flex items-center gap-1.5 font-mono-tech text-[10.5px] font-semibold" style={{ color: deploymentProfile === 'personal' ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
-                      <User className="w-3.5 h-3.5 shrink-0" />
-                      PERSONAL
-                    </div>
-                    <div className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
-                      Local-first workstation setup: Tier 1 Built-in Sandbox + optional Tier 2 Podman / containerd isolated desktop. Full approval mode choices.
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="agent-profile-enterprise"
-                    role="radio"
-                    aria-checked={deploymentProfile === 'enterprise'}
-                    onClick={() => pickProfile('enterprise')}
-                    className="p-2.5 border control-radius text-left space-y-1 cursor-pointer"
-                    style={{
-                      backgroundColor: deploymentProfile === 'enterprise' ? 'var(--accent-bg)' : 'var(--bg-input)',
-                      borderColor: deploymentProfile === 'enterprise' ? 'var(--border-focus)' : 'var(--border-subtle)',
-                    }}
-                  >
-                    <div className="flex items-center gap-1.5 font-mono-tech text-[10.5px] font-semibold" style={{ color: deploymentProfile === 'enterprise' ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
-                      <Building2 className="w-3.5 h-3.5 shrink-0" />
-                      ENTERPRISE
-                    </div>
-                    <div className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
-                      Hardened corporate setup: zero-VM Tier 1 baseline or Tier 3 Remote microVM (Firecracker / Remote Podman). Disables Unrestricted approval mode.
-                    </div>
-                  </button>
-                </div>
-              </div>
-            );
-          })()}
-
           <label className="block space-y-1">
             <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
               APPROVAL MODE (PER AGENT)
@@ -1064,20 +949,13 @@ export function AgentModal({
                 color: 'var(--text-primary)',
               }}
             >
-              <option value="inherit_global">
-                Inherit Global Default{deploymentProfile === 'enterprise' ? ' (Clamped safely)' : ''}
-              </option>
+              <option value="inherit_global">Inherit Global Default</option>
               <option value="manual">Manual (Ask before every mutating action)</option>
               <option value="smart_auto">Smart Auto-Approve (Safe work auto-runs; unsafe always pauses)</option>
-              <option value="unrestricted" disabled={deploymentProfile === 'enterprise'}>
-                Unrestricted {deploymentProfile === 'enterprise' ? '(Disabled in Enterprise setup)' : '(Auto-run all allowed tools; payment cards stay gated)'}
+              <option value="unrestricted">
+                Unrestricted (Auto-run all allowed tools; payment cards stay gated)
               </option>
             </select>
-            {deploymentProfile === 'enterprise' && (
-              <span className="block text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                Unrestricted mode is disabled in Enterprise setup.
-              </span>
-            )}
           </label>
 
           <div
@@ -1179,38 +1057,19 @@ export function AgentModal({
                 style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
               >
                 <option value="native">
-                  {deploymentProfile === 'enterprise'
-                    ? 'Built-in Sandbox (Tier 1 — Zero-VM corporate workstation)'
-                    : 'Built-in Sandbox (Tier 1 — Default, zero install)'}
+                  Native (Tier 1 Built-in Sandbox — Default, zero install)
                 </option>
                 <option value="isolated_desktop">
-                  {deploymentProfile === 'enterprise'
-                    ? 'Remote microVM / Desktop (Tier 3 — Firecracker / Remote Podman)'
-                    : 'Isolated Desktop (Tier 2 — Local Podman / containerd)'}
+                  Isolated Desktop VM (Tier 2 — Local Podman / containerd)
                 </option>
               </select>
             </div>
             {envMode === 'isolated_desktop' && (
               <div className="space-y-2 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
                 <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                  {deploymentProfile === 'enterprise'
-                    ? 'Routes this agent to your configured Tier 3 Remote Linux microVM runner (Firecracker or Remote Podman) without running local VMs. Vault secrets stay strictly on the host.'
-                    : <>Runs a private Debian/Openbox Linux desktop container with its own <code>/home/agent</code> folder and Chromium profile. Vault secrets stay strictly on the host and are never mounted into the container.</>}
+                  Runs a private Debian/Openbox Linux desktop container with its own <code>/home/agent</code> folder and Chromium profile. Vault secrets stay strictly on the host and are never mounted into the container.
                 </div>
-                {deploymentProfile === 'enterprise' ? (
-                  <div
-                    className="p-2 border control-radius text-[10.5px]"
-                    style={{
-                      backgroundColor: sandboxSnapshot?.activeTier3ProviderId ? 'var(--status-success-bg)' : 'var(--bg-input)',
-                      borderColor: sandboxSnapshot?.activeTier3ProviderId ? 'var(--status-success-muted)' : 'var(--border-default)',
-                      color: sandboxSnapshot?.activeTier3ProviderId ? 'var(--status-success)' : 'var(--text-secondary)',
-                    }}
-                  >
-                    {sandboxSnapshot?.activeTier3ProviderId
-                      ? `Tier 3 Remote Runner READY (${sandboxSnapshot.activeTier3ProviderId}).`
-                      : 'No Tier 3 Remote microVM runner is connected yet. Configure it in Global Settings > Environments (falls back to Tier 1 Built-in Sandbox when allowed).'}
-                  </div>
-                ) : envEngineHealth && !envEngineHealth.available && envEngineHealth.engineInstalled === false ? (
+                {envEngineHealth && !envEngineHealth.available && envEngineHealth.engineInstalled === false ? (
                   <div
                     className="p-2 border control-radius flex flex-wrap items-center justify-between gap-2 text-[10.5px]"
                     style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--accent-primary)' }}

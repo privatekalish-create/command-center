@@ -512,46 +512,43 @@ async function run(): Promise<void> {
     console.log('[PASS] Check 8: Unrestricted mode auto-runs deletes/tainted/config/shell, isolates Beta, keeps vault_fill_card & table_delete gated');
 
     // ------------------------------------------------------------------
-    // CHECK 9: Enterprise deployment profile rejects/clamps Unrestricted
+    // CHECK 9: Legacy deploymentProfile field is ignored & unrestricted works directly
     // ------------------------------------------------------------------
-    const entCreate = await fetch(`${baseUrl}/api/agents`, {
+    const legacyCreate = await fetch(`${baseUrl}/api/agents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        name: 'Enterprise Guard Agent',
+        name: 'Standard Approval Agent',
         division: 'Compliance',
         role: 'Reviewer',
         deploymentProfile: 'enterprise',
       }),
     });
-    assert.equal(entCreate.status, 201);
-    const { agent: entAgent } = (await entCreate.json()) as { agent: AgentRecord };
-    assert.equal(entAgent.deploymentProfile, 'enterprise');
-    assert.equal(entAgent.approvalMode, 'manual');
+    assert.equal(legacyCreate.status, 201);
+    const { agent: stdAgent } = (await legacyCreate.json()) as { agent: AgentRecord };
+    assert.equal(stdAgent.approvalMode, 'inherit_global');
 
-    const badUnres = await fetch(`${baseUrl}/api/agents/${entAgent.id}/approval-mode`, {
+    const allowUnres = await fetch(`${baseUrl}/api/agents/${stdAgent.id}/approval-mode`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ approvalMode: 'unrestricted' }),
     });
-    assert.equal(badUnres.status, 400, 'Enterprise agent must reject unrestricted mode with 400');
-
-    // Even if global default is unrestricted, Enterprise agent clamps fail-closed to manual
+    assert.equal(allowUnres.status, 200, 'Approval mode selector must allow unrestricted directly');
     assert.equal(
       resolveEffectiveApprovalMode(
-        { approvalMode: 'inherit_global', deploymentProfile: 'enterprise' },
+        { approvalMode: 'inherit_global' },
+        { defaultApprovalMode: 'unrestricted' },
+      ),
+      'unrestricted',
+    );
+    assert.equal(
+      resolveEffectiveApprovalMode(
+        { approvalMode: 'manual' },
         { defaultApprovalMode: 'unrestricted' },
       ),
       'manual',
     );
-    assert.equal(
-      resolveEffectiveApprovalMode(
-        { approvalMode: 'unrestricted', deploymentProfile: 'enterprise' },
-        { defaultApprovalMode: 'smart_auto' },
-      ),
-      'manual',
-    );
-    console.log('[PASS] Check 9: Enterprise profile defaults manual, rejects unrestricted (400), and clamps fail-closed');
+    console.log('[PASS] Check 9: Approval mode is controlled directly without deploymentProfile clamping');
 
     console.log('ALL VERIFY APPROVAL MODES CHECKS PASSED (9/9)');
   } finally {

@@ -691,52 +691,17 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const existing = store.getAgent(id);
     if (!existing) return reply.code(404).send({ error: 'Agent not found' });
 
-    const nextProfile = patch.deploymentProfile ?? existing.deploymentProfile ?? 'personal';
-    if (patch.deploymentProfile === 'personal' && sandboxRegistry) {
-      const ep = sandboxRegistry.getEnterprisePolicyMeta();
-      const eff = sandboxRegistry.getEffectivePolicy();
-      const lockedEnterprise = Boolean(
-        ep.locked &&
-          ((ep.lockedFields.includes('deploymentProfile') && eff.deploymentProfile === 'enterprise') ||
-            (ep.lockedFields.includes('forceTier') && eff.forceTier === 'tier3_remote_microvm')),
-      );
-      if (lockedEnterprise) {
-        return reply.code(403).send({
-          error: 'Enterprise host policy locks agents to the Enterprise setup profile.',
-        });
-      }
-    }
-    if (nextProfile === 'enterprise' && patch.approvalMode === 'unrestricted') {
-      return reply.code(400).send({
-        error: 'Unrestricted approval mode is disabled for Enterprise agents.',
-      });
-    }
-    let nextApprovalMode = patch.approvalMode;
-    if (
-      patch.deploymentProfile === 'enterprise' &&
-      patch.approvalMode === undefined &&
-      existing.approvalMode === 'unrestricted'
-    ) {
-      nextApprovalMode = 'manual';
-    }
-
     let nextToolPolicy = patch.toolPolicy;
-    if (patch.environment || patch.deploymentProfile !== undefined) {
+    if (patch.environment) {
       const basePolicy = { ...(patch.toolPolicy ?? existing.toolPolicy ?? {}) };
-      if (patch.deploymentProfile !== undefined) {
-        basePolicy.deploymentProfile = patch.deploymentProfile;
-      }
-      if (patch.environment) {
-        basePolicy.environment = {
-          ...(existing.environment ?? { mode: 'native', mountSharedFolder: 'none', idleTimeoutMinutes: null, memoryLimitMb: null, cpuCores: null }),
-          ...patch.environment,
-        };
-      }
+      basePolicy.environment = {
+        ...(existing.environment ?? { mode: 'native', mountSharedFolder: 'none', idleTimeoutMinutes: null, memoryLimitMb: null, cpuCores: null }),
+        ...patch.environment,
+      };
       nextToolPolicy = basePolicy;
     }
     const updated = store.updateAgent(id, {
       ...patch,
-      ...(nextApprovalMode !== undefined ? { approvalMode: nextApprovalMode } : {}),
       ...(nextToolPolicy ? { toolPolicy: nextToolPolicy } : {}),
     });
     if (!updated) return reply.code(404).send({ error: 'Agent not found' });
@@ -798,11 +763,6 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const input = SetAgentApprovalModeInputSchema.parse(req.body);
     const existing = store.getAgent(agentId);
     if (!existing) return reply.code(404).send({ error: 'Agent not found' });
-    if (existing.deploymentProfile === 'enterprise' && input.approvalMode === 'unrestricted') {
-      return reply.code(400).send({
-        error: 'Unrestricted approval mode is disabled for Enterprise agents.',
-      });
-    }
     const updated = store.updateAgent(agentId, { approvalMode: input.approvalMode });
     if (!updated) return reply.code(404).send({ error: 'Agent not found' });
     const effectiveApprovalMode = resolveEffectiveApprovalMode(updated, store.getGlobalSettings().security);
@@ -1290,6 +1250,17 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   // -------------------------------------------------------------------------
 
   const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
+
+  app.get('/api/attachments', async (req) => {
+    const q = (req.query ?? {}) as { channelId?: string; agentId?: string; limit?: string };
+    const limit = q.limit ? Math.max(1, Math.min(200, Number(q.limit) || 50)) : 50;
+    const attachments = store.listAttachments({
+      channelId: q.channelId?.trim() || undefined,
+      agentId: q.agentId?.trim() || undefined,
+      limit,
+    });
+    return { attachments };
+  });
 
   app.post('/api/attachments', async (req, reply) => {
     const input = UploadAttachmentInputSchema.parse(req.body);
@@ -2607,7 +2578,6 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       providers: snapshot.providers,
       activeTier1ProviderId: snapshot.activeTier1ProviderId,
       activeTier2ProviderId: snapshot.activeTier2ProviderId,
-      activeTier3ProviderId: snapshot.activeTier3ProviderId,
       enterprisePolicyLocked: snapshot.enterprisePolicyLocked,
       lockedFields: snapshot.lockedFields,
     };
@@ -2635,18 +2605,6 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
     const stopped = await sandboxRegistry.stopAll();
     return { ok: true, stopped };
-  });
-
-  app.post('/api/sandboxes/tier3/test', async (_req, reply) => {
-    if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
-    try {
-      return await sandboxRegistry.testTier3Connection();
-    } catch (err) {
-      if (err instanceof PolicyLockedError) {
-        return reply.code(403).send({ error: err.message, lockedFields: err.lockedFields });
-      }
-      throw err;
-    }
   });
 
   app.post('/api/environments/engine/start', async (req, reply) => {

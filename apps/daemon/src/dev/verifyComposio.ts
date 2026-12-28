@@ -564,7 +564,6 @@ async function main(): Promise<void> {
           name: 'FinanceUnres',
           division: 'Finance',
           role: 'Test',
-          deploymentProfile: 'personal',
           approvalMode: 'unrestricted',
         }),
       })

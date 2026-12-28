@@ -1,12 +1,9 @@
 import fs from 'node:fs';
 import {
   SandboxPolicySettingsSchema,
-  isRemoteEndpointAllowed,
   networkPolicyExceedsCeiling,
   normalizeAgentEnvironmentConfig,
   type AgentRecord,
-  type DeploymentProfile,
-  type RemoteRunnerKind,
   type SandboxCapabilities,
   type SandboxHealth,
   type SandboxPolicySettings,
@@ -20,7 +17,6 @@ import type { ContainerDesktopRuntime } from './containerDesktopRuntime.js';
 import type { OciEngineKind } from './ociTransport.js';
 import type { Tier1BuiltinProvider } from './tier1BuiltinProvider.js';
 import type { Tier2OciSelector } from './tier2OciProvider.js';
-import { Tier3RemoteProvider } from './tier3RemoteProvider.js';
 
 export class PolicyLockedError extends Error {
   public readonly statusCode = 403;
@@ -71,25 +67,12 @@ export interface ResolvedAgentSandbox {
 }
 
 export class SandboxRegistry {
-  public readonly tier3Providers: Record<RemoteRunnerKind, Tier3RemoteProvider>;
-
   constructor(
     private readonly store: CommandCenterStore,
     public readonly tier1Provider: Tier1BuiltinProvider,
     public readonly tier2Selector: Tier2OciSelector,
     private readonly desktopRuntime?: ContainerDesktopRuntime,
-    tier3Providers?: Record<RemoteRunnerKind, Tier3RemoteProvider>,
-  ) {
-    this.tier3Providers = tier3Providers ?? {
-      'remote-firecracker': new Tier3RemoteProvider('remote-firecracker', () => this.getEffectivePolicy()),
-      'remote-podman': new Tier3RemoteProvider('remote-podman', () => this.getEffectivePolicy()),
-    };
-  }
-
-  getTier3Provider(kind?: RemoteRunnerKind): Tier3RemoteProvider {
-    const selected = kind ?? this.getEffectivePolicy().remoteRunnerKind ?? 'remote-firecracker';
-    return this.tier3Providers[selected];
-  }
+  ) {}
 
   getEnterprisePolicyMeta(): { locked: boolean; lockedFields: string[]; path: string | null } {
     const ep = loadEnterprisePolicy();
@@ -115,22 +98,10 @@ export class SandboxRegistry {
       );
       if (conflicting.length > 0) {
         throw new PolicyLockedError(
-          `Cannot modify enterprise-locked sandbox policy field(s): ${conflicting.join(', ')}`,
+          `Cannot modify host-locked sandbox policy field(s): ${conflicting.join(', ')}`,
           conflicting,
         );
       }
-    }
-
-    if (
-      patch.remoteRunnerUrl !== undefined &&
-      patch.remoteRunnerUrl.trim() !== '' &&
-      effective.allowedRemoteEndpoints.length > 0 &&
-      !isRemoteEndpointAllowed(patch.remoteRunnerUrl, effective.allowedRemoteEndpoints)
-    ) {
-      throw new PolicyLockedError(
-        `Remote runner URL "${patch.remoteRunnerUrl}" is not in enterprise allowedRemoteEndpoints.`,
-        ['remoteRunnerUrl'],
-      );
     }
 
     const ceiling = patch.maxNetworkPolicy ?? effective.maxNetworkPolicy;
@@ -157,30 +128,6 @@ export class SandboxRegistry {
       canAutoStart: false,
       checkedAt,
     };
-  }
-
-  async testTier3Connection(): Promise<{ health: SandboxHealth; snapshot: SandboxRegistrySnapshot }> {
-    const policy = this.getEffectivePolicy();
-    const selected = this.getTier3Provider(policy.remoteRunnerKind);
-    if (policy.blockedProviders.includes(selected.capabilities.providerId)) {
-      throw new PolicyLockedError(
-        `Tier 3 runner "${selected.capabilities.providerId}" is blocked by active sandbox policy.`,
-        ['blockedProviders'],
-      );
-    }
-    if (
-      policy.remoteRunnerUrl.trim() &&
-      policy.allowedRemoteEndpoints.length > 0 &&
-      !isRemoteEndpointAllowed(policy.remoteRunnerUrl, policy.allowedRemoteEndpoints)
-    ) {
-      throw new PolicyLockedError(
-        `Remote runner endpoint "${policy.remoteRunnerUrl}" is not permitted by enterprise allowedRemoteEndpoints.`,
-        ['remoteRunnerUrl'],
-      );
-    }
-    const health = await selected.checkHealth();
-    const snapshot = await this.getSnapshot();
-    return { health, snapshot };
   }
 
   async startTier2Engine(requestedId?: OciEngineKind): Promise<{
@@ -210,38 +157,10 @@ export class SandboxRegistry {
       blocked.has('oci-containerd') ? Promise.resolve(this.blockedHealth(containerdProv.capabilities, checkedAt)) : containerdProv.checkHealth(),
     ]);
 
-    const fcProv = this.tier3Providers['remote-firecracker'];
-    const rpProv = this.tier3Providers['remote-podman'];
-    const selectedKind = policy.remoteRunnerKind ?? 'remote-firecracker';
-
-    const probeOneTier3 = async (prov: Tier3RemoteProvider): Promise<SandboxHealth> => {
-      if (blocked.has(prov.capabilities.providerId)) {
-        return this.blockedHealth(prov.capabilities, checkedAt);
-      }
-      if (prov.kind === selectedKind) {
-        return prov.checkHealth();
-      }
-      return {
-        providerId: prov.capabilities.providerId,
-        tier: 'tier3_remote_microvm',
-        available: false,
-        status: 'not_configured',
-        version: null,
-        endpoint: null,
-        detail: `Standby (active Tier 3 runner kind is ${selectedKind}).`,
-        canAutoStart: false,
-        checkedAt,
-      };
-    };
-
-    const [fcHealth, rpHealth] = await Promise.all([probeOneTier3(fcProv), probeOneTier3(rpProv)]);
-
     const providers: SandboxProviderSummary[] = [
       { capabilities: this.tier1Provider.capabilities, health: t1Health },
       { capabilities: podmanProv.capabilities, health: podmanHealth },
       { capabilities: containerdProv.capabilities, health: containerdHealth },
-      { capabilities: fcProv.capabilities, health: fcHealth },
-      { capabilities: rpProv.capabilities, health: rpHealth },
     ];
 
     const tier2Order = this.tier2Selector.getCandidateOrder(policy);
@@ -254,17 +173,10 @@ export class SandboxRegistry {
       }
     }
 
-    const activeTier3ProviderId = fcHealth.available
-      ? 'remote-firecracker'
-      : rpHealth.available
-        ? 'remote-podman'
-        : null;
-
     return {
       providers,
       activeTier1ProviderId: 'builtin-native-wasm',
       activeTier2ProviderId,
-      activeTier3ProviderId,
       effectivePolicy: policy,
       enterprisePolicyLocked: ep.locked,
       lockedFields: ep.lockedFields,
@@ -277,18 +189,6 @@ export class SandboxRegistry {
     const envCfg = normalizeAgentEnvironmentConfig(agent.environment ?? agent.toolPolicy?.environment);
     const snap = await this.getSnapshot();
 
-    // Enterprise forceTier=tier3_remote_microvm NEVER falls back to Tier 1 or Tier 2.
-    if (policy.forceTier === 'tier3_remote_microvm') {
-      return {
-        tier: 'tier3_remote_microvm',
-        providerId: snap.activeTier3ProviderId ?? policy.remoteRunnerKind ?? 'remote-firecracker',
-        fallbackUsed: false,
-        reason: snap.activeTier3ProviderId
-          ? `Enterprise policy enforces Tier 3 (${snap.activeTier3ProviderId}).`
-          : 'Enterprise policy enforces Tier 3 Remote microVM (offline/not configured — fallback forbidden).',
-      };
-    }
-
     if (policy.forceTier === 'tier1_builtin') {
       return {
         tier: 'tier1_builtin',
@@ -298,52 +198,13 @@ export class SandboxRegistry {
       };
     }
 
-    const profile: DeploymentProfile = agent.deploymentProfile ?? policy.deploymentProfile ?? 'personal';
-
-    if (profile === 'enterprise') {
-      if (envCfg.mode === 'isolated_desktop') {
-        if (snap.activeTier3ProviderId) {
-          return {
-            tier: 'tier3_remote_microvm',
-            providerId: snap.activeTier3ProviderId,
-            fallbackUsed: false,
-            reason: `Enterprise agent routed to Tier 3 Remote microVM (${snap.activeTier3ProviderId}).`,
-          };
-        }
-        if (policy.fallbackToTier1) {
-          return {
-            tier: 'tier1_builtin',
-            providerId: 'builtin-native-wasm',
-            fallbackUsed: true,
-            reason:
-              'Enterprise agent: Tier 3 Remote microVM is offline; falling back to Tier 1 Built-in Sandbox (local Tier 2 containers are skipped for Enterprise agents).',
-          };
-        }
-        return {
-          tier: 'tier3_remote_microvm',
-          providerId: policy.remoteRunnerKind ?? 'remote-firecracker',
-          fallbackUsed: false,
-          reason:
-            'Enterprise agent requires Tier 3 Remote microVM, which is offline, and Tier 1 fallback is disabled.',
-        };
-      }
-
-      return {
-        tier: 'tier1_builtin',
-        providerId: 'builtin-native-wasm',
-        fallbackUsed: false,
-        reason: 'Enterprise zero-VM Tier 1 Built-in Sandbox baseline (Native OS + WebAssembly).',
-      };
-    }
-
-    // Personal setup profile: local-first Tier 1 + Tier 2 Podman/containerd
     if (envCfg.mode === 'isolated_desktop') {
       if (snap.activeTier2ProviderId) {
         return {
           tier: 'tier2_local_oci',
           providerId: snap.activeTier2ProviderId,
           fallbackUsed: false,
-          reason: `Personal agent routed to Tier 2 OCI engine (${snap.activeTier2ProviderId}).`,
+          reason: `Agent routed to local OCI engine (${snap.activeTier2ProviderId}).`,
         };
       }
       if (policy.fallbackToTier1) {
@@ -351,14 +212,14 @@ export class SandboxRegistry {
           tier: 'tier1_builtin',
           providerId: 'builtin-native-wasm',
           fallbackUsed: true,
-          reason: 'No Tier 2 OCI engine online; falling back to Tier 1 Built-in Sandbox.',
+          reason: 'No local OCI engine online; falling back to Tier 1 Built-in Sandbox.',
         };
       }
       return {
         tier: 'tier2_local_oci',
         providerId: 'oci-podman',
         fallbackUsed: false,
-        reason: 'No Tier 2 OCI engine online and Tier 1 fallback is disabled by policy.',
+        reason: 'No local OCI engine online and Tier 1 fallback is disabled by policy.',
       };
     }
 
@@ -374,7 +235,6 @@ export class SandboxRegistry {
     const t1 = await this.tier1Provider.stopAll();
     const t2Desk = this.desktopRuntime ? await this.desktopRuntime.stopAllDesktops('sandbox_stop_all') : 0;
     const t2Oci = await this.tier2Selector.stopAll();
-    const t3 = await this.getTier3Provider().stopAll();
-    return t1 + Math.max(t2Desk, t2Oci) + t3;
+    return t1 + Math.max(t2Desk, t2Oci);
   }
 }

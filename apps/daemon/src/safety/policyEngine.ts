@@ -74,6 +74,38 @@ export const DEFAULT_BUILTIN_TOOLS = [
   'composio_search_tools',
   'composio_get_connect_link',
   'composio_execute_tool',
+  'dashboard_update',
+  'dashboard_delete',
+  'memory_list',
+  'memory_update',
+  'memory_delete',
+  'feedback_update_report',
+  'routine_list',
+  'routine_create',
+  'routine_update',
+  'routine_delete',
+  'routine_run',
+  'webhook_list',
+  'workspace_search',
+  'workspace_edit_file',
+  'workspace_move_file',
+  'env_list_shared_files',
+  'env_read_shared_file',
+  'env_write_shared_file',
+  'attachment_list',
+  'attachment_read',
+  'vault_list_handles',
+  'browser_switch_tab',
+  'browser_press_key',
+  'browser_back',
+  'browser_reload',
+  'desktop_scroll',
+  'desktop_drag',
+  'desktop_double_click',
+  'desktop_right_click',
+  'channel_list',
+  'agent_update',
+  'tool_search',
 ];
 
 export const STANDING_GRANT_FORBIDDEN_TIERS: ReadonlySet<RiskTier> = new Set<RiskTier>([
@@ -307,9 +339,11 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
         neverPermanentBypass: true,
       };
     }
-    if (input.source === 'builtin' && input.rawToolName === 'table_delete') {
+    if (input.source === 'builtin' && (input.rawToolName === 'table_delete' || input.rawToolName === 'dashboard_delete')) {
       const reason =
-        'Permanently deleting a shared structured table and all of its rows always requires explicit operator approval.';
+        input.rawToolName === 'dashboard_delete'
+          ? 'Permanently deleting a dashboard and all of its widgets always requires explicit operator approval.'
+          : 'Permanently deleting a shared structured table and all of its rows always requires explicit operator approval.';
       return {
         action: 'require_approval',
         reason,

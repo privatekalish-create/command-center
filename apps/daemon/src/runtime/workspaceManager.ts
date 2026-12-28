@@ -402,6 +402,233 @@ export class WorkspaceManager {
     };
   }
 
+  readWorkspaceFileRange(
+    workspaceDir: string,
+    rawRelativePath: string,
+    opts?: { startLine?: number; endLine?: number; byteOffset?: number; maxBytes?: number },
+  ): {
+    path: string;
+    content: string;
+    totalBytes: number;
+    totalLines: number | null;
+    startLine: number | null;
+    endLine: number | null;
+    byteOffset: number;
+    bytesRead: number;
+    truncated: boolean;
+    nextByteOffset: number | null;
+  } {
+    const { fullPath: targetPath, normalizedPath: normalized } = this.resolveFilesPath(workspaceDir, rawRelativePath);
+    if (!fs.existsSync(targetPath)) {
+      const err = new Error(`File not found: ${normalized}`) as Error & { statusCode?: number };
+      err.statusCode = 404;
+      throw err;
+    }
+    const stat = fs.statSync(targetPath);
+    if (stat.isDirectory()) {
+      const err = new Error(`Path is a directory: ${normalized}`) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    const MAX_FILE_BYTES = 50 * 1024 * 1024;
+    if (stat.size > MAX_FILE_BYTES) {
+      const err = new Error(`File exceeds 50 MB ranged read limit (${stat.size} bytes)`) as Error & { statusCode?: number };
+      err.statusCode = 413;
+      throw err;
+    }
+    const maxBytes = Math.max(1024, Math.min(262_144, Math.round(opts?.maxBytes ?? 65_536)));
+    const useLineMode = opts?.startLine !== undefined || opts?.endLine !== undefined;
+
+    if (useLineMode && opts?.byteOffset === undefined) {
+      const startLine = Math.max(1, Math.round(opts?.startLine ?? 1));
+      const endLineReq = opts?.endLine !== undefined ? Math.max(startLine, Math.round(opts.endLine)) : startLine + 499;
+      // Stream/read chunks safely to avoid allocating giant slices on huge files
+      const rawBuf = fs.readFileSync(targetPath);
+      const text = rawBuf.toString('utf-8');
+      const lines = text.split(/\r?\n/);
+      const totalLines = lines.length;
+      const clampedEnd = Math.min(totalLines, endLineReq);
+      const selected = lines.slice(startLine - 1, clampedEnd);
+      let joined = selected.join('\n');
+      let truncated = clampedEnd < totalLines;
+      let actualEnd = clampedEnd;
+      if (Buffer.byteLength(joined, 'utf-8') > maxBytes) {
+        joined = Buffer.from(joined, 'utf-8').subarray(0, maxBytes).toString('utf-8');
+        const consumedNewlines = joined.split('\n').length;
+        actualEnd = Math.min(clampedEnd, startLine + consumedNewlines - 1);
+        truncated = true;
+      }
+      return {
+        path: normalized,
+        content: joined,
+        totalBytes: stat.size,
+        totalLines,
+        startLine,
+        endLine: actualEnd,
+        byteOffset: 0,
+        bytesRead: Buffer.byteLength(joined, 'utf-8'),
+        truncated,
+        nextByteOffset: null,
+      };
+    }
+
+    const byteOffset = Math.max(0, Math.min(stat.size, Math.round(opts?.byteOffset ?? 0)));
+    const toRead = Math.max(0, Math.min(maxBytes, stat.size - byteOffset));
+    const buf = Buffer.alloc(toRead);
+    let bytesRead = 0;
+    if (toRead > 0) {
+      const fd = fs.openSync(targetPath, 'r');
+      try {
+        bytesRead = fs.readSync(fd, buf, 0, toRead, byteOffset);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    const content = buf.subarray(0, bytesRead).toString('utf-8');
+    const nextPos = byteOffset + bytesRead;
+    const truncated = nextPos < stat.size;
+    return {
+      path: normalized,
+      content,
+      totalBytes: stat.size,
+      totalLines: stat.size <= 2 * 1024 * 1024 ? content.split(/\r?\n/).length : null,
+      startLine: null,
+      endLine: null,
+      byteOffset,
+      bytesRead,
+      truncated,
+      nextByteOffset: truncated ? nextPos : null,
+    };
+  }
+
+  editWorkspaceFile(
+    workspaceDir: string,
+    rawRelativePath: string,
+    edits: Array<{ target: string; replacement: string; replaceAll?: boolean }>,
+  ): { path: string; replacements: number; bytes: number } {
+    if (!Array.isArray(edits) || edits.length === 0) {
+      throw new Error('edits must be a non-empty array of { target, replacement, replaceAll? }');
+    }
+    const { fullPath: targetPath, normalizedPath: normalized } = this.resolveFilesPath(workspaceDir, rawRelativePath);
+    if (!fs.existsSync(targetPath)) {
+      const err = new Error(`File not found: ${normalized}`) as Error & { statusCode?: number };
+      err.statusCode = 404;
+      throw err;
+    }
+    const stat = fs.statSync(targetPath);
+    if (stat.isDirectory()) {
+      const err = new Error(`Path is a directory: ${normalized}`) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    if (stat.size > 10 * 1024 * 1024) {
+      const err = new Error('File exceeds 10 MB atomic edit limit') as Error & { statusCode?: number };
+      err.statusCode = 413;
+      throw err;
+    }
+    const original = fs.readFileSync(targetPath, 'utf-8');
+    let working = original;
+    let totalReplacements = 0;
+
+    // Validate all edits atomically against the original text before mutating anything on disk
+    for (let i = 0; i < edits.length; i += 1) {
+      const edit = edits[i];
+      if (typeof edit.target !== 'string' || edit.target.length === 0) {
+        throw new Error(`Edit #${i + 1}: target must be a non-empty string`);
+      }
+      if (typeof edit.replacement !== 'string') {
+        throw new Error(`Edit #${i + 1}: replacement must be a string`);
+      }
+      const firstIdx = original.indexOf(edit.target);
+      if (firstIdx < 0) {
+        throw new Error(`Edit #${i + 1}: target text not found in "${normalized}"`);
+      }
+      if (!edit.replaceAll) {
+        const secondIdx = original.indexOf(edit.target, firstIdx + edit.target.length);
+        if (secondIdx >= 0) {
+          throw new Error(
+            `Edit #${i + 1}: target text appears multiple times in "${normalized}". Include more surrounding context or set replaceAll=true.`,
+          );
+        }
+      }
+    }
+
+    for (const edit of edits) {
+      if (edit.replaceAll) {
+        const parts = working.split(edit.target);
+        totalReplacements += parts.length - 1;
+        working = parts.join(edit.replacement);
+      } else {
+        const idx = working.indexOf(edit.target);
+        if (idx < 0) {
+          throw new Error(`Overlapping edits prevented applying target in "${normalized}"`);
+        }
+        working = working.slice(0, idx) + edit.replacement + working.slice(idx + edit.target.length);
+        totalReplacements += 1;
+      }
+    }
+
+    fs.writeFileSync(targetPath, working, 'utf-8');
+    return {
+      path: normalized,
+      replacements: totalReplacements,
+      bytes: Buffer.byteLength(working, 'utf-8'),
+    };
+  }
+
+  moveWorkspaceFile(
+    workspaceDir: string,
+    fromRelPath: string,
+    toRelPath: string,
+    overwrite = false,
+  ): { from: string; to: string; overwritten: boolean } {
+    const src = this.resolveFilesPath(workspaceDir, fromRelPath);
+    const dst = this.resolveFilesPath(workspaceDir, toRelPath);
+    if (!fs.existsSync(src.fullPath)) {
+      const err = new Error(`Source file not found: ${src.normalizedPath}`) as Error & { statusCode?: number };
+      err.statusCode = 404;
+      throw err;
+    }
+    const srcStat = fs.statSync(src.fullPath);
+    if (srcStat.isDirectory()) {
+      throw new SandboxViolationError(`Refusing to move directory via workspace_move_file: ${src.normalizedPath}`);
+    }
+    let overwritten = false;
+    if (fs.existsSync(dst.fullPath)) {
+      const dstStat = fs.statSync(dst.fullPath);
+      if (dstStat.isDirectory()) {
+        throw new SandboxViolationError(`Destination is a directory: ${dst.normalizedPath}`);
+      }
+      if (!overwrite) {
+        const err = new Error(`Destination already exists: ${dst.normalizedPath}. Pass overwrite=true to replace it.`) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
+      }
+      overwritten = true;
+    }
+    fs.mkdirSync(path.dirname(dst.fullPath), { recursive: true });
+    const verifiedDst = this.resolveFilesPath(workspaceDir, dst.normalizedPath);
+    if (overwritten && src.fullPath !== verifiedDst.fullPath) {
+      fs.unlinkSync(verifiedDst.fullPath);
+    }
+    try {
+      fs.renameSync(src.fullPath, verifiedDst.fullPath);
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (code === 'EXDEV') {
+        fs.copyFileSync(src.fullPath, verifiedDst.fullPath);
+        fs.unlinkSync(src.fullPath);
+      } else {
+        throw err;
+      }
+    }
+    return {
+      from: src.normalizedPath,
+      to: verifiedDst.normalizedPath,
+      overwritten,
+    };
+  }
+
   writeWorkspaceFile(workspaceDir: string, rawRelativePath: string, content: string): { path: string; bytes: number } {
     const { fullPath: targetPath, normalizedPath: normalized } = this.resolveFilesPath(workspaceDir, rawRelativePath);
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });

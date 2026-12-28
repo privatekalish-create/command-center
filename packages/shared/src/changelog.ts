@@ -9,9 +9,25 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.17.1';
+export const APP_VERSION = '0.18.0';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.18.0',
+    date: '2026-12-27',
+    title: 'Wave 5 Features: Tool Parity, File Suite, VM Simplification & Token Efficiency',
+    changes: {
+      added: [
+        '**Missing Built-in Agent Tools & CLI MCP Bridge (`#60`):** Added 24 built-in tools (`dashboard_update`, `dashboard_delete` hard-gated even in `unrestricted`, `memory_list`, `memory_update`, `memory_delete`, `feedback_update_report`, `routine_list`, `routine_create`, `routine_update`, `routine_delete`, `routine_run`, `webhook_list`, `workspace_search`, `vault_list_handles`, `browser_switch_tab`, `browser_press_key`, `browser_back`, `browser_reload`, `desktop_scroll`, `desktop_drag`, `desktop_double_click`, `desktop_right_click`, `channel_list`, `agent_update`) with 1:1 `BUILTIN_RISK_MAP` / `DEFAULT_BUILTIN_TOOLS` / `TOOL_LABELS` parity and `migration_wave5_tools_v1`. Wired `AcpToolBridge` HTTP MCP configs into `ClaudeCliAdapter` (`--mcp-config`), `CodexCliAdapter` (`-c mcp_servers...`), and probe-gated `GrokCliAdapter`.',
+        '**File-Handling Agent Tool Suite (`#64`):** Added `readWorkspaceFileRange` (line-range & byte-offset reads up to 50 MB), atomic `editWorkspaceFile`, and `moveWorkspaceFile` in `WorkspaceManager`; enforced `mountSharedFolder` permissions in `LocalEnvironmentRuntime`; added `GET /api/attachments` & `store.listAttachments`; upgraded `workspace_read_file` with range options; and added `workspace_edit_file`, `workspace_move_file`, `env_list_shared_files`, `env_read_shared_file`, `env_write_shared_file`, `attachment_list`, and `attachment_read`.',
+        '**Token Efficiency & Next-Gen Context Compaction (`#66`):** Added `capToolOutputWithOverflow` (saves >24 KB outputs to `files/.tool-overflow/` with pointer), `pruneStaleToolOutputsInLoop` observation masking, `ContextBuilder.buildPromptParts` (separating static cache-stable prefix from volatile `<dynamic_runtime_state>`), explicit Anthropic `cache_control: { type: "ephemeral" }` breakpoints, `googleAcpAdapter` static-prompt fingerprinting, lazy tool schema loading (`tool_search` + `filterToolsForTurn`, cutting default schema payload by ~85%), LLM semantic compaction with heuristic fallback + token-budgeted `keepRecentMaxTokens` + Core Memory fact distillation + presets (`balanced`/`aggressive`/`lossless`), and summary-first/paginated `feedback_list_reports`, `dashboard_list`, and `table_query`.',
+        '**Wave 5 Feature Verification Suite (`verifyWave5Features.ts`):** Added `npm run verify:wave5-features` (6/6 checks) verifying all `#60`, `#64`, `#65`, and `#66` behaviors.',
+      ],
+      changed: [
+        '**Simplified VM & Environment Setup (`#65`):** Removed the Personal vs. Enterprise setup profile split (`deploymentProfile`) and Tier 3 remote microVM runner (`tier3RemoteProvider.ts`, `mockRemoteSandboxServer.ts`, `verifySandboxTier3.ts`, `docs/REMOTE-SANDBOX-PROTOCOL.md`, `POST /api/sandboxes/tier3/test`) in favor of a clean 2-tier model: **Tier 1 Built-in Sandbox** (default, zero-install) vs. **Tier 2 Local OCI Isolated Desktop VM** (Podman / containerd). Added idempotent `migration_remove_enterprise_profile_v1` and legacy schema coercions while preserving low-level `CC_SANDBOX_POLICY_PATH` policy lock files.',
+      ],
+    },
+  },
   {
     version: '0.17.1',
     date: '2026-12-27',

@@ -73,12 +73,10 @@ When an agent is opted into `isolated_desktop` mode:
 - **Loopback-Only Control Ports:** KasmVNC and CDP stay bound privately and are exposed to the UI solely through Command Center's authenticated daemon proxy.
 - **3-Layer Gating on `desktop_start_engine`:** Enforced simultaneously in `ToolRegistry.listAllowedToolsForAgent`, `policyEngine.evaluateToolCall`, and `executeBuiltInTool` so only `isolated_desktop` agents can see or invoke container engine startup, and calls pause for approval in `manual` mode or on tainted turns.
 
-### 3-Tier Pluggable Sandbox Providers, Setup Profiles & Enterprise Policy Lockdown
-- **Personal vs. Enterprise Setup Profiles:** Each agent (and global default) declares `deploymentProfile` (`personal` or `enterprise`). Enterprise agents never route to local Tier 2 containers (only Tier 3 Remote microVM or zero-VM Tier 1 fallback), default to `manual` approval mode, and reject/clamp `unrestricted` approval mode fail-closed across provisioning, API, and policy evaluation.
+### 2-Tier Pluggable Sandbox Providers & Host Policy Lockdown
 - **Tier 1 (`builtin-native-wasm`):** Zero-install default using Wasmtime / Node WASI Preview1 worker (strict `/workspace` preopen, zero sockets, memory/timeout limits) and native OS isolation (`bubblewrap`, Seatbelt, or secret-scrubbed scoped Windows subprocess with process-tree Kill Switch).
-- **Tier 2 (`oci-podman` / `oci-containerd`):** Podman-first rootless local OCI runner (Apache 2.0) with optional `containerd` (`nerdctl`).
-- **Tier 3 (`remote-firecracker` / `remote-podman`):** Authenticated HTTPS/NDJSON remote microVM runner using host-only Vault Bearer tokens or mTLS, strict `allowedRemoteEndpoints` checks, and `maxNetworkPolicy` clamping.
-- **Admin Policy Lock (`sandbox-policy.json`):** Optional read-only policy file (`CC_SANDBOX_POLICY_PATH`, `C:\ProgramData\CommandCenter\sandbox-policy.json`, or `/etc/command-center/sandbox-policy.json`). Locked fields (`forceTier`, `blockedProviders`, `maxNetworkPolicy`, `allowedRemoteEndpoints`, etc.) return HTTP `403` on both `PATCH /api/sandboxes/policy` and `PATCH /api/settings/global`. See [docs/REMOTE-SANDBOX-PROTOCOL.md](./docs/REMOTE-SANDBOX-PROTOCOL.md).
+- **Tier 2 (`oci-podman` / `oci-containerd`):** Podman-first rootless local OCI runner (Apache 2.0) with optional `containerd` (`nerdctl`) for opt-in `isolated_desktop` Linux desktop VMs.
+- **Admin Policy Lock (`sandbox-policy.json`):** Optional read-only policy file (`CC_SANDBOX_POLICY_PATH`, `C:\ProgramData\CommandCenter\sandbox-policy.json`, or `/etc/command-center/sandbox-policy.json`). Locked fields (`forceTier`, `blockedProviders`, `maxNetworkPolicy`, etc.) return HTTP `403` on both `PATCH /api/sandboxes/policy` and `PATCH /api/settings/global`.
 
 ---
 

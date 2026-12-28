@@ -142,7 +142,6 @@ All backend subsystems ship with standalone verification scripts runnable via `n
 | `verify:desktop-env` | Isolated desktop lifecycle, hardening, Take Over input, `desktop_start_engine` |
 | `verify:sandbox-tier1` | Tier 1 Built-in Sandbox (zero-install startup, env scrubbing, WASI sandbox, Kill Switch, policy) |
 | `verify:sandbox-tier2` | Tier 2 Podman-first OCI runner, policy blocking, dynamic switching, `localhost/` image tags |
-| `verify:sandbox-tier3` | Tier 3 Remote Firecracker runner, NDJSON streaming, file sync, zero-leak Vault, enterprise locks |
 | `verify:feedback-oci` | Tier 2 OCI engine fallback/naming fixes, Feedback Hub agent tools, redaction, and REST CRUD |
 | `verify:settings` | Global settings persistence, live hot-reload, backgrounds, and memory cap enforcement |
 | `verify:approval-modes` | `Manual` / `Smart Auto-Approve` / `Unrestricted` and `SafetyClassifier` rules |

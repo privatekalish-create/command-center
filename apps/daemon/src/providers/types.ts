@@ -85,6 +85,8 @@ export interface AgentTurnRequest {
   acpBridge?: AcpBridgeHandle;
   workspaceDir: string;
   systemPrompt: string;
+  systemPromptStatic?: string;
+  systemPromptDynamic?: string;
   messages: NormalizedMessage[];
   tools: ToolDescriptor[];
   modelOverride?: string;

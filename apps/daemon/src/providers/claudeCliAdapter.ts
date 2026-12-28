@@ -1,4 +1,7 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { ClaudeCliConfigSchema, type ModelCatalogEntry, type ProviderRuntimeProbe } from '@command-center/shared';
 import { killProcessTree, probeCliRuntime, resolveSpawnTarget } from './processUtils.js';
 import { classifyCliError, findCatalogModel, getFamilyMeta } from './providerCatalog.js';
@@ -42,9 +45,9 @@ export class ClaudeCliAdapter implements ModelProviderAdapter {
     const meta = findCatalogModel('claude', this.defaultModel);
     this.capabilities = {
       streaming: true,
-      nativeToolLoop: false,
+      nativeToolLoop: true,
       supportsVision: meta?.supportsVision ?? true,
-      supportsTools: false,
+      supportsTools: true,
       supportsReasoningEffort: meta?.supportsReasoningEffort ?? true,
       maxContextTokens: meta?.contextWindow ?? 200_000,
       isLocal: false,
@@ -139,6 +142,43 @@ export class ClaudeCliAdapter implements ModelProviderAdapter {
         : req.reasoningEffort === 'minimal'
           ? 'low'
           : req.reasoningEffort;
+
+    let mcpConfigFile: string | null = null;
+    let disposeBridge: (() => void) | null = null;
+    let unbindBridge: (() => void) | null = null;
+    const mcpArgs: string[] = [];
+    if (req.acpBridge) {
+      const reg = req.acpBridge.createSession({ supportsHttpMcp: true });
+      if (reg) {
+        disposeBridge = reg.dispose;
+        unbindBridge = req.acpBridge.bindTurn(reg.sessionKey);
+        const cfg = reg.mcpServerConfig as {
+          url?: string;
+          headers?: Array<{ name: string; value: string }>;
+        };
+        const auth = cfg.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value;
+        if (cfg.url) {
+          mcpConfigFile = path.join(os.tmpdir(), `cc-claude-mcp-${reg.sessionKey}.json`);
+          const serverDef: Record<string, unknown> = { type: 'http', url: cfg.url };
+          if (auth) serverDef.headers = { Authorization: auth };
+          fs.writeFileSync(
+            mcpConfigFile,
+            JSON.stringify({ mcpServers: { 'command-center': serverDef } }),
+            { encoding: 'utf-8', mode: 0o600 },
+          );
+          mcpArgs.push(
+            '--mcp-config',
+            mcpConfigFile,
+            '--strict-mcp-config',
+            '--permission-mode',
+            'bypassPermissions',
+            '--disallowedTools',
+            'Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,NotebookEdit',
+          );
+        }
+      }
+    }
+
     const args = [
       ...this.extraArgs,
       '-p',
@@ -148,6 +188,7 @@ export class ClaudeCliAdapter implements ModelProviderAdapter {
       ...(model ? ['--model', model] : []),
       ...(cliEffort ? ['--effort', cliEffort] : []),
       ...(req.systemPrompt ? ['--system-prompt', req.systemPrompt] : []),
+      ...mcpArgs,
     ];
 
     let child: ChildProcessWithoutNullStreams | null = null;
@@ -281,6 +322,15 @@ export class ClaudeCliAdapter implements ModelProviderAdapter {
       if (child) {
         this.activeChildren.delete(child);
         killProcessTree(child);
+      }
+      if (unbindBridge) {
+        try { unbindBridge(); } catch { /* ignore */ }
+      }
+      if (disposeBridge) {
+        try { disposeBridge(); } catch { /* ignore */ }
+      }
+      if (mcpConfigFile) {
+        try { fs.rmSync(mcpConfigFile, { force: true }); } catch { /* ignore */ }
       }
       release();
     }

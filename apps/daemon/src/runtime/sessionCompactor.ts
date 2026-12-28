@@ -169,8 +169,192 @@ export function estimateAgentSystemBaselineTokens(
   const isAcp = provider?.kind === 'google_acp';
   const policy = normalizeAgentToolPolicy(agent.toolPolicy);
   const toolCount = Array.isArray(policy.allowedBuiltInTools) ? policy.allowedBuiltInTools.length : 0;
+  const toolSchemaMode = store.getGlobalSettings().contextMemory?.toolSchemaMode ?? 'lazy';
+  const effectiveToolCount =
+    toolSchemaMode === 'lazy' && !isAcp ? Math.min(toolCount, 18) : toolCount;
   const perToolTokens = !supportsTools ? 0 : isAcp ? 35 : TOOL_SCHEMA_TOKENS_EACH;
-  return SYSTEM_BASE_FRAMING_TOKENS + Math.ceil(chars / 4) + toolCount * perToolTokens;
+  return SYSTEM_BASE_FRAMING_TOKENS + Math.ceil(chars / 4) + effectiveToolCount * perToolTokens;
+}
+
+/**
+ * Selects the trailing window of uncompacted messages to keep verbatim, honoring
+ * both turn-count (`maxTurns`) and token-budget (`maxTokens`) limits while
+ * keeping at least `minTurns` recent messages when available.
+ */
+export function selectMessagesToKeep(
+  uncompacted: MessageRecord[],
+  opts: { maxTurns: number; maxTokens: number; minTurns?: number },
+): { older: MessageRecord[]; kept: MessageRecord[] } {
+  const maxTurns = Math.max(0, opts.maxTurns);
+  const maxTokens = Math.max(200, opts.maxTokens);
+  const minTurns = opts.minTurns !== undefined ? Math.max(0, opts.minTurns) : Math.min(2, maxTurns, uncompacted.length);
+
+  if (uncompacted.length === 0 || maxTurns === 0) {
+    return { older: [...uncompacted], kept: [] };
+  }
+
+  let usedTokens = 0;
+  let keepCount = 0;
+  for (let i = uncompacted.length - 1; i >= 0; i -= 1) {
+    if (keepCount >= maxTurns) break;
+    const msg = uncompacted[i];
+    const msgTokens = estimateSessionTokens([msg], null, { includeHistoricalSteps: false });
+    if (keepCount >= minTurns && usedTokens + msgTokens > maxTokens) {
+      break;
+    }
+    usedTokens += msgTokens;
+    keepCount += 1;
+  }
+
+  const splitAt = Math.max(0, uncompacted.length - keepCount);
+  return {
+    older: uncompacted.slice(0, splitAt),
+    kept: uncompacted.slice(splitAt),
+  };
+}
+
+/**
+ * Upgrades compaction with LLM-powered semantic summarization when a healthy
+ * stateless API adapter is available, preserving exact IDs/paths/decisions and
+ * optionally distilling durable facts into Core Memory. Always falls back
+ * cleanly to deterministic heuristic compaction on offline/CLI/error paths.
+ */
+export async function buildLlmCompactionSummary(params: {
+  agent: AgentRecord;
+  router?: ModelRouter;
+  store: CommandCenterStore;
+  priorSummary?: string | null;
+  messages: MessageRecord[];
+  focusNote?: string | null;
+  distillToCoreMemory?: boolean;
+  signal?: AbortSignal;
+}): Promise<{ summary: string; method: 'llm' | 'heuristic'; distilledFacts: string[] }> {
+  const fallback = () => ({
+    summary: buildStructuredCompactionSummary({
+      priorSummary: params.priorSummary,
+      messages: params.messages,
+      focusNote: params.focusNote,
+    }),
+    method: 'heuristic' as const,
+    distilledFacts: [],
+  });
+
+  if (!params.router || params.messages.length === 0) return fallback();
+
+  let selection;
+  try {
+    selection = await params.router.selectProvider(params.agent);
+  } catch {
+    return fallback();
+  }
+  // Only run side-channel summarization on stateless API adapters (never spin up heavy ACP/CLI subprocesses)
+  if (selection.adapter.capabilities.nativeToolLoop) {
+    return fallback();
+  }
+
+  const transcript = params.messages
+    .map((m) => {
+      const role = m.senderType === 'user' ? 'USER' : 'AGENT';
+      const body = (m.contentMd ?? '').trim();
+      const clipped = body.length > 2_000 ? `${body.slice(0, 1_500)}…${body.slice(-400)}` : body;
+      return `[${role}] ${clipped}`;
+    })
+    .join('\n\n')
+    .slice(-28_000);
+
+  const sysPrompt = [
+    'You are a context compaction engine. Produce a dense, lossless continuation checkpoint so the agent can seamlessly resume work without re-reading earlier turns.',
+    'Use these exact Markdown sections:',
+    '### Goal',
+    '### Confirmed Decisions & Preferences',
+    '### Exact IDs, Paths & Artifacts',
+    '### Open Blockers & Issues',
+    '### Next Step',
+    'Preserve exact file paths, issue numbers, IDs, URLs, slugs, and numeric metrics verbatim. Never invent facts.',
+    params.distillToCoreMemory
+      ? 'At the very end, optionally emit up to 3 durable long-term facts/preferences worth saving to permanent Core Memory inside <durable_facts>["fact 1", ...]</durable_facts> (only genuinely durable facts, empty array [] if none).'
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const userPayload = [
+    params.focusNote?.trim() ? `Operator Focus Note: ${params.focusNote.trim()}` : '',
+    params.priorSummary?.trim() ? `Prior Checkpoint Summary:\n${params.priorSummary.trim()}` : '',
+    `Messages to Compact:\n${transcript}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const timeoutCtrl = new AbortController();
+  const timer = setTimeout(() => timeoutCtrl.abort(new Error('Compaction LLM timeout')), 20_000);
+  timer.unref?.();
+  const onParentAbort = () => timeoutCtrl.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) {
+      clearTimeout(timer);
+      return fallback();
+    }
+    params.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  try {
+    let text = '';
+    const stream = selection.adapter.executeTurn({
+      runId: `compact-${Date.now()}`,
+      agentId: params.agent.id,
+      sessionEphemeral: true,
+      workspaceDir: params.agent.workspacePath,
+      systemPrompt: sysPrompt,
+      messages: [{ role: 'user', content: userPayload }],
+      tools: [],
+      modelOverride: params.agent.modelOverride ?? undefined,
+      reasoningEffort: 'low',
+      signal: timeoutCtrl.signal,
+      onToolAuthorization: async () => ({ allowed: false, reason: 'Compaction turn cannot execute tools' }),
+    });
+    for await (const ev of stream) {
+      if (ev.type === 'text_delta' && ev.text) text += ev.text;
+      if (ev.type === 'error') {
+        return fallback();
+      }
+    }
+    const cleaned = text.trim();
+    if (cleaned.length < 40) return fallback();
+
+    let summaryText = cleaned;
+    const distilledFacts: string[] = [];
+    const factsMatch = cleaned.match(/<durable_facts>\s*([\s\S]*?)\s*<\/durable_facts>/i);
+    if (factsMatch) {
+      summaryText = cleaned.replace(factsMatch[0], '').trim();
+      try {
+        const parsed = JSON.parse(factsMatch[1]);
+        if (Array.isArray(parsed)) {
+          for (const f of parsed) {
+            if (typeof f === 'string' && f.trim().length >= 8 && distilledFacts.length < 3) {
+              distilledFacts.push(f.trim().slice(0, 400));
+            }
+          }
+        }
+      } catch {
+        // ignore malformed durable_facts JSON
+      }
+    }
+
+    if (summaryText.length > MAX_SUMMARY_CHARS * 2) {
+      summaryText = `${summaryText.slice(0, MAX_SUMMARY_CHARS * 2 - 24)}\n…[summary truncated]`;
+    }
+    return {
+      summary: summaryText || fallback().summary,
+      method: 'llm',
+      distilledFacts,
+    };
+  } catch {
+    return fallback();
+  } finally {
+    clearTimeout(timer);
+    if (params.signal) params.signal.removeEventListener('abort', onParentAbort);
+  }
 }
 
 function truncateLine(text: string, maxLen: number): string {
@@ -412,12 +596,12 @@ export async function compactActiveSession(params: {
     source === 'manual'
       ? Math.min(effective.keepRecentTurns, Math.max(1, Math.floor(uncompacted.length / 2)))
       : effective.keepRecentTurns;
-  const keepCount =
+  const keepMaxTurns =
     typeof params.keepRecentTurns === 'number'
       ? Math.max(0, Math.min(50, params.keepRecentTurns))
       : defaultKeep;
 
-  if (uncompacted.length < 2 || uncompacted.length <= keepCount) {
+  if (uncompacted.length < 2 || uncompacted.length <= keepMaxTurns) {
     const usage = computeAgentContextUsage(store, agent, session, router);
     return {
       compacted: false,
@@ -431,15 +615,67 @@ export async function compactActiveSession(params: {
     };
   }
 
-  const splitAt = Math.max(1, uncompacted.length - keepCount);
-  const older = uncompacted.slice(0, splitAt);
-  const kept = uncompacted.slice(splitAt);
-  const upToMsgId = older[older.length - 1]?.id ?? null;
-  const summary = buildStructuredCompactionSummary({
-    priorSummary: session.compactedSummary,
-    messages: older,
-    focusNote: params.focusNote,
+  const { older, kept } = selectMessagesToKeep(uncompacted, {
+    maxTurns: keepMaxTurns,
+    maxTokens: effective.keepRecentMaxTokens,
+    minTurns: typeof params.keepRecentTurns === 'number' ? Math.min(keepMaxTurns, 1) : undefined,
   });
+  if (older.length === 0) {
+    const usage = computeAgentContextUsage(store, agent, session, router);
+    return {
+      compacted: false,
+      session,
+      droppedMessages: 0,
+      keptMessages: uncompacted.length,
+      beforeTokens,
+      afterTokens: beforeTokens,
+      summary: session.compactedSummary,
+      contextUsage: usage,
+    };
+  }
+
+  const upToMsgId = older[older.length - 1]?.id ?? null;
+  const compactOut = effective.useLlmCompaction
+    ? await buildLlmCompactionSummary({
+        agent,
+        router,
+        store,
+        priorSummary: session.compactedSummary,
+        messages: older,
+        focusNote: params.focusNote,
+        distillToCoreMemory: effective.distillToCoreMemory,
+      })
+    : {
+        summary: buildStructuredCompactionSummary({
+          priorSummary: session.compactedSummary,
+          messages: older,
+          focusNote: params.focusNote,
+        }),
+        method: 'heuristic' as const,
+        distilledFacts: [],
+      };
+  const summary = compactOut.summary;
+
+  let distilledFactsCount = 0;
+  if (effective.distillToCoreMemory && compactOut.distilledFacts.length > 0) {
+    const existing = new Set(
+      store.listMemoryItems(agent.id).map((m) => m.content.trim().toLowerCase()),
+    );
+    for (const fact of compactOut.distilledFacts) {
+      if (existing.has(fact.trim().toLowerCase())) continue;
+      const saved = store.createMemoryItemWithCap({
+        agentId: agent.id,
+        tier: 'core',
+        category: 'compacted_fact',
+        content: fact,
+        pinned: false,
+      });
+      if (saved.saved) {
+        existing.add(fact.trim().toLowerCase());
+        distilledFactsCount += 1;
+      }
+    }
+  }
 
   const updatedSession = store.saveSessionCompaction(session.id, {
     summary,
@@ -454,14 +690,19 @@ export async function compactActiveSession(params: {
     systemBaselineTokens: baselineTokens,
     includeHistoricalSteps: false,
   });
+  const methodLabel = compactOut.method === 'llm' ? 'LLM semantic' : 'heuristic';
+  const distilledNote =
+    distilledFactsCount > 0 ? ` Distilled ${distilledFactsCount} fact(s) to Core Memory.` : '';
   const receiptMsg = store.createMessage({
     channelId: session.channelId,
     sessionId: session.id,
     senderType: 'system',
-    contentMd: `Context compacted (${source}): summarized **${older.length}** older message(s), kept **${kept.length}** recent message(s) verbatim (~${beforeTokens.toLocaleString()} → ~${afterTokens.toLocaleString()} est. tokens). Full transcript remains archived in SQLite.`,
+    contentMd: `Context compacted (${source}, ${methodLabel}): summarized **${older.length}** older message(s), kept **${kept.length}** recent message(s) verbatim (~${beforeTokens.toLocaleString()} → ~${afterTokens.toLocaleString()} est. tokens).${distilledNote} Full transcript remains archived in SQLite.`,
     metadata: {
       kind: 'session_compaction',
       source,
+      method: compactOut.method,
+      distilledFactsCount,
       droppedMessages: older.length,
       keptMessages: kept.length,
       beforeTokens,
@@ -472,7 +713,7 @@ export async function compactActiveSession(params: {
   const audit = store.logAudit({
     agentId: agent.id,
     actionType: 'context_compacted',
-    inputSummary: `source=${source} session=${session.id} beforeTokens=${beforeTokens}`,
+    inputSummary: `source=${source} method=${compactOut.method} session=${session.id} beforeTokens=${beforeTokens}`,
     outputSummary: `Compacted ${older.length} older message(s), kept ${kept.length} recent (~${afterTokens} est. tokens)`,
     decision: 'compacted',
   });
@@ -496,6 +737,8 @@ export async function compactActiveSession(params: {
     beforeTokens,
     afterTokens,
     summary,
+    compactionMethod: compactOut.method,
+    distilledFactsCount,
     contextUsage: computeAgentContextUsage(store, agent, updatedSession, router),
   };
 }

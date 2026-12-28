@@ -25,7 +25,6 @@ import { PodmanEngineClient } from './env/podmanEngineClient.js';
 import { SandboxRegistry } from './env/sandboxRegistry.js';
 import { Tier1BuiltinProvider } from './env/tier1BuiltinProvider.js';
 import { Tier2OciSelector } from './env/tier2OciProvider.js';
-import { Tier3RemoteProvider } from './env/tier3RemoteProvider.js';
 import { McpHub } from './mcp/mcpHub.js';
 import { AcpToolBridge } from './mcp/acpToolBridge.js';
 import { AuthFlowManager } from './providers/authFlowManager.js';
@@ -128,20 +127,11 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     redactor,
     tier2Selector.createDynamicTransport(),
   );
-  const getSandboxPolicy = () =>
-    sandboxRegistryRef
-      ? sandboxRegistryRef.getEffectivePolicy()
-      : store.getGlobalSettings().desktopEnvironments.sandboxPolicy;
-  const tier3Providers = {
-    'remote-firecracker': new Tier3RemoteProvider('remote-firecracker', getSandboxPolicy, vaultService, redactor),
-    'remote-podman': new Tier3RemoteProvider('remote-podman', getSandboxPolicy, vaultService, redactor),
-  };
   const sandboxRegistry = new SandboxRegistry(
     store,
     tier1Provider,
     tier2Selector,
     desktopRuntime,
-    tier3Providers,
   );
   sandboxRegistryRef = sandboxRegistry;
   const environmentRuntime = new CompositeEnvironmentRuntime(store, localRuntime, desktopRuntime);
@@ -211,6 +201,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
   );
   toolRegistry.setDefaultInboxWakeHandler((req) => orchestrator.wakeAgentForInboxMessage(req));
   const routineScheduler = new RoutineScheduler(store, orchestrator, eventBus);
+  toolRegistry.setRoutineScheduler(routineScheduler);
 
   const app = Fastify({ logger: options?.logger ?? false, bodyLimit: 32 * 1024 * 1024 });
   const extraAllowedOrigins = new Set(

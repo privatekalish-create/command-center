@@ -883,7 +883,6 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
                 agentName={agent.name}
                 mode={agent.approvalMode ?? 'inherit_global'}
                 globalDefault={globalDefaultApprovalMode}
-                deploymentProfile={agent.deploymentProfile ?? 'personal'}
                 onChange={onSetAgentApprovalMode}
               />
             )}

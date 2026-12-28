@@ -851,11 +851,6 @@ export const api = {
     }),
   stopAllSandboxes: () =>
     apiFetch<{ ok: boolean; stopped: number }>('/api/sandboxes/stop-all', { method: 'POST' }),
-  testTier3Runner: () =>
-    apiFetch<{ health: SandboxRegistrySnapshot['providers'][number]['health']; snapshot: SandboxRegistrySnapshot }>(
-      '/api/sandboxes/tier3/test',
-      { method: 'POST' },
-    ),
   startContainerEngine: (providerId?: 'oci-podman' | 'oci-containerd') =>
     apiFetch<{ started: boolean; providerId: string | null; error?: string }>(
       '/api/environments/engine/start',

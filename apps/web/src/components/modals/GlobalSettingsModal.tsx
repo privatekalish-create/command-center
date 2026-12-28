@@ -11,7 +11,6 @@ import {
   type ChatDensity,
   type ComposioStatusSnapshot,
   type ContainerEngineHealthStatus,
-  type DeploymentProfile,
   type DesktopContainerState,
   type DesktopImageBuildStatus,
   type DiskUsageBreakdown,
@@ -22,8 +21,6 @@ import {
   type PreferredOciEngine,
   type ProviderRecord,
   type RemoteAccessSettings,
-  type RemoteRunnerAuthMode,
-  type RemoteRunnerKind,
   type SandboxProviderSummary,
   type SandboxRegistrySnapshot,
   type SkillLearningMode,
@@ -31,7 +28,6 @@ import {
 import {
   Bell,
   Brain,
-  Building2,
   Check,
   Copy,
   Database,
@@ -1184,6 +1180,83 @@ export function GlobalSettingsModal({
                     </label>
                   </div>
 
+                  {/* Token Efficiency & Semantic Compaction (#66) */}
+                  <div className="p-3 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                    <div className="font-mono-tech text-[10.5px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                      TOKEN EFFICIENCY &amp; SEMANTIC COMPACTION
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <label className="space-y-1">
+                        <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>COMPACTION PRESET</span>
+                        <select
+                          value={draft.contextMemory.compactionPreset ?? 'balanced'}
+                          onChange={(e) =>
+                            updateSection('contextMemory', {
+                              compactionPreset: e.target.value as 'balanced' | 'aggressive' | 'lossless',
+                            })
+                          }
+                          className="w-full px-2 py-1.5 border font-mono-tech text-[10.5px] outline-none"
+                          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                        >
+                          <option value="balanced">Balanced (default)</option>
+                          <option value="aggressive">Aggressive (low-token)</option>
+                          <option value="lossless">Lossless (high-context)</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>KEEP RECENT MAX TOKENS</span>
+                        <input
+                          type="number"
+                          min={500}
+                          max={200000}
+                          step={500}
+                          value={draft.contextMemory.keepRecentMaxTokens ?? 12000}
+                          onChange={(e) =>
+                            updateSection('contextMemory', {
+                              keepRecentMaxTokens: Math.max(500, Math.min(200000, Number(e.target.value) || 12000)),
+                            })
+                          }
+                          className="w-full px-2 py-1.5 border font-mono-tech text-[10.5px] outline-none"
+                          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>TOOL SCHEMA LOADING</span>
+                        <select
+                          value={draft.contextMemory.toolSchemaMode ?? 'lazy'}
+                          onChange={(e) =>
+                            updateSection('contextMemory', {
+                              toolSchemaMode: e.target.value as 'lazy' | 'full',
+                            })
+                          }
+                          className="w-full px-2 py-1.5 border font-mono-tech text-[10.5px] outline-none"
+                          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                        >
+                          <option value="lazy">Lazy / On-Demand (tool_search)</option>
+                          <option value="full">Full (send all schemas every turn)</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap gap-4 pt-0.5">
+                      <label className="flex items-center gap-2 text-[11px] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.contextMemory.useLlmCompaction !== false}
+                          onChange={(e) => updateSection('contextMemory', { useLlmCompaction: e.target.checked })}
+                        />
+                        <span style={{ color: 'var(--text-secondary)' }}>Use LLM semantic compaction (heuristic fallback offline)</span>
+                      </label>
+                      <label className="flex items-center gap-2 text-[11px] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.contextMemory.distillToCoreMemory !== false}
+                          onChange={(e) => updateSection('contextMemory', { distillToCoreMemory: e.target.checked })}
+                        />
+                        <span style={{ color: 'var(--text-secondary)' }}>Distill durable facts into Core Memory before compacting</span>
+                      </label>
+                    </div>
+                  </div>
+
                   {/* Per-provider defaults */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     {(['cloud', 'local'] as const).map((grp) => {
@@ -1513,38 +1586,8 @@ export function GlobalSettingsModal({
             )}
 
             {/* ── TAB 5: VAULT & SECURITY ────────────────────────────── */}
-            {activeTab === 'security' && (() => {
-              const activeProfile: DeploymentProfile =
-                draft.desktopEnvironments.sandboxPolicy?.deploymentProfile ?? 'personal';
-              const isEnterpriseGlobal = activeProfile === 'enterprise';
-              return (
+            {activeTab === 'security' && (
               <div className="space-y-4">
-                <div
-                  className="p-2.5 border control-radius flex items-center justify-between gap-2 flex-wrap"
-                  style={{
-                    backgroundColor: isEnterpriseGlobal ? 'var(--accent-bg)' : 'var(--bg-elevated)',
-                    borderColor: isEnterpriseGlobal ? 'var(--border-focus)' : 'var(--border-subtle)',
-                  }}
-                >
-                  <div className="flex items-center gap-2 font-mono-tech text-[10px]">
-                    {isEnterpriseGlobal ? (
-                      <Building2 className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-                    ) : (
-                      <User className="w-3.5 h-3.5" style={{ color: 'var(--text-secondary)' }} />
-                    )}
-                    <span style={{ color: 'var(--text-primary)' }}>
-                      ACTIVE GLOBAL SETUP: <strong>{isEnterpriseGlobal ? 'ENTERPRISE' : 'PERSONAL'}</strong>
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('desktopEnvironments')}
-                    className="px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
-                    style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
-                  >
-                    CHANGE IN ENVIRONMENTS
-                  </button>
-                </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="space-y-1">
@@ -1592,15 +1635,10 @@ export function GlobalSettingsModal({
                     >
                       <option value="manual">Manual (ask before every mutating action)</option>
                       <option value="smart_auto">Smart Auto-Approve (auto-run safe work; pause on unsafe rules)</option>
-                      <option value="unrestricted" disabled={isEnterpriseGlobal}>
-                        Unrestricted {isEnterpriseGlobal ? '(Disabled in Enterprise setup)' : '(auto-run all allowed tools; payment cards stay gated)'}
+                      <option value="unrestricted">
+                        Unrestricted (auto-run all allowed tools; payment cards stay gated)
                       </option>
                     </select>
-                    {isEnterpriseGlobal && (
-                      <span className="block text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        Unrestricted mode is disabled while Global Setup Profile is set to Enterprise.
-                      </span>
-                    )}
                   </label>
                   <div className="space-y-1.5 pt-1">
                     <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
@@ -1780,8 +1818,7 @@ export function GlobalSettingsModal({
                   </button>
                 </div>
               </div>
-              );
-            })()}
+            )}
 
             {/* ── TAB 6: NOTIFICATIONS & BACKUPS ─────────────────────── */}
             {activeTab === 'notificationsBackup' && (
@@ -1900,11 +1937,9 @@ export function GlobalSettingsModal({
               const providers = sandboxSnapshot?.providers ?? [];
               const t1 = providers.find((p) => p.capabilities.tier === 'tier1_builtin');
               const t2List = providers.filter((p) => p.capabilities.tier === 'tier2_local_oci');
-              const t3List = providers.filter((p) => p.capabilities.tier === 'tier3_remote_microvm');
               const anyTier2Online = Boolean(sandboxSnapshot?.activeTier2ProviderId || engineHealth?.available);
               const lockedFields = new Set(sandboxSnapshot?.lockedFields ?? []);
               const policy = draft.desktopEnvironments.sandboxPolicy ?? {
-                deploymentProfile: 'personal' as DeploymentProfile,
                 preferredOciEngine: 'auto_podman_first' as PreferredOciEngine,
                 fallbackToTier1: true,
                 blockedProviders: [],
@@ -1913,41 +1948,11 @@ export function GlobalSettingsModal({
                 maxNetworkPolicy: 'full' as NetworkPolicyMode,
                 wasmMemoryLimitMb: 256,
                 wasmTimeoutMs: 30000,
-                remoteRunnerKind: 'remote-firecracker' as RemoteRunnerKind,
-                remoteRunnerUrl: '',
-                remoteRunnerAuthMode: 'bearer' as RemoteRunnerAuthMode,
-                remoteRunnerVaultHandle: '',
-                remoteRunnerTlsCaPath: '',
-                remoteRunnerTlsCertPath: '',
-                remoteRunnerTlsKeyPath: '',
-                allowedRemoteEndpoints: [],
               };
-              const deploymentProfile: DeploymentProfile = policy.deploymentProfile ?? 'personal';
-              const isEnterprise = deploymentProfile === 'enterprise';
-              const hostLockedEnterprise = Boolean(
-                sandboxSnapshot?.enterprisePolicyLocked &&
-                  ((lockedFields.has('deploymentProfile') && sandboxSnapshot.effectivePolicy.deploymentProfile === 'enterprise') ||
-                    (lockedFields.has('forceTier') && sandboxSnapshot.effectivePolicy.forceTier === 'tier3_remote_microvm')),
-              );
               const updatePolicy = (patch: Partial<typeof policy>) => {
                 updateSection('desktopEnvironments', {
                   sandboxPolicy: { ...policy, ...patch },
                 });
-              };
-              const selectDeploymentProfile = (next: DeploymentProfile) => {
-                if (next === 'personal' && hostLockedEnterprise) return;
-                if (next === 'enterprise') {
-                  const tightenedNet = policy.defaultNetworkPolicy === 'full' ? ('loopback-only' as NetworkPolicyMode) : policy.defaultNetworkPolicy;
-                  updatePolicy({ deploymentProfile: 'enterprise', defaultNetworkPolicy: tightenedNet });
-                  if (draft.security.defaultApprovalMode === 'unrestricted') {
-                    updateSection('security', { defaultApprovalMode: 'manual' });
-                    setNotice('Switched to Enterprise setup: tightened default approval mode to Manual and default network policy to Loopback Only.');
-                  } else if (policy.defaultNetworkPolicy === 'full') {
-                    setNotice('Switched to Enterprise setup: tightened default network policy to Loopback Only.');
-                  }
-                } else {
-                  updatePolicy({ deploymentProfile: 'personal' });
-                }
               };
               const statusBadge = (st: SandboxProviderSummary['health']['status']) => {
                 if (st === 'ready') return { label: 'READY', color: 'var(--status-success)', bg: 'var(--status-success-bg)' };
@@ -1987,7 +1992,7 @@ export function GlobalSettingsModal({
                       <Shield className="w-4 h-4" style={{ color: 'var(--status-success)' }} />
                       <div>
                         <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--status-success)' }}>
-                          {isEnterprise ? 'TIER 1 · ZERO-VM WORKSTATION BASELINE' : 'TIER 1 · BUILT-IN SANDBOX (DEFAULT · ZERO-INSTALL)'}
+                          TIER 1 · BUILT-IN SANDBOX (DEFAULT · ZERO-INSTALL)
                         </div>
                         <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
                           {t1?.capabilities.license ?? 'Apache-2.0 (Wasmtime / WASI) + Native OS Isolation'}
@@ -2160,135 +2165,16 @@ export function GlobalSettingsModal({
                 </section>
               );
 
-              const tier3Section = (
-                <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: sandboxSnapshot?.activeTier3ProviderId ? 'var(--status-success-muted)' : 'var(--border-subtle)' }}>
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      TIER 3 · REMOTE LINUX MICROVM RUNNER (ENTERPRISE{isEnterprise ? '' : ' · OPTIONAL'})
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold"
-                        style={
-                          sandboxSnapshot?.activeTier3ProviderId
-                            ? { backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success)', color: 'var(--status-success)' }
-                            : { borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }
-                        }
-                      >
-                        {sandboxSnapshot?.activeTier3ProviderId ? 'READY' : policy.remoteRunnerUrl ? 'CONFIGURED' : 'NOT CONFIGURED'}
-                      </span>
-                      <button
-                        type="button"
-                        data-testid="tier3-test-btn"
-                        disabled={!policy.remoteRunnerUrl.trim()}
-                        onClick={() => {
-                          void api
-                            .testTier3Runner()
-                            .then((res) => {
-                              setSandboxSnapshot(res.snapshot);
-                              if (res.health.available) {
-                                setNotice(`Tier 3 runner ready (${res.health.version ?? res.health.providerId}).`);
-                              } else {
-                                setError(res.health.detail ?? `Tier 3 runner status: ${res.health.status}`);
-                              }
-                            })
-                            .catch((err) => setError(err instanceof Error ? err.message : String(err)));
-                        }}
-                        className="px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-40"
-                        style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
-                      >
-                        TEST CONNECTION
-                      </button>
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
-                    <label className="space-y-1">
-                      <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>RUNNER KIND</span>
-                      <select
-                        disabled={lockedFields.has('remoteRunnerKind')}
-                        value={policy.remoteRunnerKind}
-                        onChange={(e) => updatePolicy({ remoteRunnerKind: e.target.value as RemoteRunnerKind })}
-                        className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none disabled:opacity-50"
-                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-                      >
-                        <option value="remote-firecracker">Firecracker microVM</option>
-                        <option value="remote-podman">Remote Podman</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1 lg:col-span-2">
-                      <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>RUNNER URL (HTTPS)</span>
-                      <input
-                        disabled={lockedFields.has('remoteRunnerUrl')}
-                        placeholder="https://sandboxes.corp.internal"
-                        value={policy.remoteRunnerUrl}
-                        onChange={(e) => updatePolicy({ remoteRunnerUrl: e.target.value })}
-                        className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none disabled:opacity-50"
-                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>AUTH MODE</span>
-                      <select
-                        disabled={lockedFields.has('remoteRunnerAuthMode')}
-                        value={policy.remoteRunnerAuthMode}
-                        onChange={(e) => updatePolicy({ remoteRunnerAuthMode: e.target.value as RemoteRunnerAuthMode })}
-                        className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none disabled:opacity-50"
-                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-                      >
-                        <option value="bearer">Bearer (Vault Handle)</option>
-                        <option value="mtls">mTLS Certificate</option>
-                      </select>
-                    </label>
-                  </div>
-                  {policy.remoteRunnerAuthMode === 'bearer' && (
-                    <label className="block space-y-1">
-                      <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>VAULT TOKEN HANDLE (HOST-ONLY — NEVER SENT TO SANDBOX)</span>
-                      <input
-                        disabled={lockedFields.has('remoteRunnerVaultHandle')}
-                        placeholder="e.g. corp-firecracker-token"
-                        value={policy.remoteRunnerVaultHandle}
-                        onChange={(e) => updatePolicy({ remoteRunnerVaultHandle: e.target.value })}
-                        className="w-full px-2 py-1 border font-mono-tech text-[10px] outline-none disabled:opacity-50"
-                        style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-                      />
-                    </label>
-                  )}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {t3List.map((p) => {
-                      const badge = statusBadge(p.health.status);
-                      return (
-                        <div key={p.capabilities.providerId} className="p-2 border space-y-1" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}>
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                              {p.capabilities.displayName}
-                            </span>
-                            <span className="px-1.5 py-0.5 border font-mono-tech text-[8.5px]" style={{ backgroundColor: badge.bg, borderColor: badge.color, color: badge.color }}>
-                              {badge.label}
-                            </span>
-                          </div>
-                          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{p.health.detail}</div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                  {sandboxSnapshot?.enterprisePolicyLocked && (
-                    <div className="p-2 border text-[10px] font-mono-tech" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-default)', color: 'var(--text-secondary)' }}>
-                      Enterprise Lock: Forced Tier = {policy.forceTier ?? 'none'} · Max Network = {policy.maxNetworkPolicy} · Allowed Endpoints = {policy.allowedRemoteEndpoints.length > 0 ? policy.allowedRemoteEndpoints.join(', ') : 'any'}
-                    </div>
-                  )}
-                </section>
-              );
-
               return (
               <div className="space-y-4">
                 {/* Header & Refresh */}
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div>
                     <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      SANDBOX PROVIDERS &amp; DEPLOYMENT SETUP
+                      SANDBOX PROVIDERS &amp; ENVIRONMENTS
                     </div>
                     <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                      Choose your default Personal or Enterprise setup. New agents inherit this profile unless overridden during creation.
+                      Agents default to the zero-install Tier 1 Built-in Sandbox, or can opt into a local Tier 2 Isolated Desktop VM (Podman / containerd).
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -2305,112 +2191,27 @@ export function GlobalSettingsModal({
                       <RefreshCw className="w-3 h-3" />
                       RECHECK
                     </button>
-                    {!isEnterprise && (
-                      <button
-                        type="button"
-                        data-testid="build-desktop-image-btn"
-                        disabled={!anyTier2Online || Boolean(imageBuild?.running)}
-                        title={!anyTier2Online ? 'No Tier 2 OCI container engine is online' : 'Build or update the local desktop base image'}
-                        onClick={() => {
-                          void api
-                            .buildDesktopImage()
-                            .then((st) => setImageBuild(st))
-                            .catch((err) => setError(err instanceof Error ? err.message : String(err)));
-                        }}
-                        className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
-                        style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
-                      >
-                        {imageBuild?.running ? 'BUILDING...' : 'BUILD / UPDATE DESKTOP IMAGE'}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      data-testid="build-desktop-image-btn"
+                      disabled={!anyTier2Online || Boolean(imageBuild?.running)}
+                      title={!anyTier2Online ? 'No Tier 2 OCI container engine is online' : 'Build or update the local desktop base image'}
+                      onClick={() => {
+                        void api
+                          .buildDesktopImage()
+                          .then((st) => setImageBuild(st))
+                          .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+                      }}
+                      className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                      style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                    >
+                      {imageBuild?.running ? 'BUILDING...' : 'BUILD / UPDATE DESKTOP IMAGE'}
+                    </button>
                   </div>
                 </div>
 
-                {/* Deployment Setup Profile Switcher (Personal vs Enterprise) */}
-                <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-default)' }}>
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="font-mono-tech text-[10.5px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
-                      DEFAULT DEPLOYMENT SETUP PROFILE
-                    </span>
-                    {hostLockedEnterprise && (
-                      <span className="px-2 py-0.5 border font-mono-tech text-[9px] font-semibold" style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}>
-                        LOCKED BY ENTERPRISE POLICY
-                      </span>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5" role="radiogroup" aria-label="Global deployment setup profile">
-                    <button
-                      type="button"
-                      data-testid="global-profile-personal"
-                      role="radio"
-                      aria-checked={!isEnterprise}
-                      disabled={hostLockedEnterprise}
-                      onClick={() => selectDeploymentProfile('personal')}
-                      className="p-3 border control-radius text-left space-y-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                      style={{
-                        backgroundColor: !isEnterprise ? 'var(--accent-bg)' : 'var(--bg-input)',
-                        borderColor: !isEnterprise ? 'var(--border-focus)' : 'var(--border-subtle)',
-                      }}
-                    >
-                      <div className="flex items-center gap-1.5 font-mono-tech text-[11px] font-semibold" style={{ color: !isEnterprise ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
-                        <User className="w-3.5 h-3.5 shrink-0" />
-                        PERSONAL SETUP
-                      </div>
-                      <div className="text-[10.5px] leading-snug" style={{ color: 'var(--text-muted)' }}>
-                        Local-first workstations: Tier 1 Built-in Sandbox + optional Tier 2 Podman / containerd isolated desktops. Full approval mode choices.
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="global-profile-enterprise"
-                      role="radio"
-                      aria-checked={isEnterprise}
-                      onClick={() => selectDeploymentProfile('enterprise')}
-                      className="p-3 border control-radius text-left space-y-1 cursor-pointer"
-                      style={{
-                        backgroundColor: isEnterprise ? 'var(--accent-bg)' : 'var(--bg-input)',
-                        borderColor: isEnterprise ? 'var(--border-focus)' : 'var(--border-subtle)',
-                      }}
-                    >
-                      <div className="flex items-center gap-1.5 font-mono-tech text-[11px] font-semibold" style={{ color: isEnterprise ? 'var(--accent-primary)' : 'var(--text-primary)' }}>
-                        <Building2 className="w-3.5 h-3.5 shrink-0" />
-                        ENTERPRISE SETUP
-                      </div>
-                      <div className="text-[10.5px] leading-snug" style={{ color: 'var(--text-muted)' }}>
-                        Corporate hardening: Tier 3 Remote microVMs + zero-VM Tier 1 baseline. Skips local Tier 2 containers, disables Unrestricted approval mode, and defaults to Loopback Only networking.
-                      </div>
-                    </button>
-                  </div>
-                </section>
-
-                {/* Active profile-ordered tier panels */}
-                {isEnterprise ? (
-                  <>
-                    {tier3Section}
-                    {tier1Section}
-                    <details className="border control-radius p-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
-                      <summary className="font-mono-tech text-[10px] font-semibold cursor-pointer" style={{ color: 'var(--text-muted)' }}>
-                        LOCAL OCI CONTAINERS (TIER 2 — NOT USED BY ENTERPRISE AGENTS)
-                      </summary>
-                      <div className="pt-2.5">{tier2Section}</div>
-                    </details>
-                  </>
-                ) : (
-                  <>
-                    {tier1Section}
-                    {tier2Section}
-                    <details
-                      open={Boolean(policy.remoteRunnerUrl.trim())}
-                      className="border control-radius p-2.5"
-                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                    >
-                      <summary className="font-mono-tech text-[10px] font-semibold cursor-pointer" style={{ color: 'var(--text-muted)' }}>
-                        ENTERPRISE REMOTE MICROVM RUNNER (TIER 3 — OPTIONAL)
-                      </summary>
-                      <div className="pt-2.5">{tier3Section}</div>
-                    </details>
-                  </>
-                )}
+                {tier1Section}
+                {tier2Section}
 
                 {/* Sandbox Policy Controls */}
                 <section className="p-3.5 border control-radius space-y-2.5" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
@@ -2420,7 +2221,7 @@ export function GlobalSettingsModal({
                     </span>
                     {sandboxSnapshot?.enterprisePolicyLocked && (
                       <span className="px-2 py-0.5 border font-mono-tech text-[9px] font-semibold" style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}>
-                        MANAGED BY ENTERPRISE POLICY
+                        LOCKED BY POLICY FILE
                       </span>
                     )}
                   </div>
@@ -2462,7 +2263,7 @@ export function GlobalSettingsModal({
                         onChange={(e) => updatePolicy({ fallbackToTier1: e.target.checked })}
                       />
                       <span style={{ color: 'var(--text-secondary)' }}>
-                        {isEnterprise ? 'Fall back to Tier 1 if Tier 3 offline' : 'Fall back to Tier 1 if Tier 2 offline'}
+                        Fall back to Tier 1 if Tier 2 offline
                       </span>
                     </label>
                   </div>

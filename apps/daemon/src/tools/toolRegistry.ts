@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   normalizeAgentEnvironmentConfig,
@@ -7,6 +8,7 @@ import {
   type RiskTier,
   type ToolActivityEvent,
 } from '@command-center/shared';
+import type { RoutineScheduler } from '../automation/routineScheduler.js';
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { ComposioService } from '../connectors/composioService.js';
 import type { CommandCenterStore } from '../db/database.js';
@@ -54,8 +56,84 @@ export interface ToolExecutionOutcome {
   durationMs: number;
 }
 
+export const CORE_LAZY_TOOLS: ReadonlySet<string> = new Set<string>([
+  'tool_search',
+  'workspace_list_files',
+  'workspace_read_file',
+  'workspace_write_file',
+  'workspace_edit_file',
+  'workspace_search',
+  'memory_search',
+  'memory_save',
+  'terminal_exec',
+  'agent_list_peers',
+  'agent_send_message',
+  'agent_read_inbox',
+  'delegate_task',
+  'report_quiet_exit',
+  'attachment_list',
+  'attachment_read',
+]);
+
+const LAZY_INTENT_GROUPS: ReadonlyArray<{ match: RegExp; prefixes: string[] }> = [
+  { match: /\b(browser|web|url|http|website|page|tab|click|login|form|navigate|screenshot)\b/i, prefixes: ['browser_'] },
+  { match: /\b(desktop|vnc|gui|window|libreoffice|drag|hotkey|double.?click|right.?click)\b/i, prefixes: ['desktop_'] },
+  { match: /\b(vault|password|secret|credential|totp|2fa|card|payment|contact)\b/i, prefixes: ['vault_', 'browser_vault_'] },
+  { match: /\b(composio|oauth|gmail|slack|notion|github|linear|jira|calendar|toolkit)\b/i, prefixes: ['composio_'] },
+  { match: /\b(dashboard|widget|chart|kpi)\b/i, prefixes: ['dashboard_'] },
+  { match: /\b(table|row|column|schema|spreadsheet)\b/i, prefixes: ['table_'] },
+  { match: /\b(bug|feature|feedback|report|issue)\b/i, prefixes: ['feedback_'] },
+  { match: /\b(routine|cron|schedule|webhook|automation)\b/i, prefixes: ['routine_', 'webhook_'] },
+  { match: /\b(theme|appearance|wallpaper|background|color|accent|density)\b/i, prefixes: ['ui_'] },
+  { match: /\b(shared|env_)\b/i, prefixes: ['env_'] },
+  { match: /\b(create agent|new agent|update agent|channel|room)\b/i, prefixes: ['agent_', 'channel_'] },
+  { match: /\b(memory|remember|forget|prune)\b/i, prefixes: ['memory_'] },
+];
+
+export function capToolOutputWithOverflow(
+  output: string,
+  opts: {
+    toolName: string;
+    callId: string;
+    workspaceDir: string;
+    workspaces: WorkspaceManager;
+    maxBytes?: number;
+  },
+): { output: string; overflowPath?: string } {
+  const maxBytes = opts.maxBytes ?? 24_576;
+  const totalBytes = Buffer.byteLength(output, 'utf-8');
+  if (totalBytes <= maxBytes) return { output };
+  const safeCall = opts.callId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) || 'call';
+  const safeTool = opts.toolName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) || 'tool';
+  const relPath = `.tool-overflow/${safeCall}-${safeTool}.txt`;
+  let savedPath: string | undefined;
+  try {
+    const filesDir = path.join(opts.workspaceDir, 'files');
+    const overflowDir = path.join(filesDir, '.tool-overflow');
+    fs.mkdirSync(overflowDir, { recursive: true });
+    const target = path.join(filesDir, relPath);
+    fs.writeFileSync(target, output, 'utf-8');
+    savedPath = relPath;
+  } catch {
+    // ignore overflow persistence failure; still truncate safely
+  }
+  const headBytes = Math.min(10_240, Math.floor(maxBytes * 0.55));
+  const tailBytes = Math.min(4_096, Math.floor(maxBytes * 0.25));
+  const buf = Buffer.from(output, 'utf-8');
+  const head = buf.subarray(0, headBytes).toString('utf-8');
+  const tail = buf.subarray(Math.max(headBytes, buf.length - tailBytes)).toString('utf-8');
+  const pointer = savedPath
+    ? `Full output (${totalBytes.toLocaleString()} bytes) saved to \`${savedPath}\` — inspect with workspace_read_file (startLine/endLine or byteOffset).`
+    : `Output truncated from ${totalBytes.toLocaleString()} bytes.`;
+  return {
+    output: `${head}\n\n... [${Math.max(0, totalBytes - headBytes - tailBytes).toLocaleString()} bytes omitted — ${pointer}] ...\n\n${tail}`,
+    overflowPath: savedPath,
+  };
+}
+
 export class ToolRegistry {
   private defaultInboxWakeHandler?: InboxWakeHandler;
+  private routineScheduler?: RoutineScheduler;
 
   constructor(
     private readonly store: CommandCenterStore,
@@ -76,6 +154,39 @@ export class ToolRegistry {
 
   setDefaultInboxWakeHandler(handler: InboxWakeHandler): void {
     this.defaultInboxWakeHandler = handler;
+  }
+
+  setRoutineScheduler(scheduler: RoutineScheduler): void {
+    this.routineScheduler = scheduler;
+  }
+
+  filterToolsForTurn(
+    allAllowedTools: ToolDescriptor[],
+    opts: {
+      mode: 'lazy' | 'full';
+      activatedTools?: ReadonlySet<string>;
+      promptText?: string;
+    },
+  ): ToolDescriptor[] {
+    if (opts.mode === 'full' || allAllowedTools.length <= 16) {
+      return allAllowedTools;
+    }
+    const promptText = opts.promptText ?? '';
+    const activePrefixes: string[] = [];
+    if (promptText) {
+      for (const group of LAZY_INTENT_GROUPS) {
+        if (group.match.test(promptText)) {
+          activePrefixes.push(...group.prefixes);
+        }
+      }
+    }
+    const activated = opts.activatedTools;
+    return allAllowedTools.filter((t) => {
+      if (CORE_LAZY_TOOLS.has(t.name)) return true;
+      if (activated?.has(t.name)) return true;
+      if (activePrefixes.some((p) => t.name.startsWith(p))) return true;
+      return false;
+    });
   }
 
   private scrub(text: string): string {
@@ -101,6 +212,10 @@ export class ToolRegistry {
       'desktop_open_file',
       'desktop_exec',
       'desktop_click',
+      'desktop_double_click',
+      'desktop_right_click',
+      'desktop_scroll',
+      'desktop_drag',
       'desktop_type',
       'desktop_hotkey',
       'desktop_request_takeover',
@@ -160,6 +275,9 @@ export class ToolRegistry {
     signal: AbortSignal;
     onDelegateTask?: DelegateTaskHandler;
     onInboxMessageSent?: InboxWakeHandler;
+    onActivateTools?: (toolNames: string[]) => void;
+    channelKind?: 'dm' | 'room';
+    quietExitEnabled?: boolean;
     activityCallbacks?: {
       onStart?: (info: { callId: string; toolName: string; source: 'builtin' | 'mcp'; args: Record<string, unknown> }) => void;
       onApprovalWait?: (info: {
@@ -184,6 +302,9 @@ export class ToolRegistry {
       signal,
       onDelegateTask,
       onInboxMessageSent,
+      onActivateTools,
+      channelKind,
+      quietExitEnabled: turnQuietExitEnabled,
       activityCallbacks,
     } = params;
     const args = params.args && typeof params.args === 'object' && !Array.isArray(params.args) ? params.args : {};
@@ -735,6 +856,12 @@ export class ToolRegistry {
           redactor: this.redactor,
           router: this.router,
           composioService: this.composioService,
+          routineScheduler: this.routineScheduler,
+          availableToolsForSearch: this.listAllowedToolsForAgent(agent, {
+            channelKind,
+            quietExitEnabled: turnQuietExitEnabled,
+          }),
+          onActivateTools,
           onInboxMessageSent: onInboxMessageSent ?? this.defaultInboxWakeHandler,
         });
         rawOutput = res.output;
@@ -746,7 +873,23 @@ export class ToolRegistry {
         isTainted = true;
       }
 
-      const redactedOutput = this.scrub(rawOutput);
+      const isExplicitRangeRead =
+        source === 'builtin' &&
+        rawToolName === 'workspace_read_file' &&
+        (executedArgs.startLine !== undefined ||
+          executedArgs.endLine !== undefined ||
+          executedArgs.byteOffset !== undefined ||
+          executedArgs.maxBytes !== undefined);
+      const redactedRaw = this.scrub(rawOutput);
+      const capped = isExplicitRangeRead
+        ? { output: redactedRaw }
+        : capToolOutputWithOverflow(redactedRaw, {
+            toolName: qualifiedName,
+            callId,
+            workspaceDir: agent.workspacePath,
+            workspaces: this.workspaces,
+          });
+      const redactedOutput = capped.output;
       const finalOutput = isTainted
         ? wrapUntrustedOutput({
             toolName: qualifiedName,

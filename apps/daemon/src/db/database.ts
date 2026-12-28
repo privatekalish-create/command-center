@@ -1374,6 +1374,141 @@ export class CommandCenterStore {
         .run('migration_remove_docker_v1', now);
     }
 
+    // Idempotent cleanup removing legacy Personal/Enterprise deploymentProfile and Tier 3 remote runner settings
+    const removeEnterpriseMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_remove_enterprise_profile_v1') as unknown as { value: string } | undefined;
+    if (!removeEnterpriseMig) {
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if ('deploymentProfile' in policy) {
+          delete policy.deploymentProfile;
+          upd.run(JSON.stringify(policy), now, ar.id);
+        }
+      }
+      const settingsRow = this.db
+        .prepare(`SELECT desktop_environments_json FROM global_settings WHERE id = 'default'`)
+        .get() as unknown as { desktop_environments_json?: string } | undefined;
+      if (settingsRow?.desktop_environments_json) {
+        const de = safeJsonParse<Record<string, unknown>>(settingsRow.desktop_environments_json, {});
+        const sp =
+          de.sandboxPolicy && typeof de.sandboxPolicy === 'object'
+            ? (de.sandboxPolicy as Record<string, unknown>)
+            : null;
+        if (sp) {
+          let changed = false;
+          const legacyKeys = [
+            'deploymentProfile',
+            'remoteRunnerKind',
+            'remoteRunnerUrl',
+            'remoteRunnerAuthMode',
+            'remoteRunnerVaultHandle',
+            'remoteRunnerTlsCaPath',
+            'remoteRunnerTlsCertPath',
+            'remoteRunnerTlsKeyPath',
+            'allowedRemoteEndpoints',
+          ];
+          for (const key of legacyKeys) {
+            if (key in sp) {
+              delete sp[key];
+              changed = true;
+            }
+          }
+          if (sp.forceTier === 'tier3_remote_microvm') {
+            sp.forceTier = null;
+            changed = true;
+          }
+          if (Array.isArray(sp.blockedProviders)) {
+            const nextBlocked = sp.blockedProviders.filter(
+              (x) => x !== 'oci-docker' && x !== 'remote-firecracker' && x !== 'remote-podman',
+            );
+            if (nextBlocked.length !== sp.blockedProviders.length) {
+              sp.blockedProviders = nextBlocked;
+              changed = true;
+            }
+          }
+          if (changed) {
+            de.sandboxPolicy = sp;
+            this.db
+              .prepare(`UPDATE global_settings SET desktop_environments_json = ?, updated_at = ? WHERE id = 'default'`)
+              .run(JSON.stringify(de), now);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_remove_enterprise_profile_v1', now);
+    }
+
+    // Idempotent addition of Wave 5 built-in tools (#60, #64, #66)
+    const wave5ToolsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_wave5_tools_v1') as unknown as { value: string } | undefined;
+    if (!wave5ToolsMig) {
+      const wave5Tools = [
+        'dashboard_update',
+        'dashboard_delete',
+        'memory_list',
+        'memory_update',
+        'memory_delete',
+        'feedback_update_report',
+        'routine_list',
+        'routine_create',
+        'routine_update',
+        'routine_delete',
+        'routine_run',
+        'webhook_list',
+        'workspace_search',
+        'vault_list_handles',
+        'browser_switch_tab',
+        'browser_press_key',
+        'browser_back',
+        'browser_reload',
+        'desktop_scroll',
+        'desktop_drag',
+        'desktop_double_click',
+        'desktop_right_click',
+        'channel_list',
+        'agent_update',
+        'workspace_edit_file',
+        'workspace_move_file',
+        'env_list_shared_files',
+        'env_read_shared_file',
+        'env_write_shared_file',
+        'attachment_list',
+        'attachment_read',
+        'tool_search',
+      ];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (!Array.isArray(policy.allowedBuiltInTools)) continue;
+        const set = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+        const before = set.size;
+        const skipBrowser = policy.isolatedBrowser === false;
+        for (const t of wave5Tools) {
+          if (skipBrowser && t.startsWith('browser_')) continue;
+          set.add(t);
+        }
+        if (set.size !== before) {
+          policy.allowedBuiltInTools = Array.from(set);
+          upd.run(JSON.stringify(policy), now, ar.id);
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_wave5_tools_v1', now);
+    }
+
     // Idempotent cleanup removing legacy prebuilt themed starter agents from existing DBs
     const removeLegacyAgentsMig = this.db
       .prepare('SELECT value FROM schema_meta WHERE key = ?')
@@ -1729,7 +1864,6 @@ export class CommandCenterStore {
       approvalMode: (AgentApprovalModeSchema.safeParse(row.approval_mode).success
         ? row.approval_mode
         : 'inherit_global') as AgentApprovalMode,
-      deploymentProfile: toolPolicy.deploymentProfile === 'enterprise' ? 'enterprise' : 'personal',
       status: row.status as AgentStatus,
       toolPolicy,
       environment: normalizeAgentEnvironmentConfig(toolPolicy.environment),
@@ -2557,6 +2691,29 @@ export class CommandCenterStore {
       .prepare('SELECT * FROM message_attachments WHERE id = ?')
       .get(id) as unknown as Record<string, unknown> | undefined;
     return row ? this.mapAttachment(row) : null;
+  }
+
+  listAttachments(filter?: {
+    channelId?: string;
+    agentId?: string;
+    limit?: number;
+  }): MessageAttachmentRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.channelId) {
+      clauses.push('channel_id = ?');
+      params.push(filter.channelId);
+    }
+    if (filter?.agentId) {
+      clauses.push('agent_id = ?');
+      params.push(filter.agentId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(200, Math.round(filter?.limit ?? 50)));
+    const rows = this.db
+      .prepare(`SELECT * FROM message_attachments ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...params, limit) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAttachment(r));
   }
 
   listAttachmentsByIds(ids: string[]): MessageAttachmentRecord[] {

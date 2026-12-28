@@ -180,7 +180,7 @@ jobs:
 
       - name: Stage 4 — Generate GitHub Build Provenance Attestations
         continue-on-error: ${{ github.event.repository.private == true }}
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             release/Command Center-Setup-*.exe

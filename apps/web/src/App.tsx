@@ -107,6 +107,7 @@ import {
   setDarkStatusBar,
   subscribeAppLifecycle,
 } from './lib/mobileBridge.js';
+import { deleteSavedAgentPortrait } from './lib/pixelPortraits/index.js';
 import { applyAppearanceSettings } from './lib/themeEngine.js';
 import type { DesktopUpdateState } from './types/desktop.js';
 
@@ -234,6 +235,12 @@ export function App() {
   const [agentModalOpen, setAgentModalOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
   const [agentModalSection, setAgentModalSection] = useState<'general' | 'portrait'>('general');
+  const [agentModalInitialMode, setAgentModalInitialMode] = useState<'create' | 'edit' | 'import'>('create');
+  const [unreadByAgent, setUnreadByAgent] = useState<Record<string, number>>({});
+  const selectedAgentIdRef = useRef<string | null>(null);
+  selectedAgentIdRef.current = selectedAgentId;
+  const selectedRoomIdRef = useRef<string | null>(null);
+  selectedRoomIdRef.current = selectedRoomId;
 
   const [globalSettings, setGlobalSettings] = useState<GlobalSettings>(() => GlobalSettingsSchema.parse({}));
   const [settingsBackgrounds, setSettingsBackgrounds] = useState<BackgroundAssetRecord[]>([]);
@@ -1286,6 +1293,65 @@ export function App() {
           setFeedbackReports((prev) => prev.filter((r) => r.id !== ev.data.id));
           break;
 
+        case 'agent_inbox_updated':
+          if (ev.data.toAgentId !== selectedAgentIdRef.current || selectedRoomIdRef.current !== null) {
+            setUnreadByAgent((prev) => ({
+              ...prev,
+              [ev.data.toAgentId]: ev.data.unreadCount,
+            }));
+          }
+          break;
+
+        case 'agent_message_delivery': {
+          if (ev.data.senderChannelId) {
+            void refreshMessages(ev.data.senderChannelId);
+          }
+          if (ev.data.recipientChannelId && ev.data.recipientChannelId !== ev.data.senderChannelId) {
+            void refreshMessages(ev.data.recipientChannelId);
+          }
+          if (ev.data.toAgentId !== selectedAgentIdRef.current || selectedRoomIdRef.current !== null) {
+            setUnreadByAgent((prev) => ({
+              ...prev,
+              [ev.data.toAgentId]: (prev[ev.data.toAgentId] ?? 0) + 1,
+            }));
+            const toastId = `delivery-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            const toast: NotificationRecord = {
+              id: toastId,
+              level: 'info',
+              title: `${ev.data.fromAgentName} → ${ev.data.toAgentName}`,
+              body: ev.data.subject || ev.data.detail || 'Inter-agent message delivered',
+              agentId: ev.data.toAgentId,
+              channelId: ev.data.recipientChannelId ?? null,
+              createdAt: ev.data.timestamp,
+            };
+            setToasts((prev) => [toast, ...prev].slice(0, 4));
+            setTimeout(() => {
+              setToasts((prev) => prev.filter((t) => t.id !== toastId));
+            }, 5000);
+          }
+          break;
+        }
+
+        case 'skill_proposed': {
+          if (selectedAgentIdRef.current === ev.data.agentId) {
+            void refreshBrain(ev.data.agentId);
+          }
+          const toastId = `skill-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const toast: NotificationRecord = {
+            id: toastId,
+            level: 'info',
+            title: 'New Skill Proposed',
+            body: `"${ev.data.name || ev.data.filename}" is ready for review in Rules & Skills.`,
+            agentId: ev.data.agentId,
+            createdAt: new Date().toISOString(),
+          };
+          setToasts((prev) => [toast, ...prev].slice(0, 4));
+          setTimeout(() => {
+            setToasts((prev) => prev.filter((t) => t.id !== toastId));
+          }, 6000);
+          break;
+        }
+
         case 'error':
           flushDeltas();
           setStreaming((prev) => (prev && prev.jobId === ev.data.jobId ? null : prev));
@@ -1480,6 +1546,20 @@ export function App() {
       onSelect: () => {
         setEditingAgent(null);
         setAgentModalSection('general');
+        setAgentModalInitialMode('create');
+        setAgentModalOpen(true);
+      },
+    },
+    {
+      id: 'act-import-agent',
+      group: 'Quick Actions',
+      label: 'Import external agent',
+      subtitle: 'Import OpenBot JSON, generic JSON, or Markdown prompt',
+      icon: <Plus className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        setEditingAgent(null);
+        setAgentModalSection('general');
+        setAgentModalInitialMode('import');
         setAgentModalOpen(true);
       },
     },
@@ -1819,7 +1899,7 @@ export function App() {
     }
   };
 
-  const rosterRailNode = (
+  const renderRosterRail = (inDrawer: boolean) => (
     <RosterRail
       agents={agents}
       channels={channels}
@@ -1829,14 +1909,22 @@ export function App() {
       selectedChannelId={selectedDashboardId ? null : selectedRoomId}
       selectedDashboardId={selectedDashboardId}
       queuedCountByChannel={queuedCountByChannel}
+      unreadByAgent={unreadByAgent}
       scheduledRoutines={scheduledRoutines}
       openFeedbackCount={openFeedbackCount}
       outdatedCliCount={outdatedCliCount}
       hasRateLimitedProvider={hasRateLimitedProvider}
+      inDrawer={inDrawer}
       onSelectAgent={(id) => {
         setSelectedDashboardId(null);
         setSelectedRoomId(null);
         setSelectedAgentId(id);
+        setUnreadByAgent((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
         setMobileTab('chats');
         setRosterMobileOpen(false);
       }}
@@ -1855,6 +1943,13 @@ export function App() {
       onNewAgent={() => {
         setEditingAgent(null);
         setAgentModalSection('general');
+        setAgentModalInitialMode('create');
+        setAgentModalOpen(true);
+      }}
+      onOpenImportAgent={() => {
+        setEditingAgent(null);
+        setAgentModalSection('general');
+        setAgentModalInitialMode('import');
         setAgentModalOpen(true);
       }}
       onNewChannel={() => {
@@ -1862,6 +1957,102 @@ export function App() {
         setChannelModalOpen(true);
       }}
       onNewDashboard={() => setDashboardModalOpen(true)}
+      onQuickMessageTarget={async (channelId, text) => {
+        await api.sendMessage(channelId, text, []);
+      }}
+      onFreshChatAgent={(agentId) => {
+        const target = agents.find((a) => a.id === agentId);
+        void api.startFreshChat(agentId, { carryOverSummary: false }).then(() =>
+          Promise.all([
+            refreshAgentSessions(agentId),
+            target?.dmChannelId ? refreshMessages(target.dmChannelId) : Promise.resolve(),
+          ]),
+        );
+        setSelectedDashboardId(null);
+        setSelectedRoomId(null);
+        setSelectedAgentId(agentId);
+        setUnreadByAgent((prev) => {
+          if (!(agentId in prev)) return prev;
+          const next = { ...prev };
+          delete next[agentId];
+          return next;
+        });
+        setMobileTab('chats');
+        setRosterMobileOpen(false);
+      }}
+      onEditAgent={(ag) => {
+        setEditingAgent(ag);
+        setAgentModalSection('general');
+        setAgentModalInitialMode('edit');
+        setAgentModalOpen(true);
+      }}
+      onEditChannel={(room) => {
+        setEditingChannel(room);
+        setChannelModalOpen(true);
+      }}
+      onDeleteAgent={async (ag) => {
+        await api.deleteAgent(ag.id);
+        deleteSavedAgentPortrait(ag.id);
+        setAgents((prev) => prev.filter((x) => x.id !== ag.id));
+        if (ag.dmChannelId) {
+          const dmId = ag.dmChannelId;
+          setMessagesByChannel((prev) => {
+            if (!(dmId in prev)) return prev;
+            const next = { ...prev };
+            delete next[dmId];
+            return next;
+          });
+          setQueueByChannel((prev) => {
+            if (!(dmId in prev)) return prev;
+            const next = { ...prev };
+            delete next[dmId];
+            return next;
+          });
+        }
+        setSessionsByAgent((prev) => {
+          if (!(ag.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[ag.id];
+          return next;
+        });
+        setDesktopStatesByAgent((prev) => {
+          if (!(ag.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[ag.id];
+          return next;
+        });
+        setTerminalStatesByAgent((prev) => {
+          if (!(ag.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[ag.id];
+          return next;
+        });
+        setEnvActivityByAgent((prev) => {
+          if (!(ag.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[ag.id];
+          return next;
+        });
+        setSelectedAgentId((prev) => (prev === ag.id ? null : prev));
+        await Promise.all([refreshAgents(), refreshOps()]);
+      }}
+      onDeleteChannel={async (channelId) => {
+        await api.deleteChannel(channelId);
+        setChannels((prev) => prev.filter((c) => c.id !== channelId));
+        setMessagesByChannel((prev) => {
+          if (!(channelId in prev)) return prev;
+          const next = { ...prev };
+          delete next[channelId];
+          return next;
+        });
+        setQueueByChannel((prev) => {
+          if (!(channelId in prev)) return prev;
+          const next = { ...prev };
+          delete next[channelId];
+          return next;
+        });
+        setSelectedRoomId((prev) => (prev === channelId ? null : prev));
+      }}
       onOpenSettings={() => {
         setSettingsInitialTab('appearance');
         setSettingsModalOpen(true);
@@ -1879,6 +2070,7 @@ export function App() {
       onOpenFeedback={() => setFeedbackModalOpen(true)}
       mobileOpen={isDesktopLayout ? rosterMobileOpen : false}
       onCloseMobile={() => setRosterMobileOpen(false)}
+      onCloseMobileDrawer={() => setRosterMobileOpen(false)}
     />
   );
 
@@ -1962,18 +2154,21 @@ export function App() {
       onSendMessage={handleSendMessage}
       onCancelJob={handleCancelJob}
       onResolveApproval={handleResolveApproval}
-      onStartTeach={async () => {
+      onStartTeach={async (target) => {
         if (!selectedAgent || !activeChannelId) return;
+        const resolvedTarget = target ?? 'browser';
         const rec = await api.startTeachRecording({
           agentId: selectedAgent.id,
           channelId: activeChannelId,
-          headless: true,
+          headless: resolvedTarget === 'desktop_vm' ? false : true,
+          target: resolvedTarget,
         });
         setTeachRecordings((prev) => [rec, ...prev.filter((r) => r.id !== rec.id)]);
-        setIntelTab('browser');
+        const nextTab = resolvedTarget === 'desktop_vm' ? 'desktop' : 'browser';
+        setIntelTab(nextTab);
         setIntelOpen(true);
         if (!isDesktopLayout) {
-          setMobileLiveSubTab('browser');
+          setMobileLiveSubTab(nextTab);
           setMobileTab('live');
         }
       }}
@@ -1999,6 +2194,7 @@ export function App() {
       onEditAgent={(section) => {
         setEditingAgent(selectedAgent);
         setAgentModalSection(section ?? 'general');
+        setAgentModalInitialMode('edit');
         setAgentModalOpen(true);
       }}
       sessionSnapshot={!activeRoom && selectedAgent ? sessionsByAgent[selectedAgent.id] ?? null : null}
@@ -2357,7 +2553,7 @@ export function App() {
       />
 
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {rosterRailNode}
+        {renderRosterRail(false)}
         {dashboardViewNode ?? operationsConsoleNode}
         {renderIntelDrawer(false)}
       </div>
@@ -2381,7 +2577,7 @@ export function App() {
           hasTakeoverAlert={hasTakeoverAlert}
           onStopAll={() => void api.cancelAllJobs()}
           onTabletopControlsHostChange={setTabletopControlsHost}
-          rosterNode={rosterRailNode}
+          rosterNode={renderRosterRail(true)}
           chatNode={operationsConsoleNode}
           dashboardNode={dashboardViewNode}
           liveViewNode={mobileLiveViewNode}
@@ -2510,11 +2706,13 @@ export function App() {
         open={agentModalOpen}
         editingAgent={editingAgent}
         initialSection={agentModalSection}
+        initialMode={agentModalInitialMode}
         providers={providers}
         browserProfiles={browserProfiles}
         onClose={() => {
           setAgentModalOpen(false);
           setAgentModalSection('general');
+          setAgentModalInitialMode('create');
         }}
         onPortraitSaved={(updated: AgentRecord) => {
           setAgents((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));

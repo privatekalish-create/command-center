@@ -20,8 +20,29 @@ export const MAX_MIRRORED_PNG_BYTES = 16 * 1024; // 16,384 bytes
 export const PORTRAIT_STATES = ['idle', 'working', 'waiting', 'error'] as const;
 export type PortraitState = (typeof PORTRAIT_STATES)[number];
 
-/** Number of animation frames generated for each state (played at ~8-12 fps). */
+/** Number of animation frames generated for each state. */
 export const PORTRAIT_FRAMES_PER_STATE = 4 as const;
+
+export type PortraitMotionMode = 'full' | 'subtle' | 'static';
+
+/** Per-state animation frame interval (ms) so idle stays calm while working types crisply. */
+export const PORTRAIT_STATE_TICK_MS: Record<
+  PortraitState,
+  { full: number; subtle: number }
+> = {
+  idle: { full: 1500, subtle: 1600 },
+  working: { full: 200, subtle: 220 },
+  waiting: { full: 450, subtle: 650 },
+  error: { full: 350, subtle: 550 },
+};
+
+export function getPortraitTickIntervalMs(
+  state: PortraitState,
+  motionMode: PortraitMotionMode,
+): number | null {
+  if (motionMode === 'static') return null;
+  return PORTRAIT_STATE_TICK_MS[state][motionMode];
+}
 
 /**
  * Structured 16-bit SNES/GBA portrait palette containing 16..32 hex colors.

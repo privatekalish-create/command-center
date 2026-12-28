@@ -12,6 +12,9 @@ import type {
   SharedTableRecord,
 } from '@command-center/shared';
 import {
+  ArrowDown,
+  ArrowUp,
+  GripVertical,
   LayoutDashboard,
   Minus,
   Plus,
@@ -384,6 +387,9 @@ export function DashboardView({
   const [tables, setTables] = useState<SharedTableRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [layoutError, setLayoutError] = useState<string | null>(null);
+  const [draggedWidgetId, setDraggedWidgetId] = useState<string | null>(null);
+  const [dragOverWidgetId, setDragOverWidgetId] = useState<string | null>(null);
   const [askDraft, setAskDraft] = useState('');
   const [asking, setAsking] = useState(false);
 
@@ -532,6 +538,52 @@ export function DashboardView({
     await loadDashboard();
   };
 
+  const persistWidgets = async (nextWidgets: DashboardWidget[]) => {
+    const previousWidgets = dashboard.widgets;
+    setLayoutError(null);
+    setDetail((prev) =>
+      prev ? { ...prev, dashboard: { ...prev.dashboard, widgets: nextWidgets } } : prev,
+    );
+    try {
+      const updated = await api.updateDashboard(dashboard.id, { widgets: nextWidgets });
+      setDetail((prev) => (prev ? { ...prev, dashboard: updated } : prev));
+    } catch (err) {
+      setDetail((prev) =>
+        prev ? { ...prev, dashboard: { ...prev.dashboard, widgets: previousWidgets } } : prev,
+      );
+      setLayoutError(err instanceof Error ? err.message : 'Failed to save widget layout.');
+    }
+  };
+
+  const handleMoveWidget = async (index: number, delta: -1 | 1) => {
+    const targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= dashboard.widgets.length) return;
+    const nextWidgets = [...dashboard.widgets];
+    const [moved] = nextWidgets.splice(index, 1);
+    nextWidgets.splice(targetIndex, 0, moved);
+    await persistWidgets(nextWidgets);
+  };
+
+  const handleReorderWidgetById = async (sourceId: string, targetId: string) => {
+    const fromIdx = dashboard.widgets.findIndex((w) => w.id === sourceId);
+    const toIdx = dashboard.widgets.findIndex((w) => w.id === targetId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    const nextWidgets = [...dashboard.widgets];
+    const [moved] = nextWidgets.splice(fromIdx, 1);
+    nextWidgets.splice(toIdx, 0, moved);
+    await persistWidgets(nextWidgets);
+  };
+
+  const handleCycleWidgetSpan = async (widgetId: string) => {
+    const nextWidgets = dashboard.widgets.map((w) => {
+      if (w.id !== widgetId) return w;
+      const cur = w.span ?? 6;
+      const nextSpan: DashboardSpan = cur === 3 ? 4 : cur === 4 ? 6 : cur === 6 || cur === 8 ? 12 : 3;
+      return { ...w, span: nextSpan };
+    });
+    await persistWidgets(nextWidgets);
+  };
+
   const handleDeleteDashboard = async () => {
     await api.deleteDashboard(dashboard.id);
     onDeleted(dashboard.id);
@@ -627,6 +679,17 @@ export function DashboardView({
 
       {/* Scrollable Canvas */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        {layoutError && (
+          <div
+            className="px-3 py-2 border control-radius text-xs flex items-center justify-between gap-2"
+            style={{ backgroundColor: 'var(--status-danger-bg)', borderColor: 'var(--status-danger)', color: 'var(--status-danger-text)' }}
+          >
+            <span>{layoutError}</span>
+            <button type="button" onClick={() => setLayoutError(null)} className="cursor-pointer">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
         {addingWidget && (
           <form
             onSubmit={(e) => void handleAddWidget(e)}
@@ -731,44 +794,126 @@ export function DashboardView({
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-            {dashboard.widgets.map((widget) => (
-              <section
-                key={widget.id}
-                className={`${spanClass(widget.span)} border rounded-xl p-4 flex flex-col justify-between gap-3 cc-interactive-card`}
-                style={{
-                  backgroundColor: 'var(--bg-panel)',
-                  borderColor: 'var(--border-subtle)',
-                  boxShadow: 'var(--shadow-card)',
-                }}
-              >
-                <div className="space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="cc-section-label">
-                      {widget.title}
-                    </h3>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveWidget(widget.id)}
-                      className="p-1 rounded cursor-pointer opacity-50 hover:opacity-100 cc-hover-surface"
-                      style={{ color: 'var(--text-muted)' }}
-                      title="Remove widget"
-                      aria-label={`Remove ${widget.title}`}
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+            {dashboard.widgets.map((widget, idx) => {
+              const curSpan = widget.span ?? 6;
+              const isDropTarget = dragOverWidgetId === widget.id && draggedWidgetId !== widget.id;
+              return (
+                <section
+                  key={widget.id}
+                  data-testid={`dashboard-widget-${widget.id}`}
+                  onDragOver={(e) => {
+                    if (!draggedWidgetId || draggedWidgetId === widget.id) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverWidgetId !== widget.id) setDragOverWidgetId(widget.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverWidgetId === widget.id) setDragOverWidgetId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const srcId = draggedWidgetId || e.dataTransfer.getData('text/plain');
+                    setDraggedWidgetId(null);
+                    setDragOverWidgetId(null);
+                    if (srcId && srcId !== widget.id) {
+                      void handleReorderWidgetById(srcId, widget.id);
+                    }
+                  }}
+                  className={`${spanClass(widget.span)} border rounded-xl p-4 flex flex-col justify-between gap-3 cc-interactive-card transition-all`}
+                  style={{
+                    backgroundColor: 'var(--bg-panel)',
+                    borderColor: isDropTarget ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                    boxShadow: 'var(--shadow-card)',
+                    opacity: draggedWidgetId === widget.id ? 0.55 : 1,
+                  }}
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          draggable
+                          data-testid={`widget-drag-handle-${widget.id}`}
+                          aria-label={`Drag to reorder ${widget.title}`}
+                          title="Drag to reorder widget"
+                          onDragStart={(e) => {
+                            setDraggedWidgetId(widget.id);
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData('text/plain', widget.id);
+                          }}
+                          onDragEnd={() => {
+                            setDraggedWidgetId(null);
+                            setDragOverWidgetId(null);
+                          }}
+                          className="p-0.5 rounded cursor-grab active:cursor-grabbing opacity-60 hover:opacity-100 cc-hover-surface shrink-0"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          <GripVertical className="w-3.5 h-3.5" />
+                        </span>
+                        <h3 className="cc-section-label truncate">
+                          {widget.title}
+                        </h3>
+                      </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => void handleMoveWidget(idx, -1)}
+                          className="p-1 rounded cursor-pointer opacity-60 hover:opacity-100 disabled:opacity-25 disabled:cursor-not-allowed cc-hover-surface"
+                          style={{ color: 'var(--text-muted)' }}
+                          title="Move earlier"
+                          aria-label={`Move ${widget.title} earlier`}
+                          data-testid={`widget-move-earlier-${widget.id}`}
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === dashboard.widgets.length - 1}
+                          onClick={() => void handleMoveWidget(idx, 1)}
+                          className="p-1 rounded cursor-pointer opacity-60 hover:opacity-100 disabled:opacity-25 disabled:cursor-not-allowed cc-hover-surface"
+                          style={{ color: 'var(--text-muted)' }}
+                          title="Move later"
+                          aria-label={`Move ${widget.title} later`}
+                          data-testid={`widget-move-later-${widget.id}`}
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCycleWidgetSpan(widget.id)}
+                          className="px-1.5 py-0.5 rounded border font-mono-tech text-[9.5px] cursor-pointer opacity-75 hover:opacity-100 cc-hover-surface"
+                          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                          title="Cycle widget width (3 / 4 / 6 / 12 columns)"
+                          aria-label={`Cycle width for ${widget.title}`}
+                          data-testid={`widget-cycle-span-${widget.id}`}
+                        >
+                          {curSpan}/12
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveWidget(widget.id)}
+                          className="p-1 rounded cursor-pointer opacity-50 hover:opacity-100 cc-hover-surface"
+                          style={{ color: 'var(--text-muted)' }}
+                          title="Remove widget"
+                          aria-label={`Remove ${widget.title}`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    <WidgetBody widget={widget} resolvedTables={resolvedTables} />
                   </div>
-                  <WidgetBody widget={widget} resolvedTables={resolvedTables} />
-                </div>
 
-                <div className="pt-2.5 border-t flex items-center justify-between gap-2 font-mono-tech text-[10px] tabular-nums" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
-                  <span>
-                    {widget.type}
-                    {widget.updatedBy ? ` · ${widget.updatedBy}` : ''}
-                  </span>
-                  <span>{formatShortTime(widget.updatedAt)}</span>
-                </div>
-              </section>
-            ))}
+                  <div className="pt-2.5 border-t flex items-center justify-between gap-2 font-mono-tech text-[10px] tabular-nums" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}>
+                    <span>
+                      {widget.type}
+                      {widget.updatedBy ? ` · ${widget.updatedBy}` : ''}
+                    </span>
+                    <span>{formatShortTime(widget.updatedAt)}</span>
+                  </div>
+                </section>
+              );
+            })}
           </div>
         )}
       </div>

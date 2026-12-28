@@ -83,6 +83,20 @@ const ALWAYS_SAFE_READ_ONLY_TOOLS = new Set<string>([
   'desktop_scroll',
   'channel_list',
   'tool_search',
+  'desktop_list_windows',
+  'desktop_get_screen_info',
+  'desktop_clipboard_get',
+  'channel_read_messages',
+  'agent_get_context_status',
+  'skill_list',
+  'skill_read',
+]);
+
+const HOST_DESKTOP_TOOLS = new Set<string>([
+  'host_desktop_move',
+  'host_desktop_click',
+  'host_desktop_type',
+  'host_desktop_hotkey',
 ]);
 
 const VAULT_PAYMENT_TOOLS = new Set<string>([
@@ -321,7 +335,17 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     }
   }
 
-  // 2. Payments & Vault operations are ALWAYS gated (never auto-approved, never permanent bypass for card/financial)
+  // 2. Host desktop direct input is ALWAYS gated (never auto-approved, never permanent bypass)
+  if (source === 'builtin' && HOST_DESKTOP_TOOLS.has(rawToolName)) {
+    return {
+      safeToAutoApprove: false,
+      riskCategory: 'EXTERNAL_SEND',
+      riskReason: 'Direct host desktop input always requires explicit operator approval.',
+      neverPermanentBypass: true,
+    };
+  }
+
+  // 2b. Payments & Vault operations are ALWAYS gated (never auto-approved, never permanent bypass for card/financial)
   if (
     riskTier === 'FINANCIAL' ||
     VAULT_PAYMENT_TOOLS.has(rawToolName) ||
@@ -346,7 +370,9 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     rawToolName === 'memory_delete' ||
     rawToolName === 'routine_delete' ||
     rawToolName === 'table_delete_row' ||
-    rawToolName === 'table_delete'
+    rawToolName === 'table_delete' ||
+    rawToolName === 'table_sweep_scratch' ||
+    rawToolName === 'skill_delete'
   ) {
     return {
       safeToAutoApprove: false,
@@ -568,6 +594,60 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     };
   }
 
+  if (source === 'builtin' && rawToolName === 'channel_post_message') {
+    const content = typeof args.content === 'string' ? args.content : '';
+    if (SECRET_VALUE_RE.test(content)) {
+      return {
+        safeToAutoApprove: false,
+        riskCategory: 'PRIVILEGE_SECRETS',
+        riskReason: 'Channel message appears to contain an API key, token, or private key.',
+        neverPermanentBypass: true,
+      };
+    }
+    return {
+      safeToAutoApprove: true,
+      riskCategory: 'MANUAL_APPROVAL',
+      riskReason: 'Posting message to local channel on clean turn.',
+      neverPermanentBypass: false,
+    };
+  }
+
+  if (source === 'builtin' && (rawToolName === 'skill_propose' || rawToolName === 'skill_update')) {
+    const content = typeof args.content === 'string' ? args.content : '';
+    if (SECRET_VALUE_RE.test(content)) {
+      return {
+        safeToAutoApprove: false,
+        riskCategory: 'PRIVILEGE_SECRETS',
+        riskReason: 'Skill content appears to contain an API key, token, or private key.',
+        neverPermanentBypass: true,
+      };
+    }
+    return {
+      safeToAutoApprove: true,
+      riskCategory: 'MANUAL_APPROVAL',
+      riskReason: `Reversible agent skill ${rawToolName === 'skill_propose' ? 'proposal' : 'update'}.`,
+      neverPermanentBypass: false,
+    };
+  }
+
+  if (source === 'builtin' && rawToolName === 'desktop_clipboard_set') {
+    const text = typeof args.text === 'string' ? args.text : '';
+    if (SECRET_VALUE_RE.test(text)) {
+      return {
+        safeToAutoApprove: false,
+        riskCategory: 'PRIVILEGE_SECRETS',
+        riskReason: 'Clipboard text appears to contain an API key, token, or private key.',
+        neverPermanentBypass: true,
+      };
+    }
+    return {
+      safeToAutoApprove: true,
+      riskCategory: 'MANUAL_APPROVAL',
+      riskReason: 'Setting isolated container clipboard.',
+      neverPermanentBypass: false,
+    };
+  }
+
   if (
     source === 'builtin' &&
     (rawToolName === 'table_create' ||
@@ -576,7 +656,9 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
       rawToolName === 'dashboard_create' ||
       rawToolName === 'dashboard_upsert_widget' ||
       rawToolName === 'desktop_open_file' ||
+      rawToolName === 'desktop_focus_window' ||
       rawToolName === 'desktop_start_engine' ||
+      rawToolName === 'agent_archive_inbox' ||
       rawToolName === 'ui_update_appearance')
   ) {
     return {

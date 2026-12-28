@@ -106,7 +106,30 @@ export const DEFAULT_BUILTIN_TOOLS = [
   'channel_list',
   'agent_update',
   'tool_search',
+  'desktop_list_windows',
+  'desktop_get_screen_info',
+  'desktop_clipboard_get',
+  'desktop_focus_window',
+  'desktop_clipboard_set',
+  'desktop_launch_app',
+  'channel_read_messages',
+  'channel_post_message',
+  'agent_archive_inbox',
+  'agent_get_context_status',
+  'skill_list',
+  'skill_read',
+  'skill_propose',
+  'skill_update',
+  'skill_delete',
+  'table_sweep_scratch',
 ];
+
+export const HOST_DESKTOP_TOOLS: ReadonlySet<string> = new Set<string>([
+  'host_desktop_move',
+  'host_desktop_click',
+  'host_desktop_type',
+  'host_desktop_hotkey',
+]);
 
 export const STANDING_GRANT_FORBIDDEN_TIERS: ReadonlySet<RiskTier> = new Set<RiskTier>([
   'FINANCIAL',
@@ -117,6 +140,10 @@ export const STANDING_GRANT_FORBIDDEN_TIERS: ReadonlySet<RiskTier> = new Set<Ris
 export const STANDING_GRANT_FORBIDDEN_TOOLS: ReadonlySet<string> = new Set<string>([
   'vault_fill_card',
   'workspace_delete_file',
+  'host_desktop_move',
+  'host_desktop_click',
+  'host_desktop_type',
+  'host_desktop_hotkey',
 ]);
 
 export const VAULT_LOGIN_GRANT_TOOLS: ReadonlySet<string> = new Set<string>([
@@ -141,22 +168,29 @@ export function isStandingGrantEligible(toolName: string, riskTier: RiskTier): b
 }
 
 export function normalizeAgentToolPolicy(raw: Record<string, unknown> | undefined | null): AgentToolPolicy {
+  const allowHostDesktopControl = Boolean(raw?.allowHostDesktopControl);
   const parsed = AgentToolPolicySchema.safeParse({
     allowedBuiltInTools: Array.isArray(raw?.allowedBuiltInTools) ? raw.allowedBuiltInTools : DEFAULT_BUILTIN_TOOLS,
     autoApproveWorkspaceWrites:
       typeof raw?.autoApproveWorkspaceWrites === 'boolean' ? raw.autoApproveWorkspaceWrites : false,
     autoApproveBenignBrowserClicks:
       typeof raw?.autoApproveBenignBrowserClicks === 'boolean' ? raw.autoApproveBenignBrowserClicks : false,
+    allowHostDesktopControl,
     maxToolSteps:
       typeof raw?.maxToolSteps === 'number'
         ? Math.max(1, Math.min(100, Math.round(raw.maxToolSteps)))
         : 20,
+    ...(raw?.contextCompaction && typeof raw.contextCompaction === 'object'
+      ? { contextCompaction: raw.contextCompaction }
+      : {}),
+    ...(raw?.environment && typeof raw.environment === 'object' ? { environment: raw.environment } : {}),
   });
   if (parsed.success) return parsed.data;
   return {
     allowedBuiltInTools: [...DEFAULT_BUILTIN_TOOLS],
     autoApproveWorkspaceWrites: false,
     autoApproveBenignBrowserClicks: false,
+    allowHostDesktopControl,
     maxToolSteps: 20,
   };
 }
@@ -226,7 +260,14 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
 
   // 1. Strict allowlist checks
   if (input.source === 'builtin') {
-    if (!policy.allowedBuiltInTools.includes(input.rawToolName)) {
+    if (HOST_DESKTOP_TOOLS.has(input.rawToolName)) {
+      if (input.agent.toolPolicy?.allowHostDesktopControl !== true) {
+        return {
+          action: 'deny',
+          reason: `Tool "${input.rawToolName}" is denied because direct host desktop control is disabled for ${input.agent.name} (allowHostDesktopControl=false).`,
+        };
+      }
+    } else if (!policy.allowedBuiltInTools.includes(input.rawToolName)) {
       return {
         action: 'deny',
         reason: `Tool "${input.rawToolName}" is not in ${input.agent.name}'s allowed built-in tool list.`,
@@ -327,8 +368,19 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
     };
   }
 
-  // 3. Unrestricted Mode: auto-run all allowed tools except payment cards / FINANCIAL & irreversible table_delete
+  // 3. Unrestricted Mode: auto-run all allowed tools except payment cards / FINANCIAL, irreversible deletes, and host desktop input
   if (effectiveMode === 'unrestricted') {
+    if (input.source === 'builtin' && HOST_DESKTOP_TOOLS.has(input.rawToolName)) {
+      const reason =
+        'Direct host desktop input always requires explicit operator approval even in Unrestricted mode.';
+      return {
+        action: 'require_approval',
+        reason,
+        riskCategory: 'EXTERNAL_SEND',
+        riskReason: reason,
+        neverPermanentBypass: true,
+      };
+    }
     if (input.riskTier === 'FINANCIAL' || input.rawToolName === 'vault_fill_card') {
       const reason = `Payment/Financial action "${input.rawToolName}" always requires Payment Approval even in Unrestricted mode.`;
       return {

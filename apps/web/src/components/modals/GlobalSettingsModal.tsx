@@ -2098,10 +2098,10 @@ export function GlobalSettingsModal({
                       <Shield className="w-4 h-4" style={{ color: 'var(--status-success)' }} />
                       <div>
                         <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--status-success)' }}>
-                          TIER 1 · BUILT-IN SANDBOX (DEFAULT · ZERO-INSTALL)
+                          TIER 1 · SANDBOXED HOST (BUILT-IN SANDBOX · DEFAULT · ZERO-INSTALL)
                         </div>
                         <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                          {t1?.capabilities.license ?? 'Apache-2.0 (Wasmtime / WASI) + Native OS Isolation'}
+                          {t1?.capabilities.license ?? 'Apache-2.0 (Wasmtime / WASI) + Scoped Workspace Isolation (Not Direct Host Desktop Access)'}
                         </div>
                       </div>
                     </div>
@@ -2277,7 +2277,7 @@ export function GlobalSettingsModal({
                       SANDBOX PROVIDERS &amp; ENVIRONMENTS
                     </div>
                     <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                      Agents default to the zero-install Tier 1 Built-in Sandbox, or can opt into a local Tier 2 Isolated Desktop VM (Podman / containerd).
+                      Agents default to the zero-install <strong>Sandboxed Host (Tier 1 Built-in Sandbox)</strong> (workspace-scoped files &amp; terminal — distinct from per-agent Host Desktop Access), or can opt into a local Tier 2 Isolated Desktop VM (Podman / containerd).
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 flex-wrap">

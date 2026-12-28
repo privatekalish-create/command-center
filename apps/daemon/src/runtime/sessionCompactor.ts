@@ -149,10 +149,19 @@ export function estimateSessionTokens(
   return Math.ceil(chars / 4) + imageTokens + base;
 }
 
+export type CompactorRouterLike =
+  | ModelRouter
+  | {
+      invalidateAgentSessions(agentId: string): Promise<unknown>;
+      hasActivePersistentSession?: (agentId: string) => boolean;
+      getAdapter?: ModelRouter['getAdapter'];
+      selectProvider?: ModelRouter['selectProvider'];
+    };
+
 export function estimateAgentSystemBaselineTokens(
   store: CommandCenterStore,
   agent: AgentRecord,
-  router?: ModelRouter,
+  router?: CompactorRouterLike,
 ): number {
   let chars = 0;
   try {
@@ -164,7 +173,7 @@ export function estimateAgentSystemBaselineTokens(
     // ignore if unavailable
   }
   const provider = agent.primaryProviderId ? store.getProvider(agent.primaryProviderId) : null;
-  const adapter = provider ? router?.getAdapter(provider.id) : undefined;
+  const adapter = provider ? router?.getAdapter?.(provider.id) : undefined;
   const supportsTools = adapter ? adapter.capabilities.supportsTools !== false : true;
   const isAcp = provider?.kind === 'google_acp';
   const policy = normalizeAgentToolPolicy(agent.toolPolicy);
@@ -221,7 +230,7 @@ export function selectMessagesToKeep(
  */
 export async function buildLlmCompactionSummary(params: {
   agent: AgentRecord;
-  router?: ModelRouter;
+  router?: CompactorRouterLike;
   store: CommandCenterStore;
   priorSummary?: string | null;
   messages: MessageRecord[];
@@ -239,7 +248,7 @@ export async function buildLlmCompactionSummary(params: {
     distilledFacts: [],
   });
 
-  if (!params.router || params.messages.length === 0) return fallback();
+  if (!params.router?.selectProvider || params.messages.length === 0) return fallback();
 
   let selection;
   try {
@@ -425,7 +434,7 @@ export function buildStructuredCompactionSummary(params: {
 export function resolveAgentContextWindow(
   store: CommandCenterStore,
   agent: AgentRecord,
-  router?: ModelRouter,
+  router?: CompactorRouterLike,
 ): { isLocal: boolean; maxContextTokens: number } {
   const provider = agent.primaryProviderId ? store.getProvider(agent.primaryProviderId) : null;
   const isLocal = provider?.kind === 'openai_compat';
@@ -449,7 +458,7 @@ export function resolveAgentContextWindow(
   const liveEntry =
     provider && activeModelId
       ? router
-          ?.getAdapter(provider.id)
+          ?.getAdapter?.(provider.id)
           ?.getModelCatalog?.()
           .find((m) => m.id.toLowerCase() === activeModelId.toLowerCase())
       : undefined;
@@ -472,7 +481,7 @@ export function computeAgentContextUsage(
   store: CommandCenterStore,
   agent: AgentRecord,
   sessionOverride?: AgentSessionRecord,
-  router?: ModelRouter,
+  router?: CompactorRouterLike,
 ): AgentContextUsage {
   const settings = store.getGlobalSettings();
   const { isLocal, maxContextTokens: providerCtx } = resolveAgentContextWindow(store, agent, router);
@@ -485,7 +494,7 @@ export function computeAgentContextUsage(
   const compactedMessageCount = Math.max(0, conversational.length - uncompacted.length);
 
   const hasContext = uncompacted.length > 0 || Boolean(session.compactedSummary);
-  const includeHistoricalSteps = hasContext && Boolean(router?.hasActivePersistentSession(agent.id));
+  const includeHistoricalSteps = hasContext && Boolean(router?.hasActivePersistentSession?.(agent.id));
   const stepsByMessageId = includeHistoricalSteps
     ? store.listMessageStepsByMessageIds(uncompacted.map((m) => m.id))
     : new Map<string, MessageActivityStep[]>();
@@ -498,11 +507,11 @@ export function computeAgentContextUsage(
         includeHistoricalSteps,
       })
     : 0;
-  const estimatedTokens = hasContext
+  const estimatedTotalTokens = hasContext
     ? systemBaselineTokens + compactedSummaryTokens + messagesAndMediaTokens
     : 0;
 
-  let currentTokens = estimatedTokens;
+  let currentTokens = estimatedTotalTokens;
   let usageSource: 'provider' | 'estimated' = 'estimated';
   const hasProviderUsage =
     session.usageSource === 'provider' &&
@@ -521,6 +530,35 @@ export function computeAgentContextUsage(
     usageSource = 'provider';
   }
 
+  let bdSystem = systemBaselineTokens;
+  let bdSummary = compactedSummaryTokens;
+  let bdMessages = messagesAndMediaTokens;
+  let providerOverheadTokens = 0;
+
+  if (usageSource === 'provider') {
+    if (currentTokens >= estimatedTotalTokens) {
+      providerOverheadTokens = Math.max(0, currentTokens - estimatedTotalTokens);
+    } else if (estimatedTotalTokens > 0) {
+      const ratio = currentTokens / estimatedTotalTokens;
+      bdSystem = Math.max(0, Math.floor(systemBaselineTokens * ratio));
+      bdSummary = Math.max(0, Math.floor(compactedSummaryTokens * ratio));
+      bdMessages = Math.max(0, Math.floor(messagesAndMediaTokens * ratio));
+      const remainder = currentTokens - (bdSystem + bdSummary + bdMessages);
+      if (remainder !== 0) {
+        if (messagesAndMediaTokens > 0 && bdMessages + remainder >= 0) {
+          bdMessages += remainder;
+        } else if (systemBaselineTokens > 0 && bdSystem + remainder >= 0) {
+          bdSystem += remainder;
+        } else if (compactedSummaryTokens > 0 && bdSummary + remainder >= 0) {
+          bdSummary += remainder;
+        } else {
+          bdMessages = Math.max(0, bdMessages + remainder);
+        }
+      }
+      providerOverheadTokens = 0;
+    }
+  }
+
   const maxContextTokens = effective.maxContextTokens ?? providerCtx;
   const thresholdTokens = Math.max(
     128,
@@ -535,6 +573,8 @@ export function computeAgentContextUsage(
       : effective.source === 'global_provider'
         ? 'provider_default'
         : 'global';
+  const percentUsed = Math.min(999, Math.round((currentTokens / Math.max(1, maxContextTokens)) * 100));
+  const thresholdPercentUsed = Math.min(999, Math.round((currentTokens / Math.max(1, thresholdTokens)) * 100));
 
   return {
     agentId: agent.id,
@@ -542,7 +582,9 @@ export function computeAgentContextUsage(
     currentTokens,
     thresholdTokens,
     maxContextTokens,
-    percentUsed: Math.min(999, Math.round((currentTokens / Math.max(1, maxContextTokens)) * 100)),
+    percentUsed,
+    thresholdPercentUsed,
+    estimatedTotalTokens,
     level,
     policySource,
     autoCompactEnabled: effective.autoCompactEnabled,
@@ -559,16 +601,17 @@ export function computeAgentContextUsage(
     providerOutputTokens: session.lastProviderOutputTokens ?? null,
     providerCachedTokens: session.lastProviderCachedTokens ?? null,
     breakdown: {
-      systemBaselineTokens,
-      compactedSummaryTokens,
-      messagesAndMediaTokens,
+      systemBaselineTokens: bdSystem,
+      compactedSummaryTokens: bdSummary,
+      messagesAndMediaTokens: bdMessages,
+      providerOverheadTokens,
     },
   };
 }
 
 export async function compactActiveSession(params: {
   store: CommandCenterStore;
-  router: ModelRouter;
+  router?: CompactorRouterLike;
   eventBus: EventBus;
   agentId: string;
   keepRecentTurns?: number;
@@ -684,7 +727,7 @@ export async function compactActiveSession(params: {
   });
 
   // Reset pooled provider/ACP sessions so the next turn starts cleanly from the compacted summary
-  await router.invalidateAgentSessions(agentId);
+  await router?.invalidateAgentSessions?.(agent.id);
 
   const afterTokens = estimateSessionTokens(kept, summary, {
     systemBaselineTokens: baselineTokens,

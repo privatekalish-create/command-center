@@ -25,13 +25,14 @@ import {
   BROWSER_INTERACTION_GRANT_TOOLS,
   buildScopeSummary,
   evaluateToolCall,
+  HOST_DESKTOP_TOOLS,
   isStandingGrantEligible,
   normalizeAgentToolPolicy,
   VAULT_LOGIN_GRANT_TOOLS,
 } from '../safety/policyEngine.js';
 import { classifyToolRisk } from '../safety/riskClassifier.js';
 import { wrapUntrustedOutput } from '../safety/untrustedData.js';
-import type { SecretRedactor } from '../vault/secretRedactor.js';
+import { redactSensitiveText, type SecretRedactor } from '../vault/secretRedactor.js';
 import type { VaultService } from '../vault/vaultService.js';
 import {
   BUILTIN_TOOL_CATALOG,
@@ -69,6 +70,7 @@ export const CORE_LAZY_TOOLS: ReadonlySet<string> = new Set<string>([
   'agent_list_peers',
   'agent_send_message',
   'agent_read_inbox',
+  'agent_get_context_status',
   'delegate_task',
   'report_quiet_exit',
   'attachment_list',
@@ -77,16 +79,18 @@ export const CORE_LAZY_TOOLS: ReadonlySet<string> = new Set<string>([
 
 const LAZY_INTENT_GROUPS: ReadonlyArray<{ match: RegExp; prefixes: string[] }> = [
   { match: /\b(browser|web|url|http|website|page|tab|click|login|form|navigate|screenshot)\b/i, prefixes: ['browser_'] },
-  { match: /\b(desktop|vnc|gui|window|libreoffice|drag|hotkey|double.?click|right.?click)\b/i, prefixes: ['desktop_'] },
+  { match: /\b(desktop|vnc|gui|window|windows|clipboard|screen|launch|libreoffice|drag|hotkey|double.?click|right.?click)\b/i, prefixes: ['desktop_'] },
+  { match: /\b(host|host.?desktop|mouse|keyboard)\b/i, prefixes: ['host_desktop_'] },
   { match: /\b(vault|password|secret|credential|totp|2fa|card|payment|contact)\b/i, prefixes: ['vault_', 'browser_vault_'] },
   { match: /\b(composio|oauth|gmail|slack|notion|github|linear|jira|calendar|toolkit)\b/i, prefixes: ['composio_'] },
   { match: /\b(dashboard|widget|chart|kpi)\b/i, prefixes: ['dashboard_'] },
-  { match: /\b(table|row|column|schema|spreadsheet)\b/i, prefixes: ['table_'] },
+  { match: /\b(table|tables|row|column|schema|spreadsheet|scratch|sweep|cleanup)\b/i, prefixes: ['table_'] },
+  { match: /\b(skill|skills|procedure|learned|taught|propose)\b/i, prefixes: ['skill_'] },
   { match: /\b(bug|feature|feedback|report|issue)\b/i, prefixes: ['feedback_'] },
   { match: /\b(routine|cron|schedule|webhook|automation)\b/i, prefixes: ['routine_', 'webhook_'] },
   { match: /\b(theme|appearance|wallpaper|background|color|accent|density)\b/i, prefixes: ['ui_'] },
   { match: /\b(shared|env_)\b/i, prefixes: ['env_'] },
-  { match: /\b(create agent|new agent|update agent|channel|room)\b/i, prefixes: ['agent_', 'channel_'] },
+  { match: /\b(agent|create agent|new agent|update agent|channel|room|broadcast|coordinate|peer|reply|wait|inbox|context|compaction)\b/i, prefixes: ['agent_', 'channel_'] },
   { match: /\b(memory|remember|forget|prune)\b/i, prefixes: ['memory_'] },
 ];
 
@@ -190,7 +194,25 @@ export class ToolRegistry {
   }
 
   private scrub(text: string): string {
-    return this.redactor ? this.redactor.redact(text) : text;
+    return this.redactor ? this.redactor.redact(text) : redactSensitiveText(text);
+  }
+
+  private scrubValue<T>(value: T): T {
+    const walk = (v: unknown, seen: WeakSet<object>): unknown => {
+      if (typeof v === 'string') return this.scrub(v);
+      if (v === null || v === undefined || typeof v !== 'object') return v;
+      if (seen.has(v as object)) return '[Circular]';
+      seen.add(v as object);
+      if (Array.isArray(v)) {
+        return v.map((item) => walk(item, seen));
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        out[k] = walk(val, seen);
+      }
+      return out;
+    };
+    return walk(value, new WeakSet()) as T;
   }
 
   listAllowedToolsForAgent(
@@ -219,7 +241,14 @@ export class ToolRegistry {
       'desktop_type',
       'desktop_hotkey',
       'desktop_request_takeover',
+      'desktop_list_windows',
+      'desktop_focus_window',
+      'desktop_clipboard_get',
+      'desktop_clipboard_set',
+      'desktop_launch_app',
+      'desktop_get_screen_info',
     ]);
+    const allowHostDesktop = agent.toolPolicy?.allowHostDesktopControl === true;
     const VAULT_FILL_TOOLS = new Set([
       'browser_vault_fill',
       'vault_fill_login',
@@ -236,7 +265,11 @@ export class ToolRegistry {
     const composioAvailable = Boolean(this.composioService?.isAvailableForAgent(agent));
 
     for (const meta of BUILTIN_TOOL_CATALOG) {
-      if (!policy.allowedBuiltInTools.includes(meta.name)) continue;
+      if (HOST_DESKTOP_TOOLS.has(meta.name)) {
+        if (!allowHostDesktop) continue;
+      } else if (!policy.allowedBuiltInTools.includes(meta.name)) {
+        continue;
+      }
       if (DESKTOP_TOOLS.has(meta.name) && !isIsolatedDesktop) continue;
       if (COMPOSIO_TOOLS.has(meta.name) && !composioAvailable) continue;
       if (meta.name === 'delegate_task' && ctx?.channelKind === 'dm') continue;
@@ -744,6 +777,9 @@ export class ToolRegistry {
                     : 'Domain scope is required to create a standing approval.',
             };
 
+        const safeApprovalPayload = this.scrubValue(approvalPayload);
+        const safeScopeSummary = this.scrub(scopeSummary);
+
         this.emitActivity({
           jobId,
           channelId,
@@ -754,12 +790,12 @@ export class ToolRegistry {
           accountScope,
           riskTier,
           phase: 'awaiting_approval',
-          summary: scopeSummary,
+          summary: safeScopeSummary,
         });
         activityCallbacks?.onApprovalWait?.({
           callId,
           toolName: qualifiedName,
-          scopeSummary,
+          scopeSummary: safeScopeSummary,
           riskCategory: policyDecision.riskCategory,
           riskReason: policyDecision.riskReason,
         });
@@ -771,8 +807,8 @@ export class ToolRegistry {
           toolName: qualifiedName,
           riskTier,
           accountScope,
-          scopeSummary,
-          payload: approvalPayload,
+          scopeSummary: safeScopeSummary,
+          payload: safeApprovalPayload,
           grantHint,
           riskCategory: policyDecision.riskCategory,
           riskReason: policyDecision.riskReason,
@@ -835,7 +871,7 @@ export class ToolRegistry {
           return deniedOutcome;
         }
 
-        executedArgs = gate.executedPayload;
+        executedArgs = gate.edited ? gate.executedPayload : args;
         finalDecision = gate.edited ? 'edited_approved' : 'approved';
         activityCallbacks?.onResume?.({ callId, toolName: qualifiedName });
       }

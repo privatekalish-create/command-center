@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { SkillFile, WorkspaceFileEntry } from '@command-center/shared';
+import type {
+  SkillFile,
+  SkillProvenance,
+  SkillStatus,
+  WorkspaceFileEntry,
+} from '@command-center/shared';
 
 export class SandboxViolationError extends Error {
   constructor(message: string) {
@@ -26,23 +31,254 @@ function isWithinBase(baseReal: string, target: string): boolean {
   return true;
 }
 
-function parseSkillMetadata(filename: string, content: string): { name: string; description: string } {
+export interface WriteSkillOptions {
+  name?: string;
+  description?: string;
+  provenance?: SkillProvenance;
+  status?: SkillStatus;
+  triggerSummary?: string;
+}
+
+export interface WriteSkillInput extends WriteSkillOptions {
+  filename?: string;
+  name: string;
+  content: string;
+}
+
+function sanitizeSkillFilename(filename: string): string {
+  if (filename.includes('/') || filename.includes('\\') || filename.includes('..') || filename.includes('\0')) {
+    throw new SandboxViolationError(`Invalid filename: ${filename}`);
+  }
+  const clean = path.basename(filename);
+  if (!/^[a-zA-Z0-9._-]+\.md$/i.test(clean)) {
+    throw new SandboxViolationError(`Skill filename must be a safe .md name: ${filename}`);
+  }
+  return clean;
+}
+
+function deriveSkillFilename(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return `${slug || 'skill'}.md`;
+}
+
+function cleanFrontmatterScalar(raw: string): string {
+  return raw.replace(/[\r\n]+/g, ' ').trim();
+}
+
+function unquoteYamlScalar(raw: string): string {
+  return raw.trim().replace(/^["']|["']$/g, '');
+}
+
+function parseSkillMetadata(
+  filename: string,
+  content: string,
+): {
+  name: string;
+  description: string;
+  provenance?: SkillProvenance;
+  status: SkillStatus;
+  triggerSummary?: string;
+} {
   const fallbackName = filename.replace(/\.md$/i, '').replace(/[-_]+/g, ' ');
   const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (fmMatch) {
     const body = fmMatch[1];
     const nameMatch = body.match(/^name:\s*(.+)$/m);
     const descMatch = body.match(/^description:\s*(.+)$/m);
+    const provMatch = body.match(/^provenance:\s*(.+)$/m);
+    const statusMatch = body.match(/^status:\s*(.+)$/m);
+    const triggerMatch = body.match(/^(?:trigger|triggerSummary):\s*(.+)$/m);
+
+    const rawProv = provMatch ? unquoteYamlScalar(provMatch[1]).toLowerCase() : '';
+    const provenance: SkillProvenance | undefined =
+      rawProv === 'manual' || rawProv === 'taught' || rawProv === 'learned'
+        ? rawProv
+        : undefined;
+
+    const rawStatus = statusMatch ? unquoteYamlScalar(statusMatch[1]).toLowerCase() : '';
+    const status: SkillStatus = rawStatus === 'proposed' ? 'proposed' : 'active';
+
+    const triggerRaw = triggerMatch ? unquoteYamlScalar(triggerMatch[1]) : '';
+
     return {
-      name: nameMatch ? nameMatch[1].trim().replace(/^["']|["']$/g, '') : fallbackName,
-      description: descMatch ? descMatch[1].trim().replace(/^["']|["']$/g, '') : 'Agent procedure file',
+      name: nameMatch ? unquoteYamlScalar(nameMatch[1]) : fallbackName,
+      description: descMatch ? unquoteYamlScalar(descMatch[1]) : 'Agent procedure file',
+      ...(provenance ? { provenance } : {}),
+      status,
+      ...(triggerRaw ? { triggerSummary: triggerRaw } : {}),
     };
   }
   const headingMatch = content.match(/^#\s+(.+)$/m);
   return {
     name: headingMatch ? headingMatch[1].trim() : fallbackName,
     description: 'Reusable SKILL.md procedure',
+    status: 'active',
   };
+}
+
+function serializeSkillContent(
+  rawContent: string,
+  overrides?: WriteSkillOptions,
+): string {
+  const hasOverrides = Boolean(
+    overrides &&
+      (overrides.name !== undefined ||
+        overrides.description !== undefined ||
+        overrides.provenance !== undefined ||
+        overrides.status !== undefined ||
+        overrides.triggerSummary !== undefined),
+  );
+  if (!hasOverrides) return rawContent;
+
+  const fmMatch = rawContent.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  const existingFields = new Map<string, string>();
+  const extraLines: string[] = [];
+  let body = rawContent;
+
+  if (fmMatch) {
+    body = rawContent.slice(fmMatch[0].length);
+    for (const line of fmMatch[1].split(/\r?\n/)) {
+      const m = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
+      if (m) {
+        const key = m[1];
+        const normKey = key === 'triggerSummary' ? 'trigger' : key;
+        if (['name', 'description', 'provenance', 'status', 'trigger'].includes(normKey)) {
+          existingFields.set(normKey, unquoteYamlScalar(m[2]));
+        } else {
+          extraLines.push(line);
+        }
+      } else if (line.trim()) {
+        extraLines.push(line);
+      }
+    }
+  }
+
+  if (overrides?.name !== undefined) existingFields.set('name', cleanFrontmatterScalar(overrides.name));
+  if (overrides?.description !== undefined) {
+    existingFields.set('description', cleanFrontmatterScalar(overrides.description));
+  }
+  if (overrides?.provenance !== undefined) existingFields.set('provenance', overrides.provenance);
+  if (overrides?.status !== undefined) existingFields.set('status', overrides.status);
+  if (overrides?.triggerSummary !== undefined) {
+    const cleanTrigger = cleanFrontmatterScalar(overrides.triggerSummary);
+    if (cleanTrigger) existingFields.set('trigger', cleanTrigger);
+    else existingFields.delete('trigger');
+  }
+
+  const orderedKeys = ['name', 'description', 'provenance', 'status', 'trigger'];
+  const fmLines: string[] = [];
+  for (const k of orderedKeys) {
+    const val = existingFields.get(k);
+    if (val !== undefined && val !== '') {
+      fmLines.push(`${k}: ${val}`);
+    }
+  }
+  fmLines.push(...extraLines);
+
+  const trimmedBody = body.replace(/^\r?\n+/, '');
+  return `---\n${fmLines.join('\n')}\n---\n\n${trimmedBody}`;
+}
+
+function resolveContainedSkillPath(workspaceDir: string, filename: string): { safeName: string; fullPath: string } {
+  const safeName = sanitizeSkillFilename(filename);
+  const baseReal = fs.realpathSync(workspaceDir);
+  const skillsDir = path.resolve(baseReal, 'skills');
+  if (!isWithinBase(baseReal, skillsDir)) {
+    throw new SandboxViolationError(`Skills directory escape rejected`);
+  }
+  const fullPath = path.resolve(skillsDir, safeName);
+  if (!isWithinBase(baseReal, fullPath)) {
+    throw new SandboxViolationError(`Path traversal outside skills/ rejected: ${filename}`);
+  }
+  if (fs.existsSync(fullPath)) {
+    const realTarget = fs.realpathSync(fullPath);
+    if (!isWithinBase(baseReal, realTarget)) {
+      throw new SandboxViolationError(`Symlink escape outside skills/ rejected: ${filename}`);
+    }
+    return { safeName, fullPath: realTarget };
+  }
+  return { safeName, fullPath };
+}
+
+export function writeSkill(
+  workspaceDir: string,
+  filenameOrInput: string | WriteSkillInput,
+  contentArg?: string,
+  optsArg?: WriteSkillOptions,
+): SkillFile {
+  const isObjectInput = typeof filenameOrInput === 'object' && filenameOrInput !== null;
+  const rawFilename = isObjectInput
+    ? filenameOrInput.filename?.trim() || deriveSkillFilename(filenameOrInput.name)
+    : filenameOrInput;
+  const rawContent = isObjectInput ? filenameOrInput.content : String(contentArg ?? '');
+  const opts: WriteSkillOptions | undefined = isObjectInput
+    ? {
+        name: filenameOrInput.name,
+        description: filenameOrInput.description,
+        provenance: filenameOrInput.provenance,
+        status: filenameOrInput.status,
+        triggerSummary: filenameOrInput.triggerSummary,
+      }
+    : optsArg;
+
+  const { safeName, fullPath } = resolveContainedSkillPath(workspaceDir, rawFilename);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  const finalContent = serializeSkillContent(rawContent, opts);
+  fs.writeFileSync(fullPath, finalContent, 'utf-8');
+  const stat = fs.statSync(fullPath);
+  const meta = parseSkillMetadata(safeName, finalContent);
+  return {
+    filename: safeName,
+    name: meta.name,
+    description: meta.description,
+    content: finalContent,
+    ...(meta.provenance ? { provenance: meta.provenance } : {}),
+    status: meta.status,
+    ...(meta.triggerSummary ? { triggerSummary: meta.triggerSummary } : {}),
+    updatedAt: stat.mtime.toISOString(),
+  };
+}
+
+export function confirmSkill(workspaceDir: string, filename: string): SkillFile | null {
+  const { safeName, fullPath } = resolveContainedSkillPath(workspaceDir, filename);
+  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+    return null;
+  }
+  const existingContent = fs.readFileSync(fullPath, 'utf-8');
+  const meta = parseSkillMetadata(safeName, existingContent);
+  const updatedContent = serializeSkillContent(existingContent, {
+    name: meta.name,
+    description: meta.description,
+    ...(meta.provenance ? { provenance: meta.provenance } : {}),
+    status: 'active',
+    ...(meta.triggerSummary ? { triggerSummary: meta.triggerSummary } : {}),
+  });
+  fs.writeFileSync(fullPath, updatedContent, 'utf-8');
+  const stat = fs.statSync(fullPath);
+  const nextMeta = parseSkillMetadata(safeName, updatedContent);
+  return {
+    filename: safeName,
+    name: nextMeta.name,
+    description: nextMeta.description,
+    content: updatedContent,
+    ...(nextMeta.provenance ? { provenance: nextMeta.provenance } : {}),
+    status: nextMeta.status,
+    ...(nextMeta.triggerSummary ? { triggerSummary: nextMeta.triggerSummary } : {}),
+    updatedAt: stat.mtime.toISOString(),
+  };
+}
+
+export function deleteSkill(workspaceDir: string, filename: string): boolean {
+  const { fullPath } = resolveContainedSkillPath(workspaceDir, filename);
+  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+    return false;
+  }
+  fs.unlinkSync(fullPath);
+  return true;
 }
 
 export class WorkspaceManager {
@@ -218,26 +454,50 @@ export class WorkspaceManager {
         name: meta.name,
         description: meta.description,
         content,
+        ...(meta.provenance ? { provenance: meta.provenance } : {}),
+        status: meta.status,
+        ...(meta.triggerSummary ? { triggerSummary: meta.triggerSummary } : {}),
         updatedAt: stat.mtime.toISOString(),
       });
     }
     return skills.sort((a, b) => a.filename.localeCompare(b.filename));
   }
 
-  writeSkill(workspaceDir: string, filename: string, content: string): SkillFile {
+  writeSkill(
+    workspaceDir: string,
+    filename: string,
+    content: string,
+    opts?: WriteSkillOptions,
+  ): SkillFile;
+  writeSkill(workspaceDir: string, input: WriteSkillInput): SkillFile;
+  writeSkill(
+    workspaceDir: string,
+    filenameOrInput: string | WriteSkillInput,
+    contentArg?: string,
+    optsArg?: WriteSkillOptions,
+  ): SkillFile {
+    const isObjectInput = typeof filenameOrInput === 'object' && filenameOrInput !== null;
+    const rawFilename = isObjectInput
+      ? filenameOrInput.filename?.trim() || deriveSkillFilename(filenameOrInput.name)
+      : filenameOrInput;
+    const safeName = this.sanitizeFilename(rawFilename);
+    this.resolveSafePath(workspaceDir, path.posix.join('skills', safeName));
+    if (isObjectInput) {
+      return writeSkill(workspaceDir, { ...filenameOrInput, filename: safeName });
+    }
+    return writeSkill(workspaceDir, safeName, String(contentArg ?? ''), optsArg);
+  }
+
+  confirmSkill(workspaceDir: string, filename: string): SkillFile | null {
     const safeName = this.sanitizeFilename(filename);
-    const fullPath = this.resolveSafePath(workspaceDir, path.posix.join('skills', safeName));
-    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-    fs.writeFileSync(fullPath, content, 'utf-8');
-    const stat = fs.statSync(fullPath);
-    const meta = parseSkillMetadata(safeName, content);
-    return {
-      filename: safeName,
-      name: meta.name,
-      description: meta.description,
-      content,
-      updatedAt: stat.mtime.toISOString(),
-    };
+    this.resolveSafePath(workspaceDir, path.posix.join('skills', safeName));
+    return confirmSkill(workspaceDir, safeName);
+  }
+
+  deleteSkill(workspaceDir: string, filename: string): boolean {
+    const safeName = this.sanitizeFilename(filename);
+    this.resolveSafePath(workspaceDir, path.posix.join('skills', safeName));
+    return deleteSkill(workspaceDir, safeName);
   }
 
   resolveFilesPath(

@@ -33,7 +33,7 @@ export class Tier1BuiltinProvider implements SandboxProvider {
   public readonly capabilities: SandboxCapabilities = {
     tier: 'tier1_builtin',
     providerId: 'builtin-native-wasm',
-    displayName: 'Built-in Sandbox (Native OS + WebAssembly)',
+    displayName: 'Sandboxed Host (Built-in Tier 1 — OS + WebAssembly)',
     license: 'Apache-2.0 (Wasmtime / WASI) + Built-in OS Isolation',
     supportsDesktopVm: false,
     supportsOciImages: false,
@@ -61,7 +61,7 @@ export class Tier1BuiltinProvider implements SandboxProvider {
       status: 'ready',
       version: wasm.version,
       endpoint: 'in-process',
-      detail: `Ready — zero external container engine, WSL2, or VM required. OS: ${osIso.label}. WASM: ${wasm.label}.`,
+      detail: `Sandboxed Host (Built-in Tier 1): Ready — scoped workspace isolation (no host desktop access); zero external container engine, WSL2, or VM required. OS: ${osIso.label}. WASM: ${wasm.label}.`,
       canAutoStart: false,
       checkedAt: new Date().toISOString(),
       isolationDetails: [

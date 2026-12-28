@@ -725,6 +725,7 @@ export const CreateAgentInputSchema = z.object({
   approvalMode: AgentApprovalModeSchema.optional(),
   createIsolatedBrowser: z.boolean().default(true),
   autoApproveBenignBrowserClicks: z.boolean().default(false),
+  allowHostDesktopControl: z.boolean().optional(),
   maxToolSteps: z.number().int().min(1).max(100).optional(),
   environment: AgentEnvironmentConfigSchema.optional(),
   contextCompaction: z
@@ -754,11 +755,87 @@ export const UpdateAgentInputSchema = z.object({
   browserProfileId: z.string().nullable().optional(),
   privacyStrict: z.boolean().optional(),
   approvalMode: AgentApprovalModeSchema.optional(),
+  allowHostDesktopControl: z.boolean().optional(),
   status: AgentStatusSchema.optional(),
   toolPolicy: z.record(z.string(), z.unknown()).optional(),
   environment: AgentEnvironmentConfigPatchSchema.optional(),
 });
 export type UpdateAgentInput = z.infer<typeof UpdateAgentInputSchema>;
+
+export const ImportAgentSourceFormatSchema = z.enum([
+  'auto',
+  'openbot_json',
+  'generic_json',
+  'markdown',
+]);
+export type ImportAgentSourceFormat = z.infer<typeof ImportAgentSourceFormatSchema>;
+
+export const ImportAgentInputSchema = z
+  .object({
+    sourceFormat: ImportAgentSourceFormatSchema.optional(),
+    rawContent: z.string().max(500_000).optional(),
+    definition: z.record(z.string(), z.unknown()).optional(),
+    overrides: z
+      .object({
+        name: z.string().min(1).max(80).optional(),
+        slug: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
+        division: z.string().min(1).max(60).optional(),
+        role: z.string().min(1).max(120).optional(),
+        icon: AgentIconIdSchema.optional(),
+        primaryProviderId: z.string().nullable().optional(),
+        modelOverride: z.string().nullable().optional(),
+        environmentMode: EnvironmentModeSchema.optional(),
+      })
+      .optional(),
+    dryRun: z.boolean().optional(),
+  })
+  .refine(
+    (v) =>
+      (typeof v.rawContent === 'string' && v.rawContent.trim().length > 0) ||
+      (v.definition !== undefined && v.definition !== null),
+    {
+      message: 'Either rawContent or definition must be provided.',
+    },
+  );
+export type ImportAgentInput = z.infer<typeof ImportAgentInputSchema>;
+
+export const ImportAgentPreviewSchema = z.object({
+  name: z.string(),
+  slug: z.string(),
+  division: z.string(),
+  role: z.string(),
+  icon: AgentIconIdSchema,
+  primaryProviderId: z.string().nullable(),
+  modelOverride: z.string().nullable(),
+  soulMd: z.string(),
+  agentsMd: z.string(),
+  memoryMd: z.string(),
+  memoryItemsCount: z.number().int().min(0),
+  mappedTools: z.array(z.string()),
+  unmappedTools: z.array(z.string()),
+});
+export type ImportAgentPreview = z.infer<typeof ImportAgentPreviewSchema>;
+
+export const ImportAgentReportSchema = z.object({
+  dryRun: z.boolean(),
+  detectedFormat: z.enum(['openbot_json', 'generic_json', 'markdown']),
+  agent: z.custom<AgentRecord>().optional(),
+  preview: ImportAgentPreviewSchema,
+  importedMemoriesCount: z.number().int().min(0),
+  mappedTools: z.array(z.string()),
+  unmappedTools: z.array(z.string()),
+  warnings: z.array(z.string()),
+});
+export interface ImportAgentReport {
+  dryRun: boolean;
+  detectedFormat: 'openbot_json' | 'generic_json' | 'markdown';
+  agent?: AgentRecord;
+  preview: ImportAgentPreview;
+  importedMemoriesCount: number;
+  mappedTools: string[];
+  unmappedTools: string[];
+  warnings: string[];
+}
 
 // ============================================================================
 // Soul, Memory, Skills & Workspace
@@ -794,11 +871,20 @@ export const UpdateMemoryItemInputSchema = z.object({
 });
 export type UpdateMemoryItemInput = z.infer<typeof UpdateMemoryItemInputSchema>;
 
+export const SkillProvenanceSchema = z.enum(['manual', 'taught', 'learned']);
+export type SkillProvenance = z.infer<typeof SkillProvenanceSchema>;
+
+export const SkillStatusSchema = z.enum(['active', 'proposed']);
+export type SkillStatus = z.infer<typeof SkillStatusSchema>;
+
 export interface SkillFile {
   filename: string;
   name: string;
   description: string;
   content: string;
+  provenance?: SkillProvenance;
+  status?: SkillStatus;
+  triggerSummary?: string;
   updatedAt: string;
 }
 
@@ -1126,6 +1212,7 @@ export const AgentToolPolicySchema = z.object({
   ]),
   autoApproveWorkspaceWrites: z.boolean().default(false),
   autoApproveBenignBrowserClicks: z.boolean().default(false),
+  allowHostDesktopControl: z.boolean().optional(),
   maxToolSteps: z.number().int().min(1).max(100).default(20),
   contextCompaction: AgentContextCompactionPolicySchema.optional(),
   environment: AgentEnvironmentConfigSchema.optional(),
@@ -1559,11 +1646,15 @@ export type RecordedStep = z.infer<typeof RecordedStepSchema>;
 export const TeachRecordingStatusSchema = z.enum(['recording', 'drafted', 'saved']);
 export type TeachRecordingStatus = z.infer<typeof TeachRecordingStatusSchema>;
 
+export const TeachTargetSchema = z.enum(['browser', 'desktop_vm']);
+export type TeachTarget = z.infer<typeof TeachTargetSchema>;
+
 export interface TeachRecordingRecord {
   id: string;
   agentId: string;
   profileId: string;
   name: string;
+  target?: TeachTarget;
   status: TeachRecordingStatus;
   steps: RecordedStep[];
   draftSkillMd: string;
@@ -1578,6 +1669,7 @@ export const StartTeachInputSchema = z.object({
   name: z.string().min(1).max(100).optional(),
   startUrl: z.string().url().optional(),
   headless: z.boolean().default(false),
+  target: TeachTargetSchema.optional(),
 });
 export type StartTeachInput = z.infer<typeof StartTeachInputSchema>;
 
@@ -1785,6 +1877,8 @@ export interface SharedTableRecord {
   description: string;
   columns: TableColumnDef[];
   rowCount: number;
+  isScratch?: boolean;
+  expiresAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1803,6 +1897,8 @@ export const CreateSharedTableInputSchema = z.object({
   slug: z.string().min(2).max(64).regex(/^[a-z0-9-]+$/).optional(),
   description: z.string().max(400).default(''),
   columns: z.array(TableColumnDefSchema).min(1).max(20),
+  isScratch: z.boolean().optional(),
+  expiresAt: z.string().nullable().optional(),
 });
 export type CreateSharedTableInput = z.infer<typeof CreateSharedTableInputSchema>;
 
@@ -1811,11 +1907,58 @@ export const UpdateSharedTableInputSchema = z
     name: z.string().min(1).max(100).optional(),
     description: z.string().max(400).optional(),
     columns: z.array(TableColumnDefSchema).min(1).max(20).optional(),
+    isScratch: z.boolean().optional(),
+    expiresAt: z.string().nullable().optional(),
   })
-  .refine((v) => v.name !== undefined || v.description !== undefined || v.columns !== undefined, {
-    message: 'At least one of name, description, or columns must be provided',
-  });
+  .refine(
+    (v) =>
+      v.name !== undefined ||
+      v.description !== undefined ||
+      v.columns !== undefined ||
+      v.isScratch !== undefined ||
+      v.expiresAt !== undefined,
+    {
+      message: 'At least one of name, description, columns, isScratch, or expiresAt must be provided',
+    },
+  );
 export type UpdateSharedTableInput = z.infer<typeof UpdateSharedTableInputSchema>;
+
+export const SweepTablesInputSchema = z.object({
+  tableIds: z.array(z.string().min(1)).max(100).optional(),
+  deleteScratch: z.boolean().optional(),
+  deleteExpired: z.boolean().optional(),
+  deleteEmpty: z.boolean().optional(),
+  olderThanHours: z.number().min(0).max(87_600).optional(),
+  dryRun: z.boolean().optional(),
+});
+export type SweepTablesInput = z.infer<typeof SweepTablesInputSchema>;
+
+export const SweepTablesResultSchema = z.object({
+  dryRun: z.boolean(),
+  deletedCount: z.number().int().min(0),
+  deletedTables: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      slug: z.string(),
+      reason: z.enum(['scratch', 'expired', 'empty', 'selected']),
+      rowCount: z.number().int().min(0),
+    }),
+  ),
+  keptCount: z.number().int().min(0),
+});
+export interface SweepTablesResult {
+  dryRun: boolean;
+  deletedCount: number;
+  deletedTables: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    reason: 'scratch' | 'expired' | 'empty' | 'selected';
+    rowCount: number;
+  }>;
+  keptCount: number;
+}
 
 export const UpsertSharedRowInputSchema = z.object({
   rowId: z.string().optional(),
@@ -2404,6 +2547,8 @@ export type SseEvent =
         unreadCount: number;
       };
     }
+  | { type: 'agent_message_delivery'; data: AgentMessageDeliveryEvent }
+  | { type: 'skill_proposed'; data: { agentId: string; filename: string; name: string } }
   | { type: 'error'; data: { channelId?: string; jobId?: string; agentId?: string; providerId?: string; code: string; message: string } };
 
 // ============================================================================
@@ -2460,6 +2605,45 @@ export const BACKGROUND_PRESET_IDS = [
 ] as const;
 export const BackgroundPresetIdSchema = z.enum(BACKGROUND_PRESET_IDS);
 export type BackgroundPresetId = z.infer<typeof BackgroundPresetIdSchema>;
+
+export const AgentMessageDeliveryStatusSchema = z.enum([
+  'woken',
+  'queued_for_busy_peer',
+  'surfaced_mid_turn',
+  'stored_only',
+  'skipped_hop_limit',
+  'skipped_no_provider',
+]);
+export type AgentMessageDeliveryStatus = z.infer<typeof AgentMessageDeliveryStatusSchema>;
+
+export const AgentMessageDeliveryEventSchema = z.object({
+  fromAgentId: z.string(),
+  fromAgentName: z.string(),
+  fromAgentSlug: z.string().optional(),
+  toAgentId: z.string(),
+  toAgentName: z.string(),
+  toAgentSlug: z.string().optional(),
+  senderChannelId: z.string().nullable().optional(),
+  recipientChannelId: z.string().nullable().optional(),
+  subject: z.string(),
+  deliveryStatus: AgentMessageDeliveryStatusSchema,
+  detail: z.string().optional(),
+  timestamp: z.string(),
+});
+export interface AgentMessageDeliveryEvent {
+  fromAgentId: string;
+  fromAgentName: string;
+  fromAgentSlug?: string;
+  toAgentId: string;
+  toAgentName: string;
+  toAgentSlug?: string;
+  senderChannelId?: string | null;
+  recipientChannelId?: string | null;
+  subject: string;
+  deliveryStatus: AgentMessageDeliveryStatus;
+  detail?: string;
+  timestamp: string;
+}
 
 export const AgentInboxMessageStatusSchema = z.enum(['unread', 'read', 'archived']);
 export type AgentInboxMessageStatus = z.infer<typeof AgentInboxMessageStatusSchema>;
@@ -2955,6 +3139,8 @@ export interface AgentContextUsage {
   thresholdTokens: number;
   maxContextTokens: number;
   percentUsed: number;
+  thresholdPercentUsed: number;
+  estimatedTotalTokens: number;
   level: 'green' | 'amber' | 'red';
   policySource: 'global' | 'provider_default' | 'custom';
   autoCompactEnabled: boolean;
@@ -2974,6 +3160,7 @@ export interface AgentContextUsage {
     systemBaselineTokens: number;
     compactedSummaryTokens: number;
     messagesAndMediaTokens: number;
+    providerOverheadTokens?: number;
   };
 }
 

@@ -43,7 +43,7 @@ export class ContextBuilder {
     const memoryMd = this.workspaces.readMemoryMd(agent.workspacePath).trim();
     const memoryItems = this.store.listMemoryItems(agent.id);
     const coreItems = memoryItems.filter((item) => item.tier === 'core' || item.pinned);
-    const skills = this.workspaces.listSkills(agent.workspacePath);
+    const skills = this.workspaces.listSkills(agent.workspacePath).filter((s) => s.status !== 'proposed');
 
     const sections: string[] = [];
     const dynamicLines: string[] = [];
@@ -209,7 +209,7 @@ export class ContextBuilder {
       const unreadCount = this.store.countUnreadAgentInboxMessages(agent.id);
       sections.push(
         '<inter_agent_messaging>\n' +
-          'You can communicate directly with sibling agents via durable inbox messages using `agent_list_peers`, `agent_send_message`, and `agent_read_inbox` (works from any DM or Room without shared tables or workspace file drops).' +
+          'You can communicate directly with sibling agents via durable inbox messages using `agent_list_peers`, `agent_send_message`, `agent_read_inbox`, and `agent_archive_inbox` (works from any DM or Room without shared tables or workspace file drops). Always refer to peer agents by their display name or slug (never raw internal message IDs).' +
           '\n</inter_agent_messaging>',
       );
       if (unreadCount > 0) {

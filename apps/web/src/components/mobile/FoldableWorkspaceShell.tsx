@@ -332,14 +332,15 @@ export function FoldableWorkspaceShell({
 
   // Slide-over roster drawer for compact / tabletop modes
   const rosterOverlayDrawer = rosterDrawerOpen ? (
-    <div className="fixed inset-0 z-50 flex">
+    <>
       <div
-        className="fixed inset-0 cc-backdrop-in"
+        className="fixed inset-0 z-40 cc-backdrop-in"
         style={{ backgroundColor: 'var(--backdrop-bg)' }}
         onClick={() => onSetRosterDrawerOpen(false)}
       />
       <aside
-        className="relative z-10 w-[84vw] max-w-[320px] h-full flex flex-col border-r cc-safe-top cc-safe-bottom"
+        data-testid="mobile-roster-drawer"
+        className="fixed inset-y-0 left-0 z-50 w-[84vw] max-w-[320px] h-full flex flex-col border-r cc-safe-top cc-safe-bottom"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-default)',
@@ -357,15 +358,17 @@ export function FoldableWorkspaceShell({
             type="button"
             aria-label="Close roster drawer"
             onClick={() => onSetRosterDrawerOpen(false)}
-            className="w-9 h-9 rounded-lg flex items-center justify-center cursor-pointer cc-hover-surface"
+            className="w-10 h-10 rounded-lg flex items-center justify-center cursor-pointer cc-hover-surface"
             style={{ color: 'var(--text-muted)' }}
           >
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{rosterNode}</div>
+        <div className="flex-1 min-h-0 flex flex-col touch-pan-y overflow-y-auto overscroll-contain">
+          {rosterNode}
+        </div>
       </aside>
-    </div>
+    </>
   ) : null;
 
   // ---------------------------------------------------------------------------

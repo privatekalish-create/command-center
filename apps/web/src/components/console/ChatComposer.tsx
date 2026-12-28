@@ -25,7 +25,9 @@ import {
   Clock,
   FileText,
   FolderPlus,
+  Globe,
   Loader2,
+  Monitor,
   Pencil,
   RotateCcw,
   Send,
@@ -38,6 +40,7 @@ import { optimizeBase64Image, optimizeImage } from '../../lib/imageOptimizer.js'
 import { captureNativePhoto, isCapacitorNative, triggerHaptic } from '../../lib/mobileBridge.js';
 import { ApprovalModeSwitcher } from './ApprovalModeSwitcher.js';
 import { ComposerActionMenu } from './ComposerActionMenu.js';
+import { WebcamCaptureModal } from './WebcamCaptureModal.js';
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -174,6 +177,7 @@ function formatCameraError(err: unknown, source: 'camera' | 'photos'): { message
 
 interface ChatComposerProps {
   agent: AgentRecord;
+  agentEnvironmentMode?: 'native' | 'isolated_desktop';
   activeChannelId: string | null;
   provider: ProviderRecord | null;
   activeJob: JobRecord | null;
@@ -192,7 +196,7 @@ interface ChatComposerProps {
   ) => Promise<void>;
   onRemoveQueuedMessage?: (queuedId: string) => Promise<void>;
   onCancelJob: (jobId: string) => void;
-  onStartTeach: () => Promise<void>;
+  onStartTeach: (target?: 'browser' | 'desktop_vm') => Promise<void>;
   onStopTeach: (recordingId: string, name?: string) => Promise<void>;
   onCancelTeach: (recordingId: string) => Promise<void>;
   onToggleVerboseMode?: () => void;
@@ -205,6 +209,7 @@ interface ChatComposerProps {
 export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(function ChatComposer(
   {
     agent,
+    agentEnvironmentMode,
     activeChannelId,
     provider,
     activeJob,
@@ -236,6 +241,9 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
   const [workspaceUploads, setWorkspaceUploads] = useState<WorkspacePhotoUpload[]>([]);
   const [keepOriginal, setKeepOriginal] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
+  const [workspaceNotice, setWorkspaceNotice] = useState<string | null>(null);
+  const [webcamModalOpen, setWebcamModalOpen] = useState(false);
+  const [teachChoiceOpen, setTeachChoiceOpen] = useState(false);
   const [teachNameDraft, setTeachNameDraft] = useState('');
   const [teachBusy, setTeachBusy] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
@@ -243,6 +251,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const workspacePhotoInputRef = useRef<HTMLInputElement>(null);
+  const teachChoiceRef = useRef<HTMLDivElement>(null);
   const pendingRef = useRef<PendingAttachmentItem[]>([]);
   const workspaceUploadsRef = useRef<WorkspacePhotoUpload[]>([]);
   const uploadControlRef = useRef<Map<string, { canceled: boolean; timer: number | null }>>(new Map());
@@ -408,6 +417,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
             : item,
         ),
       );
+      setWorkspaceNotice(`Saved image to agent workspace: ${payload.targetPath}`);
     } catch (err) {
       if (ctrl.canceled) return;
       clearUploadControl(localId);
@@ -490,12 +500,15 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
       return;
     }
 
-    if (source === 'camera') {
-      cameraInputRef.current?.click();
-    } else if (target === 'workspace') {
-      workspacePhotoInputRef.current?.click();
-    } else {
-      onOpenImagePicker();
+    if (!isCapacitorNative()) {
+      if (source === 'camera') {
+        setWebcamModalOpen(true);
+      } else if (target === 'workspace') {
+        workspacePhotoInputRef.current?.click();
+      } else {
+        onOpenImagePicker();
+      }
+      return;
     }
   };
 
@@ -669,7 +682,31 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
     setPendingItems([]);
     setWorkspaceUploads([]);
     setAttachError(null);
+    setWorkspaceNotice(null);
+    setWebcamModalOpen(false);
+    setTeachChoiceOpen(false);
   }, [activeChannelId]);
+
+  useEffect(() => {
+    if (!teachChoiceOpen) return;
+    const onMouseDown = (ev: MouseEvent) => {
+      if (teachChoiceRef.current && !teachChoiceRef.current.contains(ev.target as Node)) {
+        setTeachChoiceOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        setTeachChoiceOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [teachChoiceOpen]);
 
   const retryPendingItem = (localId: string) => {
     const target = pendingItems.find((i) => i.localId === localId);
@@ -801,10 +838,21 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
     }
   };
 
+  const effectiveEnvMode = agentEnvironmentMode ?? agent.environment?.mode ?? 'native';
+  const isIsolatedDesktop = effectiveEnvMode === 'isolated_desktop';
+  const visibleQueuedMessages = queuedMessages.filter((q) => !q.id.startsWith('qwake-'));
+
   const handleStartTeachClick = () => {
     setAttachError(null);
+    setTeachChoiceOpen((v) => !v);
+  };
+
+  const handleSelectTeachTarget = (target: 'browser' | 'desktop_vm') => {
+    if (target === 'desktop_vm' && !isIsolatedDesktop) return;
+    setTeachChoiceOpen(false);
+    setAttachError(null);
     setTeachBusy(true);
-    void onStartTeach()
+    void onStartTeach(target)
       .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
       .finally(() => setTeachBusy(false));
   };
@@ -926,6 +974,106 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
           >
             <X className="w-3.5 h-3.5" />
           </button>
+        </div>
+      )}
+
+      {workspaceNotice && (
+        <div
+          data-testid="workspace-photo-notice"
+          className="px-3 py-1.5 border control-radius flex items-center justify-between gap-2 text-[11px]"
+          style={{
+            backgroundColor: 'var(--status-success-bg)',
+            borderColor: 'var(--status-success-muted, var(--status-success))',
+            color: 'var(--status-success)',
+          }}
+        >
+          <span>✓ {workspaceNotice}</span>
+          <button
+            type="button"
+            onClick={() => setWorkspaceNotice(null)}
+            aria-label="Dismiss workspace photo notice"
+            className="p-0.5 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {teachChoiceOpen && (
+        <div
+          ref={teachChoiceRef}
+          role="dialog"
+          aria-label="Choose Teach a Task target"
+          data-testid="teach-target-popover"
+          className="p-3 border rounded-xl space-y-2 cc-modal-in"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-default)',
+            boxShadow: 'var(--shadow-popover)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono-tech text-[10px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+              TEACH A TASK — CHOOSE RECORDING TARGET
+            </span>
+            <button
+              type="button"
+              onClick={() => setTeachChoiceOpen(false)}
+              aria-label="Close teach target picker"
+              className="p-0.5 cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              data-testid="teach-target-browser"
+              disabled={teachBusy}
+              onClick={() => handleSelectTeachTarget('browser')}
+              className="flex items-start gap-2.5 p-2.5 border control-radius text-left cursor-pointer cc-hover-surface disabled:opacity-40"
+              style={{
+                backgroundColor: 'var(--bg-panel)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <Globe className="w-4 h-4 mt-0.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+              <div className="min-w-0">
+                <div className="text-[12px] font-semibold leading-tight">Embedded Browser</div>
+                <div className="text-[10.5px] mt-0.5 leading-snug" style={{ color: 'var(--text-muted)' }}>
+                  Record web clicks, navigation &amp; forms
+                </div>
+              </div>
+            </button>
+            <button
+              type="button"
+              data-testid="teach-target-desktop-vm"
+              disabled={!isIsolatedDesktop || teachBusy}
+              title={!isIsolatedDesktop ? 'Requires Isolated Desktop VM mode' : 'Record actions inside the Isolated Desktop VM'}
+              onClick={() => handleSelectTeachTarget('desktop_vm')}
+              className="flex items-start gap-2.5 p-2.5 border control-radius text-left cursor-pointer cc-hover-surface disabled:opacity-50 disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: 'var(--bg-panel)',
+                borderColor: isIsolatedDesktop ? 'var(--border-subtle)' : 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              <Monitor
+                className="w-4 h-4 mt-0.5 shrink-0"
+                style={{ color: isIsolatedDesktop ? 'var(--accent-primary)' : 'var(--text-muted)' }}
+              />
+              <div className="min-w-0">
+                <div className="text-[12px] font-semibold leading-tight">Isolated Desktop VM</div>
+                <div className="text-[10.5px] mt-0.5 leading-snug" style={{ color: 'var(--text-muted)' }}>
+                  {isIsolatedDesktop
+                    ? 'Record apps & windows inside the desktop VM'
+                    : 'Requires Isolated Desktop VM mode'}
+                </div>
+              </div>
+            </button>
+          </div>
         </div>
       )}
 
@@ -1187,7 +1335,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
         </div>
       )}
 
-      {queuedMessages.length > 0 && (
+      {visibleQueuedMessages.length > 0 && (
         <div
           data-testid="pending-queue-tray"
           className="p-2 border control-radius space-y-1.5"
@@ -1195,14 +1343,14 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
         >
           <div className="flex items-center justify-between gap-2 font-mono-tech text-[9.5px]">
             <span style={{ color: 'var(--accent-primary)' }}>
-              PENDING QUEUE ({queuedMessages.length})
+              PENDING QUEUE ({visibleQueuedMessages.length})
             </span>
             <span style={{ color: 'var(--text-muted)' }}>
               STEER injects before next tool step, or runs next with priority on native-loop providers
             </span>
           </div>
           <div className="space-y-1 max-h-36 overflow-y-auto">
-            {queuedMessages.map((q, idx) => {
+            {visibleQueuedMessages.map((q, idx) => {
               const isEditing = editingQueueId === q.id;
               const isSteer = q.mode === 'steer';
               return (
@@ -1289,7 +1437,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
                         </button>
                         <button
                           type="button"
-                          disabled={idx === queuedMessages.length - 1}
+                          disabled={idx === visibleQueuedMessages.length - 1}
                           onClick={() => void onUpdateQueuedMessage(q.id, { direction: 'down' })}
                           className="p-1 cursor-pointer disabled:opacity-30"
                           style={{ color: 'var(--text-muted)' }}
@@ -1511,6 +1659,12 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
           </div>
         </div>
       )}
+      <WebcamCaptureModal
+        open={webcamModalOpen}
+        onClose={() => setWebcamModalOpen(false)}
+        onCapture={(file) => void enqueueFiles([file], 'attachment')}
+        onChooseFileFallback={onOpenImagePicker}
+      />
     </>
   );
 });

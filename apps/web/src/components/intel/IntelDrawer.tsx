@@ -11,16 +11,19 @@ import type {
   MemoryItem,
   MemoryTier,
   ResolveApprovalInput,
+  SkillFile,
   TerminalSessionState,
 } from '@command-center/shared';
 import {
   Activity,
+  Check,
   ChevronDown,
   FileCode2,
   FolderOpen,
   Globe,
   History,
   Monitor,
+  Pencil,
   Pin,
   Plus,
   Save,
@@ -131,6 +134,10 @@ export const IntelDrawer = memo(function IntelDrawer({
   const [newMemPinned, setNewMemPinned] = useState(true);
 
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
+  const [editingSkillFilename, setEditingSkillFilename] = useState<string | null>(null);
+  const [skillDraftContent, setSkillDraftContent] = useState('');
+  const [skillActionBusy, setSkillActionBusy] = useState<string | null>(null);
+  const [skillActionError, setSkillActionError] = useState<string | null>(null);
   const [drawerWidthMode, setDrawerWidthMode] = useState<'normal' | 'wide' | 'fullscreen'>('normal');
   const [splitPct, setSplitPct] = useState<number>(() => {
     try {
@@ -228,7 +235,13 @@ export const IntelDrawer = memo(function IntelDrawer({
     setSelectedSkill((prev) =>
       prev && brain?.skills.some((s) => s.filename === prev) ? prev : brain?.skills[0]?.filename ?? null,
     );
+    setSkillActionError(null);
   }, [brain?.agentId, brain?.skills]);
+
+  useEffect(() => {
+    setEditingSkillFilename(null);
+    setSkillDraftContent('');
+  }, [brain?.agentId]);
 
   useEffect(() => {
     if (!saveNotice) return;
@@ -323,6 +336,97 @@ export const IntelDrawer = memo(function IntelDrawer({
     }
   };
 
+  const handleConfirmSkill = async (skill: SkillFile) => {
+    if (!agent || skillActionBusy) return;
+    setSkillActionBusy(skill.filename);
+    setSkillActionError(null);
+    try {
+      await api.confirmSkill(agent.id, skill.filename);
+      await onRefreshBrain(agent.id);
+      setSaveNotice(`Approved skill "${skill.name || skill.filename}" — now active`);
+    } catch (err) {
+      setSkillActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSkillActionBusy(null);
+    }
+  };
+
+  const handleDeleteSkill = async (skill: SkillFile) => {
+    if (!agent || skillActionBusy) return;
+    setSkillActionBusy(skill.filename);
+    setSkillActionError(null);
+    try {
+      await api.deleteSkill(agent.id, skill.filename);
+      setSelectedSkill((cur) => (cur === skill.filename ? null : cur));
+      if (editingSkillFilename === skill.filename) {
+        setEditingSkillFilename(null);
+        setSkillDraftContent('');
+      }
+      await onRefreshBrain(agent.id);
+      setSaveNotice(`Deleted skill "${skill.filename}"`);
+    } catch (err) {
+      setSkillActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSkillActionBusy(null);
+    }
+  };
+
+  const handleStartEditSkill = (skill: SkillFile) => {
+    setSelectedSkill(skill.filename);
+    setEditingSkillFilename(skill.filename);
+    setSkillDraftContent(skill.content);
+    setSkillActionError(null);
+  };
+
+  const handleSaveSkill = async () => {
+    if (!agent || !activeSkill || skillActionBusy) return;
+    setSkillActionBusy(activeSkill.filename);
+    setSkillActionError(null);
+    try {
+      await api.saveSkill(agent.id, activeSkill.filename, skillDraftContent);
+      await onRefreshBrain(agent.id);
+      setEditingSkillFilename(null);
+      setSaveNotice(`Saved skill "${activeSkill.filename}"`);
+    } catch (err) {
+      setSkillActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSkillActionBusy(null);
+    }
+  };
+
+  const getSkillBadgeInfo = (skill: SkillFile) => {
+    if (skill.status === 'proposed') {
+      return {
+        label: skill.provenance === 'taught' ? 'PROPOSED (TAUGHT)' : 'PROPOSED (LEARNED)',
+        borderColor: 'var(--status-warning-border, #f59e0b)',
+        backgroundColor: 'var(--status-warning-bg, rgba(245, 158, 11, 0.14))',
+        color: 'var(--status-warning-text, #fbbf24)',
+      };
+    }
+    if (skill.provenance === 'taught') {
+      return {
+        label: 'TAUGHT',
+        borderColor: 'var(--border-focus)',
+        backgroundColor: 'var(--accent-bg)',
+        color: 'var(--accent-primary)',
+      };
+    }
+    if (skill.provenance === 'learned') {
+      return {
+        label: 'LEARNED',
+        borderColor: 'var(--status-success-muted)',
+        backgroundColor: 'var(--status-success-bg)',
+        color: 'var(--status-success)',
+      };
+    }
+    return {
+      label: 'MANUAL',
+      borderColor: 'var(--border-subtle)',
+      backgroundColor: 'var(--bg-input)',
+      color: 'var(--text-muted)',
+    };
+  };
+
   const visibleMemoryItems = memResults ?? brain?.memoryItems ?? [];
   const activeSkill = brain?.skills.find((s) => s.filename === selectedSkill) ?? null;
 
@@ -374,21 +478,118 @@ export const IntelDrawer = memo(function IntelDrawer({
   const drawerBody = (
     <aside
       data-docked={docked ? 'true' : 'false'}
-      className={`h-full ${widthClass} ${docked && drawerWidthMode !== 'fullscreen' ? 'min-h-0 flex-1' : 'shrink-0 border-l'} flex flex-col`}
+      className={`h-full ${widthClass} ${docked && drawerWidthMode !== 'fullscreen' ? 'min-h-0 flex-1' : 'shrink-0 border-l'} flex flex-col overflow-x-hidden`}
       style={drawerStyle}
     >
-      {/* Tab Header */}
+      {/* Vertical Inspector Header (Zero Horizontal Overflow) */}
       <div
-        className="shrink-0 flex items-center gap-1 border-b px-1.5"
+        className="shrink-0 flex flex-col border-b overflow-x-hidden"
         style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-surface)' }}
       >
-        <div
+        {!docked && (
+          <div
+            className="flex items-center justify-between gap-2 px-3 py-1.5 border-b"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <span className="font-mono-tech text-[9.5px] font-semibold tracking-[0.14em]" style={{ color: 'var(--text-muted)' }}>
+              INSPECTOR
+            </span>
+            <div className="shrink-0 flex items-center gap-1">
+              {drawerWidthMode === 'fullscreen' || splitPct >= 46 ? (
+                <div className="hidden xl:flex items-center gap-0.5 shrink-0" data-testid="drawer-layout-presets">
+                  {([
+                    { id: 'chat', label: 'Chat', title: 'Prioritize chat (30% drawer)' },
+                    { id: 'half', label: '50/50', title: 'Balanced split (50% drawer)' },
+                    { id: 'stage', label: 'Stage', title: 'Wide stage (62% drawer)' },
+                    { id: 'full', label: 'Full', title: 'Fullscreen drawer' },
+                  ] as const).map((p) => {
+                    const isActive =
+                      (p.id === 'full' && drawerWidthMode === 'fullscreen') ||
+                      (p.id === 'half' && drawerWidthMode === 'normal' && Math.abs(splitPct - 50) < 3) ||
+                      (p.id === 'chat' && drawerWidthMode === 'normal' && Math.abs(splitPct - 30) < 3) ||
+                      (p.id === 'stage' && drawerWidthMode === 'normal' && Math.abs(splitPct - 62) < 3);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        title={p.title}
+                        onClick={() => applySplitPreset(p.id)}
+                        className="px-1.5 py-0.5 font-mono-tech text-[8.5px] border cursor-pointer hover:brightness-125 whitespace-nowrap"
+                        style={{
+                          borderColor: isActive ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                          backgroundColor: isActive ? 'var(--accent-bg)' : 'transparent',
+                          color: isActive ? 'var(--accent-primary)' : 'var(--text-muted)',
+                        }}
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="relative hidden xl:block shrink-0" ref={layoutMenuRef} data-testid="drawer-layout-presets">
+                  <button
+                    type="button"
+                    onClick={() => setLayoutMenuOpen((v) => !v)}
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 font-mono-tech text-[9px] border cursor-pointer hover:brightness-125 whitespace-nowrap"
+                    style={{
+                      borderColor: layoutMenuOpen ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                      backgroundColor: layoutMenuOpen ? 'var(--accent-bg)' : 'var(--bg-elevated)',
+                      color: layoutMenuOpen ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                    }}
+                    title="Change workspace split layout"
+                  >
+                    {Math.round(splitPct)}%
+                    <ChevronDown className="w-2.5 h-2.5" />
+                  </button>
+                  {layoutMenuOpen && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 mt-1 w-32 border control-radius shadow-xl z-40 py-1 font-mono-tech text-[9.5px]"
+                      style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
+                    >
+                      {([
+                        { id: 'chat', label: 'Chat (30%)' },
+                        { id: 'half', label: '50/50 (50%)' },
+                        { id: 'stage', label: 'Stage (62%)' },
+                        { id: 'full', label: 'Full (100%)' },
+                      ] as const).map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setLayoutMenuOpen(false);
+                            applySplitPreset(p.id);
+                          }}
+                          className="w-full text-left px-2.5 py-1.5 cursor-pointer hover:brightness-125"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-1 rounded hover:brightness-125 cursor-pointer shrink-0"
+                style={{ color: 'var(--text-muted)' }}
+                title="Close drawer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <nav
           ref={tabStripRef}
-          onWheel={(e) => {
-            if (!tabStripRef.current || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-            tabStripRef.current.scrollLeft += e.deltaY;
-          }}
-          className="min-w-0 flex-1 flex items-center overflow-x-auto cc-no-scrollbar"
+          aria-label="Inspector sections"
+          data-testid="inspector-section-nav"
+          className="w-full min-w-0 flex flex-wrap items-center gap-1 px-2.5 py-2 overflow-x-hidden"
         >
           {tabs.map((tab) => {
             const active = activeTab === tab.id;
@@ -398,16 +599,17 @@ export const IntelDrawer = memo(function IntelDrawer({
                 type="button"
                 title={tab.title}
                 onClick={() => onTabChange(tab.id)}
-                className="relative shrink-0 flex items-center gap-1.5 px-2.5 py-2.5 font-mono-tech text-[10px] font-medium tracking-[0.06em] cursor-pointer whitespace-nowrap border-b-2 transition-colors"
+                className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border font-mono-tech text-[10px] font-medium tracking-[0.06em] cursor-pointer transition-colors"
                 style={{
-                  borderColor: active ? 'var(--accent-primary)' : 'transparent',
+                  borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                  backgroundColor: active ? 'var(--accent-bg)' : 'var(--bg-elevated)',
                   color: active ? 'var(--text-primary)' : 'var(--text-muted)',
                 }}
               >
                 <span style={{ color: active ? 'var(--accent-primary)' : 'var(--text-muted)' }}>
                   {tab.icon}
                 </span>
-                {tab.label}
+                <span>{tab.label}</span>
                 {tab.badge && (
                   <span
                     className="w-1.5 h-1.5 rounded-full"
@@ -417,102 +619,7 @@ export const IntelDrawer = memo(function IntelDrawer({
               </button>
             );
           })}
-        </div>
-
-        {/* Right controls: divider + responsive presets (inline when wide, compact menu when narrow) + close */}
-        {!docked && (
-        <div
-          className="shrink-0 flex items-center gap-1 pl-1.5 border-l"
-          style={{ borderColor: 'var(--border-subtle)' }}
-        >
-          {drawerWidthMode === 'fullscreen' || splitPct >= 46 ? (
-            <div className="hidden xl:flex items-center gap-0.5 shrink-0" data-testid="drawer-layout-presets">
-              {([
-                { id: 'chat', label: 'Chat', title: 'Prioritize chat (30% drawer)' },
-                { id: 'half', label: '50/50', title: 'Balanced split (50% drawer)' },
-                { id: 'stage', label: 'Stage', title: 'Wide stage (62% drawer)' },
-                { id: 'full', label: 'Full', title: 'Fullscreen drawer' },
-              ] as const).map((p) => {
-                const isActive =
-                  (p.id === 'full' && drawerWidthMode === 'fullscreen') ||
-                  (p.id === 'half' && drawerWidthMode === 'normal' && Math.abs(splitPct - 50) < 3) ||
-                  (p.id === 'chat' && drawerWidthMode === 'normal' && Math.abs(splitPct - 30) < 3) ||
-                  (p.id === 'stage' && drawerWidthMode === 'normal' && Math.abs(splitPct - 62) < 3);
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    title={p.title}
-                    onClick={() => applySplitPreset(p.id)}
-                    className="px-1.5 py-0.5 font-mono-tech text-[8.5px] border cursor-pointer hover:brightness-125 whitespace-nowrap"
-                    style={{
-                      borderColor: isActive ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                      backgroundColor: isActive ? 'var(--accent-bg)' : 'transparent',
-                      color: isActive ? 'var(--accent-primary)' : 'var(--text-muted)',
-                    }}
-                  >
-                    {p.label}
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="relative hidden xl:block shrink-0" ref={layoutMenuRef} data-testid="drawer-layout-presets">
-              <button
-                type="button"
-                onClick={() => setLayoutMenuOpen((v) => !v)}
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 font-mono-tech text-[9px] border cursor-pointer hover:brightness-125 whitespace-nowrap"
-                style={{
-                  borderColor: layoutMenuOpen ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                  backgroundColor: layoutMenuOpen ? 'var(--accent-bg)' : 'var(--bg-elevated)',
-                  color: layoutMenuOpen ? 'var(--accent-primary)' : 'var(--text-secondary)',
-                }}
-                title="Change workspace split layout"
-              >
-                {Math.round(splitPct)}%
-                <ChevronDown className="w-2.5 h-2.5" />
-              </button>
-              {layoutMenuOpen && (
-                <div
-                  role="menu"
-                  className="absolute right-0 mt-1 w-32 border control-radius shadow-xl z-40 py-1 font-mono-tech text-[9.5px]"
-                  style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}
-                >
-                  {([
-                    { id: 'chat', label: 'Chat (30%)' },
-                    { id: 'half', label: '50/50 (50%)' },
-                    { id: 'stage', label: 'Stage (62%)' },
-                    { id: 'full', label: 'Full (100%)' },
-                  ] as const).map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setLayoutMenuOpen(false);
-                        applySplitPreset(p.id);
-                      }}
-                      className="w-full text-left px-2.5 py-1.5 cursor-pointer hover:brightness-125"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded hover:brightness-125 cursor-pointer shrink-0"
-            style={{ color: 'var(--text-muted)' }}
-            title="Close drawer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-        )}
+        </nav>
       </div>
 
       {saveNotice && (
@@ -528,8 +635,11 @@ export const IntelDrawer = memo(function IntelDrawer({
         </div>
       )}
 
-      {/* Drawer Content */}
-      <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
+      {/* Drawer Content — Top-to-Bottom Vertical Column */}
+      <div
+        data-testid="inspector-scroll-column"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-3.5 flex flex-col gap-3"
+      >
         {!agent ? (
           <div className="text-xs font-mono-tech" style={{ color: 'var(--text-muted)' }}>
             Select an agent to inspect Soul &amp; Memory.
@@ -803,8 +913,8 @@ export const IntelDrawer = memo(function IntelDrawer({
             )}
           </div>
         ) : activeTab === 'orders' ? (
-          <div className="space-y-4">
-            <div className="space-y-2">
+          <div className="flex flex-col gap-4 min-w-0">
+            <div className="flex flex-col gap-2 min-w-0">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--accent-primary)' }}>
                   AGENTS.MD // INSTRUCTIONS
@@ -838,43 +948,218 @@ export const IntelDrawer = memo(function IntelDrawer({
               />
             </div>
 
-            <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="flex flex-col gap-2 pt-2 border-t min-w-0" style={{ borderColor: 'var(--border-subtle)' }}>
               <span className="font-mono-tech text-[10px] font-semibold tracking-[0.14em]" style={{ color: 'var(--accent-primary)' }}>
                 SKILLS ({brain?.skills.length ?? 0})
               </span>
+              {skillActionError && (
+                <div
+                  className="px-2.5 py-1.5 border control-radius text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--status-danger-bg)',
+                    borderColor: 'var(--status-danger)',
+                    color: 'var(--status-danger-text)',
+                  }}
+                >
+                  {skillActionError}
+                </div>
+              )}
               {brain?.skills.length ? (
-                <>
-                  <div className="flex flex-wrap gap-1.5">
-                    {brain.skills.map((s) => (
-                      <button
+                <div className="flex flex-col gap-2 min-w-0">
+                  {brain.skills.map((s) => {
+                    const badge = getSkillBadgeInfo(s);
+                    const isSelected = selectedSkill === s.filename;
+                    const busy = skillActionBusy === s.filename;
+                    return (
+                      <div
                         key={s.filename}
-                        type="button"
-                        onClick={() => setSelectedSkill(s.filename)}
-                        className="px-2 py-1 border font-mono-tech text-[10px] cursor-pointer"
+                        data-testid={`skill-card-${s.filename}`}
+                        className="p-2.5 border control-radius flex flex-col gap-2 min-w-0"
                         style={{
-                          borderColor:
-                            selectedSkill === s.filename ? 'var(--accent-primary)' : 'var(--border-subtle)',
-                          color: selectedSkill === s.filename ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                          borderColor: isSelected ? 'var(--accent-primary)' : 'var(--border-subtle)',
                           backgroundColor: 'var(--bg-elevated)',
                         }}
                       >
-                        {s.filename}
-                      </button>
-                    ))}
-                  </div>
+                        <div className="flex items-start justify-between gap-2 min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedSkill(s.filename)}
+                            className="min-w-0 flex-1 text-left cursor-pointer"
+                          >
+                            <div className="flex items-center flex-wrap gap-1.5 min-w-0">
+                              <span
+                                className="text-[11.5px] font-semibold truncate"
+                                style={{ color: isSelected ? 'var(--accent-primary)' : 'var(--text-primary)' }}
+                              >
+                                {s.name || s.filename}
+                              </span>
+                              <span
+                                data-testid={`skill-badge-${s.filename}`}
+                                className="px-1.5 py-0.5 border font-mono-tech text-[8.5px] font-semibold tracking-wider shrink-0"
+                                style={{
+                                  borderColor: badge.borderColor,
+                                  backgroundColor: badge.backgroundColor,
+                                  color: badge.color,
+                                }}
+                              >
+                                {badge.label}
+                              </span>
+                            </div>
+                            <div className="font-mono-tech text-[9.5px] truncate mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                              {s.filename}
+                              {s.triggerSummary ? ` · ${s.triggerSummary}` : ''}
+                            </div>
+                            {s.description && (
+                              <div className="text-[11px] mt-1 break-words" style={{ color: 'var(--text-secondary)' }}>
+                                {s.description}
+                              </div>
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center flex-wrap gap-1.5">
+                          {s.status === 'proposed' && (
+                            <button
+                              type="button"
+                              data-testid={`confirm-skill-${s.filename}`}
+                              disabled={busy}
+                              onClick={() => void handleConfirmSkill(s)}
+                              className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                              style={{
+                                borderColor: 'var(--status-success-muted)',
+                                backgroundColor: 'var(--status-success-bg)',
+                                color: 'var(--status-success)',
+                              }}
+                            >
+                              <Check className="w-3 h-3" />
+                              Approve &amp; Keep
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid={`edit-skill-${s.filename}`}
+                            disabled={busy}
+                            onClick={() => handleStartEditSkill(s)}
+                            className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-40"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-input)',
+                              color: 'var(--accent-primary)',
+                            }}
+                          >
+                            <Pencil className="w-3 h-3" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`delete-skill-${s.filename}`}
+                            disabled={busy}
+                            onClick={() => void handleDeleteSkill(s)}
+                            className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-40"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-input)',
+                              color: 'var(--status-danger-text, var(--status-danger))',
+                            }}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                   {activeSkill && (
-                    <pre
-                      className="p-2.5 border text-[11px] font-mono-tech whitespace-pre-wrap overflow-x-auto"
+                    <div
+                      className="border control-radius flex flex-col gap-2 p-2.5 min-w-0"
                       style={{
                         backgroundColor: 'var(--bg-input)',
                         borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-secondary)',
                       }}
                     >
-                      {activeSkill.content}
-                    </pre>
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-mono-tech text-[10px] font-semibold truncate" style={{ color: 'var(--accent-primary)' }}>
+                          {activeSkill.filename}
+                        </span>
+                        {editingSkillFilename === activeSkill.filename ? (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              data-testid="cancel-skill-edit-btn"
+                              disabled={skillActionBusy === activeSkill.filename}
+                              onClick={() => {
+                                setEditingSkillFilename(null);
+                                setSkillDraftContent('');
+                              }}
+                              className="px-2 py-0.5 border control-radius font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-40"
+                              style={{
+                                borderColor: 'var(--border-subtle)',
+                                backgroundColor: 'var(--bg-elevated)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="save-skill-btn"
+                              disabled={skillActionBusy === activeSkill.filename}
+                              onClick={() => void handleSaveSkill()}
+                              className="inline-flex items-center gap-1 px-2.5 py-0.5 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                              style={{
+                                borderColor: 'var(--accent-primary)',
+                                backgroundColor: 'var(--accent-bg-strong)',
+                                color: 'var(--accent-primary)',
+                              }}
+                            >
+                              <Save className="w-3 h-3" />
+                              {skillActionBusy === activeSkill.filename ? 'Saving…' : 'Save'}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="edit-active-skill-btn"
+                            disabled={skillActionBusy === activeSkill.filename}
+                            onClick={() => handleStartEditSkill(activeSkill)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 border control-radius font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-40"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-elevated)',
+                              color: 'var(--accent-primary)',
+                            }}
+                          >
+                            <Pencil className="w-3 h-3" />
+                            Edit
+                          </button>
+                        )}
+                      </div>
+
+                      {editingSkillFilename === activeSkill.filename ? (
+                        <textarea
+                          data-testid="skill-editor-textarea"
+                          value={skillDraftContent}
+                          onChange={(e) => setSkillDraftContent(e.target.value)}
+                          spellCheck={spellCheckEnabled}
+                          rows={12}
+                          className="w-full p-2.5 border control-radius outline-none font-mono-tech text-[11px] leading-relaxed resize-y"
+                          style={{
+                            backgroundColor: 'var(--bg-base)',
+                            borderColor: 'var(--accent-primary)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                      ) : (
+                        <pre
+                          className="text-[11px] font-mono-tech whitespace-pre-wrap break-words m-0"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          {activeSkill.content}
+                        </pre>
+                      )}
+                    </div>
                   )}
-                </>
+                </div>
               ) : (
                 <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
                   No SKILL.md files found.
@@ -882,7 +1167,7 @@ export const IntelDrawer = memo(function IntelDrawer({
               )}
             </div>
 
-            <div className="space-y-1.5 pt-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+            <div className="flex flex-col gap-1.5 pt-2 border-t min-w-0" style={{ borderColor: 'var(--border-subtle)' }}>
               <span className="font-mono-tech text-[10px] font-semibold tracking-[0.14em]" style={{ color: 'var(--accent-primary)' }}>
                 WORKSPACE FILES ({brain?.files.length ?? 0})
               </span>
@@ -892,7 +1177,7 @@ export const IntelDrawer = memo(function IntelDrawer({
               {brain?.files.length ? (
                 <ul className="space-y-1 text-xs font-mono-tech" style={{ color: 'var(--text-secondary)' }}>
                   {brain.files.map((f) => (
-                    <li key={f.path} className="flex justify-between gap-2">
+                    <li key={f.path} className="flex justify-between gap-2 min-w-0">
                       <span className="truncate">{f.path}</span>
                       <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>{formatFileSize(f.size)}</span>
                     </li>
@@ -940,7 +1225,9 @@ export const IntelDrawer = memo(function IntelDrawer({
             onTerminalStateChange={onTerminalStateChange}
           />
         ) : activeTab === 'files' ? (
-          <FilesPanel agent={agent} fileChangeTick={fileChangeTick} />
+          <div className="flex flex-col flex-1 min-w-0">
+            <FilesPanel agent={agent} fileChangeTick={fileChangeTick} />
+          </div>
         ) : activeTab === 'activity' ? (
           <ActivityPanel items={envActivities} />
         ) : (() => {
@@ -965,9 +1252,9 @@ export const IntelDrawer = memo(function IntelDrawer({
           };
 
           return (
-            <div className="space-y-4">
+            <div className="flex flex-col gap-4 min-w-0">
               {/* Scope Toggle */}
-              <div className="flex items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
                 <span className="font-mono-tech text-[10px] tracking-wider truncate" style={{ color: 'var(--text-muted)' }}>
                   {opsScope === 'agent' ? `SCOPED TO ${agent.name.toUpperCase()}` : 'ALL AGENTS (FLEET)'}
                 </span>

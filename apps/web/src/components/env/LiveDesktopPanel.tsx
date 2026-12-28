@@ -686,10 +686,10 @@ export function LiveDesktopPanel({
     return (
       <div className="p-4 border control-radius space-y-2 text-xs" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}>
         <div className="font-mono-tech text-[11px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
-          BUILT-IN SANDBOX (TIER 1) ACTIVE
+          SANDBOXED HOST (TIER 1 BUILT-IN SANDBOX) ACTIVE
         </div>
         <p style={{ color: 'var(--text-secondary)' }}>
-          {agent.name} uses the zero-install Tier 1 Built-in Sandbox (Native OS + WebAssembly) and embedded Playwright browser. To run a full isolated Linux desktop container via Podman or another OCI engine, edit this agent and switch Environment Mode to <strong>Isolated Desktop (Optional Linux OCI Container)</strong>.
+          {agent.name} uses the zero-install <strong>Sandboxed Host (Tier 1 Built-in Sandbox)</strong> — files and terminal stay scoped inside the agent&apos;s workspace (NOT full host desktop access) alongside the embedded Playwright browser. Direct host mouse/keyboard control is disabled by default and requires explicit per-agent opt-in + per-action approval. To run a full isolated Linux desktop container via Podman or containerd, edit this agent and switch Environment Mode to <strong>Isolated Desktop VM</strong>.
         </p>
       </div>
     );

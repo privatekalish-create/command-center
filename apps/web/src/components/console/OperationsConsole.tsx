@@ -43,8 +43,10 @@ import {
   History,
   Loader2,
   Lock,
+  Mail,
   MessageSquarePlus,
   Minimize2,
+  Monitor,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -185,7 +187,7 @@ interface OperationsConsoleProps {
   onSendMessage: (content: string, attachmentIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => void;
   onResolveApproval: (approvalId: string, input: ResolveApprovalInput) => Promise<void>;
-  onStartTeach: () => Promise<void>;
+  onStartTeach: (target?: 'browser' | 'desktop_vm') => Promise<void>;
   onStopTeach: (recordingId: string, name?: string) => Promise<void>;
   onCancelTeach: (recordingId: string) => Promise<void>;
   onTeachSkillSaved: (agentId: string) => Promise<void>;
@@ -263,6 +265,15 @@ function fileToBase64(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
     reader.readAsDataURL(file);
   });
+}
+
+function stripRawAimIds(raw: string): string {
+  return raw
+    .replace(/\s*\|\s*msg=aim-[a-z0-9_-]+/gi, '')
+    .replace(/\(\s*aim-[a-z0-9_-]+\s*\)/gi, '')
+    .replace(/\baim-[a-z0-9_-]+\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 export const OperationsConsole = memo(function OperationsConsole({
@@ -345,6 +356,10 @@ export const OperationsConsole = memo(function OperationsConsole({
   const endRef = useRef<HTMLDivElement>(null);
 
   const agentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+  const visibleQueuedMessages = useMemo(
+    () => queuedMessages.filter((q) => !q.id.startsWith('qwake-')),
+    [queuedMessages],
+  );
 
   // Reset transient header menus and scroll window when switching channels
   useEffect(() => {
@@ -411,7 +426,7 @@ export const OperationsConsole = memo(function OperationsConsole({
 
   if (!agent) {
     return (
-      <main className="flex-1 flex items-center justify-center p-6" style={{ backgroundColor: 'var(--bg-base)' }}>
+      <main className="flex-1 min-w-0 min-h-0 overflow-hidden flex items-center justify-center p-6" style={{ backgroundColor: 'var(--bg-base)' }}>
         <div
           className="text-center p-8 rounded-2xl border max-w-sm space-y-2"
           style={{
@@ -558,7 +573,7 @@ export const OperationsConsole = memo(function OperationsConsole({
 
   return (
     <main
-      className="relative flex-1 min-w-0 flex flex-col"
+      className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col"
       style={{ backgroundColor: hasBackground ? 'transparent' : 'var(--bg-base)' }}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -658,6 +673,21 @@ export const OperationsConsole = memo(function OperationsConsole({
               >
                 <Lock className="w-2.5 h-2.5" />
                 LOCAL ONLY
+              </span>
+            )}
+            {!activeRoom && agent.toolPolicy?.allowHostDesktopControl === true && (
+              <span
+                data-testid="host-access-badge"
+                title="Direct host mouse and keyboard control is enabled for this agent"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 border font-mono-tech text-[9px] font-semibold tracking-wider"
+                style={{
+                  borderColor: 'var(--status-warning-border, #f59e0b)',
+                  backgroundColor: 'var(--status-warning-bg, rgba(245, 158, 11, 0.14))',
+                  color: 'var(--status-warning-text, #fbbf24)',
+                }}
+              >
+                <Monitor className="w-2.5 h-2.5" />
+                HOST ACCESS
               </span>
             )}
           </div>
@@ -1360,6 +1390,7 @@ export const OperationsConsole = memo(function OperationsConsole({
       {/* Message Feed */}
       <div
         ref={scrollContainerRef}
+        data-testid="chat-scroll-region"
         onScroll={(e) => {
           const el = e.currentTarget;
           const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -1367,7 +1398,7 @@ export const OperationsConsole = memo(function OperationsConsole({
           isNearBottomRef.current = nearBottom;
           setShowJumpToLatest(!nearBottom && el.scrollHeight > el.clientHeight + 200);
         }}
-        className="relative flex-1 overflow-y-auto px-4 sm:px-6 pt-5 pb-6"
+        className="relative flex-1 min-h-0 overflow-y-auto touch-pan-y overscroll-contain px-4 sm:px-6 pt-5 pb-6"
         style={
           hasBackground && chatReadabilityShield && chatShieldOpacity > 0
             ? { backgroundColor: 'var(--chat-shield-bg)' }
@@ -1494,6 +1525,84 @@ export const OperationsConsole = memo(function OperationsConsole({
                 onSaved={onTeachSkillSaved}
                 onDismissed={onDismissTeachDraft}
               />
+            );
+          }
+
+          if (msg.senderType === 'system' && msg.metadata?.kind === 'inter_agent_delivery') {
+            const meta = msg.metadata as Record<string, unknown>;
+            const fromAgentId = typeof meta.fromAgentId === 'string' ? meta.fromAgentId : '';
+            const toAgentId = typeof meta.toAgentId === 'string' ? meta.toAgentId : '';
+            const fromName = stripRawAimIds(
+              (typeof meta.fromAgentName === 'string' && meta.fromAgentName) ||
+                agentsById.get(fromAgentId)?.name ||
+                'Peer agent',
+            );
+            const toName = stripRawAimIds(
+              (typeof meta.toAgentName === 'string' && meta.toAgentName) ||
+                agentsById.get(toAgentId)?.name ||
+                'Peer agent',
+            );
+            const cleanSubject = stripRawAimIds(
+              typeof meta.subject === 'string' ? meta.subject : '',
+            );
+            const deliveryStatus = typeof meta.deliveryStatus === 'string' ? meta.deliveryStatus : '';
+            const isInbound = Boolean(
+              !activeRoom && agent && toAgentId === agent.id && fromAgentId !== agent.id,
+            );
+            const statusLabel =
+              deliveryStatus === 'woken'
+                ? 'Delivered'
+                : deliveryStatus === 'surfaced_mid_turn'
+                  ? 'Delivered live'
+                  : deliveryStatus === 'queued_for_busy_peer'
+                    ? 'Delivered (queued)'
+                    : deliveryStatus === 'stored_only'
+                      ? 'Stored in inbox'
+                      : null;
+
+            return (
+              <div
+                key={msg.id}
+                data-testid="inter-agent-delivery-pill"
+                data-direction={isInbound ? 'received' : 'sent'}
+                className="flex justify-center"
+              >
+                <div
+                  className="inline-flex items-center gap-2 px-3 py-1 rounded-full border text-[11px] max-w-full"
+                  style={{
+                    backgroundColor: isInbound ? 'var(--accent-bg)' : 'var(--bg-panel)',
+                    borderColor: isInbound
+                      ? 'color-mix(in srgb, var(--accent-primary) 35%, transparent)'
+                      : 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {isInbound ? (
+                    <Mail className="w-3 h-3 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                  ) : (
+                    <ArrowRight className="w-3 h-3 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+                  )}
+                  <span className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
+                    {isInbound
+                      ? `From ${fromName}${cleanSubject ? `: ${cleanSubject}` : ''}`
+                      : `Sent to ${toName}${cleanSubject ? `: ${cleanSubject}` : ''}`}
+                  </span>
+                  {statusLabel && (
+                    <span
+                      className="font-mono-tech text-[9.5px] shrink-0"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      · {statusLabel}
+                    </span>
+                  )}
+                  <span
+                    className="font-mono-tech text-[9.5px] tabular-nums shrink-0"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {formatTime(msg.createdAt)}
+                  </span>
+                </div>
+              </div>
             );
           }
 
@@ -1967,6 +2076,7 @@ export const OperationsConsole = memo(function OperationsConsole({
         <ChatComposer
           ref={composerRef}
           agent={agent}
+          agentEnvironmentMode={agent.environment?.mode ?? 'native'}
           activeChannelId={activeChannelId}
           provider={provider}
           activeJob={activeJob}
@@ -1974,7 +2084,7 @@ export const OperationsConsole = memo(function OperationsConsole({
           sending={sending}
           spellCheckEnabled={spellCheckEnabled}
           activeTeachRecording={activeTeachRecording}
-          queuedMessages={queuedMessages}
+          queuedMessages={visibleQueuedMessages}
           globalDefaultApprovalMode={globalDefaultApprovalMode}
           verboseMode={verboseMode}
           onSendMessage={onSendMessage}

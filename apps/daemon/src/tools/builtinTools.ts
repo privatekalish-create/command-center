@@ -17,6 +17,8 @@ import {
   UpdateFeedbackReportInputSchema,
   validateSharedRowData,
   normalizeAgentEnvironmentConfig,
+  SweepTablesInputSchema,
+  type AgentInboxMessageRecord,
   type AgentRecord,
   type AppearanceSettings,
   type BackgroundAssetRecord,
@@ -27,6 +29,10 @@ import {
   type FeedbackStatus,
   type MemoryTier,
   type ReasoningEffort,
+  type SkillProvenance,
+  type SkillStatus,
+  type SweepTablesInput,
+  type SweepTablesResult,
   type TableColumnDef,
 } from '@command-center/shared';
 import { computeNextRun } from '../automation/cronParser.js';
@@ -38,6 +44,7 @@ import type { ComposioService } from '../connectors/composioService.js';
 import type { CommandCenterStore } from '../db/database.js';
 import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js';
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
+import { getHostDesktopDriver } from '../env/hostDesktopDriver.js';
 import type { SandboxRegistry } from '../env/sandboxRegistry.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
 import { getProviderFamily } from '../providers/providerCatalog.js';
@@ -51,6 +58,7 @@ import {
   sanitizeFeedbackField,
   submitFeedbackToGitHub,
 } from '../runtime/feedbackService.js';
+import { computeAgentContextUsage } from '../runtime/sessionCompactor.js';
 import type { WorkspaceManager } from '../runtime/workspaceManager.js';
 import type { ApprovalGate } from '../safety/approvalGate.js';
 import type { SecretRedactor } from '../vault/secretRedactor.js';
@@ -755,6 +763,8 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         slug: { type: 'string', description: 'Optional lowercase hyphenated slug (^[a-z0-9-]+$). Auto-generated from title if omitted.' },
         description: { type: 'string', description: 'Optional short description (max 400 chars)' },
         columns: TABLE_COLUMNS_JSON_SCHEMA,
+        isScratch: { type: 'boolean', description: 'Mark this table as temporary/scratch so it can be swept later' },
+        ttlHours: { type: 'number', minimum: 0, maximum: 87600, description: 'Optional expiration TTL in hours for auto-cleanup' },
       },
       required: ['columns'],
       additionalProperties: false,
@@ -1129,7 +1139,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   },
   {
     name: 'agent_list_peers',
-    description: 'List sibling agents available in Command Center (slug, name, division, role, status) so you can message them directly via agent_send_message.',
+    description: 'List sibling agents available in Command Center (slug, name, division, role, status, isBusy, unreadInboxCount, lastActiveAt, dmChannelId) so you can message them directly via agent_send_message.',
     riskTier: 'READ_ONLY',
     tainted: false,
     inputSchema: {
@@ -1140,7 +1150,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   },
   {
     name: 'agent_send_message',
-    description: 'Send a durable direct message to another agent\'s inbox with guaranteed sender attribution (works from any DM or Room without requiring shared tables or workspace file drops).',
+    description: 'Send a durable direct message to a peer agent\'s inbox with guaranteed sender attribution (works from any DM or Room without requiring shared tables or workspace file drops).',
     riskTier: 'WORKSPACE_WRITE',
     tainted: false,
     inputSchema: {
@@ -1154,6 +1164,12 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         wakeRecipient: {
           type: 'boolean',
           description: 'Wake an idle recipient agent automatically so it reads and handles the message (default true).',
+        },
+        awaitReplyTimeoutMs: {
+          type: 'number',
+          minimum: 0,
+          maximum: 30000,
+          description: 'Optional timeout in milliseconds (0-30000) to wait for a reply from the recipient agent.',
         },
       },
       required: ['toAgentSlug', 'subject', 'body'],
@@ -1172,6 +1188,8 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max messages to return (default 20)' },
         markAsRead: { type: 'boolean', description: 'Mark returned unread inbound messages as read (default true)' },
         includeSent: { type: 'boolean', description: 'Also include messages you sent (default false)' },
+        search: { type: 'string', description: 'Optional keyword filter across subject, body, and sender name/slug' },
+        fromAgent: { type: 'string', description: 'Optional sender agent slug, ID, or name filter' },
       },
       additionalProperties: false,
     },
@@ -1284,7 +1302,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   // ── Wave 5 Feature Parity Tools (#60, #64, #66) ──────────────────────────
   {
     name: 'dashboard_update',
-    description: 'Update an existing dashboard title or description by slug or ID.',
+    description: 'Update an existing dashboard title, description, or widget display order by slug or ID.',
     riskTier: 'WORKSPACE_WRITE',
     tainted: false,
     inputSchema: {
@@ -1293,6 +1311,11 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         dashboardSlug: { type: 'string', description: 'Dashboard slug or ID' },
         title: { type: 'string', description: 'New dashboard title' },
         description: { type: 'string', description: 'New dashboard description' },
+        widgetOrder: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional ordered array of widget IDs to reorder widgets without deleting any.',
+        },
       },
       required: ['dashboardSlug'],
       additionalProperties: false,
@@ -1762,15 +1785,309 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   },
   {
     name: 'tool_search',
-    description: 'Search and activate deferred tools (browser_*, desktop_*, vault_*, composio_*, dashboard_*, table_*, routine_*, feedback_*, ui_*, env_*, memory_*, channel_*, agent_*, mcp__) for this turn. When lazy tool schema loading is enabled, call tool_search to load schemas for a capability before invoking it.',
+    description: 'Search and activate deferred tools (browser_*, desktop_*, host_desktop_*, vault_*, composio_*, dashboard_*, table_*, routine_*, feedback_*, ui_*, env_*, memory_*, channel_*, agent_*, skill_*, mcp__) for this turn. When lazy tool schema loading is enabled, call tool_search to load schemas for a capability before invoking it.',
     riskTier: 'READ_ONLY',
     tainted: false,
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Keyword search across tool names and descriptions' },
-        category: { type: 'string', description: 'Optional prefix filter (e.g. browser, desktop, vault, dashboard, table, routine, feedback, composio, ui, env, memory, agent, channel, mcp)' },
+        category: { type: 'string', description: 'Optional prefix filter (e.g. browser, desktop, host_desktop, vault, dashboard, table, routine, feedback, composio, ui, env, memory, agent, channel, skill, mcp)' },
       },
+      additionalProperties: false,
+    },
+  },
+  // ── Wave 7 Tools (#70, #82, #88, #89, #92, #96) ─────────────────────────
+  {
+    name: 'desktop_list_windows',
+    description: 'List open visible X11 windows inside this agent\'s isolated Linux desktop container (id, title, wmClass, pid, active).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_focus_window',
+    description: 'Activate and raise an open X11 window by windowId or partial title inside this agent\'s isolated Linux desktop container.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        windowId: { type: 'string', description: 'X11 window ID from desktop_list_windows' },
+        title: { type: 'string', description: 'Window title substring to match' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_clipboard_get',
+    description: 'Read current text from the X11 clipboard inside this agent\'s isolated Linux desktop container (secrets redacted).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_clipboard_set',
+    description: 'Write text into the X11 clipboard inside this agent\'s isolated Linux desktop container.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Text to place on the container clipboard' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_launch_app',
+    description: 'Launch an application inside this agent\'s isolated Linux desktop container (DISPLAY=:1) using nohup without blocking.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Executable name or path (e.g. libreoffice, firefox, mousepad)' },
+        args: { type: 'array', items: { type: 'string' }, description: 'Optional command-line arguments' },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_get_screen_info',
+    description: 'Get screen dimensions, display ID, and active window details for this agent\'s isolated Linux desktop container.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'channel_post_message',
+    description: 'Broadcast or post a message directly to a Command Center room or channel (defaults to current channel).',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        channelId: { type: 'string', description: 'Target channel or room ID (defaults to current channel)' },
+        content: { type: 'string', description: 'Markdown message content (1-16000 chars)' },
+      },
+      required: ['content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'channel_read_messages',
+    description: 'Read recent broadcast or conversation messages from a Command Center room or channel (fenced as untrusted peer data).',
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        channelId: { type: 'string', description: 'Channel or room ID (defaults to current channel)' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Max messages to return (default 30)' },
+        includeSystem: { type: 'boolean', description: 'Include system status/delivery messages (default false)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_archive_inbox',
+    description: 'Archive one or more peer messages in your agent inbox by messageIds.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        messageIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 100,
+          items: { type: 'string' },
+          description: 'Inbox message IDs to archive',
+        },
+      },
+      required: ['messageIds'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_get_context_status',
+    description: 'Inspect this agent\'s active session context window usage, auto-compaction threshold, token breakdown, and persistent session state.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'skill_list',
+    description: 'List this agent\'s SKILL.md procedure files (including provenance and active/proposed status).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['active', 'proposed', 'all'], description: 'Filter by skill status (default all)' },
+        provenance: { type: 'string', enum: ['manual', 'taught', 'learned'], description: 'Optional provenance filter' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'skill_read',
+    description: 'Read a specific SKILL.md procedure file belonging to this agent by filename.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filename: { type: 'string', description: 'Skill filename inside skills/ (e.g. deploy-check.md)' },
+      },
+      required: ['filename'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'skill_propose',
+    description: 'Propose a newly learned reusable skill (written with provenance=learned, status=proposed) for operator review and confirmation.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filename: { type: 'string', description: 'Optional .md filename (auto-derived from name if omitted)' },
+        name: { type: 'string', description: 'Human-readable skill title' },
+        description: { type: 'string', description: 'Concise summary of what the skill does' },
+        triggerSummary: { type: 'string', description: 'When to apply this skill' },
+        content: { type: 'string', description: 'Markdown instructions/steps for the skill' },
+      },
+      required: ['name', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'skill_update',
+    description: 'Update an existing SKILL.md procedure file inside this agent\'s skills/ directory.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filename: { type: 'string', description: 'Target .md skill filename' },
+        name: { type: 'string', description: 'Optional updated skill title' },
+        description: { type: 'string', description: 'Optional updated description' },
+        triggerSummary: { type: 'string', description: 'Optional updated trigger summary' },
+        content: { type: 'string', description: 'Updated markdown content' },
+      },
+      required: ['filename', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'skill_delete',
+    description: 'Permanently delete a SKILL.md file from this agent\'s skills/ directory.',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filename: { type: 'string', description: 'Skill filename to delete' },
+      },
+      required: ['filename'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'table_sweep_scratch',
+    description: 'Sweep and delete temporary scratch, expired, or empty shared tables (supports dryRun). Always requires explicit operator approval.',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tableIds: { type: 'array', items: { type: 'string' }, description: 'Optional explicit table IDs/slugs to delete' },
+        deleteScratch: { type: 'boolean', description: 'Delete tables marked isScratch=true' },
+        deleteExpired: { type: 'boolean', description: 'Delete tables whose expiresAt timestamp has passed' },
+        deleteEmpty: { type: 'boolean', description: 'Delete tables with zero rows' },
+        olderThanHours: { type: 'number', minimum: 0, maximum: 87600, description: 'Only delete tables updated at least N hours ago' },
+        dryRun: { type: 'boolean', description: 'Preview matching tables without deleting (default false)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'host_desktop_move',
+    description: 'Move the host OS mouse cursor to screen coordinates (x, y). Available only when allowHostDesktopControl is enabled; always requires explicit operator approval.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x: { type: 'number', description: 'Host screen X coordinate' },
+        y: { type: 'number', description: 'Host screen Y coordinate' },
+      },
+      required: ['x', 'y'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'host_desktop_click',
+    description: 'Click the host OS mouse at screen coordinates (x, y). Available only when allowHostDesktopControl is enabled; always requires explicit operator approval.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x: { type: 'number', description: 'Host screen X coordinate' },
+        y: { type: 'number', description: 'Host screen Y coordinate' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button (default left)' },
+        doubleClick: { type: 'boolean', description: 'Double-click instead of single click (default false)' },
+      },
+      required: ['x', 'y'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'host_desktop_type',
+    description: 'Type text onto the active window on the host OS desktop. Available only when allowHostDesktopControl is enabled; always requires explicit operator approval.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Text to type into the focused host window' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'host_desktop_hotkey',
+    description: 'Send a keyboard shortcut (e.g. Ctrl+s, Alt+Tab, Return) to the host OS desktop. Available only when allowHostDesktopControl is enabled; always requires explicit operator approval.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        keys: { type: 'string', description: 'Key combination like Ctrl+c, Alt+Tab, or Return' },
+      },
+      required: ['keys'],
       additionalProperties: false,
     },
   },
@@ -1792,13 +2109,50 @@ export function formatCompactBrowserSnapshot(snap: BrowserSnapshotResult): {
   };
 }
 
-export function truncateToolOutputForLlm(text: string, maxChars = 16_000, headChars = 4_000): string {
-  if (!text || text.length <= maxChars) return text;
+export interface TruncatedToolOutput {
+  text: string;
+  truncated: boolean;
+  totalChars: number;
+  keptChars: number;
+  omittedChars: number;
+}
+
+export function truncateToolOutputForLlm(
+  text: string,
+  maxChars = 16_000,
+  headChars = 4_000,
+): TruncatedToolOutput {
+  const safeText = text ?? '';
+  const totalChars = safeText.length;
+  if (!safeText || totalChars <= maxChars) {
+    return {
+      text: safeText,
+      truncated: false,
+      totalChars,
+      keptChars: totalChars,
+      omittedChars: 0,
+    };
+  }
   const safeHead = Math.max(0, Math.min(headChars, Math.floor(maxChars * 0.75)));
   const tailChars = Math.max(256, maxChars - safeHead);
-  const omitted = text.length - safeHead - tailChars;
-  if (omitted <= 0) return text;
-  return `${text.slice(0, safeHead)}\n\n... [${omitted} characters omitted for token efficiency] ...\n\n${text.slice(text.length - tailChars)}`;
+  const omittedChars = totalChars - safeHead - tailChars;
+  if (omittedChars <= 0) {
+    return {
+      text: safeText,
+      truncated: false,
+      totalChars,
+      keptChars: totalChars,
+      omittedChars: 0,
+    };
+  }
+  const keptChars = safeHead + tailChars;
+  return {
+    text: `${safeText.slice(0, safeHead)}\n\n... [${omittedChars} characters omitted for token efficiency] ...\n\n${safeText.slice(totalChars - tailChars)}`,
+    truncated: true,
+    totalChars,
+    keptChars,
+    omittedChars,
+  };
 }
 
 export type DelegateTaskHandler = (input: {
@@ -1810,7 +2164,13 @@ export type DelegateTaskHandler = (input: {
 }) => Promise<string>;
 
 export interface InboxWakeResult {
-  status: 'woken' | 'queued_for_busy_peer' | 'stored_only' | 'skipped_hop_limit' | 'skipped_no_provider';
+  status:
+    | 'woken'
+    | 'queued_for_busy_peer'
+    | 'surfaced_mid_turn'
+    | 'stored_only'
+    | 'skipped_hop_limit'
+    | 'skipped_no_provider';
   jobId?: string;
   detail: string;
 }
@@ -1819,6 +2179,7 @@ export type InboxWakeHandler = (input: {
   message: { id: string; subject: string; body: string };
   fromAgent: AgentRecord;
   toAgent: AgentRecord;
+  senderChannelId?: string | null;
 }) => Promise<InboxWakeResult>;
 
 export interface BuiltInExecutionContext {
@@ -1896,6 +2257,82 @@ export function getBuiltInToolMeta(name: string): BuiltInToolMetadata | null {
   return BUILTIN_TOOL_CATALOG.find((t) => t.name === name) ?? null;
 }
 
+async function awaitInboxReply(params: {
+  store: CommandCenterStore;
+  eventBus?: EventBus;
+  selfAgentId: string;
+  peerAgentId: string;
+  sentMessageId: string;
+  sentCreatedAt: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<AgentInboxMessageRecord | null> {
+  const findReply = (): AgentInboxMessageRecord | null => {
+    const recent = params.store.listAgentInboxMessages(params.selfAgentId, {
+      status: 'all',
+      limit: 25,
+      includeSent: false,
+    });
+    return (
+      recent.find(
+        (m) =>
+          m.replyToId === params.sentMessageId ||
+          (m.fromAgentId === params.peerAgentId &&
+            m.id !== params.sentMessageId &&
+            m.createdAt >= params.sentCreatedAt),
+      ) ?? null
+    );
+  };
+
+  const immediate = findReply();
+  if (immediate || params.timeoutMs <= 0 || params.signal?.aborted) {
+    return immediate;
+  }
+
+  return new Promise<AgentInboxMessageRecord | null>((resolve) => {
+    let settled = false;
+    let unsub: (() => void) | undefined;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (reply: AgentInboxMessageRecord | null) => {
+      if (settled) return;
+      settled = true;
+      unsub?.();
+      if (pollTimer) clearInterval(pollTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      params.signal?.removeEventListener('abort', onAbort);
+      resolve(reply);
+    };
+
+    const check = () => {
+      const hit = findReply();
+      if (hit) finish(hit);
+    };
+
+    const onAbort = () => finish(null);
+
+    if (params.signal) {
+      params.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (params.eventBus) {
+      unsub = params.eventBus.subscribe((ev) => {
+        if (ev.type === 'agent_inbox_updated' && ev.data.toAgentId === params.selfAgentId) {
+          check();
+        }
+      });
+    }
+    pollTimer = setInterval(check, 200);
+    pollTimer.unref?.();
+    timeoutTimer = setTimeout(() => {
+      finish(findReply());
+    }, params.timeoutMs);
+    timeoutTimer.unref?.();
+
+    check();
+  });
+}
+
 export async function executeBuiltInTool(
   name: string,
   args: Record<string, unknown>,
@@ -1942,7 +2379,7 @@ export async function executeBuiltInTool(
       try {
         const file = ctx.workspaces.readWorkspaceFile(ctx.agent.workspacePath, relPath);
         return {
-          output: truncateToolOutputForLlm(file.content, 32_000, 20_000),
+          output: truncateToolOutputForLlm(file.content, 32_000, 20_000).text,
           tainted: true,
           mutatedBrain: false,
         };
@@ -2279,12 +2716,21 @@ export async function executeBuiltInTool(
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
       });
       const termState = ctx.environmentRuntime.getTerminalState(ctx.agent);
+      const stdoutRes = truncateToolOutputForLlm(res.stdout ?? '', 16_000, 4_000);
+      const stderrRes = truncateToolOutputForLlm(res.stderr ?? '', 8_000, 2_000);
       const compactRes = {
         ...res,
         cwd: termState.cwd,
         runtimeKind: termState.runtimeKind,
-        stdout: truncateToolOutputForLlm(res.stdout ?? '', 16_000, 4_000),
-        stderr: truncateToolOutputForLlm(res.stderr ?? '', 8_000, 2_000),
+        stdout: stdoutRes.text,
+        stderr: stderrRes.text,
+        truncated: stdoutRes.truncated || stderrRes.truncated,
+        stdoutTruncated: stdoutRes.truncated,
+        stderrTruncated: stderrRes.truncated,
+        stdoutTotalChars: stdoutRes.totalChars,
+        stderrTotalChars: stderrRes.totalChars,
+        stdoutOmittedChars: stdoutRes.omittedChars,
+        stderrOmittedChars: stderrRes.omittedChars,
       };
       return { output: JSON.stringify(compactRes), tainted: false, mutatedBrain: false };
     }
@@ -2534,12 +2980,19 @@ export async function executeBuiltInTool(
         throw new Error('Table description must be 400 characters or fewer.');
       }
       const columns = parseTableColumns(args.columns);
+      const isScratch = args.isScratch === true ? true : undefined;
+      let expiresAt: string | null | undefined;
+      if (typeof args.ttlHours === 'number' && Number.isFinite(args.ttlHours) && args.ttlHours >= 0) {
+        expiresAt = new Date(Date.now() + args.ttlHours * 3_600_000).toISOString();
+      }
       const table = ctx.store.createSharedTable({
         name: title,
         slug,
         description,
         columns,
-      });
+        ...(isScratch !== undefined ? { isScratch } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      } as Parameters<CommandCenterStore['createSharedTable']>[0]);
       ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
       return {
         output: JSON.stringify({
@@ -2547,6 +3000,43 @@ export async function executeBuiltInTool(
           table,
           ...(slugRenamed ? { slugRenamed: true, requestedSlug, finalSlug: table.slug } : {}),
         }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'table_sweep_scratch': {
+      const storeExt = ctx.store as CommandCenterStore & {
+        sweepSharedTables?: (input: SweepTablesInput) => SweepTablesResult;
+      };
+      if (typeof storeExt.sweepSharedTables !== 'function') {
+        throw new Error('sweepSharedTables is unavailable on CommandCenterStore.');
+      }
+      const parsed = SweepTablesInputSchema.parse({
+        ...(Array.isArray(args.tableIds) ? { tableIds: args.tableIds.map(String) } : {}),
+        ...(typeof args.deleteScratch === 'boolean' ? { deleteScratch: args.deleteScratch } : {}),
+        ...(typeof args.deleteExpired === 'boolean' ? { deleteExpired: args.deleteExpired } : {}),
+        ...(typeof args.deleteEmpty === 'boolean' ? { deleteEmpty: args.deleteEmpty } : {}),
+        ...(typeof args.olderThanHours === 'number' ? { olderThanHours: args.olderThanHours } : {}),
+        ...(typeof args.dryRun === 'boolean' ? { dryRun: args.dryRun } : {}),
+      });
+      if (
+        !parsed.tableIds?.length &&
+        parsed.deleteScratch === undefined &&
+        parsed.deleteExpired === undefined &&
+        parsed.deleteEmpty === undefined
+      ) {
+        parsed.deleteScratch = true;
+        parsed.deleteExpired = true;
+      }
+      const result = storeExt.sweepSharedTables(parsed);
+      if (!result.dryRun && result.deletedCount > 0) {
+        for (const t of result.deletedTables) {
+          ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: t.id, tableSlug: t.slug } });
+        }
+      }
+      return {
+        output: JSON.stringify({ ok: true, ...result }),
         tainted: false,
         mutatedBrain: false,
       };
@@ -3043,12 +3533,21 @@ export async function executeBuiltInTool(
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
       });
       const termState = ctx.desktopRuntime.getTerminalState(ctx.agent);
+      const stdoutRes = truncateToolOutputForLlm(res.stdout ?? '', 16_000, 4_000);
+      const stderrRes = truncateToolOutputForLlm(res.stderr ?? '', 8_000, 2_000);
       const compactRes = {
         ...res,
         cwd: termState.cwd,
         runtimeKind: termState.runtimeKind,
-        stdout: truncateToolOutputForLlm(res.stdout ?? '', 16_000, 4_000),
-        stderr: truncateToolOutputForLlm(res.stderr ?? '', 8_000, 2_000),
+        stdout: stdoutRes.text,
+        stderr: stderrRes.text,
+        truncated: stdoutRes.truncated || stderrRes.truncated,
+        stdoutTruncated: stdoutRes.truncated,
+        stderrTruncated: stderrRes.truncated,
+        stdoutTotalChars: stdoutRes.totalChars,
+        stderrTotalChars: stderrRes.totalChars,
+        stdoutOmittedChars: stdoutRes.omittedChars,
+        stderrOmittedChars: stderrRes.omittedChars,
       };
       return { output: JSON.stringify(compactRes), tainted: false, mutatedBrain: false };
     }
@@ -3269,6 +3768,12 @@ export async function executeBuiltInTool(
     }
 
     case 'agent_list_peers': {
+      const recentJobs = ctx.store.listJobs(50);
+      const activeByAgent = new Set(
+        recentJobs
+          .filter((j) => j.status === 'running' || j.status === 'awaiting_approval')
+          .map((j) => j.agentId),
+      );
       const peers = ctx.store.listAgents().map((a) => ({
         id: a.id,
         slug: a.slug,
@@ -3276,6 +3781,10 @@ export async function executeBuiltInTool(
         division: a.division,
         role: a.role,
         status: a.status,
+        isBusy: a.status === 'executing' || a.status === 'awaiting_auth' || activeByAgent.has(a.id),
+        unreadInboxCount: ctx.store.countUnreadAgentInboxMessages(a.id),
+        lastActiveAt: a.updatedAt,
+        dmChannelId: a.dmChannelId,
         isSelf: a.id === ctx.agent.id,
       }));
       return {
@@ -3340,12 +3849,13 @@ export async function executeBuiltInTool(
           unreadCount,
         },
       });
+      const recipientDisplay = `${target.name} (${target.slug})`;
       const shouldWake = args.wakeRecipient !== false;
       let delivery: InboxWakeResult;
       if (!shouldWake) {
         delivery = {
           status: 'stored_only',
-          detail: `Stored unread in ${target.name}'s inbox (wakeRecipient=false).`,
+          detail: `Stored unread for ${recipientDisplay} (wakeRecipient=false).`,
         };
       } else if (ctx.onInboxMessageSent) {
         try {
@@ -3353,19 +3863,47 @@ export async function executeBuiltInTool(
             message: { id: msg.id, subject: msg.subject, body: msg.body },
             fromAgent: ctx.agent,
             toAgent: target,
+            senderChannelId: ctx.channelId ?? null,
           });
         } catch (err) {
           delivery = {
             status: 'stored_only',
-            detail: `Stored unread in ${target.name}'s inbox, but auto-wake failed: ${err instanceof Error ? err.message : String(err)}`,
+            detail: `Stored unread for ${recipientDisplay}, but auto-wake failed: ${err instanceof Error ? err.message : String(err)}`,
           };
         }
       } else {
         delivery = {
           status: 'stored_only',
-          detail: `Stored unread in ${target.name}'s inbox (no wake handler registered).`,
+          detail: `Stored unread for ${recipientDisplay} (no wake handler registered).`,
         };
       }
+      if (delivery.detail && /\baim-[a-z0-9-]+\b/i.test(delivery.detail)) {
+        delivery = {
+          ...delivery,
+          detail: delivery.detail.replace(/\baim-[a-z0-9-]+\b/gi, recipientDisplay),
+        };
+      }
+
+      const awaitReplyTimeoutMs =
+        typeof args.awaitReplyTimeoutMs === 'number' && Number.isFinite(args.awaitReplyTimeoutMs)
+          ? Math.min(30_000, Math.max(0, Math.round(args.awaitReplyTimeoutMs)))
+          : 0;
+      let reply: AgentInboxMessageRecord | null = null;
+      let timedOut = false;
+      if (awaitReplyTimeoutMs > 0) {
+        reply = await awaitInboxReply({
+          store: ctx.store,
+          eventBus: ctx.eventBus,
+          selfAgentId: ctx.agent.id,
+          peerAgentId: target.id,
+          sentMessageId: msg.id,
+          sentCreatedAt: msg.createdAt,
+          timeoutMs: awaitReplyTimeoutMs,
+          signal: ctx.signal,
+        });
+        timedOut = !reply && !ctx.signal?.aborted;
+      }
+
       return {
         output: JSON.stringify({
           ok: true,
@@ -3373,10 +3911,19 @@ export async function executeBuiltInTool(
           fromAgentSlug: ctx.agent.slug,
           toAgentSlug: target.slug,
           toAgentName: target.name,
+          recipientDisplay,
           createdAt: msg.createdAt,
           delivery,
+          ...(awaitReplyTimeoutMs > 0
+            ? {
+                awaitReplyTimeoutMs,
+                replyReceived: Boolean(reply),
+                timedOut,
+                reply,
+              }
+            : {}),
         }),
-        tainted: false,
+        tainted: Boolean(reply),
         mutatedBrain: false,
       };
     }
@@ -3390,12 +3937,30 @@ export async function executeBuiltInTool(
           : 20;
       const markAsRead = args.markAsRead !== false;
       const includeSent = args.includeSent === true;
+      const search = typeof args.search === 'string' ? args.search.trim().toLowerCase() : '';
+      const fromAgentFilter = typeof args.fromAgent === 'string' ? args.fromAgent.trim().toLowerCase() : '';
       const unreadCountBefore = ctx.store.countUnreadAgentInboxMessages(ctx.agent.id);
-      const messages = ctx.store.listAgentInboxMessages(ctx.agent.id, {
+      const rawMessages = ctx.store.listAgentInboxMessages(ctx.agent.id, {
         status,
-        limit,
+        limit: search || fromAgentFilter ? 100 : limit,
         includeSent,
       });
+      const messages = rawMessages
+        .filter((m) => {
+          if (fromAgentFilter) {
+            const matchesFrom =
+              m.fromAgentId.toLowerCase() === fromAgentFilter ||
+              m.fromAgentSlug.toLowerCase() === fromAgentFilter ||
+              m.fromAgentName.toLowerCase().includes(fromAgentFilter);
+            if (!matchesFrom) return false;
+          }
+          if (search) {
+            const hay = `${m.subject}\n${m.body}\n${m.fromAgentName}\n${m.fromAgentSlug}`.toLowerCase();
+            if (!hay.includes(search)) return false;
+          }
+          return true;
+        })
+        .slice(0, limit);
       let markedAsReadCount = 0;
       if (markAsRead) {
         const unreadInboundIds = messages
@@ -3423,6 +3988,42 @@ export async function executeBuiltInTool(
           messages,
         }),
         tainted: true,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_archive_inbox': {
+      const ids = Array.isArray(args.messageIds)
+        ? args.messageIds.map((id) => String(id ?? '').trim()).filter(Boolean)
+        : [];
+      if (ids.length === 0) {
+        throw new Error('agent_archive_inbox requires a non-empty messageIds array.');
+      }
+      const storeExt = ctx.store as CommandCenterStore & {
+        archiveAgentInboxMessages?: (agentId: string, messageIds: string[]) => number;
+      };
+      if (typeof storeExt.archiveAgentInboxMessages !== 'function') {
+        throw new Error('archiveAgentInboxMessages is unavailable on CommandCenterStore.');
+      }
+      const archivedCount = storeExt.archiveAgentInboxMessages(ctx.agent.id, ids);
+      const remaining = ctx.store.countUnreadAgentInboxMessages(ctx.agent.id);
+      ctx.eventBus?.emitEvent({
+        type: 'agent_inbox_updated',
+        data: {
+          toAgentId: ctx.agent.id,
+          fromAgentId: ctx.agent.id,
+          messageId: ids[0],
+          unreadCount: remaining,
+        },
+      });
+      return {
+        output: JSON.stringify({
+          ok: true,
+          archivedCount,
+          requestedCount: ids.length,
+          unreadCount: remaining,
+        }),
+        tainted: false,
         mutatedBrain: false,
       };
     }
@@ -3718,7 +4319,7 @@ export async function executeBuiltInTool(
             toolkitSlug: access.toolkitSlug,
             data: res.data,
           }),
-        ),
+        ).text,
         tainted: true,
         mutatedBrain: false,
       };
@@ -3728,11 +4329,40 @@ export async function executeBuiltInTool(
     case 'dashboard_update': {
       const slug = String(args.dashboardSlug ?? '').trim();
       if (!slug) throw new Error('dashboardSlug is required.');
-      const patch: { title?: string; description?: string } = {};
+      const patch: {
+        title?: string;
+        description?: string;
+        widgets?: ReturnType<CommandCenterStore['getDashboard']> extends infer D
+          ? D extends { widgets: infer W }
+            ? W
+            : never
+          : never;
+      } = {};
       if (typeof args.title === 'string' && args.title.trim()) patch.title = args.title.trim();
       if (typeof args.description === 'string') patch.description = args.description;
-      if (patch.title === undefined && patch.description === undefined) {
-        throw new Error('Provide at least title or description to update.');
+      if (Array.isArray(args.widgetOrder)) {
+        const existing = ctx.store.getDashboard(slug);
+        if (!existing) throw new Error(`Dashboard not found: ${slug}`);
+        const byId = new Map(existing.widgets.map((w) => [w.id, w]));
+        const seen = new Set<string>();
+        const ordered = [];
+        for (const rawId of args.widgetOrder) {
+          const id = String(rawId ?? '').trim();
+          const w = byId.get(id);
+          if (w && !seen.has(id)) {
+            seen.add(id);
+            ordered.push(w);
+          }
+        }
+        for (const w of existing.widgets) {
+          if (!seen.has(w.id)) {
+            ordered.push(w);
+          }
+        }
+        patch.widgets = ordered;
+      }
+      if (patch.title === undefined && patch.description === undefined && patch.widgets === undefined) {
+        throw new Error('Provide at least title, description, or widgetOrder to update.');
       }
       const updated = ctx.store.updateDashboard(slug, patch);
       if (!updated) throw new Error(`Dashboard not found: ${slug}`);
@@ -4003,7 +4633,7 @@ export async function executeBuiltInTool(
         };
       }
       return {
-        output: truncateToolOutputForLlm(file.content ?? '', 32_000, 20_000),
+        output: truncateToolOutputForLlm(file.content ?? '', 32_000, 20_000).text,
         tainted: true,
         mutatedBrain: false,
       };
@@ -4292,6 +4922,7 @@ export async function executeBuiltInTool(
     case 'tool_search': {
       const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
       const category = typeof args.category === 'string' ? args.category.trim().toLowerCase() : '';
+      const tokens = query ? query.split(/[\s_]+/).filter(Boolean) : [];
       const pool = ctx.availableToolsForSearch ?? [];
       const matches = pool.filter((t) => {
         const nameLow = t.name.toLowerCase();
@@ -4300,7 +4931,9 @@ export async function executeBuiltInTool(
           const catPrefix = category.endsWith('_') ? category : `${category}_`;
           if (!nameLow.startsWith(catPrefix) && !nameLow.includes(category)) return false;
         }
-        if (query && !nameLow.includes(query) && !descLow.includes(query)) return false;
+        if (tokens.length > 0 && !tokens.every((tok) => nameLow.includes(tok) || descLow.includes(tok))) {
+          return false;
+        }
         return true;
       });
       const activated = matches.slice(0, 25).map((m) => m.name);
@@ -4320,6 +4953,373 @@ export async function executeBuiltInTool(
         tainted: false,
         mutatedBrain: false,
       };
+    }
+
+    // ── Wave 7 Tool Handlers (#70, #82, #88, #89, #96) ──────────────────────
+    case 'desktop_list_windows': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_list_windows is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const res = await ctx.desktopRuntime.listWindows(ctx.agent, ctx.signal);
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_focus_window': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_focus_window is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const res = await ctx.desktopRuntime.focusWindow(
+        ctx.agent,
+        {
+          windowId: typeof args.windowId === 'string' ? args.windowId : undefined,
+          title: typeof args.title === 'string' ? args.title : undefined,
+        },
+        ctx.signal,
+      );
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_clipboard_get': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_clipboard_get is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const res = await ctx.desktopRuntime.getClipboard(ctx.agent, ctx.signal);
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_clipboard_set': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_clipboard_set is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const res = await ctx.desktopRuntime.setClipboard(ctx.agent, String(args.text ?? ''), ctx.signal);
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_launch_app': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_launch_app is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const res = await ctx.desktopRuntime.launchApp(
+        ctx.agent,
+        {
+          command: String(args.command ?? ''),
+          args: Array.isArray(args.args) ? args.args.map(String) : undefined,
+        },
+        ctx.signal,
+      );
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'desktop_get_screen_info': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_get_screen_info is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const res = await ctx.desktopRuntime.getScreenInfo(ctx.agent, ctx.signal);
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'channel_post_message': {
+      const targetChannelId =
+        typeof args.channelId === 'string' && args.channelId.trim()
+          ? args.channelId.trim()
+          : (ctx.channelId ?? '');
+      if (!targetChannelId) {
+        throw new Error('channelId is required when called outside an active channel.');
+      }
+      const channel = ctx.store.getChannel(targetChannelId);
+      if (!channel) {
+        throw new Error(`Channel not found: ${targetChannelId}`);
+      }
+      const content = String(args.content ?? '').trim();
+      if (!content || content.length > 16_000) {
+        throw new Error('content must be between 1 and 16000 characters.');
+      }
+      const created = ctx.store.createMessage({
+        channelId: channel.id,
+        jobId: ctx.jobId ?? null,
+        senderType: 'agent',
+        senderAgentId: ctx.agent.id,
+        contentMd: content,
+        metadata: { viaTool: 'channel_post_message' },
+      });
+      ctx.eventBus?.emitEvent({ type: 'message_created', data: created });
+      return {
+        output: JSON.stringify({
+          ok: true,
+          messageId: created.id,
+          channelId: channel.id,
+          channelName: channel.name,
+          createdAt: created.createdAt,
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'channel_read_messages': {
+      const targetChannelId =
+        typeof args.channelId === 'string' && args.channelId.trim()
+          ? args.channelId.trim()
+          : (ctx.channelId ?? '');
+      if (!targetChannelId) {
+        throw new Error('channelId is required when called outside an active channel.');
+      }
+      const channel = ctx.store.getChannel(targetChannelId);
+      if (!channel) {
+        throw new Error(`Channel not found: ${targetChannelId}`);
+      }
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(100, Math.round(args.limit)))
+          : 30;
+      const includeSystem = args.includeSystem === true;
+      const rawMessages = ctx.store.listMessages(channel.id, includeSystem ? limit : limit * 2, {
+        includeSteps: false,
+      });
+      const agentCache = new Map<string, AgentRecord | null>();
+      const resolveAgent = (id: string | null): AgentRecord | null => {
+        if (!id) return null;
+        if (!agentCache.has(id)) {
+          agentCache.set(id, ctx.store.getAgent(id));
+        }
+        return agentCache.get(id) ?? null;
+      };
+      const filtered = rawMessages
+        .filter((m) => includeSystem || m.senderType !== 'system')
+        .slice(-limit)
+        .map((m) => {
+          const sender = m.senderType === 'agent' ? resolveAgent(m.senderAgentId) : null;
+          return {
+            id: m.id,
+            senderType: m.senderType,
+            senderAgentId: m.senderAgentId,
+            senderName:
+              m.senderType === 'user'
+                ? 'Operator'
+                : m.senderType === 'system'
+                  ? 'System'
+                  : (sender?.name ?? 'Agent'),
+            senderSlug: sender?.slug ?? null,
+            content: m.contentMd,
+            createdAt: m.createdAt,
+          };
+        });
+      return {
+        output: JSON.stringify({
+          channelId: channel.id,
+          channelName: channel.name,
+          kind: channel.kind,
+          count: filtered.length,
+          messages: filtered,
+        }),
+        tainted: true,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_get_context_status': {
+      const usage = computeAgentContextUsage(ctx.store, ctx.agent, undefined, ctx.router);
+      const hasActivePersistentSession = Boolean(ctx.router?.hasActivePersistentSession(ctx.agent.id));
+      return {
+        output: JSON.stringify({
+          sessionId: usage.sessionId,
+          currentTokens: usage.currentTokens,
+          maxContextTokens: usage.maxContextTokens,
+          thresholdTokens: usage.thresholdTokens,
+          percentUsed: usage.percentUsed,
+          thresholdPercentUsed: usage.thresholdPercentUsed,
+          estimatedTotalTokens: usage.estimatedTotalTokens,
+          level: usage.level,
+          autoCompactEnabled: usage.autoCompactEnabled,
+          keepRecentTurns: usage.keepRecentTurns,
+          source: usage.usageSource ?? 'estimated',
+          policySource: usage.policySource,
+          hasActivePersistentSession,
+          compactedTurnCount: usage.compactedTurnCount,
+          hasCompactedSummary: usage.hasCompactedSummary,
+          breakdown: usage.breakdown,
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'skill_list': {
+      let skills = ctx.workspaces.listSkills(ctx.agent.workspacePath);
+      if (args.status === 'active' || args.status === 'proposed') {
+        skills = skills.filter((s) => (s.status ?? 'active') === args.status);
+      }
+      if (args.provenance === 'manual' || args.provenance === 'taught' || args.provenance === 'learned') {
+        skills = skills.filter((s) => s.provenance === args.provenance);
+      }
+      return {
+        output: JSON.stringify({
+          count: skills.length,
+          skills: skills.map((s) => ({
+            filename: s.filename,
+            name: s.name,
+            description: s.description,
+            provenance: s.provenance ?? 'manual',
+            status: s.status ?? 'active',
+            triggerSummary: s.triggerSummary ?? null,
+            updatedAt: s.updatedAt,
+          })),
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'skill_read': {
+      const rawFilename = String(args.filename ?? '').trim();
+      if (!rawFilename) throw new Error('filename is required.');
+      const normalized = rawFilename.toLowerCase().endsWith('.md') ? rawFilename : `${rawFilename}.md`;
+      const skills = ctx.workspaces.listSkills(ctx.agent.workspacePath);
+      const found =
+        skills.find((s) => s.filename === rawFilename) ??
+        skills.find((s) => s.filename === normalized);
+      if (!found) {
+        throw new Error(`Skill not found: ${rawFilename}`);
+      }
+      return {
+        output: JSON.stringify({ skill: found }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'skill_propose': {
+      const name = String(args.name ?? '').trim();
+      const content = String(args.content ?? '').trim();
+      if (!name) throw new Error('skill_propose requires a non-empty name.');
+      if (!content) throw new Error('skill_propose requires non-empty content.');
+      const rawFilename = typeof args.filename === 'string' && args.filename.trim() ? args.filename.trim() : '';
+      const normalizedFilename = rawFilename
+        ? rawFilename.toLowerCase().endsWith('.md')
+          ? rawFilename
+          : `${rawFilename}.md`
+        : undefined;
+      const skill = ctx.workspaces.writeSkill(ctx.agent.workspacePath, {
+        ...(normalizedFilename ? { filename: normalizedFilename } : {}),
+        name,
+        description: typeof args.description === 'string' ? args.description.trim() : undefined,
+        triggerSummary: typeof args.triggerSummary === 'string' ? args.triggerSummary.trim() : undefined,
+        content,
+        provenance: 'learned' as SkillProvenance,
+        status: 'proposed' as SkillStatus,
+      });
+      ctx.eventBus?.emitEvent({
+        type: 'skill_proposed',
+        data: {
+          agentId: ctx.agent.id,
+          filename: skill.filename,
+          name: skill.name,
+        },
+      });
+      return {
+        output: JSON.stringify({ ok: true, skill }),
+        tainted: false,
+        mutatedBrain: true,
+      };
+    }
+
+    case 'skill_update': {
+      const rawFilename = String(args.filename ?? '').trim();
+      if (!rawFilename) throw new Error('filename is required.');
+      const normalized = rawFilename.toLowerCase().endsWith('.md') ? rawFilename : `${rawFilename}.md`;
+      const content = String(args.content ?? '').trim();
+      if (!content) throw new Error('skill_update requires non-empty content.');
+      const existing = ctx.workspaces
+        .listSkills(ctx.agent.workspacePath)
+        .find((s) => s.filename === normalized);
+      const skill = ctx.workspaces.writeSkill(ctx.agent.workspacePath, normalized, content, {
+        name: typeof args.name === 'string' && args.name.trim() ? args.name.trim() : existing?.name,
+        description:
+          typeof args.description === 'string' && args.description.trim()
+            ? args.description.trim()
+            : existing?.description,
+        triggerSummary:
+          typeof args.triggerSummary === 'string' && args.triggerSummary.trim()
+            ? args.triggerSummary.trim()
+            : existing?.triggerSummary,
+        provenance: existing?.provenance,
+        status: existing?.status ?? 'active',
+      });
+      return {
+        output: JSON.stringify({ ok: true, skill }),
+        tainted: false,
+        mutatedBrain: true,
+      };
+    }
+
+    case 'skill_delete': {
+      const rawFilename = String(args.filename ?? '').trim();
+      if (!rawFilename) throw new Error('filename is required.');
+      const normalized = rawFilename.toLowerCase().endsWith('.md') ? rawFilename : `${rawFilename}.md`;
+      const deleted = ctx.workspaces.deleteSkill(ctx.agent.workspacePath, normalized);
+      if (!deleted) {
+        throw new Error(`Skill not found: ${normalized}`);
+      }
+      return {
+        output: JSON.stringify({ ok: true, filename: normalized, deleted: true }),
+        tainted: false,
+        mutatedBrain: true,
+      };
+    }
+
+    case 'host_desktop_move': {
+      if (ctx.agent.toolPolicy?.allowHostDesktopControl !== true) {
+        throw new Error('Direct host desktop control is disabled for this agent (allowHostDesktopControl=false).');
+      }
+      const res = await getHostDesktopDriver().move({
+        x: Number(args.x),
+        y: Number(args.y),
+        signal: ctx.signal,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'host_desktop_click': {
+      if (ctx.agent.toolPolicy?.allowHostDesktopControl !== true) {
+        throw new Error('Direct host desktop control is disabled for this agent (allowHostDesktopControl=false).');
+      }
+      const button = args.button === 'right' || args.button === 'middle' ? args.button : 'left';
+      const res = await getHostDesktopDriver().click({
+        x: Number(args.x),
+        y: Number(args.y),
+        button,
+        doubleClick: Boolean(args.doubleClick),
+        signal: ctx.signal,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'host_desktop_type': {
+      if (ctx.agent.toolPolicy?.allowHostDesktopControl !== true) {
+        throw new Error('Direct host desktop control is disabled for this agent (allowHostDesktopControl=false).');
+      }
+      const res = await getHostDesktopDriver().type({
+        text: String(args.text ?? ''),
+        signal: ctx.signal,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'host_desktop_hotkey': {
+      if (ctx.agent.toolPolicy?.allowHostDesktopControl !== true) {
+        throw new Error('Direct host desktop control is disabled for this agent (allowHostDesktopControl=false).');
+      }
+      const res = await getHostDesktopDriver().hotkey({
+        keys: String(args.keys ?? ''),
+        signal: ctx.signal,
+      });
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
     }
 
     default:

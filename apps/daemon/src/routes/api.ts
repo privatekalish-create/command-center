@@ -30,6 +30,7 @@ import {
   GlobalSettingsPatchSchema,
   GlobalSettingsSchema,
   GlobalSettingsSectionSchema,
+  ImportAgentInputSchema,
   MarkdownContentInputSchema,
   PairDeviceInputSchema,
   ProviderFamilySchema,
@@ -40,6 +41,7 @@ import {
   SendMessageInputSchema,
   SetAgentApprovalModeInputSchema,
   StartTeachInputSchema,
+  SweepTablesInputSchema,
   UpdateAgentInputSchema,
   UpdateDashboardInputSchema,
   UpdateFeedbackReportInputSchema,
@@ -96,6 +98,7 @@ import type { CliUpdateChecker } from '../providers/cliUpdateChecker.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
 import { getFamilyMeta, getProviderFamily, providerVaultHandle } from '../providers/providerCatalog.js';
 import { probeCliRuntime } from '../providers/processUtils.js';
+import { AgentImportError, importExternalAgent } from '../runtime/agentImporter.js';
 import { AgentProvisionError, provisionAgent } from '../runtime/agentProvisioner.js';
 import type { EventBus } from '../runtime/eventBus.js';
 import {
@@ -927,6 +930,30 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     }
   });
 
+  app.post('/api/agents/import', async (req, reply) => {
+    const input = ImportAgentInputSchema.parse(req.body ?? {});
+    try {
+      const report = importExternalAgent(input, {
+        store,
+        workspaces,
+        browserManager,
+        environmentRuntime,
+        desktopRuntime,
+        sandboxRegistry,
+        eventBus,
+      });
+      if (!report.dryRun && report.agent?.environment?.mode === 'isolated_desktop' && desktopRuntime) {
+        await desktopRuntime.syncAgentDesktopState(report.agent);
+      }
+      return reply.code(report.dryRun ? 200 : 201).send(report);
+    } catch (err) {
+      if (err instanceof AgentImportError || err instanceof AgentProvisionError) {
+        return reply.code(err.statusCode).send({ error: err.message });
+      }
+      throw err;
+    }
+  });
+
   app.post('/api/agents/:id/browser-profile', async (req, reply) => {
     const { id } = req.params as { id: string };
     const agent = store.getAgent(id);
@@ -997,12 +1024,17 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!existing) return reply.code(404).send({ error: 'Agent not found' });
 
     let nextToolPolicy = patch.toolPolicy;
-    if (patch.environment) {
-      const basePolicy = { ...(patch.toolPolicy ?? existing.toolPolicy ?? {}) };
-      basePolicy.environment = {
-        ...(existing.environment ?? { mode: 'native', mountSharedFolder: 'none', idleTimeoutMinutes: null, memoryLimitMb: null, cpuCores: null }),
-        ...patch.environment,
-      };
+    if (patch.environment || patch.allowHostDesktopControl !== undefined) {
+      const basePolicy = { ...(nextToolPolicy ?? existing.toolPolicy ?? {}) };
+      if (patch.environment) {
+        basePolicy.environment = {
+          ...(existing.environment ?? { mode: 'native', mountSharedFolder: 'none', idleTimeoutMinutes: null, memoryLimitMb: null, cpuCores: null }),
+          ...patch.environment,
+        };
+      }
+      if (patch.allowHostDesktopControl !== undefined) {
+        basePolicy.allowHostDesktopControl = patch.allowHostDesktopControl;
+      }
       nextToolPolicy = basePolicy;
     }
     const updated = store.updateAgent(id, {
@@ -1021,7 +1053,8 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       patch.primaryProviderId !== undefined ||
       patch.fallbackProviderId !== undefined ||
       patch.modelOverride !== undefined ||
-      patch.reasoningEffort !== undefined
+      patch.reasoningEffort !== undefined ||
+      Boolean(updated.toolPolicy?.allowHostDesktopControl) !== Boolean(existing.toolPolicy?.allowHostDesktopControl)
     ) {
       await router.invalidateAgentSessions(id);
     }
@@ -1380,6 +1413,24 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const { content } = MarkdownContentInputSchema.parse(req.body);
     const skill = workspaces.writeSkill(agent.workspacePath, filename, content);
     return { skill };
+  });
+
+  app.post('/api/agents/:id/skills/:filename/confirm', async (req, reply) => {
+    const { id, filename } = req.params as { id: string; filename: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const skill = workspaces.confirmSkill(agent.workspacePath, filename);
+    if (!skill) return reply.code(404).send({ error: 'Skill not found' });
+    return reply.code(200).send({ skill });
+  });
+
+  app.delete('/api/agents/:id/skills/:filename', async (req, reply) => {
+    const { id, filename } = req.params as { id: string; filename: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const deleted = workspaces.deleteSkill(agent.workspacePath, filename);
+    if (!deleted) return reply.code(404).send({ error: 'Skill not found' });
+    return { deleted: true };
   });
 
   app.get('/api/agents/:id/files/*', async (req, reply) => {
@@ -2360,8 +2411,16 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
 
   app.post('/api/teach/start', async (req, reply) => {
     const input = StartTeachInputSchema.parse(req.body);
-    const recording = await teachRecorder.startRecording(input);
-    return reply.code(201).send({ recording });
+    try {
+      const recording = await teachRecorder.startRecording(input);
+      return reply.code(201).send({ recording });
+    } catch (err) {
+      const e = err as { statusCode?: number; message?: string };
+      if (e?.statusCode === 400 || e?.statusCode === 404 || e?.statusCode === 503) {
+        return reply.code(e.statusCode).send({ error: e.message ?? 'Teach recording failed to start' });
+      }
+      throw err;
+    }
   });
 
   app.post('/api/teach/:id/stop', async (req) => {
@@ -2420,9 +2479,22 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       slug,
       description: input.description,
       columns: input.columns,
+      isScratch: input.isScratch,
+      expiresAt: input.expiresAt,
     });
     eventBus.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
     return reply.code(201).send({ table });
+  });
+
+  app.post('/api/tables/sweep', async (req) => {
+    const input = SweepTablesInputSchema.parse(req.body ?? {});
+    const result = store.sweepSharedTables(input);
+    if (!result.dryRun && result.deletedCount > 0) {
+      for (const t of result.deletedTables) {
+        eventBus.emitEvent({ type: 'table_updated', data: { tableId: t.id, tableSlug: t.slug } });
+      }
+    }
+    return result;
   });
 
   app.patch('/api/tables/:id', async (req, reply) => {

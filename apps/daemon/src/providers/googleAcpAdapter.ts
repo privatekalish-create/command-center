@@ -550,7 +550,7 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
 
   hasActivePersistentSession(agentId: string): boolean {
     if (!this.persistentSessions) return false;
-    const prefix = `${agentId}::`;
+    const prefix = `${agentId}:`;
     for (const [key, session] of this.sessions.entries()) {
       if (key.startsWith(prefix) && session.alive && !session.disposed) return true;
     }

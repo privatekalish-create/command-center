@@ -248,7 +248,8 @@ select:focus-visible {
 /* Clean neutral app shell */
 .app-shell {
   position: relative;
-  height: 100%;
+  height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1003,6 +1004,13 @@ select:focus-visible {
 [data-mobile-app="true"] #root {
   overscroll-behavior: none;
   touch-action: manipulation;
+}
+
+.touch-pan-y,
+[data-testid="chat-scroll-region"],
+.overflow-y-auto {
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
 }
 
 [data-fold-posture="book"] .cc-fold-crease-v,

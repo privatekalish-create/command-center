@@ -15,8 +15,28 @@ interface SessionHistoryModalProps {
 }
 
 function formatTokens(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k`;
-  return String(n);
+  if (n >= 1000) {
+    const k = n / 1000;
+    if (k >= 100) return `${Math.round(k).toLocaleString()}k`;
+    return `${k.toFixed(1)}k`;
+  }
+  return n.toLocaleString();
+}
+
+function sanitizePreviewText(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[*_`~]+/g, '')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= 140) return cleaned;
+  const slice = cleaned.slice(0, 140);
+  const lastSpace = slice.lastIndexOf(' ');
+  const cut = lastSpace > 90 ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
 }
 
 function formatWhen(iso: string | null): string {
@@ -85,6 +105,15 @@ export function SessionHistoryModal({
       : contextUsage.level === 'amber'
         ? '#d9a441'
         : 'var(--status-success)';
+  const maxCtx = Math.max(1, contextUsage.maxContextTokens);
+  const maxPercent = Math.max(0, Math.min(100, contextUsage.percentUsed));
+  const thresholdPctOfMax = Math.max(0, Math.min(100, (contextUsage.thresholdTokens / maxCtx) * 100));
+  const thresholdUsedPct =
+    typeof contextUsage.thresholdPercentUsed === 'number' && Number.isFinite(contextUsage.thresholdPercentUsed)
+      ? contextUsage.thresholdPercentUsed
+      : Math.min(999, Math.round((contextUsage.currentTokens / Math.max(1, contextUsage.thresholdTokens)) * 100));
+  const isProviderUsage = contextUsage.usageSource === 'provider';
+  const approxPrefix = isProviderUsage ? '' : '~';
 
   const handleCompact = async () => {
     setBusyId('compact');
@@ -238,45 +267,68 @@ export function SessionHistoryModal({
                   {(contextUsage.systemMessageCount ?? 0) > 0 ? ` · ${contextUsage.systemMessageCount} system` : ''} · Policy: {contextUsage.policySource.toUpperCase()}
                 </div>
                 {contextUsage.breakdown && (
-                  <div className="font-mono-tech text-[9.5px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                    Est. breakdown: System/Tools ~{formatTokens(contextUsage.breakdown.systemBaselineTokens)}
-                    {contextUsage.breakdown.compactedSummaryTokens > 0
-                      ? ` · Summary ~${formatTokens(contextUsage.breakdown.compactedSummaryTokens)}`
-                      : ''}
-                    {` · Uncompacted ~${formatTokens(contextUsage.breakdown.messagesAndMediaTokens)}`}
+                  <div
+                    className="font-mono-tech text-[9.5px] mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5"
+                    style={{ color: 'var(--text-muted)' }}
+                    data-testid="session-context-breakdown"
+                  >
+                    <span>System &amp; Tools {approxPrefix}{formatTokens(contextUsage.breakdown.systemBaselineTokens)}</span>
+                    {contextUsage.breakdown.compactedSummaryTokens > 0 && (
+                      <span>· Compacted Summary {approxPrefix}{formatTokens(contextUsage.breakdown.compactedSummaryTokens)}</span>
+                    )}
+                    <span>· Messages &amp; Media {approxPrefix}{formatTokens(contextUsage.breakdown.messagesAndMediaTokens)}</span>
+                    {(contextUsage.breakdown.providerOverheadTokens ?? 0) > 0 && (
+                      <span>· Provider Context Overhead {formatTokens(contextUsage.breakdown.providerOverheadTokens ?? 0)}</span>
+                    )}
+                    <span>= Total {approxPrefix}{formatTokens(contextUsage.currentTokens)}</span>
                   </div>
                 )}
               </div>
-              <div className="shrink-0 text-right font-mono-tech text-[10.5px] whitespace-nowrap">
+              <div className="shrink-0 text-right font-mono-tech text-[10.5px]" data-testid="session-context-meter-header">
                 <div className="flex items-center justify-end gap-1.5" style={{ color: meterColor, fontWeight: 600 }}>
                   <span
                     className="shrink-0 px-1 py-0.5 border text-[8.5px] font-semibold uppercase"
                     style={{
-                      borderColor: contextUsage.usageSource === 'provider' ? 'var(--status-success-muted)' : 'var(--border-subtle)',
-                      color: contextUsage.usageSource === 'provider' ? 'var(--status-success)' : 'var(--text-muted)',
+                      borderColor: isProviderUsage ? 'var(--status-success-muted)' : 'var(--border-subtle)',
+                      color: isProviderUsage ? 'var(--status-success)' : 'var(--text-muted)',
                     }}
                   >
-                    {contextUsage.usageSource === 'provider' ? 'Exact (Provider)' : 'Estimated'}
+                    {isProviderUsage ? 'Exact (Provider)' : 'Estimated'}
                   </span>
                   <span>
-                    {contextUsage.usageSource === 'provider' ? '' : '~'}
-                    {formatTokens(contextUsage.currentTokens)} / {formatTokens(contextUsage.thresholdTokens)} tok
+                    {approxPrefix}{formatTokens(contextUsage.currentTokens)} / {formatTokens(contextUsage.maxContextTokens)} max ({maxPercent}%)
                   </span>
                 </div>
                 <div style={{ color: 'var(--text-muted)', fontSize: '9.5px' }}>
-                  Max {formatTokens(contextUsage.maxContextTokens)} ({contextUsage.percentUsed}%)
+                  Threshold {formatTokens(contextUsage.thresholdTokens)} ({thresholdUsedPct}% used)
                 </div>
               </div>
             </div>
 
-            <div className="w-full h-1.5 overflow-hidden" style={{ backgroundColor: 'var(--bg-input)' }}>
+            <div
+              className="relative w-full h-2 overflow-visible"
+              style={{ backgroundColor: 'var(--bg-input)' }}
+              title={`Context: ${formatTokens(contextUsage.currentTokens)} / ${formatTokens(contextUsage.maxContextTokens)} max (${maxPercent}%) · Auto-compact threshold: ${formatTokens(contextUsage.thresholdTokens)} (${thresholdUsedPct}% used)`}
+            >
               <div
                 className="h-full transition-all"
                 style={{
-                  width: `${Math.min(100, Math.round((contextUsage.currentTokens / Math.max(1, contextUsage.thresholdTokens)) * 100))}%`,
+                  width: `${maxPercent}%`,
                   backgroundColor: meterColor,
                 }}
               />
+              {thresholdPctOfMax > 0 && thresholdPctOfMax < 100 && (
+                <div
+                  aria-label={`Auto-compact threshold marker at ${Math.round(thresholdPctOfMax)}%`}
+                  data-testid="session-context-threshold-marker"
+                  className="absolute top-[-2px] bottom-[-2px] w-[2px]"
+                  style={{
+                    left: `${thresholdPctOfMax}%`,
+                    backgroundColor: 'var(--text-primary)',
+                    opacity: 0.75,
+                  }}
+                />
+              )}
             </div>
 
             {activeSession.compactedSummary && (
@@ -387,8 +439,8 @@ export function SessionHistoryModal({
                         {s.messageCount} msgs · {formatWhen(s.archivedAt ?? s.updatedAt)}
                       </div>
                       {s.preview && (
-                        <div className="text-[10.5px] truncate mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-                          {s.preview}
+                        <div className="text-[10.5px] break-words line-clamp-2 mt-0.5" style={{ color: 'var(--text-secondary)' }}>
+                          {sanitizePreviewText(s.preview)}
                         </div>
                       )}
                     </div>

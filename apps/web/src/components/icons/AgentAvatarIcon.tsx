@@ -2,12 +2,14 @@ import type { AgentIconId, AgentStatus } from '@command-center/shared';
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   composePortraitFrame,
+  getPortraitTickIntervalMs,
   PORTRAIT_FRAMES_PER_STATE,
   PORTRAIT_NATIVE_SIZE,
   PORTRAIT_UPDATED_EVENT,
   resolveAgentPortrait,
   type PixelPortraitConfig,
   type PortraitAgentLike,
+  type PortraitMotionMode,
   type PortraitState,
 } from '../../lib/pixelPortraits/index.js';
 
@@ -337,10 +339,8 @@ export interface AgentAvatarIconProps {
   className?: string;
 }
 
-type AvatarMotionMode = 'full' | 'subtle' | 'static';
+type AvatarMotionMode = PortraitMotionMode;
 
-const FULL_MOTION_INTERVAL_MS = 100; // 10 fps
-const SUBTLE_MOTION_INTERVAL_MS = 220; // ~4.5 fps
 const MAX_FRAME_CACHE_ENTRIES = 160;
 
 const layeredFrameCache = new Map<string, ImageData>();
@@ -558,7 +558,15 @@ interface TickerBucket {
 
 const tickerBuckets = new Map<number, TickerBucket>();
 
-function subscribePortraitTick(intervalMs: number, cb: () => void): () => void {
+function subscribePortraitTick(
+  state: PortraitState,
+  motionMode: AvatarMotionMode,
+  cb: () => void,
+): () => void {
+  const intervalMs = getPortraitTickIntervalMs(state, motionMode);
+  if (!intervalMs) {
+    return () => {};
+  }
   let bucket = tickerBuckets.get(intervalMs);
   if (!bucket) {
     const listeners = new Set<() => void>();
@@ -604,8 +612,13 @@ function drawCustomSpriteFrame(
   frameIndex: number,
 ): void {
   const f = frameIndex % PORTRAIT_FRAMES_PER_STATE;
+  const outline = config.palette.colors[config.palette.slots.outline] ?? '#0c0d14';
   const bgDark = config.palette.colors[config.palette.slots.bgDark] ?? '#1a1d26';
+  const skinMid = config.palette.colors[config.palette.slots.skinMid] ?? '#e5ae8d';
+  const skinLight = config.palette.colors[config.palette.slots.skinLight] ?? '#ffd4b8';
   const accentBright = config.palette.colors[config.palette.slots.accentBright] ?? '#f0a83a';
+  const eyeWhite = config.palette.colors[config.palette.slots.eyeWhite] ?? '#f4f6fb';
+  const steelMid = config.palette.colors[19] ?? '#5b6577';
   const alertCrimson = config.palette.colors[21] ?? '#e34857';
 
   ctx.clearRect(0, 0, PORTRAIT_NATIVE_SIZE, PORTRAIT_NATIVE_SIZE);
@@ -615,9 +628,9 @@ function drawCustomSpriteFrame(
   let dx = 0;
   let dy = 0;
   if (state === 'idle') {
-    dy = f === 2 ? 1 : 0;
+    dy = 0;
   } else if (state === 'working') {
-    dy = f === 1 || f === 3 ? -1 : 0;
+    dy = f === 1 || f === 3 ? 1 : 0;
   } else if (state === 'waiting') {
     dy = f === 2 ? 1 : 0;
   } else if (state === 'error') {
@@ -629,15 +642,50 @@ function drawCustomSpriteFrame(
   ctx.drawImage(img, dx, dy, PORTRAIT_NATIVE_SIZE, PORTRAIT_NATIVE_SIZE);
 
   if (state === 'working') {
-    const sparkCoords: readonly [number, number][] = [
-      [39, 13],
-      [41, 11],
-      [40, 15],
-      [38, 10],
-    ];
-    const [sx, sy] = sparkCoords[f];
+    // Desk edge + mini pixel keyboard (y = 43..47)
+    ctx.fillStyle = outline;
+    ctx.fillRect(10, 43, 28, 5);
+    ctx.fillRect(6, 44, 36, 4);
+    ctx.fillStyle = steelMid;
+    ctx.fillRect(11, 44, 26, 3);
+    ctx.fillStyle = eyeWhite;
+    for (let kx = 13; kx <= 33; kx += 4) {
+      ctx.fillRect(kx, 44, 2, 1);
+    }
     ctx.fillStyle = accentBright;
-    ctx.fillRect(sx, sy, 2, 2);
+    ctx.fillRect(19, 45, 10, 1);
+
+    // Alternating left/right pixel typing hands
+    const drawHand = (hx: number, hy: number) => {
+      ctx.fillStyle = outline;
+      ctx.fillRect(hx, hy, 6, 4);
+      ctx.fillStyle = skinMid;
+      ctx.fillRect(hx + 1, hy + 1, 4, 2);
+      ctx.fillStyle = skinLight;
+      ctx.fillRect(hx + 2, hy + 1, 2, 1);
+    };
+
+    if (f === 0) {
+      drawHand(13, 42); // left down
+      drawHand(29, 40); // right up
+      ctx.fillStyle = eyeWhite;
+      ctx.fillRect(17, 44, 2, 1);
+    } else if (f === 1) {
+      drawHand(15, 41); // both tap/mid
+      drawHand(27, 41);
+      ctx.fillStyle = accentBright;
+      ctx.fillRect(21, 44, 2, 1);
+    } else if (f === 2) {
+      drawHand(13, 40); // left up
+      drawHand(29, 42); // right down
+      ctx.fillStyle = eyeWhite;
+      ctx.fillRect(29, 44, 2, 1);
+    } else {
+      drawHand(14, 41); // alternate tap
+      drawHand(28, 41);
+      ctx.fillStyle = accentBright;
+      ctx.fillRect(25, 44, 2, 1);
+    }
   } else if (state === 'waiting') {
     ctx.fillStyle = f === 2 ? '#ffffff' : accentBright;
     ctx.fillRect(40, 7, 2, 2);
@@ -803,12 +851,10 @@ export function AgentAvatarIcon({
       setFrameTick(0);
       return;
     }
-    const intervalMs =
-      motionMode === 'subtle' ? SUBTLE_MOTION_INTERVAL_MS : FULL_MOTION_INTERVAL_MS;
-    return subscribePortraitTick(intervalMs, () => {
+    return subscribePortraitTick(resolvedState, motionMode, () => {
       setFrameTick((prev) => (prev + 1) % PORTRAIT_FRAMES_PER_STATE);
     });
-  }, [isFrozen, motionMode, useSvgFallback]);
+  }, [isFrozen, motionMode, resolvedState, useSvgFallback]);
 
   // Draw current frame onto the 48x48 pixelated <canvas>
   useEffect(() => {

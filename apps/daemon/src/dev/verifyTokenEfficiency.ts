@@ -143,9 +143,11 @@ async function main(): Promise<void> {
 
     const bigLog = 'HEAD_MARKER\n' + 'x'.repeat(25_000) + '\nTAIL_ERROR_TRACE';
     const truncated = truncateToolOutputForLlm(bigLog, 16_000, 4_000);
-    assert.ok(truncated.startsWith('HEAD_MARKER'));
-    assert.ok(truncated.endsWith('TAIL_ERROR_TRACE'));
-    assert.ok(truncated.includes('omitted for token efficiency'));
+    assert.equal(truncated.truncated, true);
+    assert.ok(truncated.omittedChars > 0);
+    assert.ok(truncated.text.startsWith('HEAD_MARKER'));
+    assert.ok(truncated.text.endsWith('TAIL_ERROR_TRACE'));
+    assert.ok(truncated.text.includes('omitted for token efficiency'));
     pass(
       'Check 3: Compact snapshot & head+tail truncation',
       `raw=${rawSize}B -> compact=${compactSize}B (${snapSavedPct}% smaller)`,

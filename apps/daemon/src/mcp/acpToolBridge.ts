@@ -28,6 +28,7 @@ export interface AcpBridgeTurnContext {
   markMutatedBrain: () => void;
   setQuietExitReason: (reason: string) => void;
   recordToolStep: (step: AcpBridgeToolStep) => void;
+  consumeLiveInboxNotice?: () => string | null;
   onDelegateTask?: DelegateTaskHandler;
   onInboxMessageSent?: InboxWakeHandler;
   activityCallbacks?: {
@@ -456,11 +457,17 @@ export class AcpToolBridge {
           return;
         }
 
+        const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: outcome.output }];
+        const liveNotice = turn.consumeLiveInboxNotice?.();
+        if (liveNotice && liveNotice.trim()) {
+          content.push({ type: 'text', text: liveNotice });
+        }
+
         return reply.code(200).send({
           jsonrpc: '2.0',
           id,
           result: {
-            content: [{ type: 'text', text: outcome.output }],
+            content,
             isError: outcome.decision === 'denied' || outcome.decision === 'error',
           },
         });

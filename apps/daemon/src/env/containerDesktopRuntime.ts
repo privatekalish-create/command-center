@@ -2357,6 +2357,271 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     return { ok: true, fromX: fx, fromY: fy, toX: tx, toY: ty, button };
   }
 
+  async listWindows(
+    agent: AgentRecord,
+    signal?: AbortSignal,
+  ): Promise<{
+    activeWindowId: string | null;
+    windows: Array<{ id: string; title: string; wmClass: string | null; pid: number | null; active: boolean }>;
+  }> {
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const script = [
+      'active=$(xdotool getactivewindow 2>/dev/null || true)',
+      'printf "ACTIVE:%s\\n" "$active"',
+      'for wid in $(xdotool search --onlyvisible --name "" 2>/dev/null); do',
+      '  title=$(xdotool getwindowname "$wid" 2>/dev/null | tr "\\n\\r\\t" "   ")',
+      '  pid=$(xdotool getwindowpid "$wid" 2>/dev/null || true)',
+      '  wclass=$(xprop -id "$wid" WM_CLASS 2>/dev/null | sed -n "s/^WM_CLASS(STRING) = //p" | tr "\\n\\r\\t" "   ")',
+      '  printf "WIN:%s\\t%s\\t%s\\t%s\\n" "$wid" "$pid" "$wclass" "$title"',
+      'done',
+    ].join('\n');
+    const res = await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
+      cmd: ['/bin/sh', '-c', script],
+      env: ['DISPLAY=:1'],
+      signal,
+      timeoutMs: 8_000,
+    });
+    this.touch(agent.id);
+
+    let activeWindowId: string | null = null;
+    const windows: Array<{ id: string; title: string; wmClass: string | null; pid: number | null; active: boolean }> = [];
+    for (const line of (res.stdout ?? '').split(/\r?\n/)) {
+      if (line.startsWith('ACTIVE:')) {
+        const val = line.slice('ACTIVE:'.length).trim();
+        activeWindowId = val || null;
+      } else if (line.startsWith('WIN:')) {
+        const parts = line.slice('WIN:'.length).split('\t');
+        const id = (parts[0] ?? '').trim();
+        if (!id) continue;
+        const pidRaw = (parts[1] ?? '').trim();
+        const pid = pidRaw && /^\d+$/.test(pidRaw) ? Number(pidRaw) : null;
+        const wmClass = (parts[2] ?? '').trim() || null;
+        const title = (parts.slice(3).join(' ') ?? '').trim();
+        windows.push({
+          id,
+          title: this.scrub(title),
+          wmClass,
+          pid,
+          active: activeWindowId !== null && id === activeWindowId,
+        });
+      }
+    }
+    return { activeWindowId, windows };
+  }
+
+  async focusWindow(
+    agent: AgentRecord,
+    opts: { windowId?: string; title?: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; windowId: string; title: string | null }> {
+    await this.waitForAgentControl(agent, signal);
+    const windowId = typeof opts.windowId === 'string' ? opts.windowId.trim() : '';
+    const title = typeof opts.title === 'string' ? opts.title.trim() : '';
+    if (!windowId && !title) {
+      throw new Error('focusWindow requires either windowId or title.');
+    }
+    if (windowId && !/^(0x[0-9a-fA-F]+|\d+)$/.test(windowId)) {
+      throw new Error(`Invalid windowId format: "${windowId}".`);
+    }
+    if (title.includes('\0')) {
+      throw new Error('Invalid null byte in window title.');
+    }
+
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const pinned = this.getPinnedTransportForAgent(agent.id);
+
+    let res: OciExecResult;
+    if (windowId) {
+      res = await pinned.execCommand(state.containerId, {
+        cmd: [
+          '/bin/sh',
+          '-c',
+          'xdotool windowactivate --sync "$1" && xdotool windowraise "$1" && printf "%s\\n" "$1" && xdotool getwindowname "$1" 2>/dev/null || true',
+          '_',
+          windowId,
+        ],
+        env: ['DISPLAY=:1'],
+        signal,
+        timeoutMs: 8_000,
+      });
+    } else {
+      res = await pinned.execCommand(state.containerId, {
+        cmd: [
+          '/bin/sh',
+          '-c',
+          'wid=$(xdotool search --onlyvisible --name "$1" 2>/dev/null | head -n 1); if [ -z "$wid" ]; then echo "No matching visible window found for title" >&2; exit 44; fi; xdotool windowactivate --sync "$wid" && xdotool windowraise "$wid" && printf "%s\\n" "$wid" && xdotool getwindowname "$wid" 2>/dev/null || true',
+          '_',
+          title,
+        ],
+        env: ['DISPLAY=:1'],
+        signal,
+        timeoutMs: 8_000,
+      });
+    }
+    if (res.exitCode !== 0 && res.exitCode !== null) {
+      const detail = (res.stderr || res.stdout || '').trim();
+      throw new Error(detail || `Failed to focus window (exit ${res.exitCode}).`);
+    }
+    const lines = (res.stdout ?? '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const resolvedId = lines[0] || windowId;
+    const resolvedTitle = lines[1] ? this.scrub(lines[1]) : title || null;
+    this.touch(agent.id);
+    this.scheduleImmediateFrame(agent);
+    return { ok: true, windowId: resolvedId, title: resolvedTitle };
+  }
+
+  async getClipboard(
+    agent: AgentRecord,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; length: number }> {
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const res = await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
+      cmd: [
+        '/bin/sh',
+        '-c',
+        'out=$(xclip -selection clipboard -o 2>/dev/null); rc=$?; if [ "$rc" -ne 0 ]; then out=$(xclip -selection primary -o 2>/dev/null || true); fi; printf %s "$out"',
+      ],
+      env: ['DISPLAY=:1'],
+      signal,
+      timeoutMs: 6_000,
+    });
+    this.touch(agent.id);
+    const scrubbed = this.scrub(res.stdout ?? '');
+    return { text: scrubbed, length: scrubbed.length };
+  }
+
+  async setClipboard(
+    agent: AgentRecord,
+    text: string,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; length: number }> {
+    if (typeof text !== 'string' || text.includes('\0')) {
+      throw new Error('Clipboard text must be a valid string without null bytes.');
+    }
+    await this.waitForAgentControl(agent, signal);
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const res = await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
+      cmd: ['/bin/sh', '-c', 'printf %s "$1" | DISPLAY=:1 xclip -selection clipboard', '_', text],
+      env: ['DISPLAY=:1'],
+      signal,
+      timeoutMs: 6_000,
+    });
+    if (res.exitCode !== 0 && res.exitCode !== null) {
+      const detail = (res.stderr || res.stdout || '').trim();
+      throw new Error(detail || `Failed to set clipboard (exit ${res.exitCode}).`);
+    }
+    this.touch(agent.id);
+    return { ok: true, length: text.length };
+  }
+
+  async launchApp(
+    agent: AgentRecord,
+    opts: { command: string; args?: string[] },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; command: string; args: string[]; pid: number | null }> {
+    await this.waitForAgentControl(agent, signal);
+    const command = typeof opts.command === 'string' ? opts.command.trim() : '';
+    if (!command || command.includes('\0') || /[\r\n\t;&|`$<>()]/.test(command)) {
+      throw new Error('launchApp requires a clean executable name or path without shell metacharacters.');
+    }
+    const rawArgs = Array.isArray(opts.args) ? opts.args : [];
+    const safeArgs = rawArgs.map((a) => {
+      const s = String(a ?? '');
+      if (s.includes('\0')) {
+        throw new Error('Null byte rejected in launchApp args.');
+      }
+      return s;
+    });
+
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const res = await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
+      cmd: [
+        '/bin/sh',
+        '-c',
+        'cmd="$1"; shift; if ! command -v "$cmd" >/dev/null 2>&1 && [ ! -x "$cmd" ]; then echo "Command not found: $cmd" >&2; exit 44; fi; nohup "$cmd" "$@" >/tmp/cc-launched-app.log 2>&1 </dev/null & echo $!',
+        '_',
+        command,
+        ...safeArgs,
+      ],
+      cwd: '/home/agent',
+      user: 'agent',
+      env: ['DISPLAY=:1'],
+      signal,
+      timeoutMs: 8_000,
+    });
+    if (res.exitCode !== 0 && res.exitCode !== null) {
+      const detail = (res.stderr || res.stdout || '').trim();
+      throw new Error(detail || `Failed to launch "${command}" (exit ${res.exitCode}).`);
+    }
+    const pidText = (res.stdout ?? '').trim().split(/\s+/).pop() ?? '';
+    const pid = /^\d+$/.test(pidText) ? Number(pidText) : null;
+    this.touch(agent.id);
+    this.recordActivity({
+      agentId: agent.id,
+      category: 'tool',
+      title: `Launched ${command}`,
+      detail: safeArgs.length > 0 ? safeArgs.join(' ').slice(0, 160) : 'Inside isolated desktop (:1)',
+      status: 'ok',
+    });
+    this.scheduleImmediateFrame(agent, 250);
+    return { ok: true, command, args: safeArgs, pid };
+  }
+
+  async getScreenInfo(
+    agent: AgentRecord,
+    signal?: AbortSignal,
+  ): Promise<{
+    width: number;
+    height: number;
+    display: string;
+    activeWindowId: string | null;
+    activeWindowTitle: string | null;
+    raw: string;
+  }> {
+    const state = await this.wakeDesktop(agent);
+    if (!state.containerId) throw new Error('Container unavailable');
+    const settings = this.store.getGlobalSettings().desktopEnvironments;
+    const res = await this.getPinnedTransportForAgent(agent.id).execCommand(state.containerId, {
+      cmd: [
+        '/bin/sh',
+        '-c',
+        'xrandr --current 2>/dev/null || xdpyinfo 2>/dev/null | grep -E "dimensions|resolution" || true; echo "---ACTIVE---"; aw=$(xdotool getactivewindow 2>/dev/null || true); echo "$aw"; if [ -n "$aw" ]; then xdotool getwindowname "$aw" 2>/dev/null || true; fi',
+      ],
+      env: ['DISPLAY=:1'],
+      signal,
+      timeoutMs: 6_000,
+    });
+    this.touch(agent.id);
+    const full = res.stdout ?? '';
+    const [screenPart, activePart = ''] = full.split('---ACTIVE---');
+    let width = settings.screenWidth;
+    let height = settings.screenHeight;
+    const currentMatch =
+      screenPart.match(/current\s+(\d+)\s*x\s*(\d+)/i) ??
+      screenPart.match(/(\d{3,4})x(\d{3,4})\s+[^\n]*\*/) ??
+      screenPart.match(/dimensions:\s*(\d+)x(\d+)\s+pixels/i);
+    if (currentMatch) {
+      width = Number(currentMatch[1]) || width;
+      height = Number(currentMatch[2]) || height;
+    }
+    const activeLines = activePart.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const activeWindowId = activeLines[0] ?? null;
+    const activeWindowTitle = activeLines[1] ? this.scrub(activeLines[1]) : null;
+    return {
+      width,
+      height,
+      display: ':1',
+      activeWindowId,
+      activeWindowTitle,
+      raw: screenPart.trim().slice(0, 1000),
+    };
+  }
+
   // -------------------------------------------------------------------------
   // EnvironmentRuntime — Terminal via container exec
   // -------------------------------------------------------------------------

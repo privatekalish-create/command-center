@@ -8,6 +8,8 @@ import {
   OUTFIT_TEMPLATES,
   stampOntoGrid,
   tokenToSlotIndex,
+  WORKING_HAND_FRAMES,
+  WORKING_KEYBOARD_STAMP,
 } from './layers.js';
 import { parseHexRgb, resolveEffectivePalette } from './palettes.js';
 import type {
@@ -47,18 +49,20 @@ export function composePortraitFrame(
   }
 
   // Per-state bobbing and micro-sway offsets
+  // Idle sits calmly grounded (no vertical bounce or horizontal sway; blink only on frame 2).
   let headBobY = 0;
   let torsoBobY = 0;
   let swayDx = 0;
 
   if (state === 'idle') {
-    headBobY = f === 2 ? 1 : 0;
-    torsoBobY = f === 2 ? 1 : 0;
-    swayDx = f === 2 || f === 3 ? 1 : 0;
+    headBobY = 0;
+    torsoBobY = 0;
+    swayDx = 0;
   } else if (state === 'working') {
-    headBobY = f === 1 || f === 3 ? -1 : 0;
-    torsoBobY = f === 2 ? -1 : 0;
-    swayDx = f % 2 === 1 ? 1 : 0;
+    // Subtle forward concentration nod while typing at keyboard
+    headBobY = f === 1 || f === 3 ? 1 : 0;
+    torsoBobY = 0;
+    swayDx = 0;
   } else if (state === 'waiting') {
     headBobY = f === 2 ? 1 : 0;
     torsoBobY = f === 2 ? 1 : 0;
@@ -81,7 +85,7 @@ export function composePortraitFrame(
   // 4. Head silhouette, ears, nose, mouth, neck
   stampOntoGrid(grid, HEAD_BASE_STAMP, 0, headBobY);
 
-  // 5. Eyes (idle blink on frame 2; working focused glint on frames 1 & 3)
+  // 5. Eyes (idle blink on frame 2; working focused screen-lit eyes)
   let eyeStamp = eyes.open;
   if (state === 'idle' && f === 2) {
     eyeStamp = eyes.blink;
@@ -89,7 +93,7 @@ export function composePortraitFrame(
     eyeStamp = eyes.blink;
   } else if (state === 'error' && (f === 1 || f === 3)) {
     eyeStamp = eyes.blink;
-  } else if (state === 'working' && (f === 1 || f === 3) && eyes.focused) {
+  } else if (state === 'working' && eyes.focused) {
     eyeStamp = eyes.focused;
   }
   stampOntoGrid(grid, eyeStamp, 0, headBobY);
@@ -109,18 +113,16 @@ export function composePortraitFrame(
 
   // 8. State-specific micro-animations & indicator overlays
   if (state === 'working') {
-    // Active eye/goggle/visor glint sweep + animated workshop spark particles
-    const sparkCoords: readonly [number, number, string][] = [
-      [39, 13, 'P'],
-      [41, 11, 'y'],
-      [40, 15, 'a'],
-      [38, 10, 'P'],
-    ];
-    const [sx, sy, st] = sparkCoords[f];
-    grid[sy][sx] = st;
-    if (f % 2 === 1) {
-      grid[sy + 1][sx - 1] = 'y';
+    // Crisp lower-foreground desk/keyboard + alternating typing hands (y = 40..47)
+    stampOntoGrid(grid, WORKING_KEYBOARD_STAMP, 0, 0);
+    const handFrame = WORKING_HAND_FRAMES[f];
+    if (handFrame.keyGlow) {
+      stampOntoGrid(grid, handFrame.keyGlow, 0, 0);
     }
+    stampOntoGrid(grid, handFrame.leftHand, 0, 0);
+    stampOntoGrid(grid, handFrame.rightHand, 0, 0);
+
+    // Subtle goggle/visor screen reflection glint
     if (layers.accessory === 'brass-goggles') {
       const gx = f % 2 === 0 ? 19 : 29;
       grid[14 + headBobY][gx] = 'W';

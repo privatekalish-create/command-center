@@ -318,6 +318,16 @@ export const EYE_TEMPLATES: Record<EyeStyleId, EyeTemplate> = {
         '.sSSs....sSSs.',
       ],
     },
+    focused: {
+      x: 17,
+      y: 17,
+      rows: [
+        '.OO........OO.',
+        'OOWaO....OaWOO',
+        '.WEEs....sEEW.',
+        '.SSss....ssSS.',
+      ],
+    },
   },
   bright: {
     open: {
@@ -340,6 +350,16 @@ export const EYE_TEMPLATES: Record<EyeStyleId, EyeTemplate> = {
         '.ssss....ssss.',
       ],
     },
+    focused: {
+      x: 17,
+      y: 17,
+      rows: [
+        '.OOO......OOO.',
+        'OWWaO....OaWWO',
+        'OWEEO....OEEWO',
+        '.SSss....ssSS.',
+      ],
+    },
   },
   sharp: {
     open: {
@@ -360,6 +380,16 @@ export const EYE_TEMPLATES: Record<EyeStyleId, EyeTemplate> = {
         'OO..........OO',
         '.OOOO....OOOO.',
         '.ssss....ssss.',
+      ],
+    },
+    focused: {
+      x: 17,
+      y: 17,
+      rows: [
+        'OO..........OO',
+        '.OOaO....OaOO.',
+        '.WWEs....sEWW.',
+        '.SSss....ssSS.',
       ],
     },
   },
@@ -1007,6 +1037,160 @@ export const ACCESSORY_TEMPLATES: Record<AccessoryId, PixelStamp | undefined> = 
     ],
   },
 };
+
+export interface WorkingHandFrame {
+  leftHand: PixelStamp;
+  rightHand: PixelStamp;
+  keyGlow?: PixelStamp;
+}
+
+/**
+ * Crisp 16-bit mini pixel keyboard & desk edge (y = 43..46, x = 4..43)
+ * with key highlights and soft monitor/screen light reflection ('a', 'w', 'T').
+ */
+export const WORKING_KEYBOARD_STAMP: PixelStamp = {
+  x: 4,
+  y: 43,
+  rows: [
+    '........OOOOOOOOOOOOOOOOOOOOOOOO........',
+    '..OOOOOOOMwwMTTMTTMaaMTTMTTMwwMOOOOOOO..',
+    '.OMMMMMaOMwwMTTMaTTTTTTaMTTMwwMOaMMMMMO.',
+    '.OCCCCCCOMMMMMMMMMMMMMMMMMMMMMMOCCCCCCO.',
+  ],
+};
+
+/**
+ * Four-frame alternating typing hand animation across y = 40..45:
+ * frame 0: left hand down / right up
+ * frame 1: both tap/mid
+ * frame 2: right hand down / left up
+ * frame 3: alternate tap
+ */
+export const WORKING_HAND_FRAMES: readonly [
+  WorkingHandFrame,
+  WorkingHandFrame,
+  WorkingHandFrame,
+  WorkingHandFrame,
+] = [
+  {
+    leftHand: {
+      x: 13,
+      y: 42,
+      rows: [
+        '.OOOO..',
+        'OshhhO.',
+        'OsshsSO',
+        '.OOOO..',
+      ],
+    },
+    rightHand: {
+      x: 28,
+      y: 40,
+      rows: [
+        '..OOOO.',
+        '.OhhhsO',
+        'OSshssO',
+        '.OOcOO.',
+      ],
+    },
+    keyGlow: {
+      x: 18,
+      y: 44,
+      rows: [
+        '.W',
+        'a.',
+      ],
+    },
+  },
+  {
+    leftHand: {
+      x: 15,
+      y: 41,
+      rows: [
+        '.OOOO..',
+        'OshhhO.',
+        'OsshsSO',
+        '.OOcOO.',
+      ],
+    },
+    rightHand: {
+      x: 26,
+      y: 41,
+      rows: [
+        '..OOOO.',
+        '.OhhhsO',
+        'OSshssO',
+        '.OOcOO.',
+      ],
+    },
+    keyGlow: {
+      x: 21,
+      y: 45,
+      rows: [
+        'W....a',
+      ],
+    },
+  },
+  {
+    leftHand: {
+      x: 13,
+      y: 40,
+      rows: [
+        '.OOOO..',
+        'OshhhO.',
+        'OsshsSO',
+        '.OOcOO.',
+      ],
+    },
+    rightHand: {
+      x: 28,
+      y: 42,
+      rows: [
+        '..OOOO.',
+        '.OhhhsO',
+        'OSshssO',
+        '..OOOO.',
+      ],
+    },
+    keyGlow: {
+      x: 28,
+      y: 44,
+      rows: [
+        'W.',
+        '.a',
+      ],
+    },
+  },
+  {
+    leftHand: {
+      x: 14,
+      y: 41,
+      rows: [
+        '.OOOO..',
+        'OshhhO.',
+        'OsshsSO',
+        '.OOcOO.',
+      ],
+    },
+    rightHand: {
+      x: 29,
+      y: 41,
+      rows: [
+        '..OOOO.',
+        '.OhhhsO',
+        'OSshssO',
+        '.OOcOO.',
+      ],
+    },
+    keyGlow: {
+      x: 16,
+      y: 45,
+      rows: [
+        'a.......W',
+      ],
+    },
+  },
+];
 
 export function createEmptyTokenGrid(): string[][] {
   return Array.from({ length: PORTRAIT_NATIVE_SIZE }, () =>

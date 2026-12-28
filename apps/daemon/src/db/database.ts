@@ -66,10 +66,13 @@ import {
   RoutineRecord,
   SharedRowRecord,
   SharedTableRecord,
+  SweepTablesInput,
+  SweepTablesResult,
   TableColumnDef,
   validateSharedRowData,
   TeachRecordingRecord,
   TeachRecordingStatus,
+  TeachTarget,
   TelemetryAnalytics,
   type BillingMode,
   type SubscriptionUsageSummary,
@@ -105,6 +108,43 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
     return fallback;
   }
 }
+
+function sanitizeSessionPreview(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw
+    .replace(/```[a-zA-Z0-9_-]*\r?\n?/g, ' ')
+    .replace(/```/g, ' ')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s{0,3}>\s?/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\*\*|__|~~|`/g, '')
+    .replace(/(^|\s)\*([^*\n]+?)\*(?=\s|[.,!?;:]|$)/g, '$1$2')
+    .replace(/(\r?\n)+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return null;
+  if (clean.length <= 140) return clean;
+  const maxBody = 139;
+  let cut = clean.slice(0, maxBody);
+  if (!/\s/.test(clean.charAt(maxBody))) {
+    const lastSpace = cut.lastIndexOf(' ');
+    if (lastSpace > 0) {
+      cut = cut.slice(0, lastSpace);
+    }
+  }
+  cut = cut.trimEnd().replace(/[,:;\-]+$/, '');
+  if (!cut) cut = clean.slice(0, maxBody);
+  return `${cut}…`;
+}
+
+const SESSION_STATS_SELECT = `SELECT s.*,
+  (SELECT COUNT(*) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id AND m.sender_type IN ('user', 'agent')) AS message_count,
+  COALESCE(
+    (SELECT m.content_md FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id AND m.sender_type IN ('user', 'agent') ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1),
+    NULLIF(TRIM(COALESCE(s.compacted_summary, '')), ''),
+    (SELECT m.content_md FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
+  ) AS preview`;
 
 export interface RawProviderRow {
   id: string;
@@ -337,6 +377,7 @@ interface RawTeachRecordingRow {
   agent_id: string;
   profile_id: string;
   name: string;
+  target?: string | null;
   status: string;
   steps_json: string;
   draft_skill_md: string;
@@ -351,6 +392,8 @@ interface RawSharedTableRow {
   slug: string;
   description: string;
   columns_json: string;
+  is_scratch?: number;
+  expires_at?: string | null;
   created_at: string;
   updated_at: string;
   row_count?: number;
@@ -1732,6 +1775,115 @@ export class CommandCenterStore {
         .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
         .run('migration_max_tool_steps_default_v1', now);
     }
+
+    // Idempotent shared_tables scratch/TTL columns (#92)
+    const sharedTableCols = new Set(
+      (this.db.prepare('PRAGMA table_info(shared_tables)').all() as unknown as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!sharedTableCols.has('is_scratch')) {
+      this.db.exec('ALTER TABLE shared_tables ADD COLUMN is_scratch INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!sharedTableCols.has('expires_at')) {
+      this.db.exec('ALTER TABLE shared_tables ADD COLUMN expires_at TEXT;');
+    }
+
+    // Idempotent teach_recordings target column (#100)
+    const teachCols = new Set(
+      (this.db.prepare('PRAGMA table_info(teach_recordings)').all() as unknown as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!teachCols.has('target')) {
+      this.db.exec("ALTER TABLE teach_recordings ADD COLUMN target TEXT NOT NULL DEFAULT 'browser';");
+    }
+
+    // Ensure agent_inbox_messages allows 'archived' status if any legacy CHECK constraint existed (#82)
+    const inboxTblSqlRow = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agent_inbox_messages'")
+      .get() as unknown as { sql?: string } | undefined;
+    if (inboxTblSqlRow?.sql && inboxTblSqlRow.sql.includes('CHECK') && !inboxTblSqlRow.sql.includes("'archived'")) {
+      this.db.exec('PRAGMA foreign_keys = OFF;');
+      this.db.exec('BEGIN;');
+      try {
+        this.db.exec(`
+          CREATE TABLE agent_inbox_messages_new (
+            id TEXT PRIMARY KEY,
+            from_agent_id TEXT NOT NULL,
+            from_agent_slug TEXT NOT NULL,
+            from_agent_name TEXT NOT NULL,
+            to_agent_id TEXT NOT NULL,
+            to_agent_slug TEXT NOT NULL,
+            to_agent_name TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            payload_json TEXT,
+            status TEXT NOT NULL DEFAULT 'unread',
+            reply_to_id TEXT,
+            created_at TEXT NOT NULL,
+            read_at TEXT
+          );
+          INSERT INTO agent_inbox_messages_new SELECT * FROM agent_inbox_messages;
+          DROP TABLE agent_inbox_messages;
+          ALTER TABLE agent_inbox_messages_new RENAME TO agent_inbox_messages;
+          CREATE INDEX IF NOT EXISTS idx_agent_inbox_to_status_created ON agent_inbox_messages(to_agent_id, status, created_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_agent_inbox_from_created ON agent_inbox_messages(from_agent_id, created_at DESC);
+        `);
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        this.db.exec('ROLLBACK;');
+        this.db.exec('PRAGMA foreign_keys = ON;');
+        throw err;
+      }
+      this.db.exec('PRAGMA foreign_keys = ON;');
+    }
+
+    // One-time backfill granting Wave 7 built-in tools (never host_desktop_*)
+    const wave7ToolsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_wave7_tools_v1') as unknown as { value: string } | undefined;
+    if (!wave7ToolsMig) {
+      const wave7Tools = [
+        'desktop_list_windows',
+        'desktop_focus_window',
+        'desktop_clipboard_get',
+        'desktop_clipboard_set',
+        'desktop_launch_app',
+        'desktop_get_screen_info',
+        'channel_post_message',
+        'channel_read_messages',
+        'agent_archive_inbox',
+        'agent_get_context_status',
+        'skill_list',
+        'skill_read',
+        'skill_propose',
+        'skill_update',
+        'skill_delete',
+        'table_sweep_scratch',
+      ];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of wave7Tools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_wave7_tools_v1', now);
+    }
   }
 
   private recoverStaleRuns(): void {
@@ -2218,7 +2370,7 @@ export class CommandCenterStore {
           ? row.usage_source
           : null,
       messageCount: Number(row.message_count ?? 0),
-      preview: row.preview ? String(row.preview) : null,
+      preview: sanitizeSessionPreview(row.preview),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
       archivedAt: row.archived_at ? String(row.archived_at) : null,
@@ -2234,9 +2386,7 @@ export class CommandCenterStore {
   private loadSessionWithStats(sessionId: string): AgentSessionRecord | null {
     const row = this.db
       .prepare(
-        `SELECT s.*,
-           (SELECT COUNT(*) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id) AS message_count,
-           (SELECT substr(m.content_md, 1, 140) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id ORDER BY m.created_at DESC LIMIT 1) AS preview
+        `${SESSION_STATS_SELECT}
          FROM agent_sessions s
          WHERE s.id = ?`,
       )
@@ -2247,9 +2397,7 @@ export class CommandCenterStore {
   getActiveSessionByChannel(channelId: string): AgentSessionRecord | null {
     const row = this.db
       .prepare(
-        `SELECT s.*,
-           (SELECT COUNT(*) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id) AS message_count,
-           (SELECT substr(m.content_md, 1, 140) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id ORDER BY m.created_at DESC LIMIT 1) AS preview
+        `${SESSION_STATS_SELECT}
          FROM agent_sessions s
          WHERE s.channel_id = ? AND s.status = 'active'
          ORDER BY s.updated_at DESC
@@ -2321,9 +2469,7 @@ export class CommandCenterStore {
     const rows = trimmed
       ? (this.db
           .prepare(
-            `SELECT s.*,
-               (SELECT COUNT(*) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id) AS message_count,
-               (SELECT substr(m.content_md, 1, 140) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id ORDER BY m.created_at DESC LIMIT 1) AS preview
+            `${SESSION_STATS_SELECT}
              FROM agent_sessions s
              WHERE s.agent_id = ? AND s.status = 'archived'
                AND (
@@ -2339,9 +2485,7 @@ export class CommandCenterStore {
           .all(agentId, `%${trimmed}%`, `%${trimmed}%`, `%${trimmed}%`) as unknown as Array<Record<string, unknown>>)
       : (this.db
           .prepare(
-            `SELECT s.*,
-               (SELECT COUNT(*) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id) AS message_count,
-               (SELECT substr(m.content_md, 1, 140) FROM messages m WHERE m.channel_id = s.channel_id AND m.session_id = s.id ORDER BY m.created_at DESC LIMIT 1) AS preview
+            `${SESSION_STATS_SELECT}
              FROM agent_sessions s
              WHERE s.agent_id = ? AND s.status = 'archived'
              ORDER BY COALESCE(s.archived_at, s.updated_at) DESC`,
@@ -4564,6 +4708,7 @@ export class CommandCenterStore {
       agentId: row.agent_id,
       profileId: row.profile_id,
       name: row.name,
+      target: row.target === 'desktop_vm' ? 'desktop_vm' : 'browser',
       status: row.status as TeachRecordingStatus,
       steps: safeJsonParse<RecordedStep[]>(row.steps_json, []),
       draftSkillMd: row.draft_skill_md,
@@ -4587,15 +4732,21 @@ export class CommandCenterStore {
     return row ? this.mapTeachRecording(row) : null;
   }
 
-  createTeachRecording(input: { agentId: string; profileId: string; name: string }): TeachRecordingRecord {
+  createTeachRecording(input: {
+    agentId: string;
+    profileId: string;
+    name: string;
+    target?: TeachTarget;
+  }): TeachRecordingRecord {
     const id = genId('tch');
     const now = nowIso();
+    const target: TeachTarget = input.target === 'desktop_vm' ? 'desktop_vm' : 'browser';
     this.db
       .prepare(
-        `INSERT INTO teach_recordings (id, agent_id, profile_id, name, status, steps_json, draft_skill_md, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'recording', '[]', '', ?, ?)`,
+        `INSERT INTO teach_recordings (id, agent_id, profile_id, name, target, status, steps_json, draft_skill_md, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'recording', '[]', '', ?, ?)`,
       )
-      .run(id, input.agentId, input.profileId, input.name, now, now);
+      .run(id, input.agentId, input.profileId, input.name, target, now, now);
     return this.getTeachRecording(id)!;
   }
 
@@ -4647,6 +4798,8 @@ export class CommandCenterStore {
       description: row.description,
       columns: safeJsonParse<TableColumnDef[]>(row.columns_json, []),
       rowCount: Number(row.row_count ?? 0),
+      isScratch: Boolean(row.is_scratch ?? 0),
+      expiresAt: row.expires_at ?? null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -4679,21 +4832,40 @@ export class CommandCenterStore {
     slug: string;
     description: string;
     columns: TableColumnDef[];
+    isScratch?: boolean;
+    expiresAt?: string | null;
   }): SharedTableRecord {
     const id = genId('tbl');
     const now = nowIso();
     this.db
       .prepare(
-        `INSERT INTO shared_tables (id, name, slug, description, columns_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO shared_tables (id, name, slug, description, columns_json, is_scratch, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, input.name, input.slug, input.description, JSON.stringify(input.columns), now, now);
+      .run(
+        id,
+        input.name,
+        input.slug,
+        input.description,
+        JSON.stringify(input.columns),
+        input.isScratch ? 1 : 0,
+        input.expiresAt ?? null,
+        now,
+        now,
+      );
     return this.getSharedTable(id)!;
   }
 
   updateSharedTableWithReport(
     idOrSlug: string,
-    patch: { name?: string; description?: string; columns?: TableColumnDef[]; pruneDroppedColumns?: boolean },
+    patch: {
+      name?: string;
+      description?: string;
+      columns?: TableColumnDef[];
+      isScratch?: boolean;
+      expiresAt?: string | null;
+      pruneDroppedColumns?: boolean;
+    },
   ): {
     table: SharedTableRecord;
     migrationReport?: ReturnType<CommandCenterStore['reconcileSharedTableRowsAfterSchemaUpdate']>;
@@ -4703,14 +4875,24 @@ export class CommandCenterStore {
     const nextName = patch.name !== undefined ? patch.name : existing.name;
     const nextDescription = patch.description !== undefined ? patch.description : existing.description;
     const nextColumns = patch.columns !== undefined ? patch.columns : existing.columns;
+    const nextIsScratch = patch.isScratch !== undefined ? patch.isScratch : Boolean(existing.isScratch);
+    const nextExpiresAt = patch.expiresAt !== undefined ? patch.expiresAt : (existing.expiresAt ?? null);
     const now = nowIso();
     this.db
       .prepare(
         `UPDATE shared_tables
-         SET name = ?, description = ?, columns_json = ?, updated_at = ?
+         SET name = ?, description = ?, columns_json = ?, is_scratch = ?, expires_at = ?, updated_at = ?
          WHERE id = ?`,
       )
-      .run(nextName, nextDescription, JSON.stringify(nextColumns), now, existing.id);
+      .run(
+        nextName,
+        nextDescription,
+        JSON.stringify(nextColumns),
+        nextIsScratch ? 1 : 0,
+        nextExpiresAt,
+        now,
+        existing.id,
+      );
     let migrationReport:
       | ReturnType<CommandCenterStore['reconcileSharedTableRowsAfterSchemaUpdate']>
       | undefined;
@@ -4728,9 +4910,89 @@ export class CommandCenterStore {
 
   updateSharedTable(
     idOrSlug: string,
-    patch: { name?: string; description?: string; columns?: TableColumnDef[]; pruneDroppedColumns?: boolean },
+    patch: {
+      name?: string;
+      description?: string;
+      columns?: TableColumnDef[];
+      isScratch?: boolean;
+      expiresAt?: string | null;
+      pruneDroppedColumns?: boolean;
+    },
   ): SharedTableRecord | null {
     return this.updateSharedTableWithReport(idOrSlug, patch)?.table ?? null;
+  }
+
+  sweepSharedTables(input: SweepTablesInput): SweepTablesResult {
+    const dryRun = Boolean(input.dryRun);
+    const selectedSet = new Set((input.tableIds ?? []).map((s) => s.trim()).filter(Boolean));
+    const hasExplicitFilters =
+      selectedSet.size > 0 ||
+      input.deleteScratch !== undefined ||
+      input.deleteExpired !== undefined ||
+      input.deleteEmpty !== undefined;
+    const deleteScratch = hasExplicitFilters ? Boolean(input.deleteScratch) : true;
+    const deleteExpired = hasExplicitFilters ? Boolean(input.deleteExpired) : true;
+    const deleteEmpty = Boolean(input.deleteEmpty);
+    const nowMs = Date.now();
+    const cutoffMs =
+      typeof input.olderThanHours === 'number' && Number.isFinite(input.olderThanHours)
+        ? nowMs - input.olderThanHours * 3_600_000
+        : null;
+
+    const allTables = this.listSharedTables();
+    const deletedTables: SweepTablesResult['deletedTables'] = [];
+
+    for (const table of allTables) {
+      let reason: 'scratch' | 'expired' | 'empty' | 'selected' | null = null;
+
+      if (selectedSet.has(table.id) || selectedSet.has(table.slug)) {
+        reason = 'selected';
+      } else {
+        const expMs = table.expiresAt ? Date.parse(table.expiresAt) : Number.NaN;
+        const isExpired = Number.isFinite(expMs) && expMs <= nowMs;
+        const ageRefMs = Date.parse(table.updatedAt || table.createdAt);
+        const meetsAgeGate = cutoffMs === null || (Number.isFinite(ageRefMs) && ageRefMs <= cutoffMs);
+
+        if (deleteExpired && isExpired) {
+          reason = 'expired';
+        } else if (deleteScratch && table.isScratch && meetsAgeGate) {
+          reason = 'scratch';
+        } else if (deleteEmpty && table.rowCount === 0 && meetsAgeGate) {
+          reason = 'empty';
+        }
+      }
+
+      if (reason) {
+        deletedTables.push({
+          id: table.id,
+          name: table.name,
+          slug: table.slug,
+          reason,
+          rowCount: table.rowCount,
+        });
+      }
+    }
+
+    if (!dryRun && deletedTables.length > 0) {
+      const delStmt = this.db.prepare('DELETE FROM shared_tables WHERE id = ?');
+      this.db.exec('BEGIN;');
+      try {
+        for (const t of deletedTables) {
+          delStmt.run(t.id);
+        }
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        this.db.exec('ROLLBACK;');
+        throw err;
+      }
+    }
+
+    return {
+      dryRun,
+      deletedCount: deletedTables.length,
+      deletedTables,
+      keptCount: Math.max(0, allTables.length - deletedTables.length),
+    };
   }
 
   reconcileSharedTableRowsAfterSchemaUpdate(
@@ -5628,7 +5890,7 @@ export class CommandCenterStore {
 
   listAgentInboxMessages(
     agentId: string,
-    opts?: { status?: 'unread' | 'read' | 'all'; limit?: number; includeSent?: boolean },
+    opts?: { status?: 'unread' | 'read' | 'archived' | 'all'; limit?: number; includeSent?: boolean },
   ): AgentInboxMessageRecord[] {
     const status = opts?.status ?? 'unread';
     const limit = Math.max(1, Math.min(100, Math.round(opts?.limit ?? 20)));
@@ -5643,9 +5905,14 @@ export class CommandCenterStore {
       clauses.push('to_agent_id = ?');
       params.push(agentId);
     }
-    if (status === 'unread' || status === 'read') {
+    if (status === 'unread' || status === 'read' || status === 'archived') {
       clauses.push('status = ?');
       params.push(status);
+    } else if (includeSent) {
+      clauses.push("(status != 'archived' OR from_agent_id = ?)");
+      params.push(agentId);
+    } else {
+      clauses.push("status != 'archived'");
     }
     params.push(limit);
 
@@ -5674,6 +5941,21 @@ export class CommandCenterStore {
       count += Number(info.changes ?? 0);
     }
     return count;
+  }
+
+  archiveAgentInboxMessages(agentId: string, messageIds: string[]): number {
+    const cleanIds = Array.from(new Set(messageIds.map((id) => id.trim()).filter(Boolean)));
+    if (cleanIds.length === 0) return 0;
+    const placeholders = cleanIds.map(() => '?').join(',');
+    const now = nowIso();
+    const info = this.db
+      .prepare(
+        `UPDATE agent_inbox_messages
+         SET status = 'archived', read_at = COALESCE(read_at, ?)
+         WHERE id IN (${placeholders}) AND to_agent_id = ? AND status != 'archived'`,
+      )
+      .run(now, ...cleanIds, agentId);
+    return Number(info.changes ?? 0);
   }
 
   countUnreadAgentInboxMessages(agentId: string): number {

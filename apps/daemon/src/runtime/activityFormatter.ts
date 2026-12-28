@@ -34,6 +34,16 @@ const TOOL_LABELS: Record<string, string> = {
   desktop_type: 'Type on desktop',
   desktop_hotkey: 'Press hotkey',
   desktop_request_takeover: 'Request desktop takeover',
+  desktop_list_windows: 'List desktop windows',
+  desktop_focus_window: 'Focus desktop window',
+  desktop_clipboard_get: 'Read desktop clipboard',
+  desktop_clipboard_set: 'Write desktop clipboard',
+  desktop_launch_app: 'Launch desktop app',
+  desktop_get_screen_info: 'Inspect desktop screen',
+  host_desktop_move: 'Move host cursor',
+  host_desktop_click: 'Click host desktop',
+  host_desktop_type: 'Type on host desktop',
+  host_desktop_hotkey: 'Press host hotkey',
   feedback_submit_report: 'File bug / feature report',
   feedback_list_reports: 'List feedback reports',
   memory_search: 'Search memory',
@@ -44,6 +54,16 @@ const TOOL_LABELS: Record<string, string> = {
   agent_list_peers: 'List peers',
   agent_send_message: 'Send peer message',
   agent_read_inbox: 'Read peer inbox',
+  agent_archive_inbox: 'Archive inbox messages',
+  agent_get_context_status: 'Check context usage',
+  channel_post_message: 'Post to room',
+  channel_read_messages: 'Read room messages',
+  skill_list: 'List skills',
+  skill_read: 'Read skill',
+  skill_propose: 'Propose learned skill',
+  skill_update: 'Update skill',
+  skill_delete: 'Delete skill',
+  table_sweep_scratch: 'Clean up scratch tables',
   ui_get_appearance: 'Inspect appearance',
   ui_update_appearance: 'Update appearance',
   composio_list_toolkits: 'List Composio toolkits',
@@ -133,6 +153,35 @@ export function summarizeToolTarget(
   args: Record<string, unknown>,
   redactor?: SecretRedactor,
 ): string | null {
+  if (toolName === 'agent_send_message') {
+    const recipient =
+      (typeof args.toAgentName === 'string' && args.toAgentName.trim()) ||
+      (typeof args.toAgentSlug === 'string' && args.toAgentSlug.trim()) ||
+      (typeof args.toAgent === 'string' && args.toAgent.trim()) ||
+      '';
+    const subj = typeof args.subject === 'string' ? args.subject.trim() : '';
+    const parts = [recipient, subj].filter(Boolean);
+    if (parts.length > 0) {
+      const cleaned = parts.join(' — ').replace(/\baim-[a-z0-9-]+\b/gi, '[message]');
+      return clip(scrub(cleaned, redactor), 90);
+    }
+  }
+
+  if (toolName === 'agent_archive_inbox') {
+    const count = Array.isArray(args.messageIds) ? args.messageIds.length : 0;
+    return count > 0 ? `${count} message${count === 1 ? '' : 's'}` : null;
+  }
+
+  if (toolName === 'channel_post_message' || toolName === 'channel_read_messages') {
+    const ch =
+      (typeof args.channelSlug === 'string' && args.channelSlug.trim()) ||
+      (typeof args.channelName === 'string' && args.channelName.trim()) ||
+      (typeof args.channel === 'string' && args.channel.trim()) ||
+      (typeof args.channelId === 'string' && args.channelId.trim()) ||
+      '';
+    if (ch) return clip(scrub(ch, redactor), 90);
+  }
+
   const candidates: Array<unknown> = [
     args.path,
     args.relPath,
@@ -141,17 +190,21 @@ export function summarizeToolTarget(
     args.url,
     args.command,
     args.cmd,
+    args.app,
     args.query,
     args.pattern,
     args.selector,
     args.ref,
     args.handle,
+    args.toAgentName,
     args.toAgentSlug,
+    args.fromAgent,
     args.subject,
     args.toolSlug,
     args.toolkitSlug,
     args.name,
     args.title,
+    args.windowId,
     args.keys,
     args.tableSlug,
     args.dashboardSlug,
@@ -159,12 +212,16 @@ export function summarizeToolTarget(
     args.reportId,
     args.routineId,
     args.tabId,
+    args.channelSlug,
     args.slug,
   ];
 
   for (const raw of candidates) {
     if (typeof raw === 'string' && raw.trim()) {
-      return clip(scrub(raw.trim(), redactor), 90);
+      const trimmed = raw.trim();
+      if (/^aim-[a-z0-9-]+$/i.test(trimmed)) continue;
+      const sanitized = trimmed.replace(/\baim-[a-z0-9-]+\b/gi, '[message]');
+      return clip(scrub(sanitized, redactor), 90);
     }
   }
 

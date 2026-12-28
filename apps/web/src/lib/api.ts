@@ -51,6 +51,8 @@ import type {
   GlobalSettings,
   GlobalSettingsPatch,
   GlobalSettingsSection,
+  ImportAgentInput,
+  ImportAgentReport,
   JobRecord,
   McpServerRecord,
   MemoryItem,
@@ -83,6 +85,8 @@ import type {
   SseEvent,
   StartTeachInput,
   SubscriptionUsageSummary,
+  SweepTablesInput,
+  SweepTablesResult,
   TeachRecordingRecord,
   TelemetryAnalytics,
   AgentApprovalMode,
@@ -102,6 +106,7 @@ import type {
   UpdateProviderInput,
   UpdateRemoteAccessInput,
   UpdateRoutineInput,
+  UpdateSharedTableInput,
   UpdateVaultEntryInput,
   UpdateWebhookInput,
   UploadAttachmentInput,
@@ -505,6 +510,11 @@ export const api = {
     ),
   deleteAgent: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  importAgent: (input: ImportAgentInput) =>
+    apiFetch<ImportAgentReport>('/api/agents/import', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
 
   getAgentBrain: (id: string) => apiFetch<AgentBrainSnapshot>(`/api/agents/${encodeURIComponent(id)}/brain`),
   saveSoul: (id: string, content: string) =>
@@ -552,6 +562,20 @@ export const api = {
         body: JSON.stringify({ content }),
       },
     ).then((r) => r.skill),
+  confirmSkill: (agentId: string, filename: string) =>
+    apiFetch<{ skill: SkillFile }>(
+      `/api/agents/${encodeURIComponent(agentId)}/skills/${encodeURIComponent(filename)}/confirm`,
+      {
+        method: 'POST',
+      },
+    ).then((r) => r.skill),
+  deleteSkill: (agentId: string, filename: string) =>
+    apiFetch<{ deleted: true }>(
+      `/api/agents/${encodeURIComponent(agentId)}/skills/${encodeURIComponent(filename)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
 
   listChannels: () => apiFetch<{ channels: ChannelWithMembers[] }>('/api/channels').then((r) => r.channels),
   createChannel: (input: CreateChannelInput) =>
@@ -864,6 +888,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }).then((r) => r.table),
+  updateTable: (id: string, patch: UpdateSharedTableInput) =>
+    apiFetch<{ table: SharedTableRecord }>(`/api/tables/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.table),
+  sweepTables: (input: SweepTablesInput) =>
+    apiFetch<SweepTablesResult>('/api/tables/sweep', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
   deleteTable: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/tables/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listTableRows: (tableId: string) =>
@@ -1397,6 +1431,8 @@ const SSE_EVENT_TYPE_MAP: Record<SseEvent['type'], true> = {
   feedback_updated: true,
   feedback_deleted: true,
   agent_inbox_updated: true,
+  agent_message_delivery: true,
+  skill_proposed: true,
   error: true,
 };
 

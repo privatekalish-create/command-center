@@ -14,7 +14,7 @@ import { buildLlmCompactionSummary, selectMessagesToKeep } from '../runtime/sess
 import { BUILTIN_TOOL_CATALOG, executeBuiltInTool } from '../tools/builtinTools.js';
 import { capToolOutputWithOverflow } from '../tools/toolRegistry.js';
 import { BUILTIN_RISK_MAP } from '../safety/riskClassifier.js';
-import { DEFAULT_BUILTIN_TOOLS } from '../safety/policyEngine.js';
+import { DEFAULT_BUILTIN_TOOLS, HOST_DESKTOP_TOOLS } from '../safety/policyEngine.js';
 
 function pass(label: string, detail?: string): void {
   console.log(`[PASS] ${label}${detail ? ` — ${detail}` : ''}`);
@@ -119,7 +119,23 @@ async function run(): Promise<void> {
       const catalogNames = new Set(BUILTIN_TOOL_CATALOG.map((t) => t.name));
       for (const name of catalogNames) {
         assert.ok(name in BUILTIN_RISK_MAP, `Missing BUILTIN_RISK_MAP entry for ${name}`);
-        assert.ok(DEFAULT_BUILTIN_TOOLS.includes(name), `Missing DEFAULT_BUILTIN_TOOLS entry for ${name}`);
+        if (HOST_DESKTOP_TOOLS.has(name)) {
+          assert.equal(
+            DEFAULT_BUILTIN_TOOLS.includes(name),
+            false,
+            `Opt-in ${name} MUST be excluded from DEFAULT_BUILTIN_TOOLS`,
+          );
+        } else {
+          assert.ok(DEFAULT_BUILTIN_TOOLS.includes(name), `Missing DEFAULT_BUILTIN_TOOLS entry for ${name}`);
+        }
+      }
+      for (const hdTool of HOST_DESKTOP_TOOLS) {
+        assert.ok(catalogNames.has(hdTool), `Missing BUILTIN_TOOL_CATALOG entry for ${hdTool}`);
+        assert.equal(
+          DEFAULT_BUILTIN_TOOLS.includes(hdTool),
+          false,
+          `HOST_DESKTOP_TOOLS member ${hdTool} must not be auto-granted in DEFAULT_BUILTIN_TOOLS`,
+        );
       }
       for (const key of Object.keys(BUILTIN_RISK_MAP)) {
         assert.ok(catalogNames.has(key), `Orphan BUILTIN_RISK_MAP entry: ${key}`);

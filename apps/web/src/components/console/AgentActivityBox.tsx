@@ -32,6 +32,118 @@ interface AgentActivityBoxProps {
 }
 
 const OUTPUT_PREVIEW_CHARS = 600;
+const RAW_AIM_ID_RE = /\baim-[a-z0-9_-]+\b/gi;
+
+function stripRawAimIds(raw: string): string {
+  return raw
+    .replace(/\s*\|\s*msg=aim-[a-z0-9_-]+/gi, '')
+    .replace(/\(\s*aim-[a-z0-9_-]+\s*\)/gi, '')
+    .replace(RAW_AIM_ID_RE, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s+([,.;:])/g, '$1')
+    .trim();
+}
+
+function parseJsonObjectSafe(raw?: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeArgsForDisplay(args: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (typeof v === 'string') {
+      out[k] = RAW_AIM_ID_RE.test(v) ? (k.toLowerCase().includes('id') ? '[internal]' : stripRawAimIds(v)) : v;
+      RAW_AIM_ID_RE.lastIndex = 0;
+    } else if (Array.isArray(v)) {
+      out[k] = v.map((item) => {
+        if (typeof item === 'string') {
+          const matched = RAW_AIM_ID_RE.test(item);
+          RAW_AIM_ID_RE.lastIndex = 0;
+          return matched ? '[internal]' : item;
+        }
+        return item;
+      });
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function formatStepDisplay(step: MessageActivityStep): {
+  label: string;
+  subtitle: string | null;
+  outputText: string;
+} {
+  const parsedOutput = parseJsonObjectSafe(step.outputText);
+  const delivery =
+    parsedOutput?.delivery && typeof parsedOutput.delivery === 'object' && !Array.isArray(parsedOutput.delivery)
+      ? (parsedOutput.delivery as Record<string, unknown>)
+      : null;
+
+  const toAgentName =
+    (typeof parsedOutput?.recipientDisplay === 'string' && parsedOutput.recipientDisplay) ||
+    (typeof parsedOutput?.toAgentName === 'string' && parsedOutput.toAgentName) ||
+    (typeof delivery?.toAgentName === 'string' && delivery.toAgentName) ||
+    (typeof step.inputArgs?.toAgentName === 'string' && step.inputArgs.toAgentName) ||
+    (typeof step.inputArgs?.toAgent === 'string' && step.inputArgs.toAgent) ||
+    null;
+
+  const fromAgentName =
+    (typeof parsedOutput?.fromAgentName === 'string' && parsedOutput.fromAgentName) ||
+    (typeof step.inputArgs?.fromAgentName === 'string' && step.inputArgs.fromAgentName) ||
+    (typeof step.inputArgs?.fromAgent === 'string' && step.inputArgs.fromAgent) ||
+    null;
+
+  const subject =
+    (typeof step.inputArgs?.subject === 'string' && step.inputArgs.subject) ||
+    (typeof parsedOutput?.subject === 'string' && parsedOutput.subject) ||
+    null;
+
+  let label = stripRawAimIds(step.label) || step.label;
+  if (step.toolName === 'agent_send_message' && toAgentName && !label.includes(toAgentName)) {
+    label = `Message ${toAgentName}`;
+  } else if (step.toolName === 'agent_read_inbox' && fromAgentName && !label.includes(fromAgentName)) {
+    label = `Read inbox from ${fromAgentName}`;
+  }
+
+  const rawSubtitle =
+    step.kind === 'reasoning'
+      ? step.summary || 'Thinking…'
+      : step.targetSummary || step.summary || '';
+  let subtitle = rawSubtitle ? stripRawAimIds(rawSubtitle) : '';
+
+  if (step.toolName === 'agent_send_message' && (!subtitle || RAW_AIM_ID_RE.test(rawSubtitle))) {
+    RAW_AIM_ID_RE.lastIndex = 0;
+    if (toAgentName) {
+      subtitle = subject ? `To ${toAgentName}: ${stripRawAimIds(subject)}` : `To ${toAgentName}`;
+    }
+  } else if (step.toolName === 'agent_read_inbox' && !subtitle && fromAgentName) {
+    subtitle = `From ${fromAgentName}`;
+  }
+  RAW_AIM_ID_RE.lastIndex = 0;
+
+  let outputText = step.outputText ?? '';
+  if (outputText) {
+    outputText = stripRawAimIds(outputText);
+  }
+
+  return {
+    label,
+    subtitle: subtitle || null,
+    outputText,
+  };
+}
 
 function formatElapsed(ms: number): string {
   const safeMs = Math.max(0, ms);
@@ -112,7 +224,8 @@ function ActivityStepRow({ step, verboseMode }: { step: MessageActivityStep; ver
   const [showFullOutput, setShowFullOutput] = useState(false);
   const dur = formatStepDuration(step.durationMs);
   const verdict = decisionLabel(step.decision);
-  const outputText = step.outputText ?? '';
+  const display = formatStepDisplay(step);
+  const outputText = display.outputText;
   const outputTruncated = outputText.length > OUTPUT_PREVIEW_CHARS && !showFullOutput;
   const visibleOutput = outputTruncated ? `${outputText.slice(0, OUTPUT_PREVIEW_CHARS)}…` : outputText;
 
@@ -138,7 +251,7 @@ function ActivityStepRow({ step, verboseMode }: { step: MessageActivityStep; ver
           <div className="min-w-0 flex-1">
             <div className="flex items-center flex-wrap gap-1.5">
               <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
-                {step.label}
+                {display.label}
               </span>
               {step.status === 'waiting_approval' && (
                 <span
@@ -173,15 +286,13 @@ function ActivityStepRow({ step, verboseMode }: { step: MessageActivityStep; ver
                 </span>
               )}
             </div>
-            {(step.targetSummary || step.summary) && (
+            {display.subtitle && (
               <div
                 className="text-[10.5px] truncate mt-0.5"
                 style={{ color: 'var(--text-muted)' }}
-                title={step.targetSummary || step.summary || undefined}
+                title={display.subtitle}
               >
-                {step.kind === 'reasoning'
-                  ? step.summary || 'Thinking…'
-                  : step.targetSummary || step.summary}
+                {display.subtitle}
               </div>
             )}
           </div>
@@ -291,7 +402,7 @@ function ActivityStepRow({ step, verboseMode }: { step: MessageActivityStep; ver
                   color: 'var(--text-secondary)',
                 }}
               >
-                {JSON.stringify(step.inputArgs, null, 2)}
+                {JSON.stringify(sanitizeArgsForDisplay(step.inputArgs), null, 2)}
               </pre>
             </div>
           )}

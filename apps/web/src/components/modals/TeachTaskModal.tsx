@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AgentRecord, RecordedStep, TeachRecordingRecord } from '@command-center/shared';
-import { Circle, Save, Square, Trash2, Video, X } from 'lucide-react';
+import type { AgentRecord, RecordedStep, TeachRecordingRecord, TeachTarget } from '@command-center/shared';
+import { Circle, Globe, Monitor, Save, Square, Trash2, Video, X } from 'lucide-react';
 import { api } from '../../lib/api.js';
 
 interface TeachTaskModalProps {
@@ -16,6 +16,7 @@ export function TeachTaskModal({ open, agents, selectedAgentId, liveStep, onClos
   const [recordings, setRecordings] = useState<TeachRecordingRecord[]>([]);
   const [agentId, setAgentId] = useState('');
   const [name, setName] = useState('');
+  const [target, setTarget] = useState<TeachTarget>('browser');
   const [startUrl, setStartUrl] = useState('https://example.com');
   const [headless, setHeadless] = useState(false);
   const [activeRec, setActiveRec] = useState<TeachRecordingRecord | null>(null);
@@ -39,9 +40,23 @@ export function TeachTaskModal({ open, agents, selectedAgentId, liveStep, onClos
     if (!open) return;
     setError(null);
     setNotice(null);
-    setAgentId(selectedAgentId || agentsRef.current[0]?.id || '');
+    const nextAgentId = selectedAgentId || agentsRef.current[0]?.id || '';
+    setAgentId(nextAgentId);
+    const nextAgent = agentsRef.current.find((a) => a.id === nextAgentId);
+    if (nextAgent?.environment?.mode !== 'isolated_desktop') {
+      setTarget('browser');
+    }
     void loadListRef.current();
   }, [open, selectedAgentId]);
+
+  const selectedAgent = agents.find((a) => a.id === agentId) ?? null;
+  const supportsDesktopVm = selectedAgent?.environment?.mode === 'isolated_desktop';
+
+  useEffect(() => {
+    if (!supportsDesktopVm && target === 'desktop_vm') {
+      setTarget('browser');
+    }
+  }, [supportsDesktopVm, target]);
 
   useEffect(() => {
     if (!liveStep || !activeRec || liveStep.recordingId !== activeRec.id) return;
@@ -61,11 +76,16 @@ export function TeachTaskModal({ open, agents, selectedAgentId, liveStep, onClos
       const rec = await api.startTeachRecording({
         agentId,
         name: name.trim(),
-        startUrl: startUrl.trim() || undefined,
-        headless,
+        target,
+        startUrl: target === 'browser' ? startUrl.trim() || undefined : undefined,
+        headless: target === 'browser' ? headless : false,
       });
       setActiveRec(rec);
-      setNotice('Recording active — interact with the browser window, then click STOP & DRAFT SKILL.');
+      setNotice(
+        target === 'desktop_vm'
+          ? 'Desktop VM recording active — perform your task inside the Isolated Desktop VM, then click STOP & DRAFT SKILL.'
+          : 'Recording active — interact with the browser window, then click STOP & DRAFT SKILL.',
+      );
       await loadList();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -144,7 +164,7 @@ export function TeachTaskModal({ open, agents, selectedAgentId, liveStep, onClos
                 Teach a Task
               </h2>
               <p className="text-[12px] truncate" style={{ color: 'var(--text-muted)' }}>
-                Demonstrate once in the browser — passwords auto-convert to <code className="font-mono-tech text-[11px]">vault://</code> placeholders.
+                Demonstrate once in the Embedded Browser or Isolated Desktop VM — passwords auto-convert to <code className="font-mono-tech text-[11px]">vault://</code> placeholders.
               </p>
             </div>
           </div>
@@ -181,14 +201,84 @@ export function TeachTaskModal({ open, agents, selectedAgentId, liveStep, onClos
                 </label>
                 <label className="space-y-1">
                   <span className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>START URL</span>
-                  <input value={startUrl} onChange={(e) => setStartUrl(e.target.value)} placeholder="https://..." className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]" style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }} />
+                  <input
+                    value={startUrl}
+                    onChange={(e) => setStartUrl(e.target.value)}
+                    disabled={target === 'desktop_vm'}
+                    placeholder={target === 'desktop_vm' ? 'N/A for Desktop VM' : 'https://...'}
+                    className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px] disabled:opacity-45"
+                    style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                  />
                 </label>
               </div>
+
+              <div className="space-y-1.5">
+                <span className="block font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                  TARGET ENVIRONMENT
+                </span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label="Target Environment">
+                  <button
+                    type="button"
+                    data-testid="teach-target-browser"
+                    onClick={() => setTarget('browser')}
+                    aria-pressed={target === 'browser'}
+                    className="flex items-start gap-2 p-2.5 border control-radius text-left cursor-pointer"
+                    style={{
+                      backgroundColor: target === 'browser' ? 'var(--accent-bg)' : 'var(--bg-input)',
+                      borderColor: target === 'browser' ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                    }}
+                  >
+                    <Globe className="w-4 h-4 shrink-0 mt-0.5" style={{ color: target === 'browser' ? 'var(--accent-primary)' : 'var(--text-muted)' }} />
+                    <div>
+                      <div className="font-mono-tech text-[10.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        Embedded Browser
+                      </div>
+                      <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                        Records clicks, inputs, and navigation inside the agent&apos;s isolated Playwright browser.
+                      </div>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="teach-target-desktop-vm"
+                    disabled={!supportsDesktopVm}
+                    onClick={() => {
+                      if (supportsDesktopVm) setTarget('desktop_vm');
+                    }}
+                    aria-pressed={target === 'desktop_vm'}
+                    title={!supportsDesktopVm ? 'Requires Isolated Desktop VM mode on the selected agent' : 'Record actions inside the Isolated Desktop VM'}
+                    className="flex items-start gap-2 p-2.5 border control-radius text-left cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    style={{
+                      backgroundColor: target === 'desktop_vm' ? 'var(--accent-bg)' : 'var(--bg-input)',
+                      borderColor: target === 'desktop_vm' ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                    }}
+                  >
+                    <Monitor className="w-4 h-4 shrink-0 mt-0.5" style={{ color: target === 'desktop_vm' ? 'var(--accent-primary)' : 'var(--text-muted)' }} />
+                    <div>
+                      <div className="font-mono-tech text-[10.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        Isolated Desktop VM
+                      </div>
+                      <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                        {supportsDesktopVm
+                          ? 'Wakes the Linux desktop VM and records desktop clicks, keys, and windows.'
+                          : 'Disabled — switch this agent to Isolated Desktop VM mode in Agent Settings to enable.'}
+                      </div>
+                    </div>
+                  </button>
+                </div>
+              </div>
+
               <div className="flex items-center justify-between gap-3 flex-wrap">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={headless} onChange={(e) => setHeadless(e.target.checked)} />
-                  <span style={{ color: 'var(--text-secondary)' }}>Record headlessly (otherwise opens visible Chrome/Edge window)</span>
-                </label>
+                {target === 'browser' ? (
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={headless} onChange={(e) => setHeadless(e.target.checked)} />
+                    <span style={{ color: 'var(--text-secondary)' }}>Record headlessly (otherwise opens visible Chrome/Edge window)</span>
+                  </label>
+                ) : (
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    Uses the agent&apos;s Isolated Desktop VM in live takeover mode.
+                  </span>
+                )}
                 <button type="submit" disabled={busy} className="inline-flex items-center gap-1.5 px-4 py-1.5 border control-radius font-mono-tech text-[10.5px] font-semibold cursor-pointer" style={{ backgroundColor: 'var(--status-danger-bg)', borderColor: 'var(--status-danger)', color: 'var(--status-danger-text)' }}>
                   <Circle className="w-3 h-3 fill-current" />
                   START RECORDING
@@ -257,6 +347,11 @@ export function TeachTaskModal({ open, agents, selectedAgentId, liveStep, onClos
                 <div key={r.id} className="px-2.5 py-1.5 border flex items-center justify-between gap-2 font-mono-tech text-[10px]" style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}>
                   <div className="truncate">
                     <span style={{ color: 'var(--text-primary)' }}>{r.name}</span>
+                    {r.target === 'desktop_vm' && (
+                      <span className="ml-2 px-1 py-0.5 border text-[9px]" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}>
+                        DESKTOP VM
+                      </span>
+                    )}
                     <span className="ml-2" style={{ color: r.status === 'saved' ? 'var(--status-success)' : 'var(--accent-primary)' }}>
                       [{r.status.toUpperCase()}{r.savedSkillFilename ? `: ${r.savedSkillFilename}` : ''}]
                     </span>

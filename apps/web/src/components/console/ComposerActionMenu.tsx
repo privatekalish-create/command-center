@@ -38,15 +38,15 @@ export function ComposerActionMenu({
     },
     {
       id: 'photo-library',
-      label: 'Photo Library',
-      hint: 'PNG, JPG, WebP, GIF',
+      label: 'Attach Image',
+      hint: 'Attach PNG, JPG, WebP, GIF to chat',
       icon: <ImageIcon className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />,
       onSelect: onInsertImage,
     },
     {
       id: 'save-workspace-photo',
-      label: 'Save Photo to Workspace',
-      hint: 'Store in photos/ folder',
+      label: 'Save Image to Workspace (photos/)',
+      hint: 'Store in workspace photos/ folder',
       icon: <FolderPlus className="w-4 h-4 shrink-0" style={{ color: 'var(--status-warning-text, #fbbf24)' }} />,
       onSelect: onSavePhotoToWorkspace,
     },
@@ -60,7 +60,7 @@ export function ComposerActionMenu({
     {
       id: 'teach',
       label: 'Teach a Task',
-      hint: 'Record browser workflow',
+      hint: 'Record browser or desktop VM workflow',
       icon: <Video className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />,
       onSelect: onTeachTask,
     },

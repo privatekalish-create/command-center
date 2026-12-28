@@ -16,6 +16,7 @@ import {
   generateLocalEndpointImage,
   generatePortraitFromPrompt,
   getPaletteById,
+  getPortraitTickIntervalMs,
   getSignaturePresetForAgent,
   hydrateMirroredPortrait,
   MAX_MIRRORED_PNG_BYTES,
@@ -345,6 +346,64 @@ function verifyLayerComposition(): void {
       );
     }
 
+    // Idle calm invariants (#98):
+    // - frames 0, 1, 3 are identical (zero head/crown/torso bob or horizontal sway)
+    // - frame 2 differs ONLY inside the eye-blink band (y = 17..20)
+    const idleFrames = sheet.idle;
+    assert.ok(
+      bytesEqual(idleFrames[0].rgba, idleFrames[1].rgba),
+      `${config.meta.presetId} idle[0] and idle[1] must be stationary/identical`,
+    );
+    assert.ok(
+      bytesEqual(idleFrames[0].rgba, idleFrames[3].rgba),
+      `${config.meta.presetId} idle[0] and idle[3] must be stationary/identical`,
+    );
+    let blinkEyeBandDiffs = 0;
+    for (let y = 0; y < PORTRAIT_NATIVE_SIZE; y++) {
+      for (let x = 0; x < PORTRAIT_NATIVE_SIZE; x++) {
+        const off = (y * PORTRAIT_NATIVE_SIZE + x) * 4;
+        const same =
+          idleFrames[0].rgba[off] === idleFrames[2].rgba[off] &&
+          idleFrames[0].rgba[off + 1] === idleFrames[2].rgba[off + 1] &&
+          idleFrames[0].rgba[off + 2] === idleFrames[2].rgba[off + 2] &&
+          idleFrames[0].rgba[off + 3] === idleFrames[2].rgba[off + 3];
+        if (!same) {
+          assert.ok(
+            y >= 17 && y <= 20,
+            `${config.meta.presetId} idle[2] changed outside eye-blink band at (${x},${y})`,
+          );
+          blinkEyeBandDiffs++;
+        }
+      }
+    }
+    assert.ok(
+      blinkEyeBandDiffs > 0,
+      `${config.meta.presetId} idle[2] must render eye blink inside y=17..20`,
+    );
+
+    // Working typing invariants (#98):
+    // - lower foreground typing region (y >= 38) animates across frames 0..3
+    // - differs from idle[0] in y >= 38 (keyboard/hands rendered)
+    const typingSignatures = new Set<string>();
+    const lowerStartOffset = 38 * PORTRAIT_NATIVE_SIZE * 4;
+    const idleLowerSig = Buffer.from(idleFrames[0].rgba.subarray(lowerStartOffset)).toString('base64');
+    for (let f = 0; f < PORTRAIT_FRAMES_PER_STATE; f++) {
+      const lowerSig = Buffer.from(
+        sheet.working[f].rgba.subarray(lowerStartOffset),
+      ).toString('base64');
+      typingSignatures.add(lowerSig);
+      assert.notEqual(
+        lowerSig,
+        idleLowerSig,
+        `${config.meta.presetId} working[${f}] lower region (y>=38) must show typing keyboard/hands vs idle`,
+      );
+    }
+    assert.equal(
+      typingSignatures.size,
+      PORTRAIT_FRAMES_PER_STATE,
+      `${config.meta.presetId} working frames 0..3 must animate distinct typing hand positions across y>=38`,
+    );
+
     // Distinct appearance across states (compare frame 1 across all 4 states)
     const stateSignatures = new Map<string, string>();
     for (const state of PORTRAIT_STATES) {
@@ -360,7 +419,21 @@ function verifyLayerComposition(): void {
     }
   }
 
-  pass('4. 48x48 layer composition', 'all 4 states x 4 frames validated for motion, states, and silhouette');
+  // Per-state tick cadence invariants (#98)
+  const idleFullMs = getPortraitTickIntervalMs('idle', 'full');
+  const workingFullMs = getPortraitTickIntervalMs('working', 'full');
+  assert.ok(
+    idleFullMs !== null && idleFullMs >= 1400 && idleFullMs <= 1600,
+    `Expected calm idle tick interval in 1400..1600ms, got ${idleFullMs}`,
+  );
+  assert.ok(
+    workingFullMs !== null && workingFullMs >= 180 && workingFullMs <= 220,
+    `Expected crisp working tick interval in 180..220ms, got ${workingFullMs}`,
+  );
+  assert.equal(getPortraitTickIntervalMs('idle', 'static'), null);
+  assert.equal(getPortraitTickIntervalMs('working', 'static'), null);
+
+  pass('4. 48x48 layer composition', 'all 4 states x 4 frames validated for calm idle, working typing animation, cadence, and silhouette');
 }
 
 function verifyQuantizationAndPngEncoding(): void {

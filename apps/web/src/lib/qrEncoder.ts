@@ -1,6 +1,6 @@
 /**
  * Zero-dependency pure TypeScript QR Code Model 2 encoder.
- * Supports Byte mode (UTF-8), versions 1–14, ECC level M,
+ * Supports Byte mode (UTF-8), versions 1–20, ECC level M,
  * Reed-Solomon error correction over GF(256), and ISO/IEC 18004 mask scoring.
  */
 
@@ -45,6 +45,18 @@ const VERSION_SPECS: readonly VersionSpec[] = [
   { ecPerBlock: 22, g1Blocks: 8, g1Data: 37, g2Blocks: 1, g2Data: 38, align: [6, 34, 62] },
   // v14 (73x73) - 365 data bytes
   { ecPerBlock: 24, g1Blocks: 4, g1Data: 40, g2Blocks: 5, g2Data: 41, align: [6, 26, 46, 66] },
+  // v15 (77x77) - 415 data bytes
+  { ecPerBlock: 24, g1Blocks: 5, g1Data: 41, g2Blocks: 5, g2Data: 42, align: [6, 26, 48, 70] },
+  // v16 (81x81) - 453 data bytes
+  { ecPerBlock: 28, g1Blocks: 7, g1Data: 45, g2Blocks: 3, g2Data: 46, align: [6, 26, 50, 74] },
+  // v17 (85x85) - 507 data bytes
+  { ecPerBlock: 28, g1Blocks: 10, g1Data: 46, g2Blocks: 1, g2Data: 47, align: [6, 30, 54, 78] },
+  // v18 (89x89) - 563 data bytes
+  { ecPerBlock: 26, g1Blocks: 9, g1Data: 43, g2Blocks: 4, g2Data: 44, align: [6, 30, 56, 82] },
+  // v19 (93x93) - 627 data bytes
+  { ecPerBlock: 26, g1Blocks: 3, g1Data: 44, g2Blocks: 11, g2Data: 45, align: [6, 30, 58, 86] },
+  // v20 (97x97) - 669 data bytes
+  { ecPerBlock: 26, g1Blocks: 3, g1Data: 41, g2Blocks: 13, g2Data: 42, align: [6, 34, 62, 90] },
 ];
 
 // GF(256) log/antilog tables with primitive polynomial 0x11d (x^8 + x^4 + x^3 + x^2 + 1)
@@ -105,7 +117,7 @@ function totalDataCodewords(spec: VersionSpec): number {
 function pickVersion(byteLen: number): number {
   for (let v = 1; v < VERSION_SPECS.length; v++) {
     const capBytes = totalDataCodewords(VERSION_SPECS[v]);
-    // 4-bit mode indicator + 8-bit (v1-9) or 16-bit (v10-14) length
+    // 4-bit mode indicator + 8-bit (v1-9) or 16-bit (v10-20) length
     const headerBits = 4 + (v <= 9 ? 8 : 16);
     const totalBits = headerBits + byteLen * 8;
     if (totalBits <= capBytes * 8) {
@@ -113,7 +125,7 @@ function pickVersion(byteLen: number): number {
     }
   }
   throw new Error(
-    `QR payload too large (${byteLen} bytes). Maximum for versions 1–14 at ECC level M is 362 bytes.`,
+    `QR payload too large (${byteLen} bytes). Maximum for versions 1–20 at ECC level M is 666 bytes.`,
   );
 }
 
@@ -149,7 +161,7 @@ function buildCodewords(bytes: Uint8Array, version: number): Uint8Array {
   const buf = new BitBuffer();
   // Byte mode indicator: 0100
   buf.append(0b0100, 4);
-  // Character count indicator: 8 bits (v1-9) or 16 bits (v10-14)
+  // Character count indicator: 8 bits (v1-9) or 16 bits (v10-20)
   buf.append(bytes.length, version <= 9 ? 8 : 16);
   for (let i = 0; i < bytes.length; i++) {
     buf.append(bytes[i], 8);

@@ -4,6 +4,21 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-28 — Wave 7 Release: 21 Issues & Features (ACP Context/Inbox, Desktop & Host Control, Tables/Inspector UX & Skills)
+### Added
+- **Isolated Desktop Introspection & Control (`#70`):** Added 6 `isolated_desktop`-gated `desktop_*` tools for window/screen inspection and control in `containerDesktopRuntime.ts` and `builtinTools.ts` (bringing the catalog to 112 built-in tools).
+- **Multi-Agent Channel, Inbox & Discovery Tools (`#82`, `#83`):** Added `channel_post_message`, `channel_read_messages`, `agent_archive_inbox`, `awaitReplyTimeoutMs`, rich peer metadata, tokenized `tool_search`, and `agent_message_delivery` SSE + durable delivery indicators replacing `qwake-*` queue pollution.
+- **Sidebar Context Menu, Tables Revamp & Dashboard Reordering (`#84`, `#85`, `#90`, `#92`):** Added sidebar right-click context menu & inline Quick Message (`RosterRail.tsx`), master-detail UX overhaul for `TablesModal.tsx`, scratch tables with `/api/tables/sweep`, and drag/button widget reordering in `DashboardView.tsx`.
+- **Learned/Taught Skills Lifecycle & Teach Target Selector (`#88`, `#100`):** Added Inspector **Approve & Keep** / inline **Edit** / **Delete** skill controls (`IntelDrawer.tsx`) and Browser vs. Isolated Desktop VM target selection in `TeachTaskModal.tsx` and `teachRecorder.ts`.
+- **Opt-In Host Desktop Control, Agent Import & Tier 1 Clarity (`#89`, `#91`, `#93`):** Added per-agent `allowHostDesktopControl` (`hostDesktopDriver.ts`) with fail-closed approval floors and Vault/API-key redaction, `POST /api/agents/import` (`agentImporter.ts`, OpenBot JSON + Markdown), and `"Sandboxed Host"` Tier 1 labeling.
+- **Vertical Inspector Flow & Calm Pixel Portraits (`#94`, `#98`):** Reflowed `IntelDrawer.tsx` into a vertical top-to-bottom layout and updated pixel-art portraits (`AgentAvatarIcon.tsx`, `pixelPortraits/`) with calm idle breathing and animated working typing states.
+- **Wave 7 Verification Suites (`verifyWave7Bugs.ts`, `verifyWave7Features.ts`, `verifyWave7Ui.ts`):** Added `verify:wave7-bugs` (5/5), `verify:wave7-features` (9/9), and `verify:wave7-ui` (Playwright desktop + mobile).
+
+### Fixed
+- **Session Context Meter & ACP Context Lifecycle (`#81`, `#96`):** Fixed session context meter breakdown and `messageCount`/`preview` consistency (`SessionHistoryModal.tsx`), fixed ACP `hasActivePersistentSession` single-colon key lookup, added `turn_total` context tracking with pre/post-turn auto-compact + session invalidation, and added `agent_get_context_status`.
+- **Mid-Turn Inbox Surfacing & Readable Peer Names (`#95`, `#97`):** Replaced raw `aim-...` IDs with human-readable peer names and surfaced busy-recipient mid-turn inbox messages across stateless and `acpToolBridge` loops with post-turn wake.
+- **Mobile/Tailscale Drawer Scroll, Exec Truncation Metadata & Webcam Capture (`#86`, `#87`, `#99`):** Fixed mobile/Tailscale drawer visibility & touch scrolling (synced to Capacitor Android), added explicit truncation metadata to `terminal_exec` / `desktop_exec`, and added `WebcamCaptureModal.tsx` with `getUserMedia` capture, workspace `photos/` upload, and media-track cleanup.
+
 ## [0.19.1] - 2026-12-28 — Dependency Security Remediation & Zod v4 Upgrade
 ### Fixed
 - **GitHub Dependabot Security Remediation (23 Alerts Resolved — 20 High, 3 Moderate):** Upgraded `zod` from `^3.25.76` to `^4.6.7`, added version-range-pinned npm `overrides` (`tar@^8.2.3`, `minimatch@^11.0.28` for `^9.0.3`/`^10.2.5`, `semver@^7.8.6` for `~7.7.3`) while preserving legacy Electron packaging trees (`minimatch@3/5`, `semver@5/6`), and regenerated `package-lock.json` to reach `0` open Dependabot alerts and `0` `npm audit` vulnerabilities.

@@ -7,7 +7,6 @@ import {
   KeyRound,
   Loader2,
   QrCode,
-  Radio,
   Server,
   ShieldCheck,
   Wifi,
@@ -28,6 +27,7 @@ import {
   SecureHostStore,
   triggerHaptic,
 } from '../../lib/mobileBridge.js';
+import { AppLogoIcon } from '../icons/BrandIcons.js';
 
 interface MobileOnboardingProps {
   onPaired: (profile: HostProfile) => void;
@@ -293,16 +293,7 @@ export function MobileOnboarding({ onPaired, onCancel, initialQrPayload }: Mobil
             </button>
           )}
           <div className="flex items-center gap-2">
-            <span
-              className="w-7 h-7 rounded-lg flex items-center justify-center border"
-              style={{
-                backgroundColor: 'var(--accent-bg)',
-                borderColor: 'color-mix(in srgb, var(--accent-primary) 35%, transparent)',
-                color: 'var(--accent-primary)',
-              }}
-            >
-              <Radio className="w-4 h-4" />
-            </span>
+            <AppLogoIcon className="w-6 h-6 rounded-md overflow-hidden" />
             <span className="text-[14px] font-semibold tracking-[-0.015em]">Command Center</span>
           </div>
         </div>

@@ -22,6 +22,10 @@
     <a href="#quick-start">Quick Start</a> ·
     <a href="./SECURITY.md">Security</a>
   </p>
+
+  <p>
+    <img src="./assets/banner.jpg" alt="Command Center — Windows 11 Host &amp; Isolated Linux VMs" width="100%" />
+  </p>
 </div>
 
 ![Command Center Obsidian Dark Workspace](./docs/screenshots/workspace-chat.png)

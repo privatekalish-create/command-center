@@ -269,17 +269,7 @@ export const TopStatusBar = memo(function TopStatusBar({
         </button>
 
         <div className="flex items-center gap-2 shrink-0">
-          <span
-            className="w-6 h-6 rounded-md flex items-center justify-center border shrink-0"
-            style={{
-              backgroundColor: 'var(--bg-panel)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--accent-primary)',
-              boxShadow: 'var(--highlight-top)',
-            }}
-          >
-            <AppLogoIcon className="w-3.5 h-3.5" />
-          </span>
+          <AppLogoIcon className="w-6 h-6 rounded-md overflow-hidden object-contain shrink-0" />
           <span
             className="font-display text-[13px] font-semibold tracking-[-0.015em] whitespace-nowrap hidden sm:inline"
             style={{ color: 'var(--text-primary)' }}

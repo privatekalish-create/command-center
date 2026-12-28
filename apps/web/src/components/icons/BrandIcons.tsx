@@ -1,27 +1,8 @@
 // Clean modern neutral geometric icons.
 
 export function AppLogoIcon({ className = 'w-6 h-6' }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
-      <rect
-        x="3"
-        y="3"
-        width="26"
-        height="26"
-        rx="7"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        fill="currentColor"
-        fillOpacity="0.12"
-      />
-      <path d="M11 11L16 16L21 11M11 21L16 16L21 21" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx="11" cy="11" r="2.1" fill="currentColor" />
-      <circle cx="21" cy="11" r="2.1" fill="currentColor" />
-      <circle cx="11" cy="21" r="2.1" fill="currentColor" />
-      <circle cx="21" cy="21" r="2.1" fill="currentColor" />
-      <circle cx="16" cy="16" r="2.5" fill="currentColor" />
-    </svg>
-  );
+  const resolvedClassName = className.includes('object-') ? className : `object-contain ${className}`;
+  return <img src="/brand-icon.png" alt="" aria-hidden="true" className={resolvedClassName} />;
 }
 
 export function SoulIcon({ className = 'w-4 h-4' }: { className?: string }) {

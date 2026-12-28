@@ -4,7 +4,10 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const assetsDir = path.resolve(__dirname, '..', 'assets');
+const desktopRoot = path.resolve(__dirname, '..');
+const repoRoot = path.resolve(desktopRoot, '..', '..');
+const sourcePngPath = path.join(repoRoot, 'assets', 'icon-source.png');
+const assetsDir = path.join(desktopRoot, 'assets');
 fs.mkdirSync(assetsDir, { recursive: true });
 
 // CRC32 table for valid PNG chunks
@@ -35,6 +38,94 @@ function pngChunk(type, data) {
   return Buffer.concat([len, typeBuf, data, crcBuf]);
 }
 
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function decodePngRgba(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (buf.length < 8 || !buf.subarray(0, 8).equals(sig)) {
+    throw new Error(`Invalid PNG signature: ${filePath}`);
+  }
+
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  const idatChunks = [];
+
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const data = buf.subarray(offset + 8, offset + 8 + length);
+    offset += 12 + length;
+
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+      interlace = data[12];
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+  }
+
+  if (bitDepth !== 8 || interlace !== 0 || (colorType !== 6 && colorType !== 2)) {
+    throw new Error(
+      `Unsupported PNG format in ${filePath}: bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace}`,
+    );
+  }
+
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+  const raw = Buffer.alloc(height * stride);
+
+  let inPos = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = inflated[inPos++];
+    const rowStart = y * stride;
+    const prevRowStart = (y - 1) * stride;
+    for (let x = 0; x < stride; x++) {
+      const byte = inflated[inPos++];
+      const a = x >= bpp ? raw[rowStart + x - bpp] : 0;
+      const b = y > 0 ? raw[prevRowStart + x] : 0;
+      const c = y > 0 && x >= bpp ? raw[prevRowStart + x - bpp] : 0;
+      let val = byte;
+      if (filter === 1) val = (byte + a) & 0xff;
+      else if (filter === 2) val = (byte + b) & 0xff;
+      else if (filter === 3) val = (byte + ((a + b) >>> 1)) & 0xff;
+      else if (filter === 4) val = (byte + paethPredictor(a, b, c)) & 0xff;
+      raw[rowStart + x] = val;
+    }
+  }
+
+  if (colorType === 6) {
+    return { width, height, data: raw };
+  }
+
+  const rgba = Buffer.alloc(width * height * 4);
+  for (let i = 0, j = 0; i < width * height * 3; i += 3, j += 4) {
+    rgba[j] = raw[i];
+    rgba[j + 1] = raw[i + 1];
+    rgba[j + 2] = raw[i + 2];
+    rgba[j + 3] = 255;
+  }
+  return { width, height, data: rgba };
+}
+
 function encodePng(width, height, rgba) {
   const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
   const ihdr = Buffer.alloc(13);
@@ -42,9 +133,9 @@ function encodePng(width, height, rgba) {
   ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8; // bit depth
   ihdr[9] = 6; // RGBA
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
+  ihdr[10] = 0; // compression
+  ihdr[11] = 0; // filter
+  ihdr[12] = 0; // interlace: none
 
   const stride = width * 4;
   const raw = Buffer.alloc((stride + 1) * height);
@@ -56,121 +147,70 @@ function encodePng(width, height, rgba) {
   return Buffer.concat([signature, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
 }
 
-function blend(dst, r, g, b, a) {
-  if (a <= 0) return;
-  const sa = Math.min(1, Math.max(0, a));
-  const da = dst[3] / 255;
-  const outA = sa + da * (1 - sa);
-  if (outA <= 0) return;
-  dst[0] = Math.round((r * sa + dst[0] * da * (1 - sa)) / outA);
-  dst[1] = Math.round((g * sa + dst[1] * da * (1 - sa)) / outA);
-  dst[2] = Math.round((b * sa + dst[2] * da * (1 - sa)) / outA);
-  dst[3] = Math.round(outA * 255);
-}
+// Premultiplied-alpha box/area downsampler (falls back smoothly to bilinear for non-downscale ratios)
+function downsamplePremultiplied(src, dstW, dstH) {
+  if (src.width === dstW && src.height === dstH) {
+    return Buffer.from(src.data);
+  }
 
-// Modern neutral app icon:
-// Rounded slate tile + crisp blue hairline border + white geometric hub/chevron mark + green status dot.
-function sdRoundedBox(px, py, bx, by, r) {
-  const qx = Math.abs(px) - bx + r;
-  const qy = Math.abs(py) - by + r;
-  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
-}
+  const dst = Buffer.alloc(dstW * dstH * 4);
+  const scaleX = src.width / dstW;
+  const scaleY = src.height / dstH;
 
-function sdSegment(px, py, ax, ay, bx, by) {
-  const pax = px - ax, pay = py - ay;
-  const bax = bx - ax, bay = by - ay;
-  const h = Math.max(0, Math.min(1, (pax * bax + pay * bay) / (bax * bax + bay * bay)));
-  return Math.hypot(pax - bax * h, pay - bay * h);
-}
+  for (let dy = 0; dy < dstH; dy++) {
+    const sy0 = dy * scaleY;
+    const sy1 = (dy + 1) * scaleY;
+    const iy0 = Math.floor(sy0);
+    const iy1 = Math.min(src.height - 1, Math.floor(sy1 - 1e-6));
 
-function samplePixel(nx, ny) {
-  const dst = [0, 0, 0, 0];
-  const tileD = sdRoundedBox(nx, ny, 0.9, 0.9, 0.24);
-  if (tileD <= 0) {
-    // Clean dark slate gradient (#0f172a -> #1e293b)
-    const t = (ny + 1) * 0.5;
-    blend(dst, 15 + 15 * (1 - t), 23 + 18 * (1 - t), 42 + 17 * (1 - t), 1);
+    for (let dx = 0; dx < dstW; dx++) {
+      const sx0 = dx * scaleX;
+      const sx1 = (dx + 1) * scaleX;
+      const ix0 = Math.floor(sx0);
+      const ix1 = Math.min(src.width - 1, Math.floor(sx1 - 1e-6));
 
-    // Subtle crisp blue border ring
-    if (tileD >= -0.065) {
-      blend(dst, 59, 130, 246, 0.85);
-    } else if (tileD >= -0.085) {
-      blend(dst, 148, 163, 184, 0.2);
+      let rAcc = 0;
+      let gAcc = 0;
+      let bAcc = 0;
+      let aAcc = 0;
+      let wAcc = 0;
+
+      for (let sy = iy0; sy <= iy1; sy++) {
+        const wy = Math.min(sy + 1, sy1) - Math.max(sy, sy0);
+        if (wy <= 0) continue;
+        const rowOffset = sy * src.width;
+        for (let sx = ix0; sx <= ix1; sx++) {
+          const wx = Math.min(sx + 1, sx1) - Math.max(sx, sx0);
+          if (wx <= 0) continue;
+          const w = wx * wy;
+          const si = (rowOffset + sx) * 4;
+          const sa = src.data[si + 3] / 255;
+          rAcc += src.data[si] * sa * w;
+          gAcc += src.data[si + 1] * sa * w;
+          bAcc += src.data[si + 2] * sa * w;
+          aAcc += sa * w;
+          wAcc += w;
+        }
+      }
+
+      const di = (dy * dstW + dx) * 4;
+      if (wAcc <= 0 || aAcc <= 1e-6) {
+        dst[di] = 0;
+        dst[di + 1] = 0;
+        dst[di + 2] = 0;
+        dst[di + 3] = 0;
+        continue;
+      }
+
+      const outA = Math.min(1, Math.max(0, aAcc / wAcc));
+      dst[di] = Math.min(255, Math.max(0, Math.round(rAcc / aAcc)));
+      dst[di + 1] = Math.min(255, Math.max(0, Math.round(gAcc / aAcc)));
+      dst[di + 2] = Math.min(255, Math.max(0, Math.round(bAcc / aAcc)));
+      dst[di + 3] = Math.min(255, Math.max(0, Math.round(outA * 255)));
     }
-  }
-
-  // Subtle central hub lines (connected command node motif)
-  const nodes = [
-    [-0.36, -0.34],
-    [0.36, -0.34],
-    [-0.36, 0.34],
-    [0.36, 0.34],
-  ];
-  for (const [cx, cy] of nodes) {
-    const lineD = sdSegment(nx, ny, 0, 0, cx, cy);
-    if (lineD <= 0.055) {
-      blend(dst, 96, 165, 250, 0.92);
-    }
-  }
-  for (const [cx, cy] of nodes) {
-    const nodeD = Math.hypot(nx - cx, ny - cy);
-    if (nodeD <= 0.13) {
-      blend(dst, 241, 245, 249, 1);
-    }
-  }
-
-  // Center white hub ring + blue core
-  const centerD = Math.hypot(nx, ny);
-  if (centerD <= 0.18) {
-    blend(dst, 248, 250, 252, 1);
-  }
-  if (centerD <= 0.085) {
-    blend(dst, 37, 99, 235, 1);
-  }
-
-  // Small emerald online indicator dot (bottom-right)
-  const dotD = Math.hypot(nx - 0.58, ny - 0.58);
-  if (dotD <= 0.135) {
-    blend(dst, 15, 23, 42, 1);
-  }
-  if (dotD <= 0.095) {
-    blend(dst, 34, 197, 94, 1);
   }
 
   return dst;
-}
-
-function renderIcon(size) {
-  const rgba = Buffer.alloc(size * size * 4);
-  const samples = size >= 64 ? 3 : 4; // super-sampled anti-aliasing
-  const invSamples = 1 / (samples * samples);
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      let rAcc = 0, gAcc = 0, bAcc = 0, aAcc = 0;
-      for (let sy = 0; sy < samples; sy++) {
-        for (let sx = 0; sx < samples; sx++) {
-          const nx = ((x + (sx + 0.5) / samples) / size) * 2 - 1;
-          const ny = ((y + (sy + 0.5) / samples) / size) * 2 - 1;
-          const px = samplePixel(nx, ny);
-          const a = px[3] / 255;
-          rAcc += px[0] * a;
-          gAcc += px[1] * a;
-          bAcc += px[2] * a;
-          aAcc += a;
-        }
-      }
-      const outA = aAcc * invSamples;
-      const idx = (y * size + x) * 4;
-      if (outA > 0) {
-        rgba[idx] = Math.round((rAcc * invSamples) / outA);
-        rgba[idx + 1] = Math.round((gAcc * invSamples) / outA);
-        rgba[idx + 2] = Math.round((bAcc * invSamples) / outA);
-        rgba[idx + 3] = Math.round(outA * 255);
-      }
-    }
-  }
-  return encodePng(size, size, rgba);
 }
 
 function buildIco(entries) {
@@ -197,10 +237,20 @@ function buildIco(entries) {
   return Buffer.concat([header, dir, ...entries.map((e) => e.png)]);
 }
 
-const sizes = [256, 64, 48, 32, 16];
-const rendered = sizes.map((size) => ({ size, png: renderIcon(size) }));
+if (!fs.existsSync(sourcePngPath)) {
+  throw new Error(`Master icon not found at ${sourcePngPath}`);
+}
 
-fs.writeFileSync(path.join(assetsDir, 'icon.png'), rendered[0].png);
+const source = decodePngRgba(sourcePngPath);
+const sizes = [256, 128, 64, 48, 32, 16];
+const rendered = sizes.map((size) => ({
+  size,
+  png: encodePng(size, size, downsamplePremultiplied(source, size, size)),
+}));
+
+fs.writeFileSync(path.join(assetsDir, 'icon.png'), rendered.find((e) => e.size === 256).png);
 fs.writeFileSync(path.join(assetsDir, 'tray.png'), rendered.find((e) => e.size === 32).png);
 fs.writeFileSync(path.join(assetsDir, 'icon.ico'), buildIco(rendered));
-console.log('[ICON] Generated icon.png (256), tray.png (32), icon.ico (256/64/48/32/16)');
+console.log(
+  `[ICON] Generated icon.png (256), tray.png (32), icon.ico (${sizes.join('/')}) from ${path.relative(repoRoot, sourcePngPath)}`,
+);

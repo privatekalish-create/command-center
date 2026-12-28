@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Generates Android adaptive launcher icons and obsidian (#090a0d) splash screens
- * from apps/desktop/assets/icon.png using pure Node.js (zero external dependencies).
+ * from assets/icon-source.png (falling back to apps/desktop/assets/icon.png)
+ * using pure Node.js (zero external dependencies).
  *
  * Outputs:
  *   - mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/ic_launcher.png
@@ -22,7 +23,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const mobileRoot = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(mobileRoot, '..', '..');
-const srcIconPath = path.join(repoRoot, 'apps', 'desktop', 'assets', 'icon.png');
+const masterIconPath = path.join(repoRoot, 'assets', 'icon-source.png');
+const fallbackIconPath = path.join(repoRoot, 'apps', 'desktop', 'assets', 'icon.png');
+const srcIconPath = fs.existsSync(masterIconPath) ? masterIconPath : fallbackIconPath;
 const resDir = path.join(mobileRoot, 'android', 'app', 'src', 'main', 'res');
 
 const BG_COLOR = [0x09, 0x0a, 0x0d, 0xff]; // #090a0d obsidian
@@ -239,6 +242,78 @@ function resizeBilinear(src, dstW, dstH) {
   return { width: dstW, height: dstH, data: dst };
 }
 
+function downsamplePremultiplied(src, dstW, dstH) {
+  if (src.width === dstW && src.height === dstH) {
+    return { width: dstW, height: dstH, data: Buffer.from(src.data) };
+  }
+
+  const dst = Buffer.alloc(dstW * dstH * 4);
+  const scaleX = src.width / dstW;
+  const scaleY = src.height / dstH;
+
+  for (let dy = 0; dy < dstH; dy++) {
+    const sy0 = dy * scaleY;
+    const sy1 = (dy + 1) * scaleY;
+    const iy0 = Math.floor(sy0);
+    const iy1 = Math.min(src.height - 1, Math.floor(sy1 - 1e-6));
+
+    for (let dx = 0; dx < dstW; dx++) {
+      const sx0 = dx * scaleX;
+      const sx1 = (dx + 1) * scaleX;
+      const ix0 = Math.floor(sx0);
+      const ix1 = Math.min(src.width - 1, Math.floor(sx1 - 1e-6));
+
+      let rAcc = 0;
+      let gAcc = 0;
+      let bAcc = 0;
+      let aAcc = 0;
+      let wAcc = 0;
+
+      for (let sy = iy0; sy <= iy1; sy++) {
+        const wy = Math.min(sy + 1, sy1) - Math.max(sy, sy0);
+        if (wy <= 0) continue;
+        const rowOffset = sy * src.width;
+        for (let sx = ix0; sx <= ix1; sx++) {
+          const wx = Math.min(sx + 1, sx1) - Math.max(sx, sx0);
+          if (wx <= 0) continue;
+          const w = wx * wy;
+          const si = (rowOffset + sx) * 4;
+          const sa = src.data[si + 3] / 255;
+          rAcc += src.data[si] * sa * w;
+          gAcc += src.data[si + 1] * sa * w;
+          bAcc += src.data[si + 2] * sa * w;
+          aAcc += sa * w;
+          wAcc += w;
+        }
+      }
+
+      const di = (dy * dstW + dx) * 4;
+      if (wAcc <= 0 || aAcc <= 1e-6) {
+        dst[di] = 0;
+        dst[di + 1] = 0;
+        dst[di + 2] = 0;
+        dst[di + 3] = 0;
+        continue;
+      }
+
+      const outA = Math.min(1, Math.max(0, aAcc / wAcc));
+      dst[di] = Math.min(255, Math.max(0, Math.round(rAcc / aAcc)));
+      dst[di + 1] = Math.min(255, Math.max(0, Math.round(gAcc / aAcc)));
+      dst[di + 2] = Math.min(255, Math.max(0, Math.round(bAcc / aAcc)));
+      dst[di + 3] = Math.min(255, Math.max(0, Math.round(outA * 255)));
+    }
+  }
+
+  return { width: dstW, height: dstH, data: dst };
+}
+
+function resizeImage(src, dstW, dstH) {
+  if (dstW <= src.width && dstH <= src.height) {
+    return downsamplePremultiplied(src, dstW, dstH);
+  }
+  return resizeBilinear(src, dstW, dstH);
+}
+
 function compositeCenter(canvas, icon) {
   const ox = Math.floor((canvas.width - icon.width) / 2);
   const oy = Math.floor((canvas.height - icon.height) / 2);
@@ -334,7 +409,7 @@ for (const spec of mipmapSpecs) {
 
   // Legacy square (rounded corners) launcher icon
   const iconSize = Math.round(spec.legacy * 0.78);
-  const scaledLegacy = resizeBilinear(src, iconSize, iconSize);
+  const scaledLegacy = resizeImage(src, iconSize, iconSize);
   const square = createCanvas(spec.legacy, spec.legacy, BG_COLOR);
   compositeCenter(square, scaledLegacy);
   applyRoundedRectMask(square, 0.22);
@@ -348,7 +423,7 @@ for (const spec of mipmapSpecs) {
 
   // Adaptive icon foreground (centered within 66% safe zone of 108dp canvas)
   const fgIconSize = Math.round(spec.adaptive * 0.56);
-  const scaledFg = resizeBilinear(src, fgIconSize, fgIconSize);
+  const scaledFg = resizeImage(src, fgIconSize, fgIconSize);
   const fg = createCanvas(spec.adaptive, spec.adaptive, [0, 0, 0, 0]);
   compositeCenter(fg, scaledFg);
   writePng(path.join(dir, 'ic_launcher_foreground.png'), fg);
@@ -393,7 +468,7 @@ const splashSpecs = [
 
 for (const spec of splashSpecs) {
   const logoSize = Math.round(Math.min(spec.width, spec.height) * 0.24);
-  const scaledLogo = resizeBilinear(src, logoSize, logoSize);
+  const scaledLogo = resizeImage(src, logoSize, logoSize);
   const splash = createCanvas(spec.width, spec.height, BG_COLOR);
   compositeCenter(splash, scaledLogo);
   writePng(path.join(resDir, spec.folder, 'splash.png'), splash);

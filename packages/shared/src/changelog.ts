@@ -9,9 +9,27 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.18.0';
+export const APP_VERSION = '0.18.1';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.18.1',
+    date: '2026-12-27',
+    title: 'Wave 6 Desktop VM Fixes, Android Companion APK & Safe LAN Pairing',
+    changes: {
+      fixed: [
+        '**VM Engine One-Click Recovery & Auto-Refresh UI (`#67`):** Deduplicated concurrent engine starts in `Tier2OciSelector` and `ContainerDesktopRuntime`, added readiness polling with refreshed `health` and `sandboxSnapshot` on `POST /api/environments/engine/start`, added opt-in `{ autoStartEngine: true }` on `POST /api/desktops/:agentId/wake`, added header `Start Engine` + offline card `Start & Wake` / `Start / Recover Engine` with progress spinner in `LiveDesktopPanel`, and added top-level `START / RECOVER ENGINE` + offline banner above Tier 1 + loading/auto-refresh state in `GlobalSettingsModal > Environments`.',
+        '**VM tint2 Chromium Launcher Zygote Crash (`#68`):** Added `/usr/local/bin/chromium` wrapper (`--no-sandbox --test-type --disable-gpu --disable-software-rasterizer --password-store=basic --disable-dev-shm-usage --no-first-run --no-default-browser-check --user-data-dir`), symlinked `chromium-browser`, patched `/usr/share/applications/chromium.desktop`, and updated `entrypoint.sh` to invoke `/usr/bin/chromium` directly.',
+        '**`terminal_exec` Isolated VM Boundary Clarity (`#69`):** Updated static tool descriptions, returned `cwd` + `runtimeKind` from `terminal_exec` / `desktop_exec`, tailored `terminal_exec` per agent mode in `ToolRegistry.listAllowedToolsForAgent()`, and documented the container `/home/agent` vs host `files/` + `attachment_*` boundary in `ContextBuilder`.',
+        '**Startup Wake Button Visibility & `agent_updated` Desktop Sync (`#71`):** Added startup/lazy engine health probing (`ensureInitialHealthChecked()`) and `syncAgentDesktopState()` on `POST/PATCH /api/agents`, `GET /api/desktops`, `GET /api/desktops/:agentId`, and `/ws/desktop/:agentId`, plus SSE `agent_updated` desktop list refresh & stale-entry pruning in `App.tsx`.',
+        '**Electron Restart Deadlock & Multi-Interface QR Capacity:** Forcefully closed idle/active HTTP connections on daemon shutdown with timeout so open SSE/WebSocket clients never deadlock restarts, and extended the QR encoder to versions 1–20 (`666B` ECC-M) for multi-interface pairing payloads.',
+      ],
+      added: [
+        '**Capacitor 7 Android Companion APK, Safe LAN Bind & Tailscale Pairing:** Added `apps/mobile/` Capacitor 7 Android companion prototype, QR pairing with per-device tokens, Tailscale & safe LAN bind enforcement (HTTP 400 without Remote Bearer Auth; reverts to `127.0.0.1` when disabled), foldable drawer docking, cold deep links, and Android APK CI workflow.',
+        '**Wave 6 Bug Verification Suite (`verifyWave6Bugs.ts`):** Added `npm run verify:wave6-bugs` (4/4 checks covering `#67`, `#68`, `#69`, `#71`).',
+      ],
+    },
+  },
   {
     version: '0.18.0',
     date: '2026-12-27',

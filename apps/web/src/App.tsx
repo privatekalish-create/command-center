@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   APP_VERSION,
   CHANGELOG,
@@ -101,7 +101,12 @@ import {
   upsertHostProfile,
   type HostProfile,
 } from './lib/hostProfiles.js';
-import { isNativeAndroid, setDarkStatusBar, subscribeAppLifecycle } from './lib/mobileBridge.js';
+import {
+  consumePendingDeepLink,
+  isNativeAndroid,
+  setDarkStatusBar,
+  subscribeAppLifecycle,
+} from './lib/mobileBridge.js';
 import { applyAppearanceSettings } from './lib/themeEngine.js';
 import type { DesktopUpdateState } from './types/desktop.js';
 
@@ -141,6 +146,20 @@ export function App() {
   const [probingHostId, setProbingHostId] = useState<string | null>(null);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [pendingDeepLinkPair, setPendingDeepLinkPair] = useState<string | null>(null);
+  const lastHandledDeepLinkRef = useRef<{ url: string; at: number } | null>(null);
+
+  const handlePairingDeepLink = useCallback((rawUrl: string) => {
+    const trimmed = rawUrl.trim();
+    if (!trimmed.toLowerCase().startsWith('commandcenter://pair')) return;
+    const now = Date.now();
+    const prev = lastHandledDeepLinkRef.current;
+    if (prev && prev.url === trimmed && now - prev.at < 1500) {
+      return;
+    }
+    lastHandledDeepLinkRef.current = { url: trimmed, at: now };
+    setPendingDeepLinkPair(trimmed);
+    setOnboardingOpen(true);
+  }, []);
 
   const [connected, setConnected] = useState(false);
   const [authState, setAuthState] = useState<'checking' | 'ready' | 'login_required' | 'onboarding'>('checking');
@@ -519,14 +538,24 @@ export function App() {
     );
   }, [activeHostId, hostProfiles]);
 
+  // Consume cold-launch pairing deep link buffered before JS mounted
+  useEffect(() => {
+    let cancelled = false;
+    void consumePendingDeepLink().then((url) => {
+      if (!cancelled && url) {
+        handlePairingDeepLink(url);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [handlePairingDeepLink]);
+
   // Android hardware Back button stack + deep link pairing + foreground resume
   useEffect(() => {
     return subscribeAppLifecycle({
       onAppUrlOpen: (url) => {
-        if (url.toLowerCase().startsWith('commandcenter://pair')) {
-          setPendingDeepLinkPair(url);
-          setOnboardingOpen(true);
-        }
+        handlePairingDeepLink(url);
       },
       onResume: () => {
         void setDarkStatusBar();
@@ -2164,9 +2193,10 @@ export function App() {
     </div>
   );
 
-  const intelDrawerNode = (
+  const renderIntelDrawer = (docked: boolean) => (
     <IntelDrawer
       open={isDesktopLayout ? intelOpen : true}
+      docked={docked}
       activeTab={intelTab}
       onTabChange={setIntelTab}
       onClose={() => setIntelOpen(false)}
@@ -2312,7 +2342,7 @@ export function App() {
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {rosterRailNode}
         {dashboardViewNode ?? operationsConsoleNode}
-        {intelDrawerNode}
+        {renderIntelDrawer(false)}
       </div>
       </div>
       ) : (
@@ -2338,7 +2368,7 @@ export function App() {
           chatNode={operationsConsoleNode}
           dashboardNode={dashboardViewNode}
           liveViewNode={mobileLiveViewNode}
-          intelPaneNode={intelDrawerNode}
+          intelPaneNode={renderIntelDrawer(true)}
           approvalsNode={
             <MobileApprovalsJobsView
               agents={agents}

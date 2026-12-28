@@ -94,9 +94,23 @@ export function loadConfig(overrides?: {
   };
 }
 
+export function readPersistedBindHost(config: DaemonConfig): string {
+  if (fs.existsSync(config.configPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(config.configPath, 'utf-8')) as PersistedConfigFile;
+      if (typeof parsed.host === 'string' && parsed.host.trim().length > 0) {
+        return parsed.host.trim();
+      }
+    } catch {
+      // fall through to runtime host
+    }
+  }
+  return config.host || '127.0.0.1';
+}
+
 export function persistRemoteAccessConfig(
   config: DaemonConfig,
-  next: { enabled: boolean; bearerToken: string },
+  next: { enabled: boolean; bearerToken: string; host?: string },
 ): void {
   let existing: PersistedConfigFile = {};
   if (fs.existsSync(config.configPath)) {
@@ -106,9 +120,15 @@ export function persistRemoteAccessConfig(
       existing = {};
     }
   }
+  const nextHost =
+    typeof next.host === 'string' && next.host.trim().length > 0
+      ? next.host.trim()
+      : typeof existing.host === 'string' && existing.host.trim().length > 0
+        ? existing.host.trim()
+        : config.host;
   const updated: PersistedConfigFile = {
     ...existing,
-    host: existing.host ?? config.host,
+    host: nextHost,
     port: existing.port ?? config.port,
     healthCheckIntervalMs: existing.healthCheckIntervalMs ?? config.healthCheckIntervalMs,
     remoteAccess: {

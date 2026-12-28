@@ -27,6 +27,7 @@ export interface CommandCenterDesktopBridge {
   appVersion: string;
   openDataFolder: () => Promise<void>;
   openInBrowser: () => Promise<void>;
+  restartApp?: () => Promise<void>;
   getUpdateState?: () => Promise<DesktopUpdateState | null>;
   checkForUpdates?: () => Promise<DesktopUpdateState | null>;
   installUpdate?: () => Promise<boolean>;

@@ -1,18 +1,27 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { PairedDeviceRecord, PairingSessionResponse } from '@command-center/shared';
+import type {
+  PairedDeviceRecord,
+  PairingSessionResponse,
+  RemoteAccessSettings,
+} from '@command-center/shared';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Link2,
   RefreshCw,
+  RotateCw,
   ShieldAlert,
   Smartphone,
   Trash2,
+  Wifi,
 } from 'lucide-react';
-import { api } from '../../lib/api.js';
+import { api, setAuthToken } from '../../lib/api.js';
 import { renderQrSvg } from '../../lib/qrEncoder.js';
 
 interface MobilePairingCardProps {
+  remoteAccess?: RemoteAccessSettings | null;
+  onRemoteAccessUpdated?: (settings: RemoteAccessSettings) => void;
   onNotice?: (message: string) => void;
   onError?: (message: string) => void;
 }
@@ -46,16 +55,48 @@ function formatManualCodeDisplay(code: string): string {
   return clean;
 }
 
-export function MobilePairingCard({ onNotice, onError }: MobilePairingCardProps) {
+export function MobilePairingCard({
+  remoteAccess: remoteAccessProp,
+  onRemoteAccessUpdated,
+  onNotice,
+  onError,
+}: MobilePairingCardProps) {
   const [session, setSession] = useState<PairingSessionResponse | null>(null);
   const [devices, setDevices] = useState<PairedDeviceRecord[]>([]);
+  const [localRemoteAccess, setLocalRemoteAccess] = useState<RemoteAccessSettings | null>(
+    remoteAccessProp ?? null,
+  );
   const [customPublicUrl, setCustomPublicUrl] = useState('');
   const [loadingSession, setLoadingSession] = useState(false);
   const [loadingDevices, setLoadingDevices] = useState(false);
+  const [enablingLan, setEnablingLan] = useState(false);
+  const [restartingApp, setRestartingApp] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const remoteAccess = remoteAccessProp !== undefined ? remoteAccessProp : localRemoteAccess;
+
+  useEffect(() => {
+    if (remoteAccessProp !== undefined) {
+      setLocalRemoteAccess(remoteAccessProp);
+    }
+  }, [remoteAccessProp]);
+
+  useEffect(() => {
+    if (remoteAccessProp !== undefined) return;
+    let cancelled = false;
+    void api
+      .getRemoteAccess()
+      .then((settings) => {
+        if (!cancelled) setLocalRemoteAccess(settings);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [remoteAccessProp]);
 
   const loadDevices = useCallback(async () => {
     setLoadingDevices(true);
@@ -157,6 +198,54 @@ export function MobilePairingCard({ onNotice, onError }: MobilePairingCardProps)
 
   const activeDevices = devices.filter((d) => !d.revokedAt);
 
+  const hasCustomHttpsUrl = /^https:\/\//i.test(customPublicUrl.trim());
+  const showLoopbackWarning = Boolean(
+    remoteAccess &&
+      remoteAccess.host === '127.0.0.1' &&
+      !remoteAccess.restartRequired &&
+      !hasCustomHttpsUrl,
+  );
+  const canRestartDesktop = typeof window.commandCenterDesktop?.restartApp === 'function';
+
+  const handleEnableLanAccess = async () => {
+    setEnablingLan(true);
+    setLocalError(null);
+    try {
+      const res = await api.updateRemoteAccess({ enabled: true, lanListen: true });
+      setLocalRemoteAccess(res.settings);
+      onRemoteAccessUpdated?.(res.settings);
+      if (res.generatedToken) {
+        setAuthToken(res.generatedToken);
+      }
+      await generateSession();
+      onNotice?.(
+        res.settings.restartRequired
+          ? `LAN access & remote auth enabled. Restart Command Center to bind 0.0.0.0:${res.settings.port}. If Windows Defender Firewall prompts, allow TCP port ${res.settings.port} on Private networks.`
+          : `LAN access & remote auth enabled on 0.0.0.0:${res.settings.port}. If Windows Defender Firewall prompts, allow TCP port ${res.settings.port} on Private networks.`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLocalError(msg);
+      onError?.(msg);
+    } finally {
+      setEnablingLan(false);
+    }
+  };
+
+  const handleRestartApp = async () => {
+    if (!window.commandCenterDesktop?.restartApp) return;
+    setRestartingApp(true);
+    setLocalError(null);
+    try {
+      await window.commandCenterDesktop.restartApp();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLocalError(msg);
+      onError?.(msg);
+      setRestartingApp(false);
+    }
+  };
+
   return (
     <div
       data-testid="mobile-pairing-card"
@@ -235,6 +324,109 @@ export function MobilePairingCard({ onNotice, onError }: MobilePairingCardProps)
         >
           <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
           <span>{localError}</span>
+        </div>
+      )}
+
+      {showLoopbackWarning && remoteAccess && (
+        <div
+          data-testid="lan-access-callout"
+          className="p-3 border control-radius space-y-2"
+          style={{
+            backgroundColor: 'var(--status-warning-bg)',
+            borderColor: 'var(--status-warning-border)',
+            color: 'var(--status-warning-text)',
+          }}
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0 flex-1">
+              <div className="font-mono-tech text-[10.5px] font-semibold tracking-wider">
+                LOOPBACK ONLY ({remoteAccess.host}:{remoteAccess.port})
+              </div>
+              <p className="text-[11px] leading-snug">
+                Command Center is currently listening on <code>127.0.0.1</code> only — reachable on
+                this PC or via Tailscale Serve, not directly over LAN Wi-Fi.
+              </p>
+              {remoteAccess.lanListen && (
+                <p className="text-[10.5px] opacity-90">
+                  If Windows Defender Firewall prompts, allow TCP port{' '}
+                  <strong>{remoteAccess.port}</strong> on <strong>Private</strong> networks.
+                </p>
+              )}
+            </div>
+          </div>
+          {!remoteAccess.lanListen && (
+            <div className="flex items-center gap-2 flex-wrap pl-6">
+              <button
+                type="button"
+                disabled={enablingLan}
+                onClick={() => void handleEnableLanAccess()}
+                data-testid="enable-lan-access-btn"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                style={{
+                  backgroundColor: 'var(--accent-primary)',
+                  borderColor: 'var(--accent-primary)',
+                  color: '#090a0d',
+                }}
+              >
+                <Wifi className={`w-3.5 h-3.5 ${enablingLan ? 'animate-pulse' : ''}`} />
+                {enablingLan ? 'ENABLING...' : 'ENABLE LAN ACCESS & REMOTE AUTH'}
+              </button>
+              <span className="text-[10px] opacity-90">
+                Allow TCP port {remoteAccess.port} on <strong>Private</strong> networks if Windows
+                Defender Firewall prompts.
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {remoteAccess?.restartRequired && (
+        <div
+          data-testid="restart-required-banner"
+          className="p-3 border control-radius flex items-center justify-between gap-3 flex-wrap"
+          style={{
+            backgroundColor: 'var(--status-warning-bg)',
+            borderColor: 'var(--status-warning-border)',
+            color: 'var(--status-warning-text)',
+          }}
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <RotateCw className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="text-[11px] leading-snug min-w-0">
+              <div className="font-mono-tech text-[10.5px] font-semibold">
+                RESTART REQUIRED TO APPLY {remoteAccess.configuredHost}:{remoteAccess.port}
+              </div>
+              <div className="opacity-90">
+                {canRestartDesktop
+                  ? `Currently bound to ${remoteAccess.host}:${remoteAccess.port}. Restart to apply the updated network binding.`
+                  : `Currently bound to ${remoteAccess.host}:${remoteAccess.port}. Restart the Command Center daemon to apply this change.`}
+              </div>
+              {remoteAccess.lanListen && (
+                <div className="text-[10px] opacity-90 mt-0.5">
+                  Allow TCP port <strong>{remoteAccess.port}</strong> on <strong>Private</strong>{' '}
+                  networks if Windows Defender Firewall prompts.
+                </div>
+              )}
+            </div>
+          </div>
+          {canRestartDesktop && (
+            <button
+              type="button"
+              disabled={restartingApp}
+              onClick={() => void handleRestartApp()}
+              data-testid="restart-lan-access-btn"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+              style={{
+                backgroundColor: 'var(--accent-primary)',
+                borderColor: 'var(--accent-primary)',
+                color: '#090a0d',
+              }}
+            >
+              <RotateCw className={`w-3.5 h-3.5 ${restartingApp ? 'animate-spin' : ''}`} />
+              {restartingApp ? 'RESTARTING...' : 'RESTART TO APPLY LAN ACCESS'}
+            </button>
+          )}
         </div>
       )}
 

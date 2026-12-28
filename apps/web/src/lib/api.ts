@@ -964,7 +964,7 @@ export const api = {
     ),
   getRemoteAccess: () =>
     apiFetch<{ settings: RemoteAccessSettings }>('/api/settings/remote-access').then((r) => r.settings),
-  updateRemoteAccess: (input: UpdateRemoteAccessInput) =>
+  updateRemoteAccess: (input: Partial<UpdateRemoteAccessInput>) =>
     apiFetch<{ settings: RemoteAccessSettings; generatedToken: string | null }>('/api/settings/remote-access', {
       method: 'POST',
       body: JSON.stringify(input),

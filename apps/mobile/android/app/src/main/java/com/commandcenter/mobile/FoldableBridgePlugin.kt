@@ -15,6 +15,7 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import kotlin.math.round
 
 /**
@@ -62,6 +63,14 @@ class FoldableBridgePlugin : Plugin() {
     fun getPosture(call: PluginCall) {
         val snapshot = buildSnapshot(latestLayoutInfo)
         call.resolve(snapshot)
+    }
+
+    @PluginMethod
+    fun consumePendingDeepLink(call: PluginCall) {
+        val url = MainActivity.consumePendingPairUrl()
+        val ret = JSObject()
+        ret.put("url", url ?: JSONObject.NULL)
+        call.resolve(ret)
     }
 
     private fun emitIfChanged(snapshot: JSObject) {

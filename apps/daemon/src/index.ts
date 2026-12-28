@@ -292,7 +292,23 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     await router.dispose();
     acpToolBridge.dispose();
     vaultService.dispose();
-    await app.close();
+    app.server?.closeIdleConnections?.();
+    const closePromise = app.close().catch(() => {});
+    const forceCloseTimer = setTimeout(() => {
+      app.server?.closeAllConnections?.();
+    }, 50);
+    forceCloseTimer.unref?.();
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timeoutHandle = setTimeout(() => {
+        app.server?.closeAllConnections?.();
+        resolve();
+      }, 3000);
+      timeoutHandle.unref?.();
+    });
+    await Promise.race([closePromise, timeoutPromise]);
+    clearTimeout(forceCloseTimer);
+    if (timeoutHandle) clearTimeout(timeoutHandle);
     store.close();
   };
 

@@ -131,6 +131,7 @@ export function GlobalSettingsModal({
   const [diskUsage, setDiskUsage] = useState<DiskUsageBreakdown | null>(null);
   const [remoteAccess, setRemoteAccess] = useState<RemoteAccessSettings | null>(null);
   const [remoteBusy, setRemoteBusy] = useState(false);
+  const [restartingApp, setRestartingApp] = useState(false);
   const [remoteGeneratedToken, setRemoteGeneratedToken] = useState<string | null>(null);
   const [engineHealth, setEngineHealth] = useState<ContainerEngineHealthStatus | null>(null);
   const [sandboxSnapshot, setSandboxSnapshot] = useState<SandboxRegistrySnapshot | null>(null);
@@ -1761,8 +1762,45 @@ export function GlobalSettingsModal({
                         </button>
                       </div>
                     </div>
-                    <div className="font-mono-tech text-[10.5px]" style={{ color: 'var(--text-secondary)' }}>
-                      Bound to <strong>{remoteAccess.host}:{remoteAccess.port}</strong> · Remote Bearer Auth: {remoteAccess.enabled ? 'ENABLED' : 'OFF (local loopback)'}
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="font-mono-tech text-[10.5px]" style={{ color: 'var(--text-secondary)' }}>
+                        Bound to <strong>{remoteAccess.host}:{remoteAccess.port}</strong>
+                        {remoteAccess.restartRequired && (
+                          <span style={{ color: 'var(--status-warning-text)' }}>
+                            {' '}→ pending {remoteAccess.configuredHost}:{remoteAccess.port} (restart required)
+                          </span>
+                        )}
+                        {' '}· Remote Bearer Auth: {remoteAccess.enabled ? 'ENABLED' : 'OFF (local loopback)'}
+                      </div>
+                      {remoteAccess.restartRequired && (
+                        typeof window.commandCenterDesktop?.restartApp === 'function' ? (
+                          <button
+                            type="button"
+                            disabled={restartingApp}
+                            onClick={() => {
+                              setRestartingApp(true);
+                              setError(null);
+                              void window.commandCenterDesktop?.restartApp?.().catch((err) => {
+                                setError(err instanceof Error ? err.message : String(err));
+                                setRestartingApp(false);
+                              });
+                            }}
+                            data-testid="remote-access-restart-btn"
+                            className="px-2.5 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                            style={{
+                              backgroundColor: 'var(--accent-primary)',
+                              borderColor: 'var(--accent-primary)',
+                              color: '#090a0d',
+                            }}
+                          >
+                            {restartingApp ? 'RESTARTING...' : 'RESTART TO APPLY'}
+                          </button>
+                        ) : (
+                          <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--status-warning-text)' }}>
+                            Restart daemon to apply {remoteAccess.configuredHost}:{remoteAccess.port}
+                          </span>
+                        )
+                      )}
                     </div>
                     {remoteGeneratedToken && (
                       <div className="space-y-1.5">
@@ -1802,7 +1840,12 @@ export function GlobalSettingsModal({
                   </div>
                 )}
 
-                <MobilePairingCard onNotice={setNotice} onError={setError} />
+                <MobilePairingCard
+                  remoteAccess={remoteAccess}
+                  onRemoteAccessUpdated={setRemoteAccess}
+                  onNotice={setNotice}
+                  onError={setError}
+                />
 
                 <div className="flex flex-wrap gap-2">
                   <button

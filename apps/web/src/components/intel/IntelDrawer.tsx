@@ -42,6 +42,7 @@ export type IntelTab = 'desktop' | 'browser' | 'terminal' | 'files' | 'activity'
 
 interface IntelDrawerProps {
   open: boolean;
+  docked?: boolean;
   activeTab: IntelTab;
   onTabChange: (tab: IntelTab) => void;
   onClose: () => void;
@@ -88,6 +89,7 @@ const SOUL_PRESETS = [
 
 export const IntelDrawer = memo(function IntelDrawer({
   open,
+  docked = false,
   activeTab,
   onTabChange,
   onClose,
@@ -354,12 +356,14 @@ export const IntelDrawer = memo(function IntelDrawer({
   const widthClass =
     drawerWidthMode === 'fullscreen'
       ? 'w-full'
-      : drawerWidthMode === 'wide'
-        ? 'w-full xl:w-[50vw] xl:min-w-[520px] xl:max-w-[920px]'
-        : 'w-full xl:w-[var(--cc-drawer-w)] xl:min-w-[320px]';
+      : docked
+        ? 'w-full min-w-0'
+        : drawerWidthMode === 'wide'
+          ? 'w-full xl:w-[50vw] xl:min-w-[520px] xl:max-w-[920px]'
+          : 'w-full xl:w-[var(--cc-drawer-w)] xl:min-w-[320px]';
 
   const drawerStyle =
-    drawerWidthMode === 'normal'
+    !docked && drawerWidthMode === 'normal'
       ? ({
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
@@ -369,7 +373,8 @@ export const IntelDrawer = memo(function IntelDrawer({
 
   const drawerBody = (
     <aside
-      className={`h-full ${widthClass} shrink-0 flex flex-col border-l`}
+      data-docked={docked ? 'true' : 'false'}
+      className={`h-full ${widthClass} ${docked && drawerWidthMode !== 'fullscreen' ? 'min-h-0 flex-1' : 'shrink-0 border-l'} flex flex-col`}
       style={drawerStyle}
     >
       {/* Tab Header */}
@@ -415,6 +420,7 @@ export const IntelDrawer = memo(function IntelDrawer({
         </div>
 
         {/* Right controls: divider + responsive presets (inline when wide, compact menu when narrow) + close */}
+        {!docked && (
         <div
           className="shrink-0 flex items-center gap-1 pl-1.5 border-l"
           style={{ borderColor: 'var(--border-subtle)' }}
@@ -506,6 +512,7 @@ export const IntelDrawer = memo(function IntelDrawer({
             <X className="w-4 h-4" />
           </button>
         </div>
+        )}
       </div>
 
       {saveNotice && (
@@ -1147,6 +1154,8 @@ export const IntelDrawer = memo(function IntelDrawer({
     <>
       {drawerWidthMode === 'fullscreen' ? (
         <div className="fixed inset-0 z-50 flex">{drawerBody}</div>
+      ) : docked ? (
+        <div className="w-full h-full relative flex flex-col min-w-0 min-h-0">{drawerBody}</div>
       ) : (
         <div className="fixed inset-0 z-50 flex justify-end xl:static xl:inset-auto xl:z-auto xl:block xl:h-full xl:shrink-0">
           <button

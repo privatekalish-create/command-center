@@ -10,8 +10,10 @@ import type {
   PairedDeviceRecord,
   PairingSessionPayload,
   PairingSessionResponse,
+  RemoteAccessSettings,
 } from '@command-center/shared';
 import { createDaemonApp } from '../index.js';
+import { isVirtualAdapterName, parseTailscaleDnsUrl } from '../routes/api.js';
 
 interface TestResult {
   name: string;
@@ -475,6 +477,138 @@ async function main(): Promise<void> {
       assert.equal(evilSse.status, 200);
       assert.equal(evilSse.headers.get('access-control-allow-origin'), null);
       evilAc.abort();
+    });
+
+    // 12. Virtual adapter filtering helper
+    await runCheck('isVirtualAdapterName filters virtual adapters and keeps physical NICs', async () => {
+      const excluded = [
+        'vEthernet (WSL)',
+        'vEthernet (Default Switch)',
+        'Hyper-V Virtual Ethernet Adapter',
+        'podman0',
+        'docker0',
+        'Loopback Pseudo-Interface 1',
+        'VMware Network Adapter VMnet8',
+        'vboxnet0',
+        'virbr0',
+        'br-1234567890ab',
+        'vethabcdef',
+      ];
+      for (const name of excluded) {
+        assert.equal(isVirtualAdapterName(name), true, `Expected virtual adapter to be excluded: ${name}`);
+      }
+      const kept = ['Wi-Fi', 'Ethernet', 'wlan0', 'eth0', 'Tailscale'];
+      for (const name of kept) {
+        assert.equal(isVirtualAdapterName(name), false, `Expected real adapter to be kept: ${name}`);
+      }
+    });
+
+    // 13. Tailscale DNS URL parser helper
+    await runCheck('parseTailscaleDnsUrl strips trailing dot, rejects offline, emits https URL', async () => {
+      assert.equal(
+        parseTailscaleDnsUrl(JSON.stringify({ Self: { DNSName: 'desk-pc.tail1234.ts.net.', Online: true } })),
+        'https://desk-pc.tail1234.ts.net',
+      );
+      assert.equal(
+        parseTailscaleDnsUrl(JSON.stringify({ Self: { DNSName: 'desk-pc.tail1234.ts.net.' } })),
+        'https://desk-pc.tail1234.ts.net',
+      );
+      assert.equal(
+        parseTailscaleDnsUrl(JSON.stringify({ Self: { DNSName: 'desk-pc.tail1234.ts.net.', Online: false } })),
+        null,
+      );
+      assert.equal(
+        parseTailscaleDnsUrl(JSON.stringify({ Self: { DNSName: 'bad host/path', Online: true } })),
+        null,
+      );
+      assert.equal(parseTailscaleDnsUrl('not-json'), null);
+    });
+
+    // 14. Remote access LAN bind security invariants (fresh disabled daemon)
+    await runCheck('POST /api/settings/remote-access enforces LAN bind & auth invariants', async () => {
+      const lanTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-verify-lan-bind-'));
+      const lanHandle = await createDaemonApp({
+        dataDir: lanTmpDir,
+        host: '127.0.0.1',
+        port: 0,
+        healthCheckIntervalMs: 0,
+        serveWeb: false,
+        autoConnectMcp: false,
+        startScheduler: false,
+        logger: false,
+      });
+      try {
+        // Refuses lanListen: true when enabled: false
+        const refuseExplicit = await fetch(`${lanHandle.url}/api/settings/remote-access`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false, lanListen: true }),
+        });
+        assert.equal(refuseExplicit.status, 400);
+
+        // Refuses lanListen: true when currently disabled and enabled omitted
+        const refuseImplicit = await fetch(`${lanHandle.url}/api/settings/remote-access`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lanListen: true }),
+        });
+        assert.equal(refuseImplicit.status, 400);
+
+        // Accepts enabled: true, lanListen: true -> auto-generates token, persists 0.0.0.0, restartRequired: true, sets cc_session cookie
+        const enableLanRes = await fetch(`${lanHandle.url}/api/settings/remote-access`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true, lanListen: true }),
+        });
+        assert.equal(enableLanRes.status, 200);
+        const enableLanBody = (await enableLanRes.json()) as {
+          settings: RemoteAccessSettings;
+          generatedToken: string | null;
+        };
+        assert.ok(enableLanBody.generatedToken && enableLanBody.generatedToken.startsWith('cc_'));
+        assert.equal(enableLanBody.settings.enabled, true);
+        assert.equal(enableLanBody.settings.hasToken, true);
+        assert.equal(enableLanBody.settings.host, '127.0.0.1');
+        assert.equal(enableLanBody.settings.configuredHost, '0.0.0.0');
+        assert.equal(enableLanBody.settings.lanListen, true);
+        assert.equal(enableLanBody.settings.restartRequired, true);
+        const setCookie = enableLanRes.headers.get('set-cookie') ?? '';
+        assert.ok(setCookie.startsWith('cc_session=') && setCookie.includes('HttpOnly'));
+        const sessionCookie = setCookie.split(';')[0];
+
+        const persistedOn = JSON.parse(fs.readFileSync(lanHandle.config.configPath, 'utf-8')) as { host?: string };
+        assert.equal(persistedOn.host, '0.0.0.0');
+
+        // GET /api/settings/remote-access reflects persisted host & restartRequired using session cookie
+        const getRes = await fetch(`${lanHandle.url}/api/settings/remote-access`, {
+          headers: { Cookie: sessionCookie },
+        });
+        assert.equal(getRes.status, 200);
+        const getBody = (await getRes.json()) as { settings: RemoteAccessSettings };
+        assert.equal(getBody.settings.host, '127.0.0.1');
+        assert.equal(getBody.settings.configuredHost, '0.0.0.0');
+        assert.equal(getBody.settings.lanListen, true);
+        assert.equal(getBody.settings.restartRequired, true);
+
+        // Disabling Remote Auth ALWAYS reverts persisted host to 127.0.0.1 (lanListen: false)
+        const disableRes = await fetch(`${lanHandle.url}/api/settings/remote-access`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+          body: JSON.stringify({ enabled: false }),
+        });
+        assert.equal(disableRes.status, 200);
+        const disableBody = (await disableRes.json()) as { settings: RemoteAccessSettings };
+        assert.equal(disableBody.settings.enabled, false);
+        assert.equal(disableBody.settings.configuredHost, '127.0.0.1');
+        assert.equal(disableBody.settings.lanListen, false);
+        assert.equal(disableBody.settings.restartRequired, false);
+
+        const persistedOff = JSON.parse(fs.readFileSync(lanHandle.config.configPath, 'utf-8')) as { host?: string };
+        assert.equal(persistedOff.host, '127.0.0.1');
+      } finally {
+        await lanHandle.close();
+        fs.rmSync(lanTmpDir, { recursive: true, force: true });
+      }
     });
 
     console.log(`\nALL ${results.length} MOBILE PAIRING CHECKS PASSED.`);

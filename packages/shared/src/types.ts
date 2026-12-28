@@ -2138,15 +2138,19 @@ export interface QueuedMessageRecord {
 
 export interface RemoteAccessSettings {
   host: string;
+  configuredHost: string;
   port: number;
   enabled: boolean;
+  lanListen: boolean;
+  restartRequired: boolean;
   hasToken: boolean;
   tailscaleHint: string;
 }
 
 export const UpdateRemoteAccessInputSchema = z.object({
-  enabled: z.boolean(),
+  enabled: z.boolean().optional(),
   rotateToken: z.boolean().default(false),
+  lanListen: z.boolean().optional(),
 });
 export type UpdateRemoteAccessInput = z.infer<typeof UpdateRemoteAccessInputSchema>;
 

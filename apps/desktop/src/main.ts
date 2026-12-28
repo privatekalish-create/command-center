@@ -344,32 +344,50 @@ async function probeExistingDaemon(host: string, port: number): Promise<boolean>
   }
 }
 
+function toLoopbackHost(bindHost: string): string {
+  return bindHost === '0.0.0.0' || bindHost === '::' || bindHost === '[::]' ? '127.0.0.1' : bindHost;
+}
+
+function normalizeActiveUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    if (u.hostname === '0.0.0.0' || u.hostname === '::' || u.hostname === '[::]') {
+      u.hostname = '127.0.0.1';
+    }
+    return u.toString().replace(/\/+$/, '');
+  } catch {
+    return rawUrl.replace('0.0.0.0', '127.0.0.1');
+  }
+}
+
 async function bootstrap(): Promise<void> {
   nativeTheme.themeSource = 'dark';
   activeDataDir = getDataDir();
   const webDistDir = getWebDistDir();
-  const host = process.env.CC_HOST || '127.0.0.1';
+  const explicitHost = process.env.CC_HOST?.trim() || undefined;
   const port = process.env.CC_PORT ? Number(process.env.CC_PORT) : 4040;
 
   try {
     daemonHandle = await createDaemonApp({
       dataDir: activeDataDir,
       webDistDir,
-      host,
+      ...(explicitHost ? { host: explicitHost } : {}),
       port,
       serveWeb: true,
       logger: false,
     });
-    activeUrl = daemonHandle.url.replace('0.0.0.0', '127.0.0.1');
+    activeUrl = normalizeActiveUrl(daemonHandle.url);
     activeDataDir = daemonHandle.dataDir;
   } catch (err) {
     const code = (err as { code?: string })?.code;
-    if (code === 'EADDRINUSE' && (await probeExistingDaemon(host, port))) {
-      activeUrl = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}`;
+    const effectiveHost = explicitHost ?? loadConfig({ dataDir: activeDataDir }).host;
+    const probeHost = toLoopbackHost(effectiveHost);
+    if (code === 'EADDRINUSE' && (await probeExistingDaemon(probeHost, port))) {
+      activeUrl = `http://${probeHost}:${port}`;
     } else {
       dialog.showErrorBox(
         'Command Center — Startup Fault',
-        `Could not start the local daemon on ${host}:${port}.\n\n${err instanceof Error ? err.message : String(err)}`,
+        `Could not start the local daemon on ${effectiveHost}:${port}.\n\n${err instanceof Error ? err.message : String(err)}`,
       );
       isQuitting = true;
       app.quit();
@@ -383,6 +401,32 @@ async function bootstrap(): Promise<void> {
 
   ipcMain.handle('cc:open-in-browser', async () => {
     await shell.openExternal(activeUrl);
+  });
+
+  ipcMain.handle('cc:restart-app', async () => {
+    setTimeout(() => {
+      void (async () => {
+        isQuitting = true;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.destroy();
+          mainWindow = null;
+        }
+        if (tray && !tray.isDestroyed()) {
+          tray.destroy();
+          tray = null;
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          shutdownDaemonGracefully().catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 3500);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        app.relaunch();
+        app.exit(0);
+      })();
+    }, 80);
   });
 
   ipcMain.handle('cc:get-update-state', () => updater?.getState() ?? null);
@@ -448,7 +492,16 @@ if (!singleLock) {
       event.preventDefault();
       const handle = daemonHandle;
       daemonHandle = null;
-      void handle.close().finally(() => app.quit());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      void Promise.race([
+        handle.close().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 3500);
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+        app.quit();
+      });
     }
   });
 

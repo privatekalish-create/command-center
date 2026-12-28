@@ -73,7 +73,7 @@ import type { RoutineScheduler } from '../automation/routineScheduler.js';
 import { generateWebhookSecret, hashWebhookSecret } from '../automation/webhookRouter.js';
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { TeachRecorder } from '../browser/teachRecorder.js';
-import { persistRemoteAccessConfig, type DaemonConfig } from '../config/config.js';
+import { persistRemoteAccessConfig, readPersistedBindHost, type DaemonConfig } from '../config/config.js';
 import { COMPOSIO_VAULT_HANDLE, type ComposioService } from '../connectors/composioService.js';
 import {
   buildClearSessionCookieHeader,
@@ -126,6 +126,59 @@ import {
 import { classifyToolRisk } from '../safety/riskClassifier.js';
 import { BUILTIN_TOOL_CATALOG, validateDashboardWidgetTableBinding } from '../tools/builtinTools.js';
 import type { VaultService } from '../vault/vaultService.js';
+
+const VIRTUAL_ADAPTER_PATTERN =
+  /vethernet|wsl|hyper-v|default switch|docker|podman|loopback|vmware|virtualbox|vboxnet|virbr|br-|veth/i;
+const SAFE_HOSTNAME_PATTERN = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i;
+const TAILSCALE_DETECT_TTL_MS = 30_000;
+let tailscaleUrlCache: { value: string | null; expiresAt: number } | null = null;
+
+export function isVirtualAdapterName(name: string): boolean {
+  return VIRTUAL_ADAPTER_PATTERN.test(name);
+}
+
+export function parseTailscaleDnsUrl(jsonText: string): string | null {
+  try {
+    const parsed = JSON.parse(jsonText) as { Self?: { DNSName?: unknown; Online?: unknown } } | null;
+    const self = parsed?.Self;
+    if (!self || self.Online === false) return null;
+    if (typeof self.DNSName !== 'string') return null;
+    const dnsName = self.DNSName.trim().replace(/\.+$/, '');
+    if (!dnsName || dnsName.includes('..') || !SAFE_HOSTNAME_PATTERN.test(dnsName)) {
+      return null;
+    }
+    return `https://${dnsName}`;
+  } catch {
+    return null;
+  }
+}
+
+export async function detectTailscaleHttpsUrl(): Promise<string | null> {
+  const now = Date.now();
+  if (tailscaleUrlCache && now < tailscaleUrlCache.expiresAt) {
+    return tailscaleUrlCache.value;
+  }
+  const value = await new Promise<string | null>((resolve) => {
+    try {
+      execFile(
+        'tailscale',
+        ['status', '--json'],
+        { timeout: 1500, windowsHide: true, maxBuffer: 512 * 1024 },
+        (err, stdout) => {
+          if (err || !stdout) {
+            resolve(null);
+            return;
+          }
+          resolve(parseTailscaleDnsUrl(String(stdout)));
+        },
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+  tailscaleUrlCache = { value, expiresAt: now + TAILSCALE_DETECT_TTL_MS };
+  return value;
+}
 
 function slugify(name: string): string {
   const base = name
@@ -230,16 +283,18 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
   };
 
-  const collectPairingCandidateUrls = (customPublicUrlRaw?: string): string[] => {
+  const isLinkLocalIpv4 = (ip: string): boolean => ip.startsWith('169.254.');
+
+  const collectPairingCandidateUrls = async (customPublicUrlRaw?: string): Promise<string[]> => {
     const addrInfo = app.server.address();
     const effectivePort = (typeof addrInfo === 'object' && addrInfo ? addrInfo.port : config.port) || config.port;
     const lanUrls: string[] = [];
     const tailscaleUrls: string[] = [];
     const ifaces = os.networkInterfaces();
-    for (const list of Object.values(ifaces)) {
-      if (!list) continue;
+    for (const [name, list] of Object.entries(ifaces)) {
+      if (!list || isVirtualAdapterName(name)) continue;
       for (const iface of list) {
-        if (iface.internal || iface.family !== 'IPv4') continue;
+        if (iface.internal || iface.family !== 'IPv4' || isLinkLocalIpv4(iface.address)) continue;
         if (isPrivateRfc1918Ipv4(iface.address)) {
           lanUrls.push(`http://${iface.address}:${effectivePort}`);
         } else if (isTailscaleIpv4(iface.address)) {
@@ -248,8 +303,10 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       }
     }
 
+    const tailscaleHttpsUrl = await detectTailscaleHttpsUrl();
+
     const urls: string[] = [];
-    const addUnique = (raw: string | undefined) => {
+    const addUnique = (raw: string | null | undefined) => {
       if (!raw) return;
       const trimmed = raw.trim().replace(/\/+$/, '');
       if (!trimmed) return;
@@ -262,6 +319,9 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       if (!urls.includes(trimmed)) urls.push(trimmed);
     };
 
+    addUnique(customPublicUrlRaw);
+    addUnique(process.env.CC_PUBLIC_URL);
+    addUnique(tailscaleHttpsUrl);
     for (const u of lanUrls) addUnique(u);
     for (const u of tailscaleUrls) addUnique(u);
 
@@ -269,9 +329,6 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (hostname) {
       addUnique(`http://${hostname.toLowerCase()}.local:${effectivePort}`);
     }
-
-    addUnique(customPublicUrlRaw);
-    addUnique(process.env.CC_PUBLIC_URL);
 
     if (urls.length === 0) {
       addUnique(`http://127.0.0.1:${effectivePort}`);
@@ -359,7 +416,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { customPublicUrl?: unknown };
     const customPublicUrl = typeof body.customPublicUrl === 'string' ? body.customPublicUrl.trim() : undefined;
     const hostName = os.hostname();
-    const urls = collectPairingCandidateUrls(customPublicUrl);
+    const urls = await collectPairingCandidateUrls(customPublicUrl);
     const sessionId = `psess_${crypto.randomUUID().slice(0, 12)}`;
     const pairCode = `ccpair_${crypto.randomBytes(24).toString('hex')}`;
 
@@ -2531,39 +2588,65 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return store.getTelemetryAnalytics({ range, billing });
   });
 
-  app.get('/api/settings/remote-access', async () => {
-    const settings: RemoteAccessSettings = {
+  const buildRemoteAccessSettings = (): RemoteAccessSettings => {
+    const configuredHost = readPersistedBindHost(config);
+    return {
       host: config.host,
+      configuredHost,
       port: config.port,
       enabled: config.remoteAccess.enabled,
+      lanListen: configuredHost === '0.0.0.0',
+      restartRequired: configuredHost !== config.host,
       hasToken: config.remoteAccess.bearerToken.length > 0,
       tailscaleHint: `tailscale serve https / http://127.0.0.1:${config.port}`,
     };
-    return { settings };
-  });
+  };
+
+  app.get('/api/settings/remote-access', async () => ({
+    settings: buildRemoteAccessSettings(),
+  }));
 
   app.post('/api/settings/remote-access', async (req, reply) => {
     const input = UpdateRemoteAccessInputSchema.parse(req.body);
+    const nextEnabled = input.enabled ?? config.remoteAccess.enabled;
+
+    // Security invariant: never permit unauthenticated 0.0.0.0 bind
+    if (input.lanListen === true && !nextEnabled) {
+      return reply.code(400).send({
+        error: 'Remote Auth must be enabled before binding to 0.0.0.0 (LAN access).',
+      });
+    }
+
     let bearerToken = config.remoteAccess.bearerToken;
     let newToken: string | null = null;
-    if (input.rotateToken || (input.enabled && !bearerToken)) {
+    if (input.rotateToken || (nextEnabled && !bearerToken)) {
       bearerToken = `cc_${crypto.randomBytes(24).toString('hex')}`;
       newToken = bearerToken;
     }
-    persistRemoteAccessConfig(config, { enabled: input.enabled, bearerToken });
+
+    let nextHost: string | undefined;
+    if (!nextEnabled) {
+      // Disabling Remote Auth must always revert persisted bind host to loopback
+      nextHost = '127.0.0.1';
+    } else if (input.lanListen === true) {
+      nextHost = '0.0.0.0';
+    } else if (input.lanListen === false) {
+      nextHost = '127.0.0.1';
+    }
+
+    persistRemoteAccessConfig(config, {
+      enabled: nextEnabled,
+      bearerToken,
+      ...(nextHost !== undefined ? { host: nextHost } : {}),
+    });
+
     if (config.remoteAccess.enabled && config.remoteAccess.bearerToken) {
       reply.header('Set-Cookie', buildSessionCookieHeader(config.remoteAccess.bearerToken, isSecureRequest(req)));
     } else {
       reply.header('Set-Cookie', buildClearSessionCookieHeader());
     }
-    const settings: RemoteAccessSettings = {
-      host: config.host,
-      port: config.port,
-      enabled: config.remoteAccess.enabled,
-      hasToken: config.remoteAccess.bearerToken.length > 0,
-      tailscaleHint: `tailscale serve https / http://127.0.0.1:${config.port}`,
-    };
-    return { settings, generatedToken: newToken };
+
+    return { settings: buildRemoteAccessSettings(), generatedToken: newToken };
   });
 
   // -------------------------------------------------------------------------

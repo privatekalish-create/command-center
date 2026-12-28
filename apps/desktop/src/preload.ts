@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('commandCenterDesktop', {
   appVersion: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.6.0',
   openDataFolder: (): Promise<void> => ipcRenderer.invoke('cc:open-data-folder'),
   openInBrowser: (): Promise<void> => ipcRenderer.invoke('cc:open-in-browser'),
+  restartApp: (): Promise<void> => ipcRenderer.invoke('cc:restart-app'),
   getUpdateState: () => ipcRenderer.invoke('cc:get-update-state'),
   checkForUpdates: () => ipcRenderer.invoke('cc:check-for-updates'),
   installUpdate: () => ipcRenderer.invoke('cc:install-update'),

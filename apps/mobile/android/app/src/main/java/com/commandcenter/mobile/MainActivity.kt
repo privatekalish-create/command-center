@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.core.view.WindowInsetsControllerCompat
 import com.getcapacitor.BridgeActivity
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : BridgeActivity() {
 
@@ -13,7 +14,13 @@ class MainActivity : BridgeActivity() {
         private const val OBSIDIAN_COLOR = "#090a0d"
         private const val DEEP_LINK_SCHEME = "commandcenter"
         private const val DEEP_LINK_HOST = "pair"
+
+        private val pendingPairUrl = AtomicReference<String?>(null)
+
+        fun consumePendingPairUrl(): String? = pendingPairUrl.getAndSet(null)
     }
+
+    private var isInOnCreate = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Register custom native plugins before BridgeActivity initializes the Bridge.
@@ -21,17 +28,24 @@ class MainActivity : BridgeActivity() {
         registerPlugin(FoldableBridgePlugin::class.java)
         registerPlugin(QrScannerPlugin::class.java)
 
-        super.onCreate(savedInstanceState)
+        // BridgeActivity.load() calls onNewIntent(getIntent()) during super.onCreate();
+        // suppress premature JS event emission until WebView JS mounts and consumes the buffer.
+        isInOnCreate = true
+        try {
+            super.onCreate(savedInstanceState)
+        } finally {
+            isInOnCreate = false
+        }
 
         applyObsidianSystemBars()
         installCleartextGuard()
-        forwardPairingDeepLink(intent)
+        handlePairingDeepLink(intent, emitJsEvent = false)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        forwardPairingDeepLink(intent)
+        handlePairingDeepLink(intent, emitJsEvent = !isInOnCreate)
     }
 
     private fun applyObsidianSystemBars() {
@@ -49,12 +63,20 @@ class MainActivity : BridgeActivity() {
         activeBridge.setWebViewClient(PrivateLanCleartextGuard.createWebViewClient(activeBridge))
     }
 
-    private fun forwardPairingDeepLink(intent: Intent?) {
+    private fun handlePairingDeepLink(intent: Intent?, emitJsEvent: Boolean) {
         val uri = intent?.data ?: return
-        if (uri.scheme != DEEP_LINK_SCHEME || uri.host != DEEP_LINK_HOST) return
+        if (
+            !DEEP_LINK_SCHEME.equals(uri.scheme, ignoreCase = true) ||
+            !DEEP_LINK_HOST.equals(uri.host, ignoreCase = true)
+        ) {
+            return
+        }
         val rawUrl = uri.toString()
-        val payload = JSONObject().put("url", rawUrl).toString()
+        if (rawUrl.isBlank()) return
+        pendingPairUrl.set(rawUrl)
+        if (!emitJsEvent) return
         val activeBridge = bridge ?: return
+        val payload = JSONObject().put("url", rawUrl).toString()
         activeBridge.triggerWindowJSEvent("commandcenter:pair", payload)
     }
 }

@@ -161,6 +161,7 @@ export interface DevicePostureSnapshot {
 
 export interface FoldableBridgePlugin {
   getPosture(): Promise<DevicePostureSnapshot>;
+  consumePendingDeepLink(): Promise<{ url: string | null }>;
   addListener(
     eventName: 'postureChanged',
     listenerFunc: (data: DevicePostureSnapshot) => void,
@@ -191,6 +192,16 @@ export const FoldableBridge: FoldableBridgePlugin = {
       }
     }
     return computeFallbackPosture();
+  },
+  async consumePendingDeepLink() {
+    if (isNativeAndroid()) {
+      try {
+        return await NativeFoldableBridge.consumePendingDeepLink();
+      } catch {
+        return { url: null };
+      }
+    }
+    return { url: null };
   },
   async addListener(eventName, listenerFunc) {
     if (isNativeAndroid()) {
@@ -371,6 +382,7 @@ export function subscribeAppLifecycle(cbs: {
   };
 
   if (isCapacitorNative()) {
+    let onPairEvent: ((event: Event) => void) | null = null;
     if (cbs.onResume) {
       register(
         CapApp.addListener('appStateChange', ({ isActive }) => {
@@ -390,15 +402,40 @@ export function subscribeAppLifecycle(cbs: {
       );
     }
     if (cbs.onAppUrlOpen) {
+      const DEDUPE_WINDOW_MS = 1500;
+      let lastUrl: string | null = null;
+      let lastAt = 0;
+      const dispatchUrl = (raw: string | null | undefined) => {
+        if (disposed || typeof raw !== 'string') return;
+        const trimmed = raw.trim();
+        if (!trimmed) return;
+        const now = Date.now();
+        if (lastUrl === trimmed && now - lastAt < DEDUPE_WINDOW_MS) return;
+        lastUrl = trimmed;
+        lastAt = now;
+        cbs.onAppUrlOpen?.(trimmed);
+      };
       register(
         CapApp.addListener('appUrlOpen', ({ url }) => {
-          if (!disposed && url) cbs.onAppUrlOpen?.(url);
+          dispatchUrl(url);
         }),
       );
+      onPairEvent = (event: Event) => {
+        // Capacitor triggerWindowJSEvent copies properties directly onto the Event object,
+        // while standard CustomEvent stores them under event.detail.
+        const candidate =
+          (event as { url?: unknown }).url ??
+          (event as CustomEvent<{ url?: unknown }>).detail?.url;
+        if (typeof candidate === 'string') {
+          dispatchUrl(candidate);
+        }
+      };
+      window.addEventListener('commandcenter:pair', onPairEvent);
     }
     return () => {
       disposed = true;
       for (const h of handles) void h.remove();
+      if (onPairEvent) window.removeEventListener('commandcenter:pair', onPairEvent);
     };
   }
 
@@ -410,6 +447,16 @@ export function subscribeAppLifecycle(cbs: {
     disposed = true;
     document.removeEventListener('visibilitychange', onVisibility);
   };
+}
+
+export async function consumePendingDeepLink(): Promise<string | null> {
+  if (!isNativeAndroid()) return null;
+  try {
+    const res = await FoldableBridge.consumePendingDeepLink();
+    return typeof res?.url === 'string' && res.url.trim().length > 0 ? res.url : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function minimizeAndroidApp(): Promise<void> {

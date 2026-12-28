@@ -94,7 +94,7 @@ jobs:
       - name: Upload unsigned inner Command Center.exe
         if: steps.meta.outputs.sign_enabled == 'true'
         id: upload-app-exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-app-exe
           path: release/win-unpacked/Command Center.exe
@@ -133,7 +133,7 @@ jobs:
       - name: Upload unsigned NSIS Setup and Portable executables
         if: steps.meta.outputs.sign_enabled == 'true'
         id: upload-installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-installers
           path: |
@@ -188,7 +188,7 @@ jobs:
             release/SHA256SUMS.txt
 
       - name: Upload release artifacts from workflow
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: command-center-windows-${{ steps.meta.outputs.version }}
           path: |

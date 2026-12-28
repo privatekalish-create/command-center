@@ -41,9 +41,31 @@ export const AppChangelogResponseSchema = z.object({
 });
 export type AppChangelogResponse = z.infer<typeof AppChangelogResponseSchema>;
 
-export const APP_VERSION = '0.21.0';
+export const APP_VERSION = '0.22.0';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.22.0',
+    date: '2026-12-28',
+    title: 'CodeQL Security Hardening (104 Alerts) & Wave 8 Release (#101–#111)',
+    changes: {
+      added: [
+        '**Built-in App Changelog Tool (`#101`):** Added read-only `app_get_changelog` tool returning current version, build info, and release notes with zero approval required.',
+        '**Feedback Hub Completion Notifications (`#102`):** Added SQLite resolution metadata, `POST /api/feedback/:id/mark-seen` & `mark-all-seen`, SSE `feedback_resolved` toast, `RosterRail` unseen badge, and separated **Recently Completed** section in `FeedbackModal`.',
+        '**Teach a Task Parity (`#103`, `#105`):** Embedded structured `TaughtSkillWorkflow` markdown blocks, added `GET/PATCH /api/agents/:id/taught-skills` & `POST .../replay` (Browser & Isolated Desktop VM), added `taught_skill_replay` tool, and built `TaughtSkillStepEditor` with Replay / Edit / Re-record / Last Run badges.',
+        '**Background Task Completion Notices (`#104`, `#106`):** Emitted `task_completed` SSE notifications gated by `shouldNotifyOnAgentTaskCompletion`, with completion toasts (**Open** / **Mute** / **Dismiss**), `RosterRail` badges, per-agent toggle, and mute settings.',
+        '**Canonical Approval Policy Matrix (`#111`):** Unified daemon and Web UI onto `packages/shared/src/approvalPolicy.ts` (10 action classes across `manual`, `smart_auto`, `unrestricted`) with live `GLOBAL` / `OVERRIDE` badges, reset, and inline tier diff preview.',
+        '**Built-in Native Web Search (`#108`):** Added zero-API-key `web_search` tool (`tainted: true` untrusted fencing; 115 built-in tools total with `migration_wave8_tools_v1`).',
+        '**Wave 8 Verification Suite (`verifyWave8Backend.ts`):** Added `npm run verify:wave8` (7/7 checks).',
+      ],
+      fixed: [
+        '**104 CodeQL Code Scanning Alerts Resolved (Zero Suppressions):** Fixed critical SSRF (`feedbackService.ts`, fail-closed `feedbackRelayUrl`), installed `@fastify/rate-limit@^10.3.0` (`0` vulnerabilities) across all 27 missing rate-limiting alerts, eliminated 36 polynomial ReDoS patterns + `new RegExp` injection (linear Thompson NFA), hardened 16 path-injection checks (`realpathSync` containment), fixed 8 DOM XSS sinks + `LiveDesktopPanel.tsx` raster Blob frames, fixed `<script>` fixed-point scanner, clamped timer/buffer allocations, removed shell execution in `cliInstallManager.ts`, and redacted env logs in `runGradle.mjs`.',
+        '**Unrestricted Mode Prompting Bugs (`#107`):** Evaluated `unrestricted` before tainted/manual/MCP overrides and reloaded live agent config per call while preserving hard security floors (`vault_fill_card`, `dashboard_delete`, `table_delete`, opt-in `host_desktop_*`).',
+        '**Malformed Tool Calls & Elided Output Flags (`#109`):** Added `toolCallValidation.ts` across all 7 non-CLI API adapters, raw-text tool-call detection with bounded retry error surfacing, and `[OUTPUT_ELIDED: ...]` markers.',
+        '**Context Panel Breakdown Arithmetic (`#110`):** Fixed `sessionCompactor.ts` and `SessionHistoryModal.tsx` (Hamilton rounding) so the 4 buckets sum cleanly to the displayed header Total.',
+      ],
+    },
+  },
   {
     version: '0.21.0',
     date: '2026-12-28',

@@ -400,6 +400,7 @@ async function run(): Promise<void> {
     };
     assert.equal(changelogPayload.currentVersion, APP_VERSION);
     assert.equal(changelogPayload.buildInfo.appVersion, APP_VERSION);
+    assert.equal(changelogPayload.entries[0].version, APP_VERSION);
     assert.equal(changelogPayload.returnedEntries, 3);
     assert.ok(changelogPayload.totalEntries >= 3);
 
@@ -407,13 +408,13 @@ async function run(): Promise<void> {
       (
         await executeBuiltInTool(
           'app_get_changelog',
-          { version: APP_VERSION, query: 'Portraits' },
+          { version: '0.21.0', query: 'Portraits' },
           { agent, store: daemon.store, workspaces: daemon.workspaces },
         )
       ).output,
     ) as { entries: Array<{ version: string }> };
     assert.equal(filteredChangelog.entries.length, 1);
-    assert.equal(filteredChangelog.entries[0].version, APP_VERSION);
+    assert.equal(filteredChangelog.entries[0].version, '0.21.0');
     pass('Check 2 (#101): app_get_changelog parity, zero-approval execution & filters verified');
 
     // =========================================================================

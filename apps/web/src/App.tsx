@@ -233,6 +233,7 @@ export function App() {
   const [dashboardModalOpen, setDashboardModalOpen] = useState(false);
   const [agentModalOpen, setAgentModalOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
+  const [agentModalSection, setAgentModalSection] = useState<'general' | 'portrait'>('general');
 
   const [globalSettings, setGlobalSettings] = useState<GlobalSettings>(() => GlobalSettingsSchema.parse({}));
   const [settingsBackgrounds, setSettingsBackgrounds] = useState<BackgroundAssetRecord[]>([]);
@@ -582,7 +583,7 @@ export function App() {
           return true;
         }
         if (commandPaletteOpen) { setCommandPaletteOpen(false); return true; }
-        if (agentModalOpen) { setAgentModalOpen(false); return true; }
+        if (agentModalOpen) { setAgentModalOpen(false); setAgentModalSection('general'); return true; }
         if (channelModalOpen) { setChannelModalOpen(false); return true; }
         if (dashboardModalOpen) { setDashboardModalOpen(false); return true; }
         if (providersModalOpen) { setProvidersModalOpen(false); return true; }
@@ -1431,7 +1432,7 @@ export function App() {
       label: a.name,
       subtitle: a.role,
       keywords: a.division,
-      icon: <AgentAvatarIcon icon={a.icon} status={a.status} size={18} />,
+      icon: <AgentAvatarIcon agent={a} icon={a.icon} status={a.status} size={18} />,
       statusDot:
         a.status === 'executing'
           ? ('working' as const)
@@ -1478,6 +1479,7 @@ export function App() {
       icon: <Plus className="w-3.5 h-3.5" />,
       onSelect: () => {
         setEditingAgent(null);
+        setAgentModalSection('general');
         setAgentModalOpen(true);
       },
     },
@@ -1852,6 +1854,7 @@ export function App() {
       }}
       onNewAgent={() => {
         setEditingAgent(null);
+        setAgentModalSection('general');
         setAgentModalOpen(true);
       }}
       onNewChannel={() => {
@@ -1993,8 +1996,9 @@ export function App() {
       onDismissTeachDraft={async (recordingId, chId) => {
         await api.dismissTeachDraft(recordingId, chId);
       }}
-      onEditAgent={() => {
+      onEditAgent={(section) => {
         setEditingAgent(selectedAgent);
+        setAgentModalSection(section ?? 'general');
         setAgentModalOpen(true);
       }}
       sessionSnapshot={!activeRoom && selectedAgent ? sessionsByAgent[selectedAgent.id] ?? null : null}
@@ -2505,9 +2509,17 @@ export function App() {
       <AgentModal
         open={agentModalOpen}
         editingAgent={editingAgent}
+        initialSection={agentModalSection}
         providers={providers}
         browserProfiles={browserProfiles}
-        onClose={() => setAgentModalOpen(false)}
+        onClose={() => {
+          setAgentModalOpen(false);
+          setAgentModalSection('general');
+        }}
+        onPortraitSaved={(updated: AgentRecord) => {
+          setAgents((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+          setEditingAgent((prev) => (prev?.id === updated.id ? updated : prev));
+        }}
         onSaved={async (agent) => {
           await refreshAgents();
           await refreshOps();
@@ -2619,6 +2631,7 @@ export function App() {
         onEditAgent={(ag) => {
           setSettingsModalOpen(false);
           setEditingAgent(ag);
+          setAgentModalSection('general');
           setAgentModalOpen(true);
         }}
       />

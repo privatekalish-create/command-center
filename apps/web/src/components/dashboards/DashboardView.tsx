@@ -568,7 +568,7 @@ export function DashboardView({
           <div className="flex items-center gap-1.5">
             {owner && (
               <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 border control-radius font-mono-tech text-[10px]" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}>
-                <AgentAvatarIcon icon={owner.icon} status={owner.status} size={18} />
+                <AgentAvatarIcon agent={owner} icon={owner.icon} status={owner.status} size={18} />
                 {owner.name}
               </span>
             )}

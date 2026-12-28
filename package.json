@@ -48,6 +48,7 @@
     "verify:wave6-bugs": "tsx apps/daemon/src/dev/verifyWave6Bugs.ts",
     "verify:updater": "tsx apps/desktop/scripts/verifyUpdater.ts",
     "verify:mobile-pairing": "tsx apps/daemon/src/dev/verifyMobilePairing.ts",
+    "verify:pixel-portraits": "tsx apps/web/scripts/verifyPixelPortraits.ts",
     "mobile:sync": "npm run build:web && npm run cap:sync -w apps/mobile",
     "mobile:apk:debug": "npm run mobile:sync && npm run apk:debug -w apps/mobile",
     "mobile:apk:release": "npm run mobile:sync && npm run apk:release -w apps/mobile",

@@ -1,4 +1,15 @@
 import type { AgentIconId, AgentStatus } from '@command-center/shared';
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import {
+  composePortraitFrame,
+  PORTRAIT_FRAMES_PER_STATE,
+  PORTRAIT_NATIVE_SIZE,
+  PORTRAIT_UPDATED_EVENT,
+  resolveAgentPortrait,
+  type PixelPortraitConfig,
+  type PortraitAgentLike,
+  type PortraitState,
+} from '../../lib/pixelPortraits/index.js';
 
 export interface AgentIconMeta {
   id: AgentIconId;
@@ -303,12 +314,347 @@ function renderIconArtwork(id: AgentIconId) {
   }
 }
 
-interface AgentAvatarIconProps {
+export interface AgentAvatarIconProps {
+  /** Agent record or minimal slice used to resolve stored/mirrored/preset/seeded pixel portrait. */
+  agent?: (PortraitAgentLike & { status?: AgentStatus }) | null;
+  /** Optional explicit portrait config override (used by PortraitStudio live preview). */
+  portraitConfig?: PixelPortraitConfig | null;
+  /** Legacy icon ID used for SVG fallback and seeded character salt. */
   icon?: AgentIconId | string | null;
+  /** Agent status mapped to idle | working | waiting | error. */
   status?: AgentStatus;
+  /** Optional explicit portrait animation state override (e.g. Studio 'error' preview). */
+  portraitState?: PortraitState;
   size?: number;
   showBadge?: boolean;
+  /** Freeze animation on frame 0 (e.g. historical 20px past-message avatars). */
+  freeze?: boolean;
+  /** Force legacy static SVG rendering (also triggered automatically if sprite fails to load). */
+  forceSvgFallback?: boolean;
+  /** Optional click handler (e.g. opens AgentModal directly to Portrait Studio). */
+  onClick?: (e: MouseEvent<HTMLButtonElement | HTMLSpanElement>) => void;
+  title?: string;
   className?: string;
+}
+
+type AvatarMotionMode = 'full' | 'subtle' | 'static';
+
+const FULL_MOTION_INTERVAL_MS = 100; // 10 fps
+const SUBTLE_MOTION_INTERVAL_MS = 220; // ~4.5 fps
+const MAX_FRAME_CACHE_ENTRIES = 160;
+
+const layeredFrameCache = new Map<string, ImageData>();
+
+function buildFrameCacheKey(
+  config: PixelPortraitConfig,
+  state: PortraitState,
+  frameIndex: number,
+): string {
+  const { layers, palette } = config;
+  return [
+    palette.id,
+    palette.colors.join(','),
+    layers.bodyTone,
+    layers.eyes,
+    layers.hairStyle,
+    layers.hairColor,
+    layers.outfit,
+    layers.outfitColor,
+    layers.accessory,
+    state,
+    frameIndex,
+  ].join('|');
+}
+
+function getCachedLayeredImageData(
+  ctx: CanvasRenderingContext2D,
+  config: PixelPortraitConfig,
+  state: PortraitState,
+  frameIndex: number,
+): ImageData {
+  const key = buildFrameCacheKey(config, state, frameIndex);
+  const existing = layeredFrameCache.get(key);
+  if (existing) {
+    return existing;
+  }
+
+  const composed = composePortraitFrame(config, state, frameIndex);
+  let imageData: ImageData;
+  if (typeof ImageData !== 'undefined') {
+    imageData = new ImageData(
+      new Uint8ClampedArray(composed.rgba),
+      PORTRAIT_NATIVE_SIZE,
+      PORTRAIT_NATIVE_SIZE,
+    );
+  } else {
+    imageData = ctx.createImageData(PORTRAIT_NATIVE_SIZE, PORTRAIT_NATIVE_SIZE);
+    imageData.data.set(composed.rgba);
+  }
+
+  if (layeredFrameCache.size >= MAX_FRAME_CACHE_ENTRIES) {
+    const oldestKey = layeredFrameCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      layeredFrameCache.delete(oldestKey);
+    }
+  }
+  layeredFrameCache.set(key, imageData);
+  return imageData;
+}
+
+// ----------------------------------------------------------------------------
+// Shared Global Observers & Ticker Pool (single timer per fps interval)
+// ----------------------------------------------------------------------------
+
+function readAvatarMotionMode(): AvatarMotionMode {
+  if (typeof document === 'undefined') return 'full';
+  const attr = document.documentElement.getAttribute('data-avatar-motion');
+  if (attr === 'static' || attr === 'subtle') return attr;
+  return 'full';
+}
+
+const motionListeners = new Set<(mode: AvatarMotionMode) => void>();
+let motionObserver: MutationObserver | null = null;
+
+function subscribeAvatarMotion(cb: (mode: AvatarMotionMode) => void): () => void {
+  motionListeners.add(cb);
+  if (
+    !motionObserver &&
+    typeof document !== 'undefined' &&
+    typeof MutationObserver !== 'undefined'
+  ) {
+    motionObserver = new MutationObserver(() => {
+      const mode = readAvatarMotionMode();
+      for (const listener of motionListeners) {
+        listener(mode);
+      }
+    });
+    motionObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-avatar-motion'],
+    });
+  }
+  return () => {
+    motionListeners.delete(cb);
+    if (motionListeners.size === 0 && motionObserver) {
+      motionObserver.disconnect();
+      motionObserver = null;
+    }
+  };
+}
+
+function readReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+const reducedMotionListeners = new Set<(reduced: boolean) => void>();
+let reducedMotionMql: MediaQueryList | null = null;
+let reducedMotionHandler: ((e: MediaQueryListEvent) => void) | null = null;
+
+function subscribeReducedMotion(cb: (reduced: boolean) => void): () => void {
+  reducedMotionListeners.add(cb);
+  if (
+    !reducedMotionMql &&
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function'
+  ) {
+    reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    reducedMotionHandler = (ev: MediaQueryListEvent) => {
+      for (const listener of reducedMotionListeners) {
+        listener(ev.matches);
+      }
+    };
+    if (typeof reducedMotionMql.addEventListener === 'function') {
+      reducedMotionMql.addEventListener('change', reducedMotionHandler);
+    } else if (typeof reducedMotionMql.addListener === 'function') {
+      reducedMotionMql.addListener(reducedMotionHandler);
+    }
+  }
+  return () => {
+    reducedMotionListeners.delete(cb);
+    if (reducedMotionListeners.size === 0 && reducedMotionMql && reducedMotionHandler) {
+      if (typeof reducedMotionMql.removeEventListener === 'function') {
+        reducedMotionMql.removeEventListener('change', reducedMotionHandler);
+      } else if (typeof reducedMotionMql.removeListener === 'function') {
+        reducedMotionMql.removeListener(reducedMotionHandler);
+      }
+      reducedMotionMql = null;
+      reducedMotionHandler = null;
+    }
+  };
+}
+
+function readDocumentHidden(): boolean {
+  return typeof document !== 'undefined' ? document.hidden : false;
+}
+
+const visibilityListeners = new Set<(hidden: boolean) => void>();
+let visibilityHandlerAttached = false;
+
+function onDocumentVisibilityChange() {
+  const hidden = readDocumentHidden();
+  for (const listener of visibilityListeners) {
+    listener(hidden);
+  }
+}
+
+function subscribeDocumentHidden(cb: (hidden: boolean) => void): () => void {
+  visibilityListeners.add(cb);
+  if (!visibilityHandlerAttached && typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onDocumentVisibilityChange);
+    visibilityHandlerAttached = true;
+  }
+  return () => {
+    visibilityListeners.delete(cb);
+    if (
+      visibilityListeners.size === 0 &&
+      visibilityHandlerAttached &&
+      typeof document !== 'undefined'
+    ) {
+      document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
+      visibilityHandlerAttached = false;
+    }
+  };
+}
+
+const intersectionCallbacks = new WeakMap<Element, (visible: boolean) => void>();
+let sharedIntersectionObserver: IntersectionObserver | null = null;
+
+function observeElementVisibility(
+  element: Element,
+  cb: (visible: boolean) => void,
+): () => void {
+  if (typeof IntersectionObserver === 'undefined') {
+    cb(true);
+    return () => {};
+  }
+  if (!sharedIntersectionObserver) {
+    sharedIntersectionObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const listener = intersectionCallbacks.get(entry.target);
+          if (listener) {
+            listener(entry.isIntersecting);
+          }
+        }
+      },
+      { threshold: 0 },
+    );
+  }
+  intersectionCallbacks.set(element, cb);
+  sharedIntersectionObserver.observe(element);
+  return () => {
+    intersectionCallbacks.delete(element);
+    sharedIntersectionObserver?.unobserve(element);
+  };
+}
+
+interface TickerBucket {
+  timerId: ReturnType<typeof setInterval>;
+  listeners: Set<() => void>;
+}
+
+const tickerBuckets = new Map<number, TickerBucket>();
+
+function subscribePortraitTick(intervalMs: number, cb: () => void): () => void {
+  let bucket = tickerBuckets.get(intervalMs);
+  if (!bucket) {
+    const listeners = new Set<() => void>();
+    const timerId = setInterval(() => {
+      for (const listener of listeners) {
+        listener();
+      }
+    }, intervalMs);
+    bucket = { timerId, listeners };
+    tickerBuckets.set(intervalMs, bucket);
+  }
+  bucket.listeners.add(cb);
+
+  return () => {
+    const current = tickerBuckets.get(intervalMs);
+    if (!current) return;
+    current.listeners.delete(cb);
+    if (current.listeners.size === 0) {
+      clearInterval(current.timerId);
+      tickerBuckets.delete(intervalMs);
+    }
+  };
+}
+
+function mapStatusToPortraitState(status: AgentStatus | undefined): PortraitState {
+  switch (status) {
+    case 'executing':
+      return 'working';
+    case 'awaiting_auth':
+      return 'waiting';
+    case 'offline':
+      return 'error';
+    default:
+      return 'idle';
+  }
+}
+
+function drawCustomSpriteFrame(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  config: PixelPortraitConfig,
+  state: PortraitState,
+  frameIndex: number,
+): void {
+  const f = frameIndex % PORTRAIT_FRAMES_PER_STATE;
+  const bgDark = config.palette.colors[config.palette.slots.bgDark] ?? '#1a1d26';
+  const accentBright = config.palette.colors[config.palette.slots.accentBright] ?? '#f0a83a';
+  const alertCrimson = config.palette.colors[21] ?? '#e34857';
+
+  ctx.clearRect(0, 0, PORTRAIT_NATIVE_SIZE, PORTRAIT_NATIVE_SIZE);
+  ctx.fillStyle = bgDark;
+  ctx.fillRect(0, 0, PORTRAIT_NATIVE_SIZE, PORTRAIT_NATIVE_SIZE);
+
+  let dx = 0;
+  let dy = 0;
+  if (state === 'idle') {
+    dy = f === 2 ? 1 : 0;
+  } else if (state === 'working') {
+    dy = f === 1 || f === 3 ? -1 : 0;
+  } else if (state === 'waiting') {
+    dy = f === 2 ? 1 : 0;
+  } else if (state === 'error') {
+    dx = f === 1 ? 1 : 0;
+    dy = f === 1 ? 1 : 0;
+  }
+
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(img, dx, dy, PORTRAIT_NATIVE_SIZE, PORTRAIT_NATIVE_SIZE);
+
+  if (state === 'working') {
+    const sparkCoords: readonly [number, number][] = [
+      [39, 13],
+      [41, 11],
+      [40, 15],
+      [38, 10],
+    ];
+    const [sx, sy] = sparkCoords[f];
+    ctx.fillStyle = accentBright;
+    ctx.fillRect(sx, sy, 2, 2);
+  } else if (state === 'waiting') {
+    ctx.fillStyle = f === 2 ? '#ffffff' : accentBright;
+    ctx.fillRect(40, 7, 2, 2);
+    if (f === 2) {
+      ctx.fillStyle = accentBright;
+      ctx.fillRect(39, 7, 1, 1);
+      ctx.fillRect(42, 7, 1, 1);
+    }
+  } else if (state === 'error') {
+    if (f === 1 || f === 3) {
+      ctx.strokeStyle = alertCrimson;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(1.5, 1.5, PORTRAIT_NATIVE_SIZE - 3, PORTRAIT_NATIVE_SIZE - 3);
+    }
+    ctx.fillStyle = f % 2 === 0 ? alertCrimson : accentBright;
+    ctx.fillRect(40, 7, 2, 2);
+  }
 }
 
 function pipClass(status: AgentStatus): string {
@@ -325,36 +671,226 @@ function pipClass(status: AgentStatus): string {
 }
 
 export function AgentAvatarIcon({
+  agent,
+  portraitConfig,
   icon,
-  status = 'idle',
+  status,
+  portraitState,
   size = 30,
   showBadge = false,
+  freeze = false,
+  forceSvgFallback = false,
+  onClick,
+  title,
   className = '',
 }: AgentAvatarIconProps) {
-  const meta = getAgentIconMeta(icon);
+  const effectiveStatus: AgentStatus = status ?? agent?.status ?? 'idle';
+  const meta = getAgentIconMeta(icon ?? agent?.icon);
+  const resolvedState: PortraitState = portraitState ?? mapStatusToPortraitState(effectiveStatus);
+
+  const wrapperRef = useRef<HTMLSpanElement | HTMLButtonElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [portraitRevision, setPortraitRevision] = useState(0);
+  const [motionMode, setMotionMode] = useState<AvatarMotionMode>(() => readAvatarMotionMode());
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() => readReducedMotion());
+  const [docHidden, setDocHidden] = useState<boolean>(() => readDocumentHidden());
+  const [isVisible, setIsVisible] = useState<boolean>(true);
+  const [frameTick, setFrameTick] = useState<number>(0);
+
+  const [contextFailed, setContextFailed] = useState<boolean>(false);
+  const [compositionFailed, setCompositionFailed] = useState<boolean>(false);
+  const [customImgState, setCustomImgState] = useState<{
+    url: string;
+    img: HTMLImageElement | null;
+    failed: boolean;
+  } | null>(null);
+
+  // Subscribe to localStorage portrait updates for immediate re-render
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const agentId = agent?.id;
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ agentId?: string }> | undefined)?.detail;
+      if (!detail?.agentId || (agentId && detail.agentId === agentId)) {
+        setPortraitRevision((r) => r + 1);
+      }
+    };
+    window.addEventListener(PORTRAIT_UPDATED_EVENT, handler);
+    return () => window.removeEventListener(PORTRAIT_UPDATED_EVENT, handler);
+  }, [agent?.id]);
+
+  // Subscribe to global motion mode, reduced-motion, visibilitychange, and viewport visibility
+  useEffect(() => subscribeAvatarMotion(setMotionMode), []);
+  useEffect(() => subscribeReducedMotion(setReducedMotion), []);
+  useEffect(() => subscribeDocumentHidden(setDocHidden), []);
+
+  const isInteractive = Boolean(onClick);
+
+  useEffect(() => {
+    const el = wrapperRef.current;
+    if (!el) return;
+    return observeElementVisibility(el, setIsVisible);
+  }, [isInteractive]);
+
+  const resolvedConfig = useMemo<PixelPortraitConfig>(() => {
+    if (portraitConfig) return portraitConfig;
+    if (agent) return resolveAgentPortrait(agent);
+    return resolveAgentPortrait({ icon: meta.id });
+  }, [
+    portraitConfig,
+    agent?.id,
+    agent?.slug,
+    agent?.name,
+    agent?.role,
+    agent?.icon,
+    agent?.toolPolicy,
+    meta.id,
+    portraitRevision,
+  ]);
+
+  const customUrl = resolvedConfig.customSpriteDataUrl ?? null;
+
+  // Reset transient canvas/composition errors when config or fallback override changes
+  useEffect(() => {
+    setContextFailed(false);
+    setCompositionFailed(false);
+  }, [resolvedConfig, forceSvgFallback]);
+
+  // Decode customSpriteDataUrl into an Image (or trigger SVG fallback on error)
+  useEffect(() => {
+    if (!customUrl || forceSvgFallback || typeof Image === 'undefined') {
+      setCustomImgState(null);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    setCustomImgState({ url: customUrl, img: null, failed: false });
+    img.onload = () => {
+      if (!cancelled) {
+        setCustomImgState({ url: customUrl, img, failed: false });
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        setCustomImgState({ url: customUrl, img: null, failed: true });
+      }
+    };
+    img.src = customUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [customUrl, forceSvgFallback]);
+
+  const customDecodeFailed = Boolean(
+    customUrl && customImgState?.url === customUrl && customImgState.failed,
+  );
+  const useSvgFallback =
+    forceSvgFallback || contextFailed || compositionFailed || customDecodeFailed;
+
+  const isFrozen =
+    Boolean(freeze) ||
+    motionMode === 'static' ||
+    reducedMotion ||
+    !isVisible ||
+    docHidden;
+
+  const frameIndex = isFrozen ? 0 : frameTick % PORTRAIT_FRAMES_PER_STATE;
+
+  // Subscribe to shared ticker only when live, visible, non-frozen, and using canvas
+  useEffect(() => {
+    if (isFrozen || useSvgFallback) {
+      setFrameTick(0);
+      return;
+    }
+    const intervalMs =
+      motionMode === 'subtle' ? SUBTLE_MOTION_INTERVAL_MS : FULL_MOTION_INTERVAL_MS;
+    return subscribePortraitTick(intervalMs, () => {
+      setFrameTick((prev) => (prev + 1) % PORTRAIT_FRAMES_PER_STATE);
+    });
+  }, [isFrozen, motionMode, useSvgFallback]);
+
+  // Draw current frame onto the 48x48 pixelated <canvas>
+  useEffect(() => {
+    if (useSvgFallback) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      setContextFailed(true);
+      return;
+    }
+
+    if (customUrl) {
+      if (customImgState?.url === customUrl && customImgState.img) {
+        try {
+          drawCustomSpriteFrame(ctx, customImgState.img, resolvedConfig, resolvedState, frameIndex);
+        } catch {
+          setCompositionFailed(true);
+        }
+      }
+      return;
+    }
+
+    try {
+      const imageData = getCachedLayeredImageData(
+        ctx,
+        resolvedConfig,
+        resolvedState,
+        frameIndex,
+      );
+      ctx.putImageData(imageData, 0, 0);
+    } catch {
+      setCompositionFailed(true);
+    }
+  }, [
+    useSvgFallback,
+    customUrl,
+    customImgState,
+    resolvedConfig,
+    resolvedState,
+    frameIndex,
+  ]);
+
   const svgSize = Math.round(size * 0.78);
   const badgeSize = Math.max(7, Math.round(size * 0.25));
+  const resolvedTitle =
+    title ??
+    `${agent?.name ? `${agent.name} — ` : ''}${meta.label}${effectiveStatus === 'executing' ? ` — ${meta.workingHint}` : ''}`;
 
-  return (
-    <span
-      className={`cc-avatar cc-avatar--${status} control-radius shrink-0 ${className}`}
-      style={{ width: size, height: size }}
-      title={`${meta.label}${status === 'executing' ? ` — ${meta.workingHint}` : ''}`}
-      data-icon-id={meta.id}
-      data-status={status}
-    >
-      <svg
-        viewBox="0 0 32 32"
-        width={svgSize}
-        height={svgSize}
-        fill="none"
-        aria-hidden="true"
-      >
-        {renderIconArtwork(meta.id)}
-      </svg>
+  const baseClassName = `cc-avatar cc-avatar--${effectiveStatus}${onClick ? ' cc-avatar--interactive' : ''} control-radius shrink-0 ${className}`;
+
+  const innerContent = (
+    <>
+      {useSvgFallback ? (
+        <svg
+          viewBox="0 0 32 32"
+          width={svgSize}
+          height={svgSize}
+          fill="none"
+          aria-hidden="true"
+          data-portrait-fallback="svg"
+        >
+          {renderIconArtwork(meta.id)}
+        </svg>
+      ) : (
+        <canvas
+          ref={canvasRef}
+          width={PORTRAIT_NATIVE_SIZE}
+          height={PORTRAIT_NATIVE_SIZE}
+          className="cc-pixel-portrait"
+          style={{ width: '100%', height: '100%', imageRendering: 'pixelated' }}
+          aria-hidden="true"
+          data-portrait-state={resolvedState}
+          data-portrait-frame={frameIndex}
+          data-portrait-frozen={isFrozen ? 'true' : 'false'}
+          data-portrait-source={resolvedConfig.meta.source}
+          data-portrait-preset={resolvedConfig.meta.presetId ?? ''}
+        />
+      )}
       {showBadge && (
         <span
-          className={`rounded-full ${pipClass(status)}`}
+          className={`rounded-full ${pipClass(effectiveStatus)}`}
           style={{
             position: 'absolute',
             right: -1,
@@ -365,6 +901,43 @@ export function AgentAvatarIcon({
           }}
         />
       )}
+    </>
+  );
+
+  if (onClick) {
+    return (
+      <button
+        ref={(node) => {
+          wrapperRef.current = node;
+        }}
+        type="button"
+        onClick={onClick}
+        className={baseClassName}
+        style={{ width: size, height: size }}
+        title={resolvedTitle}
+        aria-label={title ?? `Customize ${agent?.name ?? meta.label} portrait`}
+        data-icon-id={meta.id}
+        data-status={effectiveStatus}
+        data-portrait-fallback={useSvgFallback ? 'svg' : undefined}
+      >
+        {innerContent}
+      </button>
+    );
+  }
+
+  return (
+    <span
+      ref={(node) => {
+        wrapperRef.current = node;
+      }}
+      className={baseClassName}
+      style={{ width: size, height: size }}
+      title={resolvedTitle}
+      data-icon-id={meta.id}
+      data-status={effectiveStatus}
+      data-portrait-fallback={useSvgFallback ? 'svg' : undefined}
+    >
+      {innerContent}
     </span>
   );
 }

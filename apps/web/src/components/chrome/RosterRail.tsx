@@ -221,7 +221,7 @@ export const RosterRail = memo(function RosterRail({
                   style={{ backgroundColor: 'var(--accent-primary)' }}
                 />
               )}
-              <AgentAvatarIcon icon={agent.icon} status={agent.status} size={28} showBadge />
+              <AgentAvatarIcon agent={agent} icon={agent.icon} status={agent.status} size={28} showBadge />
               {queued > 0 && (
                 <span
                   className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-1 rounded-full text-[9px] font-mono-tech font-bold flex items-center justify-center"
@@ -458,7 +458,7 @@ export const RosterRail = memo(function RosterRail({
                           style={{ backgroundColor: 'var(--accent-primary)' }}
                         />
                       )}
-                      <AgentAvatarIcon icon={agent.icon} status={agent.status} size={28} showBadge />
+                      <AgentAvatarIcon agent={agent} icon={agent.icon} status={agent.status} size={28} showBadge />
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-1.5">
                           <span

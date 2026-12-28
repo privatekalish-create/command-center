@@ -16,7 +16,30 @@ import {
 } from '@command-center/shared';
 import { Globe, Lock, Monitor, MousePointerClick, RefreshCw, Trash2, X } from 'lucide-react';
 import { api } from '../../lib/api.js';
+import {
+  buildMirroredPortraitPayload,
+  composePortraitFrame,
+  createSeededPortraitForAgent,
+  deleteSavedAgentPortrait,
+  quantizeAndEncodeRgbaToDataUrl,
+  resolveAgentPortrait,
+  saveAgentPortrait,
+  type MirroredPixelPortrait,
+  type PixelPortraitConfig,
+} from '../../lib/pixelPortraits/index.js';
 import { AGENT_ICON_CATALOG, AgentAvatarIcon, getAgentIconMeta } from '../icons/AgentAvatarIcon.js';
+import { PortraitStudio } from '../portraits/PortraitStudio.js';
+
+function buildSnapshotPngDataUrl(config: PixelPortraitConfig): string | undefined {
+  if (config.customSpriteDataUrl) {
+    return undefined;
+  }
+  const frame = composePortraitFrame(config, 'idle', 0);
+  const encoded = quantizeAndEncodeRgbaToDataUrl(frame.rgba, frame.width, frame.height, {
+    palette: config.palette,
+  });
+  return encoded.pngDataUrl;
+}
 
 function formatContextWindow(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
@@ -29,154 +52,186 @@ interface AgentModalProps {
   editingAgent: AgentRecord | null;
   providers: ProviderRecord[];
   browserProfiles?: BrowserProfileRecord[];
+  initialSection?: 'general' | 'portrait';
   onClose: () => void;
   onSaved: (agent: AgentRecord) => Promise<void>;
+  onPortraitSaved?: (updatedAgent: AgentRecord) => void;
   onDeleted: (agentId: string) => Promise<void>;
 }
 
-export function AgentModal({
+export function AgentModal(props: AgentModalProps) {
+  const [wasOpen, setWasOpen] = useState(false);
+  const [openSession, setOpenSession] = useState(0);
+
+  if (props.open !== wasOpen) {
+    setWasOpen(props.open);
+    if (props.open) {
+      setOpenSession((c) => c + 1);
+    }
+  }
+
+  if (!props.open) return null;
+
+  return (
+    <AgentModalInner
+      key={`${openSession}:${props.editingAgent?.id ?? 'new'}`}
+      {...props}
+    />
+  );
+}
+
+function AgentModalInner({
   open,
   editingAgent,
   providers,
   browserProfiles = [],
+  initialSection = 'general',
   onClose,
   onSaved,
+  onPortraitSaved,
   onDeleted,
 }: AgentModalProps) {
-  const [name, setName] = useState('');
-  const [division, setDivision] = useState('Command');
-  const [role, setRole] = useState('');
-  const [icon, setIcon] = useState<AgentIconId>('terminal-dev');
-  const [previewStatus, setPreviewStatus] = useState<AgentStatus>('idle');
+  const [name, setName] = useState(() => editingAgent?.name ?? '');
+  const [division, setDivision] = useState(() => editingAgent?.division ?? 'Operations');
+  const [role, setRole] = useState(() => editingAgent?.role ?? 'Specialist Agent');
+  const [icon, setIcon] = useState<AgentIconId>(() => editingAgent?.icon ?? 'terminal-dev');
+  const [previewStatus, setPreviewStatus] = useState<AgentStatus>('executing');
   const [confirmDeleteAgent, setConfirmDeleteAgent] = useState(false);
-  const [primaryProviderId, setPrimaryProviderId] = useState<string>('');
-  const [fallbackProviderId, setFallbackProviderId] = useState<string>('');
-  const [modelOverride, setModelOverride] = useState('');
+  const [primaryProviderId, setPrimaryProviderId] = useState<string>(
+    () => editingAgent?.primaryProviderId ?? providers[0]?.id ?? '',
+  );
+  const [fallbackProviderId, setFallbackProviderId] = useState<string>(
+    () => editingAgent?.fallbackProviderId ?? '',
+  );
+  const [modelOverride, setModelOverride] = useState(() => editingAgent?.modelOverride ?? '');
   const [modelSearch, setModelSearch] = useState('');
-  const [useCustomModel, setUseCustomModel] = useState(false);
-  const [reasoningEffort, setReasoningEffort] = useState<'' | ReasoningEffort>('');
-  const [privacyStrict, setPrivacyStrict] = useState(false);
-  const [approvalMode, setApprovalMode] = useState<AgentApprovalMode>('inherit_global');
-  const [maxToolSteps, setMaxToolSteps] = useState(20);
+  const [useCustomModel, setUseCustomModel] = useState(() => {
+    if (!editingAgent?.modelOverride) return false;
+    const prov = providers.find((p) => p.id === editingAgent.primaryProviderId);
+    const knownIds = new Set([
+      ...(prov?.modelCatalog?.map((m) => m.id) ?? []),
+      ...(prov?.availableModels ?? []),
+    ]);
+    return !knownIds.has(editingAgent.modelOverride);
+  });
+  const [reasoningEffort, setReasoningEffort] = useState<'' | ReasoningEffort>(
+    () => (editingAgent?.reasoningEffort as ReasoningEffort | null) ?? '',
+  );
+  const [privacyStrict, setPrivacyStrict] = useState(() => editingAgent?.privacyStrict ?? false);
+  const [approvalMode, setApprovalMode] = useState<AgentApprovalMode>(
+    () => editingAgent?.approvalMode ?? 'inherit_global',
+  );
+  const [maxToolSteps, setMaxToolSteps] = useState(() => {
+    const rawMaxSteps = editingAgent?.toolPolicy?.maxToolSteps;
+    return typeof rawMaxSteps === 'number' && Number.isFinite(rawMaxSteps)
+      ? Math.max(1, Math.min(100, Math.round(rawMaxSteps)))
+      : 20;
+  });
   const [createIsolatedBrowser, setCreateIsolatedBrowser] = useState(true);
-  const [autoApproveBenignBrowserClicks, setAutoApproveBenignBrowserClicks] = useState(false);
-  const [compactMode, setCompactMode] = useState<'inherit' | 'custom'>('inherit');
-  const [compactThresholdPct, setCompactThresholdPct] = useState(60);
-  const [compactKeepTurns, setCompactKeepTurns] = useState(8);
-  const [excludeFromAutoReset, setExcludeFromAutoReset] = useState(false);
-  const [envMode, setEnvMode] = useState<EnvironmentMode>('native');
-  const [mountSharedFolder, setMountSharedFolder] = useState<SharedFolderMountMode>('none');
-  const [envIdleMinutes, setEnvIdleMinutes] = useState<string>('');
-  const [envMemoryMb, setEnvMemoryMb] = useState<string>('');
-  const [envCpuCores, setEnvCpuCores] = useState<string>('');
+  const [autoApproveBenignBrowserClicks, setAutoApproveBenignBrowserClicks] = useState(() =>
+    Boolean(editingAgent?.toolPolicy?.autoApproveBenignBrowserClicks),
+  );
+  const [compactMode, setCompactMode] = useState<'inherit' | 'custom'>(() => {
+    const cc = editingAgent?.toolPolicy?.contextCompaction as { mode?: string } | undefined;
+    return cc?.mode === 'custom' ? 'custom' : 'inherit';
+  });
+  const [compactThresholdPct, setCompactThresholdPct] = useState(() => {
+    const cc = editingAgent?.toolPolicy?.contextCompaction as { compactThresholdPercent?: number } | undefined;
+    return typeof cc?.compactThresholdPercent === 'number' ? cc.compactThresholdPercent : 60;
+  });
+  const [compactKeepTurns, setCompactKeepTurns] = useState(() => {
+    const cc = editingAgent?.toolPolicy?.contextCompaction as { keepRecentTurns?: number } | undefined;
+    return typeof cc?.keepRecentTurns === 'number' ? cc.keepRecentTurns : 8;
+  });
+  const [excludeFromAutoReset, setExcludeFromAutoReset] = useState(() => {
+    const cc = editingAgent?.toolPolicy?.contextCompaction as { excludeFromAutoReset?: boolean } | undefined;
+    return Boolean(cc?.excludeFromAutoReset);
+  });
+  const [envMode, setEnvMode] = useState<EnvironmentMode>(() => editingAgent?.environment?.mode ?? 'native');
+  const [mountSharedFolder, setMountSharedFolder] = useState<SharedFolderMountMode>(
+    () => editingAgent?.environment?.mountSharedFolder ?? 'none',
+  );
+  const [envIdleMinutes, setEnvIdleMinutes] = useState<string>(() =>
+    editingAgent?.environment?.idleTimeoutMinutes != null
+      ? String(editingAgent.environment.idleTimeoutMinutes)
+      : '',
+  );
+  const [envMemoryMb, setEnvMemoryMb] = useState<string>(() =>
+    editingAgent?.environment?.memoryLimitMb != null
+      ? String(editingAgent.environment.memoryLimitMb)
+      : '',
+  );
+  const [envCpuCores, setEnvCpuCores] = useState<string>(() =>
+    editingAgent?.environment?.cpuCores != null
+      ? String(editingAgent.environment.cpuCores)
+      : '',
+  );
   const [envEngineHealth, setEnvEngineHealth] = useState<ContainerEngineHealthStatus | null>(null);
   const [installingPodman, setInstallingPodman] = useState(false);
   const [podmanNotice, setPodmanNotice] = useState<string | null>(null);
-  const [browserProfileId, setBrowserProfileId] = useState<string>('');
+  const [browserProfileId, setBrowserProfileId] = useState<string>(() => editingAgent?.browserProfileId ?? '');
   const [composioStatus, setComposioStatus] = useState<ComposioStatusSnapshot | null>(null);
-  const [composioMode, setComposioMode] = useState<'inherit' | 'enabled' | 'disabled'>('inherit');
-  const [composioToolkits, setComposioToolkits] = useState<string[]>([]);
+  const [composioMode, setComposioMode] = useState<'inherit' | 'enabled' | 'disabled'>(() => {
+    const comp = editingAgent?.toolPolicy?.composio as { mode?: string } | undefined;
+    return comp?.mode === 'enabled' ? 'enabled' : comp?.mode === 'disabled' ? 'disabled' : 'inherit';
+  });
+  const [composioToolkits, setComposioToolkits] = useState<string[]>(() => {
+    const comp = editingAgent?.toolPolicy?.composio as { allowedToolkits?: string[] } | undefined;
+    return Array.isArray(comp?.allowedToolkits) ? comp.allowedToolkits : [];
+  });
   const [soulMd, setSoulMd] = useState('');
   const [saving, setSaving] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshedCatalogByProvider, setRefreshedCatalogByProvider] = useState<Record<string, ModelCatalogEntry[]>>({});
   const [error, setError] = useState<string | null>(null);
-
-  const providersRef = useRef(providers);
-  providersRef.current = providers;
-  const editingAgentRef = useRef(editingAgent);
-  editingAgentRef.current = editingAgent;
+  const [draftPortrait, setDraftPortrait] = useState<PixelPortraitConfig>(() =>
+    editingAgent
+      ? resolveAgentPortrait(editingAgent)
+      : createSeededPortraitForAgent({ name: '', role: 'Specialist Agent', icon: 'terminal-dev' }),
+  );
+  const [savedPixelPortrait, setSavedPixelPortrait] = useState<MirroredPixelPortrait | null>(() => {
+    if (
+      editingAgent?.toolPolicy &&
+      typeof editingAgent.toolPolicy === 'object' &&
+      'pixelPortrait' in editingAgent.toolPolicy &&
+      editingAgent.toolPolicy.pixelPortrait &&
+      typeof editingAgent.toolPolicy.pixelPortrait === 'object'
+    ) {
+      return editingAgent.toolPolicy.pixelPortrait as MirroredPixelPortrait;
+    }
+    return null;
+  });
+  const [savingPortrait, setSavingPortrait] = useState(false);
+  const [portraitSaveNotice, setPortraitSaveNotice] = useState<string | null>(null);
+  const [portraitSaveError, setPortraitSaveError] = useState<string | null>(null);
+  const portraitTouchedRef = useRef(false);
+  const portraitSectionRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    setConfirmDeleteAgent(false);
-    setError(null);
-    setModelSearch('');
-    setRefreshingModels(false);
-    const currentEditing = editingAgentRef.current;
-    const currentProviders = providersRef.current;
-    if (currentEditing) {
-      setName(currentEditing.name);
-      setDivision(currentEditing.division);
-      setRole(currentEditing.role);
-      setIcon(currentEditing.icon ?? 'terminal-dev');
-      setPreviewStatus('executing');
-      setPrimaryProviderId(currentEditing.primaryProviderId ?? '');
-      setFallbackProviderId(currentEditing.fallbackProviderId ?? '');
-      setModelOverride(currentEditing.modelOverride ?? '');
-      setReasoningEffort((currentEditing.reasoningEffort as ReasoningEffort | null) ?? '');
-      const prov = currentProviders.find((p) => p.id === currentEditing.primaryProviderId);
-      const knownIds = new Set([
-        ...(prov?.modelCatalog?.map((m) => m.id) ?? []),
-        ...(prov?.availableModels ?? []),
-      ]);
-      setUseCustomModel(Boolean(currentEditing.modelOverride && !knownIds.has(currentEditing.modelOverride)));
-      setPrivacyStrict(currentEditing.privacyStrict);
-      setApprovalMode(currentEditing.approvalMode ?? 'inherit_global');
-      const rawMaxSteps = currentEditing.toolPolicy?.maxToolSteps;
-      setMaxToolSteps(
-        typeof rawMaxSteps === 'number' && Number.isFinite(rawMaxSteps)
-          ? Math.max(1, Math.min(100, Math.round(rawMaxSteps)))
-          : 20,
-      );
-      setAutoApproveBenignBrowserClicks(Boolean(currentEditing.toolPolicy?.autoApproveBenignBrowserClicks));
-      const cc = currentEditing.toolPolicy?.contextCompaction as
-        | { mode?: string; compactThresholdPercent?: number; keepRecentTurns?: number; excludeFromAutoReset?: boolean }
-        | undefined;
-      setCompactMode(cc?.mode === 'custom' ? 'custom' : 'inherit');
-      setCompactThresholdPct(typeof cc?.compactThresholdPercent === 'number' ? cc.compactThresholdPercent : 60);
-      setCompactKeepTurns(typeof cc?.keepRecentTurns === 'number' ? cc.keepRecentTurns : 8);
-      setExcludeFromAutoReset(Boolean(cc?.excludeFromAutoReset));
-      const env = currentEditing.environment;
-      setEnvMode(env?.mode ?? 'native');
-      setMountSharedFolder(env?.mountSharedFolder ?? 'none');
-      setEnvIdleMinutes(env?.idleTimeoutMinutes != null ? String(env.idleTimeoutMinutes) : '');
-      setEnvMemoryMb(env?.memoryLimitMb != null ? String(env.memoryLimitMb) : '');
-      setEnvCpuCores(env?.cpuCores != null ? String(env.cpuCores) : '');
-      setBrowserProfileId(currentEditing.browserProfileId ?? '');
-      const comp = currentEditing.toolPolicy?.composio as
-        | { mode?: string; allowedToolkits?: string[] }
-        | undefined;
-      setComposioMode(
-        comp?.mode === 'enabled' ? 'enabled' : comp?.mode === 'disabled' ? 'disabled' : 'inherit',
-      );
-      setComposioToolkits(Array.isArray(comp?.allowedToolkits) ? comp.allowedToolkits : []);
-      setSoulMd('');
-    } else {
-      setName('');
-      setDivision('Operations');
-      setRole('Specialist Agent');
-      setIcon('terminal-dev');
-      setPreviewStatus('executing');
-      setPrimaryProviderId(currentProviders[0]?.id ?? '');
-      setFallbackProviderId('');
-      setModelOverride('');
-      setUseCustomModel(false);
-      setReasoningEffort('');
-      setPrivacyStrict(false);
-      setApprovalMode('inherit_global');
-      setMaxToolSteps(20);
-      setCreateIsolatedBrowser(true);
-      setAutoApproveBenignBrowserClicks(false);
-      setCompactMode('inherit');
-      setCompactThresholdPct(60);
-      setCompactKeepTurns(8);
-      setExcludeFromAutoReset(false);
-      setEnvMode('native');
-      setMountSharedFolder('none');
-      setEnvIdleMinutes('');
-      setEnvMemoryMb('');
-      setEnvCpuCores('');
-      setBrowserProfileId('');
-      setComposioMode('inherit');
-      setComposioToolkits([]);
-      setSoulMd('');
-    }
     void api
       .getComposioStatus(false)
       .then(setComposioStatus)
       .catch(() => setComposioStatus(null));
-  }, [open, editingAgent?.id]);
+  }, []);
+
+  // Keep seeded draft portrait responsive while creating a new agent unless user edited Portrait Studio
+  useEffect(() => {
+    if (!open || editingAgent || portraitTouchedRef.current) return;
+    setDraftPortrait(
+      createSeededPortraitForAgent({
+        name: name.trim(),
+        role: role.trim() || 'Specialist Agent',
+        icon,
+      }),
+    );
+  }, [open, editingAgent, name, role, icon]);
+
+  // Scroll directly to the Portrait Studio section when opened via portrait click
+  useEffect(() => {
+    if (open && initialSection === 'portrait') {
+      portraitSectionRef.current?.scrollIntoView({ behavior: 'auto', block: 'start' });
+    }
+  }, [open, initialSection, editingAgent?.id]);
 
   // Non-destructively fill initial provider when creating if list loads after modal opens
   useEffect(() => {
@@ -196,6 +251,31 @@ export function AgentModal({
 
   if (!open) return null;
 
+  const handleSavePortraitToAgent = async () => {
+    if (!editingAgent) return;
+    setSavingPortrait(true);
+    setPortraitSaveNotice(null);
+    setPortraitSaveError(null);
+    try {
+      const savedLocal = saveAgentPortrait(editingAgent.id, draftPortrait);
+      const snapshotPngDataUrl = buildSnapshotPngDataUrl(savedLocal);
+      const mirrored = buildMirroredPortraitPayload(savedLocal, snapshotPngDataUrl);
+      const updated = await api.updateAgent(editingAgent.id, {
+        toolPolicy: {
+          ...(editingAgent.toolPolicy ?? {}),
+          pixelPortrait: mirrored,
+        },
+      });
+      setSavedPixelPortrait(mirrored);
+      setPortraitSaveNotice('Portrait saved to agent.');
+      onPortraitSaved?.(updated);
+    } catch (err) {
+      setPortraitSaveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPortrait(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
@@ -205,7 +285,10 @@ export function AgentModal({
     setSaving(true);
     setError(null);
     try {
+      const snapshotPngDataUrl = buildSnapshotPngDataUrl(draftPortrait);
+      const mirrored = buildMirroredPortraitPayload(draftPortrait, snapshotPngDataUrl);
       if (editingAgent) {
+        saveAgentPortrait(editingAgent.id, draftPortrait);
         const updated = await api.updateAgent(editingAgent.id, {
           name: name.trim(),
           division: division.trim() || 'Command',
@@ -227,6 +310,8 @@ export function AgentModal({
           },
           toolPolicy: {
             ...(editingAgent.toolPolicy ?? {}),
+            ...(savedPixelPortrait ? { pixelPortrait: savedPixelPortrait } : {}),
+            pixelPortrait: mirrored,
             autoApproveBenignBrowserClicks,
             maxToolSteps: Math.max(1, Math.min(100, Math.round(maxToolSteps || 20))),
             composio: {
@@ -272,7 +357,14 @@ export function AgentModal({
           },
           soulMd: soulMd.trim() || undefined,
         });
-        await onSaved(created);
+        saveAgentPortrait(created.id, draftPortrait);
+        const finalCreated = await api.updateAgent(created.id, {
+          toolPolicy: {
+            ...(created.toolPolicy ?? {}),
+            pixelPortrait: mirrored,
+          },
+        });
+        await onSaved(finalCreated);
       }
       onClose();
     } catch (err) {
@@ -287,6 +379,7 @@ export function AgentModal({
     setSaving(true);
     try {
       await api.deleteAgent(editingAgent.id);
+      deleteSavedAgentPortrait(editingAgent.id);
       await onDeleted(editingAgent.id);
       onClose();
     } catch (err) {
@@ -400,94 +493,130 @@ export function AgentModal({
             />
           </label>
 
-          {/* Animated Agent Icon Picker (20 Original Command Center Icons) */}
-          <div
-            className="p-3 border control-radius space-y-2.5"
+          {/* 16-Bit Pixel Portrait Studio */}
+          <div id="agent-modal-portrait-section" data-testid="portrait-studio-section" ref={portraitSectionRef}>
+            <PortraitStudio
+              key={editingAgent?.id ?? 'new'}
+              draftPortrait={draftPortrait}
+              onChange={(next) => {
+                portraitTouchedRef.current = true;
+                setPortraitSaveNotice(null);
+                setPortraitSaveError(null);
+                setDraftPortrait(next);
+              }}
+              agentId={editingAgent?.id ?? null}
+              agentName={name.trim() || editingAgent?.name || 'Agent'}
+              canSaveDirectly={Boolean(editingAgent)}
+              onSaveToAgent={handleSavePortraitToAgent}
+              savingToAgent={savingPortrait}
+              saveNotice={portraitSaveNotice}
+              saveError={portraitSaveError}
+            />
+          </div>
+
+          {/* Collapsible Fallback Icon (SVG) Picker (20 Original Command Center Icons) */}
+          <details
+            className="p-3 border control-radius"
             style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
           >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <AgentAvatarIcon icon={icon} status={previewStatus} size={44} showBadge />
-                <div className="min-w-0">
-                  <div className="font-mono-tech text-[10px] tracking-[0.14em]" style={{ color: 'var(--accent-primary)' }}>
-                    AGENT ICON ({AGENT_ICON_CATALOG.length} ANIMATED)
+            <summary
+              className="cursor-pointer select-none flex items-center justify-between gap-2 font-mono-tech text-[10px] tracking-[0.14em]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <span className="flex items-center gap-2">
+                <AgentAvatarIcon icon={icon} status={previewStatus} size={22} forceSvgFallback />
+                <span>Fallback Icon (SVG) — {getAgentIconMeta(icon).label}</span>
+              </span>
+              <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                {AGENT_ICON_CATALOG.length} icons
+              </span>
+            </summary>
+
+            <div className="mt-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <AgentAvatarIcon icon={icon} status={previewStatus} size={40} showBadge forceSvgFallback />
+                  <div className="min-w-0">
+                    <div className="font-mono-tech text-[10px] tracking-[0.14em]" style={{ color: 'var(--accent-primary)' }}>
+                      FALLBACK ICON (SVG) ({AGENT_ICON_CATALOG.length} ANIMATED)
+                    </div>
+                    <div className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                      {getAgentIconMeta(icon).label}
+                    </div>
+                    <div className="font-mono-tech text-[10px]" style={{ color: 'var(--status-success)' }}>
+                      {previewStatus === 'executing'
+                        ? `WORKING: ${getAgentIconMeta(icon).workingHint}`
+                        : previewStatus === 'awaiting_auth'
+                          ? 'STATE: Awaiting approval'
+                          : 'STATE: Idle'}
+                    </div>
                   </div>
-                  <div className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-                    {getAgentIconMeta(icon).label}
-                  </div>
-                  <div className="font-mono-tech text-[10px]" style={{ color: 'var(--status-success)' }}>
-                    {previewStatus === 'executing'
-                      ? `WORKING: ${getAgentIconMeta(icon).workingHint}`
-                      : previewStatus === 'awaiting_auth'
-                        ? 'STATE: Awaiting approval'
-                        : 'STATE: Idle'}
-                  </div>
+                </div>
+
+                <div className="flex items-center gap-1" role="group" aria-label="Preview fallback icon animation state">
+                  {(
+                    [
+                      { id: 'idle', label: 'IDLE' },
+                      { id: 'executing', label: 'WORKING' },
+                      { id: 'awaiting_auth', label: 'AUTH' },
+                    ] as const
+                  ).map((mode) => {
+                    const active = previewStatus === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => setPreviewStatus(mode.id)}
+                        className="px-2 py-1 border font-mono-tech text-[9.5px] cursor-pointer"
+                        style={{
+                          backgroundColor: active ? 'var(--accent-bg-strong)' : 'var(--bg-input)',
+                          borderColor: active ? 'var(--border-focus)' : 'var(--border-subtle)',
+                          color:
+                            active
+                              ? mode.id === 'executing'
+                                ? 'var(--status-success)'
+                                : mode.id === 'awaiting_auth'
+                                  ? 'var(--status-danger)'
+                                  : 'var(--accent-primary)'
+                              : 'var(--text-muted)',
+                        }}
+                      >
+                        {mode.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
-              <div className="flex items-center gap-1" role="group" aria-label="Preview icon animation state">
-                {(
-                  [
-                    { id: 'idle', label: 'IDLE' },
-                    { id: 'executing', label: 'WORKING' },
-                    { id: 'awaiting_auth', label: 'AUTH' },
-                  ] as const
-                ).map((mode) => {
-                  const active = previewStatus === mode.id;
+              <div className="grid grid-cols-4 sm:grid-cols-5 gap-1.5" role="radiogroup" aria-label="Select fallback SVG icon">
+                {AGENT_ICON_CATALOG.map((item) => {
+                  const selected = item.id === icon;
                   return (
                     <button
-                      key={mode.id}
+                      key={item.id}
                       type="button"
-                      onClick={() => setPreviewStatus(mode.id)}
-                      className="px-2 py-1 border font-mono-tech text-[9.5px] cursor-pointer"
+                      aria-label={`${item.label} (${item.workingHint})`}
+                      aria-pressed={selected}
+                      onClick={() => setIcon(item.id)}
+                      className="flex flex-col items-center gap-1 p-1.5 border control-radius cursor-pointer transition-colors hover:brightness-115"
                       style={{
-                        backgroundColor: active ? 'var(--accent-bg-strong)' : 'var(--bg-input)',
-                        borderColor: active ? 'var(--border-focus)' : 'var(--border-subtle)',
-                        color:
-                          active
-                            ? mode.id === 'executing'
-                              ? 'var(--status-success)'
-                              : mode.id === 'awaiting_auth'
-                                ? 'var(--status-danger)'
-                                : 'var(--accent-primary)'
-                            : 'var(--text-muted)',
+                        backgroundColor: selected ? 'var(--accent-bg)' : 'var(--bg-input)',
+                        borderColor: selected ? 'var(--border-focus)' : 'var(--border-subtle)',
                       }}
                     >
-                      {mode.label}
+                      <AgentAvatarIcon icon={item.id} status={previewStatus} size={32} forceSvgFallback />
+                      <span
+                        className="font-mono-tech text-[8.5px] leading-tight text-center truncate w-full"
+                        style={{ color: selected ? 'var(--accent-primary)' : 'var(--text-secondary)' }}
+                      >
+                        {item.label}
+                      </span>
                     </button>
                   );
                 })}
               </div>
             </div>
-
-            <div className="grid grid-cols-4 sm:grid-cols-5 gap-1.5" role="radiogroup" aria-label="Select agent icon">
-              {AGENT_ICON_CATALOG.map((item) => {
-                const selected = item.id === icon;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    aria-label={`${item.label} (${item.workingHint})`}
-                    aria-pressed={selected}
-                    onClick={() => setIcon(item.id)}
-                    className="flex flex-col items-center gap-1 p-1.5 border control-radius cursor-pointer transition-colors hover:brightness-115"
-                    style={{
-                      backgroundColor: selected ? 'var(--accent-bg)' : 'var(--bg-input)',
-                      borderColor: selected ? 'var(--border-focus)' : 'var(--border-subtle)',
-                    }}
-                  >
-                    <AgentAvatarIcon icon={item.id} status={previewStatus} size={32} />
-                    <span
-                      className="font-mono-tech text-[8.5px] leading-tight text-center truncate w-full"
-                      style={{ color: selected ? 'var(--accent-primary)' : 'var(--text-secondary)' }}
-                    >
-                      {item.label}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          </details>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="space-y-1">

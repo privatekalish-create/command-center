@@ -190,7 +190,7 @@ interface OperationsConsoleProps {
   onCancelTeach: (recordingId: string) => Promise<void>;
   onTeachSkillSaved: (agentId: string) => Promise<void>;
   onDismissTeachDraft: (recordingId: string, channelId: string) => Promise<void>;
-  onEditAgent: () => void;
+  onEditAgent: (initialSection?: 'general' | 'portrait') => void;
   onEditRoom?: (room: ChannelWithMembers) => void;
   onClearRoomMessages?: (roomId: string) => Promise<void>;
   onDeleteRoom?: (roomId: string) => Promise<void>;
@@ -630,7 +630,15 @@ export const OperationsConsole = memo(function OperationsConsole({
               </>
             ) : (
               <>
-                <AgentAvatarIcon icon={agent.icon} status={agent.status} size={28} showBadge />
+                <AgentAvatarIcon
+                  agent={agent}
+                  icon={agent.icon}
+                  status={agent.status}
+                  size={28}
+                  showBadge
+                  onClick={() => onEditAgent('portrait')}
+                  title="Customize agent portrait"
+                />
                 <h1 className="text-[14.5px] font-semibold tracking-[-0.015em] truncate" style={{ color: 'var(--text-primary)' }}>
                   {agent.name}
                 </h1>
@@ -1189,7 +1197,7 @@ export const OperationsConsole = memo(function OperationsConsole({
               </button>
               <button
                 type="button"
-                onClick={onEditAgent}
+                onClick={() => onEditAgent()}
                 className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
                 style={{
                   borderColor: 'var(--border-subtle)',
@@ -1369,7 +1377,15 @@ export const OperationsConsole = memo(function OperationsConsole({
       <div className="cc-chat-feed flex flex-col space-y-5 max-w-3xl mx-auto">
         {messages.length === 0 && !streaming && (
           <div className="flex flex-col items-center justify-center text-center max-w-xl mx-auto py-14 sm:py-20 space-y-5">
-            <AgentAvatarIcon icon={agent.icon} status={agent.status} size={56} showBadge />
+            <AgentAvatarIcon
+              agent={agent}
+              icon={agent.icon}
+              status={agent.status}
+              size={56}
+              showBadge
+              onClick={!activeRoom ? () => onEditAgent('portrait') : undefined}
+              title={!activeRoom ? 'Customize agent portrait' : undefined}
+            />
             <div className="space-y-1.5">
               <h2
                 className="text-[20px] font-semibold tracking-[-0.02em]"
@@ -1538,7 +1554,7 @@ export const OperationsConsole = memo(function OperationsConsole({
                   }}
                 >
                   {!isUser && !isSystem && (
-                    <AgentAvatarIcon icon={senderObj?.icon ?? agent.icon} status="idle" size={20} />
+                    <AgentAvatarIcon agent={senderObj ?? agent} icon={senderObj?.icon ?? agent.icon} status="idle" size={20} freeze />
                   )}
                   <span>{isUser ? 'You' : isSystem ? (handoff ? 'Task handoff' : 'System') : senderObj?.name ?? agent.name}</span>
                   {handoff && (
@@ -1785,7 +1801,18 @@ export const OperationsConsole = memo(function OperationsConsole({
           <div className="px-1 py-1">
             <div className="flex items-center justify-between gap-2 mb-2 text-[11px]">
               <span className="flex items-center gap-2 font-medium" style={{ color: 'var(--text-primary)' }}>
-                <AgentAvatarIcon icon={agent.icon} status="executing" size={20} />
+                <AgentAvatarIcon
+                  agent={agent}
+                  icon={agent.icon}
+                  status={
+                    streaming.phase === 'waiting_approval'
+                      ? 'awaiting_auth'
+                      : streaming.phase === 'error'
+                        ? 'offline'
+                        : 'executing'
+                  }
+                  size={20}
+                />
                 <span>{agent.name}</span>
                 {streaming.modelUsed && (
                   <span className="font-mono-tech text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
@@ -1912,7 +1939,7 @@ export const OperationsConsole = memo(function OperationsConsole({
               </button>
               <button
                 type="button"
-                onClick={onEditAgent}
+                onClick={() => onEditAgent()}
                 className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-125"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',

@@ -758,6 +758,34 @@ select:focus-visible {
   opacity: 0.68;
 }
 
+.cc-pixel-portrait {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  border-radius: calc(8px - 1px);
+}
+
+.cc-avatar--interactive {
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  cursor: pointer;
+  appearance: none;
+}
+
+.cc-avatar--interactive:hover {
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 24%, transparent);
+}
+
+.cc-avatar--interactive:focus-visible {
+  outline: none;
+  border-color: var(--accent-primary);
+  box-shadow: var(--focus-ring);
+}
+
 .cc-avatar svg [class*="cc-anim-"] {
   transform-box: fill-box;
   transform-origin: center;

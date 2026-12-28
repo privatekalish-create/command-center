@@ -125,6 +125,9 @@ export function provisionAgent(
   if (input.contextCompaction) {
     toolPolicy.contextCompaction = input.contextCompaction;
   }
+  if (input.portrait3d) {
+    toolPolicy.portrait3d = input.portrait3d;
+  }
 
   const agent = deps.store.createAgent({
     slug,

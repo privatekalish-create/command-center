@@ -31,6 +31,7 @@ interface FoldableWorkspaceShellProps {
   activeRoom: ChannelWithMembers | null;
   activeDashboard: DashboardRecord | null;
   pendingApprovalsCount: number;
+  pendingApprovalsByAgent?: Record<string, number>;
   runningJobsCount: number;
   hasTakeoverAlert?: boolean;
   onStopAll: () => void;
@@ -59,6 +60,7 @@ export function FoldableWorkspaceShell({
   activeRoom,
   activeDashboard,
   pendingApprovalsCount,
+  pendingApprovalsByAgent = {},
   runningJobsCount,
   hasTakeoverAlert = false,
   onStopAll,
@@ -191,7 +193,12 @@ export function FoldableWorkspaceShell({
               : 'pip-idle';
       return (
         <div className="flex items-center gap-2.5 min-w-0">
-          <AgentAvatarIcon agent={selectedAgent} icon={selectedAgent.icon} status={selectedAgent.status} size={28} />
+          <AgentAvatarIcon
+            agent={selectedAgent}
+            status={selectedAgent.status}
+            pendingApprovalsCount={pendingApprovalsByAgent[selectedAgent.id] ?? 0}
+            size={28}
+          />
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="text-[14px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>

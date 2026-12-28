@@ -460,6 +460,42 @@ export const AgentIconIdSchema = z.enum(AGENT_ICON_IDS);
 export type AgentIconId = z.infer<typeof AgentIconIdSchema>;
 export const DEFAULT_AGENT_ICON_ID: AgentIconId = 'terminal-dev';
 
+export const PORTRAIT_3D_MODEL_IDS = [
+  'vanguard-architect',
+  'atelier-strategist',
+  'biolab-analyst',
+  'cyber-sentinel',
+  'nova-engineer',
+  'aegis-synth',
+] as const;
+
+export const Portrait3dModelIdSchema = z.enum(PORTRAIT_3D_MODEL_IDS);
+export type Portrait3dModelId = z.infer<typeof Portrait3dModelIdSchema>;
+
+export const PORTRAIT_3D_STATES = ['idle', 'working', 'waiting_approval'] as const;
+export const Portrait3dStateSchema = z.enum(PORTRAIT_3D_STATES);
+export type Portrait3dState = z.infer<typeof Portrait3dStateSchema>;
+
+export const AgentPortrait3dConfigSchema = z.object({
+  version: z.literal(1).default(1),
+  modelId: Portrait3dModelIdSchema,
+  updatedAt: z.string().optional(),
+});
+export type AgentPortrait3dConfig = z.infer<typeof AgentPortrait3dConfigSchema>;
+
+export function resolveAgentPortraitState(
+  status: AgentStatus | undefined,
+  pendingApprovalsCount = 0,
+): Portrait3dState {
+  if (status === 'awaiting_auth' || pendingApprovalsCount > 0) {
+    return 'waiting_approval';
+  }
+  if (status === 'executing') {
+    return 'working';
+  }
+  return 'idle';
+}
+
 export const EnvironmentModeSchema = z.enum(['native', 'isolated_desktop']);
 export type EnvironmentMode = z.infer<typeof EnvironmentModeSchema>;
 
@@ -728,6 +764,7 @@ export const CreateAgentInputSchema = z.object({
   allowHostDesktopControl: z.boolean().optional(),
   maxToolSteps: z.number().int().min(1).max(100).optional(),
   environment: AgentEnvironmentConfigSchema.optional(),
+  portrait3d: AgentPortrait3dConfigSchema.optional(),
   contextCompaction: z
     .object({
       mode: z.enum(['inherit', 'custom']).default('inherit'),

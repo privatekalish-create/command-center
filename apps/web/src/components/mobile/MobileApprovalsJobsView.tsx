@@ -8,6 +8,7 @@ import { triggerHaptic } from '../../lib/mobileBridge.js';
 interface MobileApprovalsJobsViewProps {
   agents: AgentRecord[];
   pendingApprovals: ApprovalRecord[];
+  pendingApprovalsByAgent?: Record<string, number>;
   jobs: JobRecord[];
   onResolveApproval: (approvalId: string, input: ResolveApprovalInput) => Promise<void>;
   onCancelJob: (jobId: string) => void;
@@ -28,6 +29,7 @@ function formatRelativeTime(iso: string): string {
 export function MobileApprovalsJobsView({
   agents,
   pendingApprovals,
+  pendingApprovalsByAgent,
   jobs,
   onResolveApproval,
   onCancelJob,
@@ -35,6 +37,15 @@ export function MobileApprovalsJobsView({
   onJumpToAgent,
 }: MobileApprovalsJobsViewProps) {
   const agentMap = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+
+  const approvalsByAgent = useMemo(() => {
+    if (pendingApprovalsByAgent) return pendingApprovalsByAgent;
+    const counts: Record<string, number> = {};
+    for (const ap of pendingApprovals) {
+      counts[ap.agentId] = (counts[ap.agentId] ?? 0) + 1;
+    }
+    return counts;
+  }, [pendingApprovalsByAgent, pendingApprovals]);
 
   const activeJobs = useMemo(
     () =>
@@ -202,7 +213,16 @@ export function MobileApprovalsJobsView({
                     className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
                   >
                     {agent ? (
-                      <AgentAvatarIcon agent={agent} icon={agent.icon} status={agent.status} size={32} />
+                      <AgentAvatarIcon
+                        agent={agent}
+                        status={agent.status}
+                        pendingApprovalsCount={
+                          isAwaiting
+                            ? Math.max(1, approvalsByAgent[agent.id] ?? 0)
+                            : approvalsByAgent[agent.id] ?? 0
+                        }
+                        size={32}
+                      />
                     ) : (
                       <span
                         className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"

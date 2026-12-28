@@ -107,7 +107,7 @@ import {
   setDarkStatusBar,
   subscribeAppLifecycle,
 } from './lib/mobileBridge.js';
-import { deleteSavedAgentPortrait } from './lib/pixelPortraits/index.js';
+import { deleteSavedAgentPortrait3d } from './lib/portraits3d/index.js';
 import { applyAppearanceSettings } from './lib/themeEngine.js';
 import type { DesktopUpdateState } from './types/desktop.js';
 
@@ -1448,6 +1448,13 @@ export function App() {
   const activeChannelApprovals = activeChannelId
     ? pendingApprovals.filter((a) => a.channelId === activeChannelId)
     : [];
+  const pendingApprovalsByAgent = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const ap of pendingApprovals) {
+      counts[ap.agentId] = (counts[ap.agentId] ?? 0) + 1;
+    }
+    return counts;
+  }, [pendingApprovals]);
   const activeStream = streaming && streaming.channelId === activeChannelId ? streaming : null;
   const activeQueuedMessages = activeChannelId ? queueByChannel[activeChannelId] ?? [] : [];
   const activeJob = activeChannelId
@@ -1498,7 +1505,14 @@ export function App() {
       label: a.name,
       subtitle: a.role,
       keywords: a.division,
-      icon: <AgentAvatarIcon agent={a} icon={a.icon} status={a.status} size={18} />,
+      icon: (
+        <AgentAvatarIcon
+          agent={a}
+          status={a.status}
+          pendingApprovalsCount={pendingApprovalsByAgent[a.id] ?? 0}
+          size={18}
+        />
+      ),
       statusDot:
         a.status === 'executing'
           ? ('working' as const)
@@ -1681,7 +1695,7 @@ export function App() {
       onSelect: () => setFeedbackModalOpen(true),
     },
   ];
-  }, [commandPaletteOpen, agents, channels, dashboards, selectedAgent, activeRoom, intelOpen, themeMode, scheduledRoutines, openFeedbackCount]);
+  }, [commandPaletteOpen, agents, channels, dashboards, selectedAgent, activeRoom, intelOpen, themeMode, scheduledRoutines, openFeedbackCount, pendingApprovalsByAgent]);
 
   const hasActiveBackground =
     globalSettings.appearance.backgroundSource === 'preset' ||
@@ -1910,6 +1924,7 @@ export function App() {
       selectedDashboardId={selectedDashboardId}
       queuedCountByChannel={queuedCountByChannel}
       unreadByAgent={unreadByAgent}
+      pendingApprovalsByAgent={pendingApprovalsByAgent}
       scheduledRoutines={scheduledRoutines}
       openFeedbackCount={openFeedbackCount}
       outdatedCliCount={outdatedCliCount}
@@ -1992,7 +2007,7 @@ export function App() {
       }}
       onDeleteAgent={async (ag) => {
         await api.deleteAgent(ag.id);
-        deleteSavedAgentPortrait(ag.id);
+        deleteSavedAgentPortrait3d(ag.id);
         setAgents((prev) => prev.filter((x) => x.id !== ag.id));
         if (ag.dmChannelId) {
           const dmId = ag.dmChannelId;
@@ -2078,6 +2093,7 @@ export function App() {
     <DashboardView
       dashboardId={selectedDashboardId}
       agents={agents}
+      pendingApprovalsByAgent={pendingApprovalsByAgent}
       refreshTick={dashboardRefreshTick}
       onDeleted={() => {
         setSelectedDashboardId(null);
@@ -2104,6 +2120,7 @@ export function App() {
       providerAlert={activeChannelId ? providerAlertByChannel[activeChannelId] ?? null : null}
       messages={activeMessages}
       pendingApprovals={activeChannelApprovals}
+      pendingApprovalsByAgent={pendingApprovalsByAgent}
       streaming={activeStream}
       onEditRoom={(room) => {
         setEditingChannel(room);
@@ -2573,6 +2590,7 @@ export function App() {
           activeRoom={activeRoom}
           activeDashboard={activeDashboard}
           pendingApprovalsCount={pendingApprovals.length}
+          pendingApprovalsByAgent={pendingApprovalsByAgent}
           runningJobsCount={runningJobsCount}
           hasTakeoverAlert={hasTakeoverAlert}
           onStopAll={() => void api.cancelAllJobs()}
@@ -2586,6 +2604,7 @@ export function App() {
             <MobileApprovalsJobsView
               agents={agents}
               pendingApprovals={pendingApprovals}
+              pendingApprovalsByAgent={pendingApprovalsByAgent}
               jobs={jobs}
               onResolveApproval={handleResolveApproval}
               onCancelJob={handleCancelJob}

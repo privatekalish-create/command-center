@@ -1,0 +1,65 @@
+import type {
+  AgentPortrait3dConfig,
+  AgentRecord,
+  AgentStatus,
+  Portrait3dModelId,
+  Portrait3dState,
+} from '@command-center/shared';
+import {
+  AgentPortrait3dConfigSchema,
+  PORTRAIT_3D_MODEL_IDS,
+  PORTRAIT_3D_STATES,
+  Portrait3dModelIdSchema,
+  Portrait3dStateSchema,
+  resolveAgentPortraitState,
+} from '@command-center/shared';
+
+export {
+  AgentPortrait3dConfigSchema,
+  PORTRAIT_3D_MODEL_IDS,
+  PORTRAIT_3D_STATES,
+  Portrait3dModelIdSchema,
+  Portrait3dStateSchema,
+  resolveAgentPortraitState,
+};
+
+export type {
+  AgentPortrait3dConfig,
+  AgentStatus,
+  Portrait3dModelId,
+  Portrait3dState,
+};
+
+export type Portrait3dMotionMode = 'full' | 'subtle' | 'static';
+
+export type Portrait3dAgentLike = Partial<
+  Pick<AgentRecord, 'id' | 'slug' | 'name' | 'role' | 'status' | 'toolPolicy'>
+>;
+
+export interface Portrait3dModelAssets {
+  idleUrl: string;
+  blinkUrl: string;
+  workingUrl: string;
+  waitingUrl: string;
+  depthNormalUrl: string;
+}
+
+export interface Portrait3dModelMeta {
+  id: Portrait3dModelId;
+  label: string;
+  archetype: string;
+  accentHex: string;
+  description: string;
+  assets: Portrait3dModelAssets;
+  defaultForSlugs: readonly string[];
+}
+
+export interface Portrait3dSlotOptions {
+  canvas: HTMLCanvasElement;
+  modelId: Portrait3dModelId;
+  state: Portrait3dState;
+  offline?: boolean;
+  freeze?: boolean;
+  orbitYaw?: number;
+  orbitPitch?: number;
+}

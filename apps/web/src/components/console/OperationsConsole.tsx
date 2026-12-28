@@ -174,6 +174,7 @@ interface OperationsConsoleProps {
   providerAlert?: ProviderAlert | null;
   messages: MessageRecord[];
   pendingApprovals: ApprovalRecord[];
+  pendingApprovalsByAgent?: Record<string, number>;
   streaming: StreamingState | null;
   activeJob: JobRecord | null;
   sending: boolean;
@@ -285,6 +286,7 @@ export const OperationsConsole = memo(function OperationsConsole({
   providerAlert,
   messages,
   pendingApprovals,
+  pendingApprovalsByAgent = {},
   streaming,
   activeJob,
   sending,
@@ -647,9 +649,9 @@ export const OperationsConsole = memo(function OperationsConsole({
               <>
                 <AgentAvatarIcon
                   agent={agent}
-                  icon={agent.icon}
                   status={agent.status}
-                  size={28}
+                  pendingApprovalsCount={pendingApprovalsByAgent[agent.id] ?? 0}
+                  size={32}
                   showBadge
                   onClick={() => onEditAgent('portrait')}
                   title="Customize agent portrait"
@@ -1410,9 +1412,9 @@ export const OperationsConsole = memo(function OperationsConsole({
           <div className="flex flex-col items-center justify-center text-center max-w-xl mx-auto py-14 sm:py-20 space-y-5">
             <AgentAvatarIcon
               agent={agent}
-              icon={agent.icon}
               status={agent.status}
-              size={56}
+              pendingApprovalsCount={pendingApprovalsByAgent[agent.id] ?? 0}
+              size={104}
               showBadge
               onClick={!activeRoom ? () => onEditAgent('portrait') : undefined}
               title={!activeRoom ? 'Customize agent portrait' : undefined}
@@ -1663,7 +1665,13 @@ export const OperationsConsole = memo(function OperationsConsole({
                   }}
                 >
                   {!isUser && !isSystem && (
-                    <AgentAvatarIcon agent={senderObj ?? agent} icon={senderObj?.icon ?? agent.icon} status="idle" size={20} freeze />
+                    <AgentAvatarIcon
+                      agent={senderObj ?? agent}
+                      status="idle"
+                      pendingApprovalsCount={0}
+                      size={20}
+                      freeze
+                    />
                   )}
                   <span>{isUser ? 'You' : isSystem ? (handoff ? 'Task handoff' : 'System') : senderObj?.name ?? agent.name}</span>
                   {handoff && (
@@ -1912,7 +1920,6 @@ export const OperationsConsole = memo(function OperationsConsole({
               <span className="flex items-center gap-2 font-medium" style={{ color: 'var(--text-primary)' }}>
                 <AgentAvatarIcon
                   agent={agent}
-                  icon={agent.icon}
                   status={
                     streaming.phase === 'waiting_approval'
                       ? 'awaiting_auth'
@@ -1920,7 +1927,12 @@ export const OperationsConsole = memo(function OperationsConsole({
                         ? 'offline'
                         : 'executing'
                   }
-                  size={20}
+                  pendingApprovalsCount={
+                    streaming.phase === 'waiting_approval'
+                      ? Math.max(1, pendingApprovalsByAgent[agent.id] ?? 0)
+                      : pendingApprovalsByAgent[agent.id] ?? 0
+                  }
+                  size={22}
                 />
                 <span>{agent.name}</span>
                 {streaming.modelUsed && (

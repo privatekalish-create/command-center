@@ -31,6 +31,7 @@ import { AgentAvatarIcon } from '../icons/AgentAvatarIcon.js';
 interface DashboardViewProps {
   dashboardId: string;
   agents: AgentRecord[];
+  pendingApprovalsByAgent?: Record<string, number>;
   refreshTick: number;
   onDeleted: (dashboardId: string) => void;
   onAskAgentToUpdate: (agentId: string, prompt: string) => Promise<void>;
@@ -379,6 +380,7 @@ function WidgetBody({
 export function DashboardView({
   dashboardId,
   agents,
+  pendingApprovalsByAgent = {},
   refreshTick,
   onDeleted,
   onAskAgentToUpdate,
@@ -620,7 +622,12 @@ export function DashboardView({
           <div className="flex items-center gap-1.5">
             {owner && (
               <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 border control-radius font-mono-tech text-[10px]" style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}>
-                <AgentAvatarIcon agent={owner} icon={owner.icon} status={owner.status} size={18} />
+                <AgentAvatarIcon
+                  agent={owner}
+                  status={owner.status}
+                  pendingApprovalsCount={pendingApprovalsByAgent[owner.id] ?? 0}
+                  size={20}
+                />
                 {owner.name}
               </span>
             )}

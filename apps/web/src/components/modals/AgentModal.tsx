@@ -3,14 +3,15 @@ import {
   formatReasoningEffortLabel,
   type AgentApprovalMode,
   type AgentIconId,
+  type AgentPortrait3dConfig,
   type AgentRecord,
-  type AgentStatus,
   type BrowserProfileRecord,
   type ComposioStatusSnapshot,
   type ContainerEngineHealthStatus,
   type EnvironmentMode,
   type ImportAgentReport,
   type ModelCatalogEntry,
+  type Portrait3dModelId,
   type ProviderRecord,
   type ReasoningEffort,
   type SharedFolderMountMode,
@@ -18,29 +19,13 @@ import {
 import { AlertTriangle, FileUp, Globe, Lock, Monitor, MousePointerClick, RefreshCw, ShieldAlert, Trash2, X } from 'lucide-react';
 import { api } from '../../lib/api.js';
 import {
-  buildMirroredPortraitPayload,
-  composePortraitFrame,
-  createSeededPortraitForAgent,
-  deleteSavedAgentPortrait,
-  quantizeAndEncodeRgbaToDataUrl,
-  resolveAgentPortrait,
-  saveAgentPortrait,
-  type MirroredPixelPortrait,
-  type PixelPortraitConfig,
-} from '../../lib/pixelPortraits/index.js';
-import { AGENT_ICON_CATALOG, AgentAvatarIcon, getAgentIconMeta } from '../icons/AgentAvatarIcon.js';
+  buildMirroredPortrait3dPayload,
+  deleteSavedAgentPortrait3d,
+  hydrateMirroredPortrait3d,
+  resolveAgentPortrait3dModelId,
+  saveAgentPortrait3d,
+} from '../../lib/portraits3d/index.js';
 import { PortraitStudio } from '../portraits/PortraitStudio.js';
-
-function buildSnapshotPngDataUrl(config: PixelPortraitConfig): string | undefined {
-  if (config.customSpriteDataUrl) {
-    return undefined;
-  }
-  const frame = composePortraitFrame(config, 'idle', 0);
-  const encoded = quantizeAndEncodeRgbaToDataUrl(frame.rgba, frame.width, frame.height, {
-    palette: config.palette,
-  });
-  return encoded.pngDataUrl;
-}
 
 function formatContextWindow(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
@@ -109,8 +94,7 @@ function AgentModalInner({
   const [name, setName] = useState(() => editingAgent?.name ?? '');
   const [division, setDivision] = useState(() => editingAgent?.division ?? 'Operations');
   const [role, setRole] = useState(() => editingAgent?.role ?? 'Specialist Agent');
-  const [icon, setIcon] = useState<AgentIconId>(() => editingAgent?.icon ?? 'terminal-dev');
-  const [previewStatus, setPreviewStatus] = useState<AgentStatus>('executing');
+  const icon: AgentIconId = editingAgent?.icon ?? 'terminal-dev';
   const [confirmDeleteAgent, setConfirmDeleteAgent] = useState(false);
   const [primaryProviderId, setPrimaryProviderId] = useState<string>(
     () => editingAgent?.primaryProviderId ?? providers[0]?.id ?? '',
@@ -202,23 +186,16 @@ function AgentModalInner({
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshedCatalogByProvider, setRefreshedCatalogByProvider] = useState<Record<string, ModelCatalogEntry[]>>({});
   const [error, setError] = useState<string | null>(null);
-  const [draftPortrait, setDraftPortrait] = useState<PixelPortraitConfig>(() =>
+  const [selectedModelId, setSelectedModelId] = useState<Portrait3dModelId>(() =>
     editingAgent
-      ? resolveAgentPortrait(editingAgent)
-      : createSeededPortraitForAgent({ name: '', role: 'Specialist Agent', icon: 'terminal-dev' }),
+      ? resolveAgentPortrait3dModelId(editingAgent)
+      : resolveAgentPortrait3dModelId({ name: '', role: 'Specialist Agent' }),
   );
-  const [savedPixelPortrait, setSavedPixelPortrait] = useState<MirroredPixelPortrait | null>(() => {
-    if (
-      editingAgent?.toolPolicy &&
-      typeof editingAgent.toolPolicy === 'object' &&
-      'pixelPortrait' in editingAgent.toolPolicy &&
-      editingAgent.toolPolicy.pixelPortrait &&
-      typeof editingAgent.toolPolicy.pixelPortrait === 'object'
-    ) {
-      return editingAgent.toolPolicy.pixelPortrait as MirroredPixelPortrait;
-    }
-    return null;
-  });
+  const [savedPortrait3d, setSavedPortrait3d] = useState<AgentPortrait3dConfig | null>(() =>
+    hydrateMirroredPortrait3d(
+      (editingAgent?.toolPolicy as Record<string, unknown> | undefined)?.portrait3d,
+    ),
+  );
   const [savingPortrait, setSavingPortrait] = useState(false);
   const [portraitSaveNotice, setPortraitSaveNotice] = useState<string | null>(null);
   const [portraitSaveError, setPortraitSaveError] = useState<string | null>(null);
@@ -232,17 +209,16 @@ function AgentModalInner({
       .catch(() => setComposioStatus(null));
   }, []);
 
-  // Keep seeded draft portrait responsive while creating a new agent unless user edited Portrait Studio
+  // Keep seeded default 3D model responsive while creating a new agent unless user picked a model
   useEffect(() => {
     if (!open || editingAgent || portraitTouchedRef.current) return;
-    setDraftPortrait(
-      createSeededPortraitForAgent({
+    setSelectedModelId(
+      resolveAgentPortrait3dModelId({
         name: name.trim(),
         role: role.trim() || 'Specialist Agent',
-        icon,
       }),
     );
-  }, [open, editingAgent, name, role, icon]);
+  }, [open, editingAgent, name, role]);
 
   // Scroll directly to the Portrait Studio section when opened via portrait click
   useEffect(() => {
@@ -275,17 +251,16 @@ function AgentModalInner({
     setPortraitSaveNotice(null);
     setPortraitSaveError(null);
     try {
-      const savedLocal = saveAgentPortrait(editingAgent.id, draftPortrait);
-      const snapshotPngDataUrl = buildSnapshotPngDataUrl(savedLocal);
-      const mirrored = buildMirroredPortraitPayload(savedLocal, snapshotPngDataUrl);
+      const savedLocal = saveAgentPortrait3d(editingAgent.id, selectedModelId);
+      const mirrored = buildMirroredPortrait3dPayload(savedLocal);
       const updated = await api.updateAgent(editingAgent.id, {
         toolPolicy: {
           ...(editingAgent.toolPolicy ?? {}),
-          pixelPortrait: mirrored,
+          portrait3d: mirrored,
         },
       });
-      setSavedPixelPortrait(mirrored);
-      setPortraitSaveNotice('Portrait saved to agent.');
+      setSavedPortrait3d(mirrored);
+      setPortraitSaveNotice('3D portrait saved to agent.');
       onPortraitSaved?.(updated);
     } catch (err) {
       setPortraitSaveError(err instanceof Error ? err.message : String(err));
@@ -303,10 +278,9 @@ function AgentModalInner({
     setSaving(true);
     setError(null);
     try {
-      const snapshotPngDataUrl = buildSnapshotPngDataUrl(draftPortrait);
-      const mirrored = buildMirroredPortraitPayload(draftPortrait, snapshotPngDataUrl);
+      const mirrored = buildMirroredPortrait3dPayload(selectedModelId);
       if (editingAgent) {
-        saveAgentPortrait(editingAgent.id, draftPortrait);
+        saveAgentPortrait3d(editingAgent.id, selectedModelId);
         const updated = await api.updateAgent(editingAgent.id, {
           name: name.trim(),
           division: division.trim() || 'Command',
@@ -329,8 +303,8 @@ function AgentModalInner({
           },
           toolPolicy: {
             ...(editingAgent.toolPolicy ?? {}),
-            ...(savedPixelPortrait ? { pixelPortrait: savedPixelPortrait } : {}),
-            pixelPortrait: mirrored,
+            ...(savedPortrait3d ? { portrait3d: savedPortrait3d } : {}),
+            portrait3d: mirrored,
             autoApproveBenignBrowserClicks,
             allowHostDesktopControl,
             maxToolSteps: Math.max(1, Math.min(100, Math.round(maxToolSteps || 20))),
@@ -376,16 +350,11 @@ function AgentModalInner({
             memoryLimitMb: envMemoryMb.trim() ? Math.max(512, Number(envMemoryMb)) : null,
             cpuCores: envCpuCores.trim() ? Math.max(0.5, Number(envCpuCores)) : null,
           },
+          portrait3d: mirrored,
           soulMd: soulMd.trim() || undefined,
         });
-        saveAgentPortrait(created.id, draftPortrait);
-        const finalCreated = await api.updateAgent(created.id, {
-          toolPolicy: {
-            ...(created.toolPolicy ?? {}),
-            pixelPortrait: mirrored,
-          },
-        });
-        await onSaved(finalCreated);
+        saveAgentPortrait3d(created.id, selectedModelId);
+        await onSaved(created);
       }
       onClose();
     } catch (err) {
@@ -400,7 +369,7 @@ function AgentModalInner({
     setSaving(true);
     try {
       await api.deleteAgent(editingAgent.id);
-      deleteSavedAgentPortrait(editingAgent.id);
+      deleteSavedAgentPortrait3d(editingAgent.id);
       await onDeleted(editingAgent.id);
       onClose();
     } catch (err) {
@@ -856,130 +825,25 @@ function AgentModalInner({
             />
           </label>
 
-          {/* 16-Bit Pixel Portrait Studio */}
+          {/* 3D Hyper-Realistic Portrait Studio */}
           <div id="agent-modal-portrait-section" data-testid="portrait-studio-section" ref={portraitSectionRef}>
             <PortraitStudio
               key={editingAgent?.id ?? 'new'}
-              draftPortrait={draftPortrait}
-              onChange={(next) => {
+              selectedModelId={selectedModelId}
+              onSelectModel={(nextModelId) => {
                 portraitTouchedRef.current = true;
                 setPortraitSaveNotice(null);
                 setPortraitSaveError(null);
-                setDraftPortrait(next);
+                setSelectedModelId(nextModelId);
               }}
               agentId={editingAgent?.id ?? null}
               agentName={name.trim() || editingAgent?.name || 'Agent'}
-              canSaveDirectly={Boolean(editingAgent)}
-              onSaveToAgent={handleSavePortraitToAgent}
-              savingToAgent={savingPortrait}
+              onSaveToAgent={editingAgent ? handleSavePortraitToAgent : undefined}
+              savingPortrait={savingPortrait}
               saveNotice={portraitSaveNotice}
               saveError={portraitSaveError}
             />
           </div>
-
-          {/* Collapsible Fallback Icon (SVG) Picker (20 Original Command Center Icons) */}
-          <details
-            className="p-3 border control-radius"
-            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
-          >
-            <summary
-              className="cursor-pointer select-none flex items-center justify-between gap-2 font-mono-tech text-[10px] tracking-[0.14em]"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <span className="flex items-center gap-2">
-                <AgentAvatarIcon icon={icon} status={previewStatus} size={22} forceSvgFallback />
-                <span>Fallback Icon (SVG) — {getAgentIconMeta(icon).label}</span>
-              </span>
-              <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                {AGENT_ICON_CATALOG.length} icons
-              </span>
-            </summary>
-
-            <div className="mt-3 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <AgentAvatarIcon icon={icon} status={previewStatus} size={40} showBadge forceSvgFallback />
-                  <div className="min-w-0">
-                    <div className="font-mono-tech text-[10px] tracking-[0.14em]" style={{ color: 'var(--accent-primary)' }}>
-                      FALLBACK ICON (SVG) ({AGENT_ICON_CATALOG.length} ANIMATED)
-                    </div>
-                    <div className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-                      {getAgentIconMeta(icon).label}
-                    </div>
-                    <div className="font-mono-tech text-[10px]" style={{ color: 'var(--status-success)' }}>
-                      {previewStatus === 'executing'
-                        ? `WORKING: ${getAgentIconMeta(icon).workingHint}`
-                        : previewStatus === 'awaiting_auth'
-                          ? 'STATE: Awaiting approval'
-                          : 'STATE: Idle'}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1" role="group" aria-label="Preview fallback icon animation state">
-                  {(
-                    [
-                      { id: 'idle', label: 'IDLE' },
-                      { id: 'executing', label: 'WORKING' },
-                      { id: 'awaiting_auth', label: 'AUTH' },
-                    ] as const
-                  ).map((mode) => {
-                    const active = previewStatus === mode.id;
-                    return (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        onClick={() => setPreviewStatus(mode.id)}
-                        className="px-2 py-1 border font-mono-tech text-[9.5px] cursor-pointer"
-                        style={{
-                          backgroundColor: active ? 'var(--accent-bg-strong)' : 'var(--bg-input)',
-                          borderColor: active ? 'var(--border-focus)' : 'var(--border-subtle)',
-                          color:
-                            active
-                              ? mode.id === 'executing'
-                                ? 'var(--status-success)'
-                                : mode.id === 'awaiting_auth'
-                                  ? 'var(--status-danger)'
-                                  : 'var(--accent-primary)'
-                              : 'var(--text-muted)',
-                        }}
-                      >
-                        {mode.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-4 sm:grid-cols-5 gap-1.5" role="radiogroup" aria-label="Select fallback SVG icon">
-                {AGENT_ICON_CATALOG.map((item) => {
-                  const selected = item.id === icon;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      aria-label={`${item.label} (${item.workingHint})`}
-                      aria-pressed={selected}
-                      onClick={() => setIcon(item.id)}
-                      className="flex flex-col items-center gap-1 p-1.5 border control-radius cursor-pointer transition-colors hover:brightness-115"
-                      style={{
-                        backgroundColor: selected ? 'var(--accent-bg)' : 'var(--bg-input)',
-                        borderColor: selected ? 'var(--border-focus)' : 'var(--border-subtle)',
-                      }}
-                    >
-                      <AgentAvatarIcon icon={item.id} status={previewStatus} size={32} forceSvgFallback />
-                      <span
-                        className="font-mono-tech text-[8.5px] leading-tight text-center truncate w-full"
-                        style={{ color: selected ? 'var(--accent-primary)' : 'var(--text-secondary)' }}
-                      >
-                        {item.label}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </details>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="space-y-1">

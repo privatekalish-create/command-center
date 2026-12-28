@@ -9,9 +9,25 @@ export interface ChangelogEntry {
   };
 }
 
-export const APP_VERSION = '0.20.0';
+export const APP_VERSION = '0.21.0';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.21.0',
+    date: '2026-12-28',
+    title: 'Hyper-Realistic 3D Depth-Displaced Agent Portraits & State Animations',
+    changes: {
+      added: [
+        '**6 Offline Hyper-Realistic 3D Portrait Models (`apps/web/src/assets/portraits3d/`, `catalog.ts`, `types.ts`):** Added 6 studio CGI characters (`vanguard-architect`, `atelier-strategist`, `biolab-analyst`, `cyber-sentinel`, `nova-engineer`, `aegis-synth`) compiled into 30 bundled `512×512` WebP assets (`idle`, `blink`, `working`, `waiting`, and lossless RGBA `depth_normal` maps totaling `1.06 MB`), operating 100% offline with zero external network requests.',
+        '**Three.js 3D Depth-Displaced Bust & Shader Engine (`renderer.ts`):** Built a shared single-context WebGL renderer driving a `96×96` depth-displaced bust mesh with custom GLSL shaders for organic breathing, 3D head/neck tilt and lean, randomized per-slot natural blinking, pixel-locked expression crossfading, normal-mapped Fresnel studio rim lighting, `working` console screen bounce, `subtle` / `static` / `prefers-reduced-motion` support, `webglcontextlost` recovery, and photorealistic 2D Canvas fallback.',
+        '**Live State Animations & Interactive 3D Portrait Studio (`AgentAvatarIcon.tsx`, `PortraitStudio.tsx`, `agentProvisioner.ts`):** Wired `resolveAgentPortraitState(status, pendingApprovalsCount)` across Web, Windows Desktop, and Android with interactive drag-to-orbit inspection, `IDLE` / `WORKING` / `WAITING APPROVAL` state switcher, 6-model gallery, and `toolPolicy.portrait3d` persistence.',
+        '**Offline Portrait Compiler & Verification Suite (`buildPortraitAssets.py`, `verify3dPortraits.ts`):** Added env-configurable `CC_PORTRAIT_SOURCE_DIR` asset compiler and `npm run verify:portraits-3d` (7/7 checks covering all 30 WebP assets, state/persistence units, desktop frame-diffs, foldable/mobile layouts, zero external requests, and disabled-WebGL 2D fallback).',
+      ],
+      changed: [
+        '**Legacy Pixel-Art Portrait Removal & Cross-Surface Bundle Sync:** Replaced `apps/web/src/lib/pixelPortraits/*` and `verifyPixelPortraits.ts` with the 3D portrait engine, shrunk `three-vendor` from `652.60 kB` to `524.73 kB`, and synced all 30 hashed `.webp` assets to Capacitor Android and Windows Desktop.',
+      ],
+    },
+  },
   {
     version: '0.20.0',
     date: '2026-12-28',

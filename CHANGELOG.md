@@ -4,6 +4,16 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-28 — Hyper-Realistic 3D Depth-Displaced Agent Portraits & State Animations
+### Added
+- **6 Offline Hyper-Realistic 3D Portrait Models (`apps/web/src/assets/portraits3d/`, `catalog.ts`, `types.ts`):** Added 6 studio CGI characters (`vanguard-architect`, `atelier-strategist`, `biolab-analyst`, `cyber-sentinel`, `nova-engineer`, `aegis-synth`) compiled into 30 bundled `512×512` WebP assets (`idle`, `blink`, `working`, `waiting`, and lossless RGBA `depth_normal` maps totaling `1.06 MB`), operating 100% offline with zero external network requests.
+- **Three.js 3D Depth-Displaced Bust & Shader Engine (`renderer.ts`):** Built a shared single-context WebGL renderer driving a `96×96` depth-displaced bust mesh with custom GLSL vertex/fragment shaders for organic breathing, 3D head/neck tilt and lean, per-slot randomized natural blinking (with occasional double-blinks), pixel-locked expression crossfading, normal-mapped Fresnel studio rim lighting, `working` console screen bounce, `subtle` / `static` / `prefers-reduced-motion` support, `webglcontextlost` recovery, and photorealistic 2D Canvas fallback.
+- **Live State Animations & Interactive 3D Portrait Studio (`AgentAvatarIcon.tsx`, `PortraitStudio.tsx`, `agentProvisioner.ts`):** Wired `resolveAgentPortraitState(status, pendingApprovalsCount)` across Web, Windows Desktop, and Android (`RosterRail`, `OperationsConsole`, `DashboardView`, `FoldableWorkspaceShell`, `MobileApprovalsJobsView`, `App`, `AgentModal`) with interactive drag-to-orbit inspection, `IDLE` / `WORKING` / `WAITING APPROVAL` state switcher, 6-model gallery, and `toolPolicy.portrait3d` persistence.
+- **Offline Portrait Compiler & Verification Suite (`buildPortraitAssets.py`, `verify3dPortraits.ts`):** Added env-configurable `CC_PORTRAIT_SOURCE_DIR` asset compiler and `npm run verify:portraits-3d` (7/7 checks covering all 30 WebP assets, state/persistence units, desktop frame-diffs, foldable/mobile layouts, zero external network requests, and disabled-WebGL 2D fallback).
+
+### Changed
+- **Legacy Pixel-Art Portrait Removal & Cross-Surface Bundle Sync:** Replaced `apps/web/src/lib/pixelPortraits/*` and `verifyPixelPortraits.ts` with the 3D portrait engine, dropped `GLTFLoader`/`RoomEnvironment`/`SkeletonUtils` (shrinking `three-vendor` from `652.60 kB` to `524.73 kB`), and synced all 30 hashed `.webp` assets to Capacitor Android (`mobile:sync`) and Windows Desktop (`web-dist`).
+
 ## [0.20.0] - 2026-12-28 — Wave 7 Release: 21 Issues & Features (ACP Context/Inbox, Desktop & Host Control, Tables/Inspector UX & Skills)
 ### Added
 - **Isolated Desktop Introspection & Control (`#70`):** Added 6 `isolated_desktop`-gated `desktop_*` tools for window/screen inspection and control in `containerDesktopRuntime.ts` and `builtinTools.ts` (bringing the catalog to 112 built-in tools).

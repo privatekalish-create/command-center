@@ -26,7 +26,7 @@
 
 ![Command Center Obsidian Dark Workspace](./docs/screenshots/workspace-chat.png)
 
-> **Version:** `0.20.0` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
+> **Version:** `0.21.0` — see [CHANGELOG.md](./CHANGELOG.md) for full release history.
 
 **Command Center** ships as both a local web app and a packaged Electron desktop application (`.exe`). All chats, agent workspaces, memory, tool audit logs, dashboards, and encrypted credentials live strictly on your own disk in SQLite (`node:sqlite` WAL) with zero telemetry and no external control plane.
 

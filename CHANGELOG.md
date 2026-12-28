@@ -4,6 +4,11 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.1] - 2026-12-28 — Dependency Security Remediation & Zod v4 Upgrade
+### Fixed
+- **GitHub Dependabot Security Remediation (23 Alerts Resolved — 20 High, 3 Moderate):** Upgraded `zod` from `^3.25.76` to `^4.6.7`, added version-range-pinned npm `overrides` (`tar@^8.2.3`, `minimatch@^11.0.28` for `^9.0.3`/`^10.2.5`, `semver@^7.8.6` for `~7.7.3`) while preserving legacy Electron packaging trees (`minimatch@3/5`, `semver@5/6`), and regenerated `package-lock.json` to reach `0` open Dependabot alerts and `0` `npm audit` vulnerabilities.
+- **Zod v4 Schema Compatibility & Partial-Patch Regression Guard (`types.ts`, `sandboxRegistry.ts`, `api.ts`, `builtinTools.ts`, `verifySettings.ts`):** Converted single-argument `z.record(...)` calls to `z.record(z.string(), ...)` and nested `.default({})` schemas to `.prefault({})`, added `stripSchemaDefaults` / `partialWithoutDefaults` with exported patch schemas (`AgentEnvironmentConfigPatchSchema`, `AppearanceSettingsPatchSchema`, `SandboxPolicySettingsPatchSchema`) so partial PATCH requests never clobber omitted fields with defaults, and added Check 11 to `verifySettings.ts`.
+
 ## [0.19.0] - 2026-12-27 — Animated 16-Bit Pixel-Art Agent Portraits, Customizer & Prompt Studio
 ### Added
 - **Animated 48×48 16-Bit Pixel-Art Portrait Renderer (`AgentAvatarIcon.tsx`, `apps/web/src/lib/pixelPortraits/`, `theme.css`):** Replaced static avatars with native `48×48` `<canvas>` SNES/GBA RPG bust sprites scaled with `image-rendering: pixelated`, pooled `8–12 fps` animations (`idle`, `working`, `waiting`, `error`), frame-0 freezing on historical `20px` past-message avatars, automatic `IntersectionObserver` / `visibilitychange` pausing, `data-avatar-motion` and `prefers-reduced-motion` support, and automatic legacy SVG fallback (`data-portrait-fallback="svg"`).

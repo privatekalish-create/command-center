@@ -76,7 +76,7 @@ function inferMime(filePath: string): string {
 function isWithinBase(baseReal: string, target: string): boolean {
   const rel = path.relative(baseReal, target);
   if (rel === '') return true;
-  return !rel.startsWith('..') && !path.isAbsolute(rel);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 function resolveContainedPath(rootDir: string, rawRelPath: string): string {
@@ -507,7 +507,12 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
     let message: string;
     if (installed && canAutoStart) {
-      message = `Container engine (${engineName}) is installed but stopped (${endpoint}) — call desktop_start_engine to start it, or click Start Engine in Global Settings > Environments.`;
+      const diag = this.transport.diagnoseOffline
+        ? await this.transport.diagnoseOffline().catch(() => null)
+        : null;
+      message = diag?.splitBrain
+        ? diag.message
+        : `Container engine (${engineName}) is installed but stopped (${endpoint}) — call desktop_start_engine to start it, or click Start Engine in Global Settings > Environments.`;
     } else if (installed) {
       message = `Container engine (${engineName}) is installed but stopped (${endpoint}). Start it manually or switch container engines in Global Settings > Environments.`;
     } else {
@@ -797,6 +802,8 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       });
     }
 
+    const diag = await this.transport.diagnoseOffline?.().catch(() => null);
+    const baseMsg = `Launched ${engineName}, but it did not respond within ${Math.round(timeoutMs / 1000)}s.`;
     return {
       ok: false,
       alreadyRunning: false,
@@ -808,7 +815,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       engineVersion: null,
       imagePresent: false,
       elapsedMs: Date.now() - startTs,
-      message: `Launched ${engineName}, but it did not respond within ${Math.round(timeoutMs / 1000)}s.`,
+      message: diag?.message ? `${baseMsg} ${diag.message}` : baseMsg,
     };
   }
 
@@ -2454,7 +2461,11 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
   writeFile(agent: AgentRecord, scope: 'workspace' | 'shared', relPath: string, bytes: Buffer): EnvironmentFileEntry {
     const root = this.getScopeRoot(agent, scope, true);
+    const rootReal = fs.realpathSync(root);
     const target = resolveContainedPath(root, relPath);
+    if (path.resolve(target) === rootReal) {
+      throw new SandboxViolationError('Cannot overwrite the root directory');
+    }
     const existed = fs.existsSync(target);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const verified = resolveContainedPath(root, relPath);

@@ -65,6 +65,9 @@ export const DEFAULT_BUILTIN_TOOLS = [
   'desktop_request_takeover',
   'agent_list_creation_options',
   'agent_create',
+  'agent_list_peers',
+  'agent_send_message',
+  'agent_read_inbox',
   'feedback_submit_report',
   'feedback_list_reports',
   'composio_list_toolkits',
@@ -114,7 +117,7 @@ export function normalizeAgentToolPolicy(raw: Record<string, unknown> | undefine
       typeof raw?.autoApproveBenignBrowserClicks === 'boolean' ? raw.autoApproveBenignBrowserClicks : false,
     maxToolSteps:
       typeof raw?.maxToolSteps === 'number'
-        ? Math.max(1, Math.min(50, Math.round(raw.maxToolSteps)))
+        ? Math.max(1, Math.min(100, Math.round(raw.maxToolSteps)))
         : 20,
   });
   if (parsed.success) return parsed.data;
@@ -198,7 +201,7 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
       };
     }
     if (
-      input.rawToolName === 'desktop_start_engine' &&
+      input.rawToolName.startsWith('desktop_') &&
       normalizeAgentEnvironmentConfig(input.agent.environment ?? input.agent.toolPolicy?.environment).mode !==
         'isolated_desktop'
     ) {
@@ -392,7 +395,7 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
     };
   }
 
-  // Workspace write rules (tainted turns ALWAYS force approval)
+  // Workspace write rules (tainted turns & unsafe classifications ALWAYS force approval)
   if (input.riskTier === 'WORKSPACE_WRITE') {
     if (input.turnTainted) {
       const reason = 'Turn contains untrusted external/file data (tainted); write requires operator approval.';
@@ -404,6 +407,15 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
         neverPermanentBypass: true,
       };
     }
+    if (!safety.safeToAutoApprove) {
+      return {
+        action: 'require_approval',
+        reason: safety.riskReason,
+        riskCategory: safety.riskCategory,
+        riskReason: safety.riskReason,
+        neverPermanentBypass: safety.neverPermanentBypass,
+      };
+    }
     if (input.source === 'builtin' && input.rawToolName === 'ui_update_appearance') {
       return { action: 'allow', reason: 'Allowed UI appearance update on clean user-initiated turn.' };
     }
@@ -412,9 +424,9 @@ export function evaluateToolCall(input: EvaluateToolCallInput): PolicyDecision {
       return {
         action: 'require_approval',
         reason,
-        riskCategory: safety.safeToAutoApprove ? 'MANUAL_APPROVAL' : safety.riskCategory,
-        riskReason: safety.safeToAutoApprove ? reason : safety.riskReason,
-        neverPermanentBypass: safety.neverPermanentBypass,
+        riskCategory: 'MANUAL_APPROVAL',
+        riskReason: reason,
+        neverPermanentBypass: false,
       };
     }
     return { action: 'allow', reason: 'Allowed by workspace write policy (clean untainted turn).' };

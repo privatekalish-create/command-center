@@ -5,7 +5,6 @@ const TOOL_LABELS: Record<string, string> = {
   workspace_write_file: 'Write file',
   workspace_list_files: 'List files',
   workspace_delete_file: 'Delete file',
-  workspace_search: 'Search files',
   terminal_exec: 'Run shell',
   browser_open: 'Browse page',
   browser_navigate: 'Navigate page',
@@ -23,12 +22,10 @@ const TOOL_LABELS: Record<string, string> = {
   browser_screenshot: 'Capture browser',
   browser_request_takeover: 'Request takeover',
   browser_vault_fill: 'Fill login',
-  vault_list_items: 'List vault items',
   vault_fill_login: 'Fill login',
   vault_fill_totp: 'Fill 2FA code',
   vault_fill_card: 'Fill payment card',
   vault_fill_contact: 'Fill contact info',
-  vault_request_item: 'Request vault item',
   desktop_start_engine: 'Start container engine',
   desktop_exec: 'Run desktop command',
   desktop_screenshot: 'Capture desktop',
@@ -41,13 +38,19 @@ const TOOL_LABELS: Record<string, string> = {
   feedback_list_reports: 'List feedback reports',
   memory_search: 'Search memory',
   memory_save: 'Save memory',
-  memory_update: 'Update memory',
-  memory_delete: 'Delete memory',
-  memory_forget: 'Forget memory',
   delegate_task: 'Delegate task',
-  create_agent: 'Create agent',
+  agent_list_creation_options: 'List agent options',
+  agent_create: 'Create agent',
+  agent_list_peers: 'List peers',
+  agent_send_message: 'Send peer message',
+  agent_read_inbox: 'Read peer inbox',
+  ui_get_appearance: 'Inspect appearance',
+  ui_update_appearance: 'Update appearance',
+  composio_list_toolkits: 'List Composio toolkits',
+  composio_search_tools: 'Search Composio tools',
+  composio_get_connect_link: 'Get OAuth connect link',
+  composio_execute_tool: 'Run Composio tool',
   dashboard_list: 'List dashboards',
-  dashboard_get: 'Read dashboard',
   dashboard_create: 'Create dashboard',
   dashboard_upsert_widget: 'Update widget',
   dashboard_delete_widget: 'Remove widget',
@@ -56,12 +59,8 @@ const TOOL_LABELS: Record<string, string> = {
   table_update_schema: 'Update table schema',
   table_upsert_row: 'Upsert table row',
   table_delete_row: 'Delete table row',
-  table_insert: 'Insert table row',
-  table_update: 'Update table row',
   table_delete: 'Delete table',
   report_quiet_exit: 'Quiet exit',
-  send_message: 'Send message',
-  update_settings: 'Update settings',
 };
 
 function scrub(text: string, redactor?: SecretRedactor): string {
@@ -84,11 +83,14 @@ export function formatToolHumanLabel(toolName: string): string {
   }
 
   const lower = toolName.toLowerCase();
-  if (lower.includes('read') || lower.includes('cat')) return 'Read file';
-  if (lower.includes('write') || lower.includes('edit')) return 'Write file';
-  if (lower.includes('shell') || lower.includes('exec') || lower.includes('command')) return 'Run shell';
-  if (lower.includes('search') || lower.includes('grep') || lower.includes('find')) return 'Search';
-  if (lower.includes('browse') || lower.includes('navigate') || lower.includes('fetch')) return 'Browse page';
+  const tokens = new Set(lower.split(/[^a-z0-9]+/).filter(Boolean));
+  if (tokens.has('shell') || tokens.has('bash') || tokens.has('powershell') || tokens.has('cmd')) return 'Run shell';
+  if (tokens.has('search') || tokens.has('grep') || tokens.has('find')) return 'Search';
+  if (tokens.has('browse') || tokens.has('navigate')) return 'Browse page';
+  if (tokens.has('file') && (tokens.has('read') || tokens.has('cat'))) return 'Read file';
+  if (tokens.has('file') && (tokens.has('write') || tokens.has('edit'))) return 'Write file';
+  if (tokens.has('inbox')) return 'Read peer inbox';
+  if (tokens.has('composio')) return 'Run Composio tool';
 
   const words = toolName.replace(/[._-]+/g, ' ').trim();
   return words ? words[0].toUpperCase() + words.slice(1) : 'Run tool';
@@ -113,11 +115,18 @@ export function summarizeToolTarget(
     args.ref,
     args.handle,
     args.toAgentSlug,
+    args.subject,
+    args.toolSlug,
+    args.toolkitSlug,
     args.name,
     args.title,
     args.keys,
     args.tableSlug,
     args.dashboardSlug,
+    args.widgetId,
+    args.reportId,
+    args.routineId,
+    args.tabId,
     args.slug,
   ];
 

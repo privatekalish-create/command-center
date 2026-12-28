@@ -1,6 +1,6 @@
 {
   "name": "command-center",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
@@ -43,6 +43,8 @@
     "verify:tokens": "tsx apps/daemon/src/dev/verifyTokenEfficiency.ts",
     "verify:wave2": "tsx apps/daemon/src/dev/verifyWave2Features.ts",
     "verify:wave3": "tsx apps/daemon/src/dev/verifyWave3Issues.ts",
+    "verify:wave4": "tsx apps/daemon/src/dev/verifyWave4Issues.ts",
+    "verify:wave5-bugs": "tsx apps/daemon/src/dev/verifyWave5Bugs.ts",
     "verify:updater": "tsx apps/desktop/scripts/verifyUpdater.ts",
     "drive:stage": "node scripts/driveSyncHelper.mjs stage",
     "drive:clean": "node scripts/driveSyncHelper.mjs clean"

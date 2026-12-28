@@ -207,11 +207,17 @@ async function main(): Promise<void> {
     assert.equal(finishedTainted.status, 'completed');
     pass('5. Tainted turn forces operator approval on dashboard write', 'denied tainted dashboard_upsert_widget');
 
-    // 6. Agent dashboard_delete_widget & persistence across restart
+    // 6. Agent dashboard_delete_widget (now properly DESTRUCTIVE -> requires operator approval) & persistence across restart
     const targetWidgetId = detail3.data.dashboard.widgets.find((w) => w.title === 'Checks Passed')!.id;
     const sendDel = await jsonFetch<{ job: JobRecord }>(`${daemon.url}/api/channels/${engineer.dmChannelId}/messages`, {
       method: 'POST',
       body: JSON.stringify({ content: `TEST_TOOL:dashboard_delete_widget:${targetWidgetId}` }),
+    });
+    const delApproval = await waitForPendingApproval(daemon.url, sendDel.data.job.id);
+    assert.equal(delApproval.toolName, 'dashboard_delete_widget');
+    await jsonFetch(`${daemon.url}/api/approvals/${delApproval.id}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ decision: 'approve', note: 'Approved destructive widget delete' }),
     });
     const jobDel = await waitForJobDone(daemon.url, sendDel.data.job.id);
     assert.equal(jobDel.status, 'completed');

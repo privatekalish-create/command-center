@@ -90,6 +90,9 @@ export class Tier2OciProvider implements SandboxProvider {
 
       const installed = this.transport.isInstalled ? await this.transport.isInstalled() : false;
       if (installed) {
+        const diag = this.transport.diagnoseOffline
+          ? await this.transport.diagnoseOffline().catch(() => null)
+          : null;
         return {
           providerId: this.capabilities.providerId,
           tier: 'tier2_local_oci',
@@ -98,11 +101,13 @@ export class Tier2OciProvider implements SandboxProvider {
           version: null,
           endpoint: this.transport.endpoint,
           detail:
-            this.engineKind === 'oci-podman'
-              ? process.platform === 'win32'
-                ? "Podman CLI installed. Click Start Engine or run 'podman machine start'."
-                : 'Podman installed. Start the Podman socket service to enable Tier 2 containers.'
-              : 'nerdctl installed; start the containerd daemon to enable Tier 2 containers.',
+            diag?.splitBrain
+              ? diag.message
+              : this.engineKind === 'oci-podman'
+                ? process.platform === 'win32'
+                  ? "Podman CLI installed. Click Start Engine or run 'podman machine start'."
+                  : 'Podman installed. Start the Podman socket service to enable Tier 2 containers.'
+                : 'nerdctl installed; start the containerd daemon to enable Tier 2 containers.',
           canAutoStart: Boolean(this.transport.startEngine),
           checkedAt,
         };
@@ -622,6 +627,13 @@ export class Tier2OciSelector {
       async isInstalled() {
         const target = await selector.resolveTargetEngine(true);
         return Boolean(target?.installed);
+      },
+      async diagnoseOffline() {
+        const target = await selector.resolveTargetEngine(true);
+        if (!target || target.online || !target.installed) return null;
+        const t = selector.providers[target.engineKind]?.transport;
+        if (!t?.diagnoseOffline) return null;
+        return t.diagnoseOffline();
       },
       async resolveTargetEngine() {
         return selector.resolveTargetEngine(true);

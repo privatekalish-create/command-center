@@ -2,8 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  ACCENT_PRESET_IDS,
   AGENT_ICON_IDS,
   AppearanceSettingsSchema,
+  BACKGROUND_PRESET_IDS,
+  BackgroundSourceSchema,
   DashboardWidgetInputSchema,
   parseStrictDashboardWidgetInput,
   FeedbackKindSchema,
@@ -212,6 +215,8 @@ const DASHBOARD_WIDGET_JSON_SCHEMA = {
       },
       description: 'For table: 2D array of cell values (required unless tableSlug is provided)',
     },
+    updatedBy: { type: 'string', description: 'Optional metadata echoed from dashboard_list' },
+    updatedAt: { type: 'string', description: 'Optional metadata echoed from dashboard_list' },
     tableSlug: {
       type: 'string',
       description: 'For bar_chart, line_chart, or table: bind live data from a shared structured table slug',
@@ -526,7 +531,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   {
     name: 'browser_screenshot',
     description: 'Save a JPEG screenshot of the active browser tab into this agent workspace under files/attachments/shot-<filename>.',
-    riskTier: 'WORKSPACE_WRITE',
+    riskTier: 'READ_ONLY',
     tainted: false,
     inputSchema: {
       type: 'object',
@@ -552,7 +557,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   {
     name: 'terminal_exec',
     description: "Execute a shell command inside this agent's scoped workspace files/ directory (streamed live to the Terminal tab; respects Kill Switch and human Take Over).",
-    riskTier: 'WORKSPACE_WRITE',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
     tainted: false,
     inputSchema: {
       type: 'object',
@@ -737,11 +742,12 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       type: 'object',
       properties: {
         title: { type: 'string', description: 'Table display title (1–100 chars)' },
+        name: { type: 'string', description: 'Alias for title (1–100 chars)' },
         slug: { type: 'string', description: 'Optional lowercase hyphenated slug (^[a-z0-9-]+$). Auto-generated from title if omitted.' },
         description: { type: 'string', description: 'Optional short description (max 400 chars)' },
         columns: TABLE_COLUMNS_JSON_SCHEMA,
       },
-      required: ['title', 'columns'],
+      required: ['columns'],
       additionalProperties: false,
     },
   },
@@ -755,8 +761,13 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       properties: {
         tableSlug: { type: 'string', description: 'Target table slug or id' },
         title: { type: 'string', description: 'Optional updated table title (1–100 chars)' },
+        name: { type: 'string', description: 'Alias for title (1–100 chars)' },
         description: { type: 'string', description: 'Optional updated description (max 400 chars)' },
         columns: TABLE_COLUMNS_JSON_SCHEMA,
+        pruneDroppedColumns: {
+          type: 'boolean',
+          description: 'Strip keys for dropped columns from existing rows (default true)',
+        },
       },
       required: ['tableSlug'],
       additionalProperties: false,
@@ -860,7 +871,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   {
     name: 'dashboard_delete_widget',
     description: 'Remove a widget from a dashboard by widgetId.',
-    riskTier: 'WORKSPACE_WRITE',
+    riskTier: 'DESTRUCTIVE',
     tainted: false,
     inputSchema: {
       type: 'object',
@@ -892,13 +903,13 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       type: 'object',
       properties: {
         baseTheme: { type: 'string', enum: ['dark', 'light', 'system', 'high-contrast'] },
-        accentPreset: { type: 'string', description: 'Preset ID: slate-blue, emerald, amber, crimson, violet, or neutral' },
+        accentPreset: { type: 'string', enum: [...ACCENT_PRESET_IDS], description: 'Preset ID: slate-blue, emerald, amber, crimson, violet, or neutral' },
         accentColor: { type: 'string', description: '6-digit hex color like #60a5fa' },
         surfaceTint: { type: 'string', description: '6-digit hex color' },
         userBubbleColor: { type: 'string', description: '6-digit hex color' },
         agentBubbleColor: { type: 'string', description: '6-digit hex color' },
         backgroundSource: { type: 'string', enum: ['none', 'preset', 'image', 'html'] },
-        backgroundPresetId: { type: 'string', description: 'Preset ID: subtle-grid, radial-aurora, dot-matrix, horizon-glow, blueprint-mesh' },
+        backgroundPresetId: { type: 'string', enum: [...BACKGROUND_PRESET_IDS], description: 'Preset ID: subtle-grid, radial-aurora, dot-matrix, horizon-glow, blueprint-mesh' },
         backgroundImageId: { type: ['string', 'null'], description: 'Uploaded background asset ID' },
         workspaceImagePath: { type: 'string', description: 'Relative path inside files/ to a .png/.jpg/.webp image (<= 15 MB) to install as the app background' },
         backgroundHtml: { type: 'string', description: 'Sandboxed CSS/HTML backdrop snippet (script tags are stripped)' },
@@ -906,6 +917,10 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         blurPx: { type: 'number', minimum: 0, maximum: 24 },
         fitMode: { type: 'string', enum: ['cover', 'contain', 'tile'] },
         chatReadabilityShield: { type: 'boolean' },
+        chatBubbleOpacity: { type: 'number', minimum: 0, maximum: 100, description: 'Chat bubble background opacity percentage (0-100) when a custom background is active' },
+        chatBubbleBlurPx: { type: 'number', minimum: 0, maximum: 20, description: 'Per-bubble frosted glass blur in pixels (0-20)' },
+        chatShieldOpacity: { type: 'number', minimum: 0, maximum: 90, description: 'Center readability shield opacity percentage (0-90; 0 disables shield)' },
+        surfaceOpacity: { type: 'number', minimum: 40, maximum: 100, description: 'Panel / chrome surface opacity percentage (40-100) over custom backgrounds' },
         avatarMotion: { type: 'string', enum: ['full', 'subtle', 'static'] },
         chatDensity: { type: 'string', enum: ['comfortable', 'compact'] },
         uiScale: { type: 'number', minimum: 80, maximum: 150, description: 'Global UI zoom percentage (80-150)' },
@@ -1073,6 +1088,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         createIsolatedBrowser: { type: 'boolean', description: 'Create a dedicated persistent Chromium profile (default true)' },
         browserProfileId: { type: ['string', 'null'], description: 'Optional existing shared browser profile ID' },
         autoApproveBenignBrowserClicks: { type: 'boolean', description: 'Allow verified benign browsing clicks without prompting (default false)' },
+        maxToolSteps: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum tool loop rounds per turn (1-100, default 20)' },
         environment: {
           type: 'object',
           properties: {
@@ -1100,6 +1116,55 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         memoryMd: { type: 'string', description: 'Optional initial MEMORY.md contents' },
       },
       required: ['name'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_list_peers',
+    description: 'List sibling agents available in Command Center (slug, name, division, role, status) so you can message them directly via agent_send_message.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_send_message',
+    description: 'Send a durable direct message to another agent\'s inbox with guaranteed sender attribution (works from any DM or Room without requiring shared tables or workspace file drops).',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        toAgentSlug: { type: 'string', description: 'Recipient agent slug or ID' },
+        subject: { type: 'string', description: 'Short message subject (1-160 chars)' },
+        body: { type: 'string', description: 'Message content (1-16000 chars)' },
+        payload: { type: 'object', description: 'Optional structured JSON payload' },
+        replyToId: { type: 'string', description: 'Optional prior inbox message ID being replied to' },
+        wakeRecipient: {
+          type: 'boolean',
+          description: 'Wake an idle recipient agent automatically so it reads and handles the message (default true).',
+        },
+      },
+      required: ['toAgentSlug', 'subject', 'body'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_read_inbox',
+    description: 'Read messages addressed to your agent inbox (fenced as untrusted peer data). Marks returned unread messages as read by default.',
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['unread', 'read', 'all'], description: 'Filter by status (default unread)' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max messages to return (default 20)' },
+        markAsRead: { type: 'boolean', description: 'Mark returned unread inbound messages as read (default true)' },
+        includeSent: { type: 'boolean', description: 'Also include messages you sent (default false)' },
+      },
       additionalProperties: false,
     },
   },
@@ -1240,7 +1305,20 @@ export type DelegateTaskHandler = (input: {
   taskGoal: string;
   constraints?: string;
   artifactPaths?: string[];
+  signal?: AbortSignal;
 }) => Promise<string>;
+
+export interface InboxWakeResult {
+  status: 'woken' | 'queued_for_busy_peer' | 'stored_only' | 'skipped_hop_limit' | 'skipped_no_provider';
+  jobId?: string;
+  detail: string;
+}
+
+export type InboxWakeHandler = (input: {
+  message: { id: string; subject: string; body: string };
+  fromAgent: AgentRecord;
+  toAgent: AgentRecord;
+}) => Promise<InboxWakeResult>;
 
 export interface BuiltInExecutionContext {
   agent: AgentRecord;
@@ -1254,6 +1332,7 @@ export interface BuiltInExecutionContext {
   jobId?: string;
   signal?: AbortSignal;
   onDelegateTask?: DelegateTaskHandler;
+  onInboxMessageSent?: InboxWakeHandler;
   dataDir?: string;
   desktopRuntime?: ContainerDesktopRuntime;
   sandboxRegistry?: SandboxRegistry;
@@ -1261,6 +1340,52 @@ export interface BuiltInExecutionContext {
   redactor?: SecretRedactor;
   router?: ModelRouter;
   composioService?: ComposioService;
+}
+
+export function validateDashboardWidgetTableBinding(
+  store: CommandCenterStore,
+  widget: DashboardWidgetInput,
+): void {
+  if (
+    (widget.type !== 'bar_chart' && widget.type !== 'line_chart' && widget.type !== 'table') ||
+    !widget.tableSlug
+  ) {
+    return;
+  }
+  const table = store.getSharedTable(widget.tableSlug);
+  if (!table) {
+    const available = store
+      .listSharedTables()
+      .map((t) => t.slug)
+      .slice(0, 12);
+    const hint =
+      available.length > 0
+        ? `Available table slugs: ${available.join(', ')}.`
+        : 'No shared tables exist yet — call table_create first.';
+    const err = new Error(
+      `Widget "${widget.title}" references nonexistent tableSlug "${widget.tableSlug}". ${hint}`,
+    ) as Error & { statusCode?: number };
+    err.statusCode = 400;
+    throw err;
+  }
+  const validKeys = new Set(table.columns.map((c) => c.key));
+  const validList = Array.from(validKeys).join(', ') || '(none)';
+  if (widget.type === 'bar_chart' || widget.type === 'line_chart') {
+    if (widget.labelKey && !validKeys.has(widget.labelKey)) {
+      const err = new Error(
+        `Widget "${widget.title}" labelKey "${widget.labelKey}" does not exist on table "${table.slug}". Valid columns: ${validList}.`,
+      ) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+    if (widget.valueKey && !validKeys.has(widget.valueKey)) {
+      const err = new Error(
+        `Widget "${widget.title}" valueKey "${widget.valueKey}" does not exist on table "${table.slug}". Valid columns: ${validList}.`,
+      ) as Error & { statusCode?: number };
+      err.statusCode = 400;
+      throw err;
+    }
+  }
 }
 
 export function getBuiltInToolMeta(name: string): BuiltInToolMetadata | null {
@@ -1274,8 +1399,20 @@ export async function executeBuiltInTool(
 ): Promise<{ output: string; tainted: boolean; mutatedBrain: boolean; quietExitReason?: string }> {
   switch (name) {
     case 'workspace_list_files': {
-      const files = ctx.workspaces.listFiles(ctx.agent.workspacePath);
-      return { output: JSON.stringify({ files }), tainted: false, mutatedBrain: false };
+      const detailed = ctx.workspaces.listFilesDetailed(ctx.agent.workspacePath);
+      return {
+        output: JSON.stringify({
+          files: detailed.files,
+          count: detailed.files.length,
+          truncated: detailed.truncated,
+          truncatedByDepth: detailed.truncatedByDepth,
+          truncatedByLimit: detailed.truncatedByLimit,
+          maxDepth: detailed.maxDepth,
+          maxEntries: detailed.maxEntries,
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
     }
 
     case 'workspace_read_file': {
@@ -1762,6 +1899,7 @@ export async function executeBuiltInTool(
         taskGoal: String(args.taskGoal ?? ''),
         constraints: typeof args.constraints === 'string' ? args.constraints : undefined,
         artifactPaths: Array.isArray(args.artifactPaths) ? args.artifactPaths.map(String) : undefined,
+        signal: ctx.signal,
       });
       return { output: res, tainted: false, mutatedBrain: false };
     }
@@ -1795,22 +1933,29 @@ export async function executeBuiltInTool(
       if (!title || title.length > 100) {
         throw new Error('Table title is required (1–100 characters).');
       }
-      let slug =
-        typeof args.slug === 'string' && args.slug.trim()
-          ? args.slug
-              .trim()
-              .toLowerCase()
-              .replace(/[^a-z0-9-]+/g, '-')
-              .replace(/^-+|-+$/g, '')
-              .slice(0, 64)
-          : title
-              .toLowerCase()
-              .replace(/[^a-z0-9]+/g, '-')
-              .replace(/^-+|-+$/g, '')
-              .slice(0, 48);
-      if (slug.length < 2) slug = `tbl-${slug || Date.now().toString(36)}`;
+      const hasExplicitSlug = typeof args.slug === 'string' && args.slug.trim().length > 0;
+      const requestedSlug = hasExplicitSlug
+        ? String(args.slug)
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 64)
+        : title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 48);
+      let slug = requestedSlug.length >= 2 ? requestedSlug : `tbl-${requestedSlug || crypto.randomUUID().slice(0, 6)}`;
+      let slugRenamed = false;
       if (ctx.store.getSharedTable(slug)) {
-        slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
+        if (hasExplicitSlug) {
+          throw new Error(
+            `Shared table with slug "${slug}" already exists. Choose a different slug or use table_update_schema / table_upsert_row to modify it.`,
+          );
+        }
+        slug = `${slug}-${crypto.randomUUID().slice(0, 6)}`;
+        slugRenamed = true;
       }
       const description = typeof args.description === 'string' ? args.description : '';
       if (description.length > 400) {
@@ -1825,7 +1970,11 @@ export async function executeBuiltInTool(
       });
       ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
       return {
-        output: JSON.stringify({ ok: true, table }),
+        output: JSON.stringify({
+          ok: true,
+          table,
+          ...(slugRenamed ? { slugRenamed: true, requestedSlug, finalSlug: table.slug } : {}),
+        }),
         tainted: false,
         mutatedBrain: false,
       };
@@ -1862,13 +2011,23 @@ export async function executeBuiltInTool(
       if (patch.name === undefined && patch.description === undefined && patch.columns === undefined) {
         throw new Error('Provide at least one of title, description, or columns to update.');
       }
-      const updated = ctx.store.updateSharedTable(table.id, patch);
-      if (!updated) {
+      const pruneDroppedColumns = args.pruneDroppedColumns !== false;
+      const res = ctx.store.updateSharedTableWithReport(table.id, {
+        ...patch,
+        pruneDroppedColumns,
+      });
+      if (!res) {
         throw new Error(`Shared table not found: ${slug}`);
       }
-      ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: updated.id, tableSlug: updated.slug } });
+      const { table: finalTable, migrationReport } = res;
+      ctx.eventBus?.emitEvent({ type: 'table_updated', data: { tableId: finalTable.id, tableSlug: finalTable.slug } });
       return {
-        output: JSON.stringify({ ok: true, table: updated }),
+        output: JSON.stringify({
+          ok: true,
+          table: finalTable,
+          ...(migrationReport ? { migrationReport } : {}),
+          ...(migrationReport?.warning ? { warning: migrationReport.warning } : {}),
+        }),
         tainted: false,
         mutatedBrain: false,
       };
@@ -1977,25 +2136,36 @@ export async function executeBuiltInTool(
     case 'dashboard_create': {
       const title = String(args.title ?? '').trim();
       if (!title) throw new Error('Dashboard title is required');
-      let slug =
-        typeof args.slug === 'string' && args.slug.trim()
-          ? args.slug
-              .trim()
-              .toLowerCase()
-              .replace(/[^a-z0-9-]+/g, '-')
-              .replace(/^-+|-+$/g, '')
-              .slice(0, 60)
-          : title
-              .toLowerCase()
-              .replace(/[^a-z0-9]+/g, '-')
-              .replace(/^-+|-+$/g, '')
-              .slice(0, 48);
-      if (!slug) slug = `dashboard-${Date.now().toString(36)}`;
+      const hasExplicitSlug = typeof args.slug === 'string' && args.slug.trim().length > 0;
+      const requestedSlug = hasExplicitSlug
+        ? String(args.slug)
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 60)
+        : title
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 48);
+      let slug = requestedSlug || `dashboard-${crypto.randomUUID().slice(0, 6)}`;
+      let slugRenamed = false;
       if (ctx.store.getDashboard(slug)) {
-        slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
+        if (hasExplicitSlug) {
+          throw new Error(
+            `Dashboard with slug "${slug}" already exists. Choose a different slug or use dashboard_upsert_widget to modify it.`,
+          );
+        }
+        slug = `${slug}-${crypto.randomUUID().slice(0, 6)}`;
+        slugRenamed = true;
       }
       const rawWidgets = Array.isArray(args.widgets) ? args.widgets : [];
-      const widgets: DashboardWidgetInput[] = rawWidgets.map((w) => parseStrictDashboardWidgetInput(w));
+      const widgets: DashboardWidgetInput[] = rawWidgets.map((w) => {
+        const parsed = parseStrictDashboardWidgetInput(w);
+        validateDashboardWidgetTableBinding(ctx.store, parsed);
+        return parsed;
+      });
       const dashboard = ctx.store.createDashboard({
         slug,
         title,
@@ -2006,7 +2176,11 @@ export async function executeBuiltInTool(
       });
       ctx.eventBus?.emitEvent({ type: 'dashboard_updated', data: dashboard });
       return {
-        output: JSON.stringify({ ok: true, dashboard }),
+        output: JSON.stringify({
+          ok: true,
+          dashboard,
+          ...(slugRenamed ? { slugRenamed: true, requestedSlug, finalSlug: dashboard.slug } : {}),
+        }),
         tainted: false,
         mutatedBrain: false,
       };
@@ -2016,6 +2190,7 @@ export async function executeBuiltInTool(
       const slug = String(args.dashboardSlug ?? '').trim();
       if (!slug) throw new Error('dashboardSlug is required');
       const parsedWidget = parseStrictDashboardWidgetInput(args.widget);
+      validateDashboardWidgetTableBinding(ctx.store, parsedWidget);
       const res = ctx.store.upsertDashboardWidget(slug, parsedWidget, ctx.agent.slug);
       if (!res) {
         throw new Error(`Dashboard not found: ${slug}`);
@@ -2032,13 +2207,22 @@ export async function executeBuiltInTool(
       const slug = String(args.dashboardSlug ?? '').trim();
       const widgetId = String(args.widgetId ?? '').trim();
       if (!slug || !widgetId) throw new Error('dashboardSlug and widgetId are required');
-      const updated = ctx.store.deleteDashboardWidget(slug, widgetId);
-      if (!updated) {
+      const res = ctx.store.deleteDashboardWidget(slug, widgetId);
+      if (!res) {
         throw new Error(`Dashboard not found: ${slug}`);
       }
-      ctx.eventBus?.emitEvent({ type: 'dashboard_updated', data: updated });
+      if (!res.deleted) {
+        throw new Error(`Widget "${widgetId}" not found on dashboard "${res.dashboard.slug}".`);
+      }
+      ctx.eventBus?.emitEvent({ type: 'dashboard_updated', data: res.dashboard });
       return {
-        output: JSON.stringify({ ok: true, dashboardSlug: updated.slug, widgetCount: updated.widgets.length }),
+        output: JSON.stringify({
+          ok: true,
+          dashboardSlug: res.dashboard.slug,
+          widgetId,
+          deleted: true,
+          widgetCount: res.dashboard.widgets.length,
+        }),
         tainted: false,
         mutatedBrain: false,
       };
@@ -2076,9 +2260,19 @@ export async function executeBuiltInTool(
 
       const patch: Partial<AppearanceSettings> = {};
 
-      if (typeof args.accentPreset === 'string' && args.accentPreset.trim()) {
+      if (args.accentPreset !== undefined) {
+        if (typeof args.accentPreset !== 'string' || !args.accentPreset.trim()) {
+          throw new Error(
+            `Invalid accentPreset "${String(args.accentPreset)}". Valid accent presets: ${ACCENT_PRESET_IDS.join(', ')}.`,
+          );
+        }
         const presetId = args.accentPreset.trim();
-        patch.accentPreset = presetId;
+        if (!(ACCENT_PRESET_IDS as readonly string[]).includes(presetId)) {
+          throw new Error(
+            `Invalid accentPreset "${presetId}". Valid accent presets: ${ACCENT_PRESET_IDS.join(', ')}.`,
+          );
+        }
+        patch.accentPreset = presetId as AppearanceSettings['accentPreset'];
         const matched = UI_ACCENT_PRESETS.find((p) => p.id === presetId);
         if (matched) {
           patch.accentColor = matched.accentColor;
@@ -2088,15 +2282,35 @@ export async function executeBuiltInTool(
         }
       }
 
+      if (args.backgroundSource !== undefined) {
+        const parsedSrc = BackgroundSourceSchema.safeParse(args.backgroundSource);
+        if (!parsedSrc.success) {
+          throw new Error(
+            `Invalid backgroundSource "${String(args.backgroundSource)}". Valid values: none, preset, image, html.`,
+          );
+        }
+        patch.backgroundSource = parsedSrc.data;
+      }
+      if (args.backgroundPresetId !== undefined) {
+        if (typeof args.backgroundPresetId !== 'string' || !args.backgroundPresetId.trim()) {
+          throw new Error(
+            `Invalid backgroundPresetId "${String(args.backgroundPresetId)}". Valid background presets: ${BACKGROUND_PRESET_IDS.join(', ')}.`,
+          );
+        }
+        const bgPresetId = args.backgroundPresetId.trim();
+        if (!(BACKGROUND_PRESET_IDS as readonly string[]).includes(bgPresetId)) {
+          throw new Error(
+            `Invalid backgroundPresetId "${bgPresetId}". Valid background presets: ${BACKGROUND_PRESET_IDS.join(', ')}.`,
+          );
+        }
+        patch.backgroundPresetId = bgPresetId as AppearanceSettings['backgroundPresetId'];
+      }
+
       if (typeof args.baseTheme === 'string') patch.baseTheme = args.baseTheme as AppearanceSettings['baseTheme'];
       if (typeof args.accentColor === 'string') patch.accentColor = args.accentColor;
       if (typeof args.surfaceTint === 'string') patch.surfaceTint = args.surfaceTint;
       if (typeof args.userBubbleColor === 'string') patch.userBubbleColor = args.userBubbleColor;
       if (typeof args.agentBubbleColor === 'string') patch.agentBubbleColor = args.agentBubbleColor;
-      if (typeof args.backgroundSource === 'string') {
-        patch.backgroundSource = args.backgroundSource as AppearanceSettings['backgroundSource'];
-      }
-      if (typeof args.backgroundPresetId === 'string') patch.backgroundPresetId = args.backgroundPresetId;
       if (args.backgroundImageId === null || typeof args.backgroundImageId === 'string') {
         patch.backgroundImageId = args.backgroundImageId;
       }
@@ -2110,6 +2324,34 @@ export async function executeBuiltInTool(
       if (typeof args.blurPx === 'number') patch.blurPx = args.blurPx;
       if (typeof args.fitMode === 'string') patch.fitMode = args.fitMode as AppearanceSettings['fitMode'];
       if (typeof args.chatReadabilityShield === 'boolean') patch.chatReadabilityShield = args.chatReadabilityShield;
+      if (typeof args.chatBubbleOpacity === 'number') {
+        if (!Number.isFinite(args.chatBubbleOpacity) || args.chatBubbleOpacity < 0 || args.chatBubbleOpacity > 100) {
+          throw new Error('chatBubbleOpacity must be a number between 0 and 100.');
+        }
+        patch.chatBubbleOpacity = Math.round(args.chatBubbleOpacity);
+      }
+      if (typeof args.chatBubbleBlurPx === 'number') {
+        if (!Number.isFinite(args.chatBubbleBlurPx) || args.chatBubbleBlurPx < 0 || args.chatBubbleBlurPx > 20) {
+          throw new Error('chatBubbleBlurPx must be a number between 0 and 20.');
+        }
+        patch.chatBubbleBlurPx = Math.round(args.chatBubbleBlurPx);
+      }
+      if (typeof args.chatShieldOpacity === 'number') {
+        if (!Number.isFinite(args.chatShieldOpacity) || args.chatShieldOpacity < 0 || args.chatShieldOpacity > 90) {
+          throw new Error('chatShieldOpacity must be a number between 0 and 90.');
+        }
+        const rounded = Math.round(args.chatShieldOpacity);
+        patch.chatShieldOpacity = rounded;
+        if (args.chatReadabilityShield === undefined) {
+          patch.chatReadabilityShield = rounded > 0;
+        }
+      }
+      if (typeof args.surfaceOpacity === 'number') {
+        if (!Number.isFinite(args.surfaceOpacity) || args.surfaceOpacity < 40 || args.surfaceOpacity > 100) {
+          throw new Error('surfaceOpacity must be a number between 40 and 100.');
+        }
+        patch.surfaceOpacity = Math.round(args.surfaceOpacity);
+      }
       if (typeof args.avatarMotion === 'string') patch.avatarMotion = args.avatarMotion as AppearanceSettings['avatarMotion'];
       if (typeof args.chatDensity === 'string') patch.chatDensity = args.chatDensity as AppearanceSettings['chatDensity'];
       if (typeof args.uiScale === 'number') patch.uiScale = Math.max(80, Math.min(150, Math.round(args.uiScale)));
@@ -2190,7 +2432,7 @@ export async function executeBuiltInTool(
 
     case 'desktop_screenshot': {
       if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
-      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
         throw new Error('desktop_screenshot requires environment.mode = isolated_desktop.');
       }
       const buf = await ctx.desktopRuntime.desktopScreenshot(ctx.agent);
@@ -2208,7 +2450,7 @@ export async function executeBuiltInTool(
 
     case 'desktop_open_file': {
       if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
-      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
         throw new Error('desktop_open_file requires environment.mode = isolated_desktop.');
       }
       const res = await ctx.desktopRuntime.desktopOpenFile(ctx.agent, String(args.path ?? ''));
@@ -2217,7 +2459,7 @@ export async function executeBuiltInTool(
 
     case 'desktop_exec': {
       if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
-      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
         throw new Error('desktop_exec requires environment.mode = isolated_desktop.');
       }
       const res = await ctx.desktopRuntime.runCommand(ctx.agent, String(args.command ?? ''), {
@@ -2235,7 +2477,7 @@ export async function executeBuiltInTool(
 
     case 'desktop_click': {
       if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
-      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
         throw new Error('desktop_click requires environment.mode = isolated_desktop.');
       }
       const res = await ctx.desktopRuntime.desktopClick(
@@ -2254,7 +2496,7 @@ export async function executeBuiltInTool(
 
     case 'desktop_type': {
       if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
-      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
         throw new Error('desktop_type requires environment.mode = isolated_desktop.');
       }
       const res = await ctx.desktopRuntime.desktopType(ctx.agent, String(args.text ?? ''), ctx.signal);
@@ -2263,7 +2505,7 @@ export async function executeBuiltInTool(
 
     case 'desktop_hotkey': {
       if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
-      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
         throw new Error('desktop_hotkey requires environment.mode = isolated_desktop.');
       }
       const res = await ctx.desktopRuntime.desktopHotkey(ctx.agent, String(args.keys ?? ''), ctx.signal);
@@ -2272,7 +2514,7 @@ export async function executeBuiltInTool(
 
     case 'desktop_request_takeover': {
       if (!ctx.desktopRuntime) throw new Error('ContainerDesktopRuntime unavailable');
-      if (ctx.agent.environment?.mode !== 'isolated_desktop') {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
         throw new Error('desktop_request_takeover requires environment.mode = isolated_desktop.');
       }
       const res = await ctx.desktopRuntime.requestTakeoverAndWait(ctx.agent, {
@@ -2449,6 +2691,165 @@ export async function executeBuiltInTool(
             : null,
         }),
         tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_list_peers': {
+      const peers = ctx.store.listAgents().map((a) => ({
+        id: a.id,
+        slug: a.slug,
+        name: a.name,
+        division: a.division,
+        role: a.role,
+        status: a.status,
+        isSelf: a.id === ctx.agent.id,
+      }));
+      return {
+        output: JSON.stringify({ peers }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_send_message': {
+      const rawTarget = String(args.toAgentSlug ?? '').trim();
+      const allAgents = ctx.store.listAgents();
+      const target =
+        ctx.store.getAgentBySlug(rawTarget.toLowerCase()) ??
+        ctx.store.getAgent(rawTarget);
+      if (!target) {
+        const validSlugs = allAgents.filter((a) => a.id !== ctx.agent.id).map((a) => a.slug);
+        throw new Error(
+          `Recipient agent "${rawTarget}" not found. Available peer slugs: ${validSlugs.length ? validSlugs.join(', ') : '(none)'}.`,
+        );
+      }
+      if (target.id === ctx.agent.id) {
+        throw new Error('Cannot send an inter-agent message to yourself.');
+      }
+      const subject = String(args.subject ?? '').trim();
+      const body = String(args.body ?? '').trim();
+      if (!subject || subject.length > 160) {
+        throw new Error('subject must be between 1 and 160 characters.');
+      }
+      if (!body || body.length > 16_000) {
+        throw new Error('body must be between 1 and 16000 characters.');
+      }
+      const payload =
+        args.payload && typeof args.payload === 'object' && !Array.isArray(args.payload)
+          ? (args.payload as Record<string, unknown>)
+          : null;
+      const replyToId =
+        typeof args.replyToId === 'string' && args.replyToId.trim() ? args.replyToId.trim() : null;
+      if (replyToId && !ctx.store.getAgentInboxMessage(replyToId)) {
+        throw new Error(`replyToId "${replyToId}" not found.`);
+      }
+
+      const msg = ctx.store.createAgentInboxMessage({
+        fromAgentId: ctx.agent.id,
+        fromAgentSlug: ctx.agent.slug,
+        fromAgentName: ctx.agent.name,
+        toAgentId: target.id,
+        toAgentSlug: target.slug,
+        toAgentName: target.name,
+        subject,
+        body,
+        payload,
+        replyToId,
+      });
+      const unreadCount = ctx.store.countUnreadAgentInboxMessages(target.id);
+      ctx.eventBus?.emitEvent({
+        type: 'agent_inbox_updated',
+        data: {
+          toAgentId: target.id,
+          fromAgentId: ctx.agent.id,
+          messageId: msg.id,
+          unreadCount,
+        },
+      });
+      const shouldWake = args.wakeRecipient !== false;
+      let delivery: InboxWakeResult;
+      if (!shouldWake) {
+        delivery = {
+          status: 'stored_only',
+          detail: `Stored unread in ${target.name}'s inbox (wakeRecipient=false).`,
+        };
+      } else if (ctx.onInboxMessageSent) {
+        try {
+          delivery = await ctx.onInboxMessageSent({
+            message: { id: msg.id, subject: msg.subject, body: msg.body },
+            fromAgent: ctx.agent,
+            toAgent: target,
+          });
+        } catch (err) {
+          delivery = {
+            status: 'stored_only',
+            detail: `Stored unread in ${target.name}'s inbox, but auto-wake failed: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      } else {
+        delivery = {
+          status: 'stored_only',
+          detail: `Stored unread in ${target.name}'s inbox (no wake handler registered).`,
+        };
+      }
+      return {
+        output: JSON.stringify({
+          ok: true,
+          messageId: msg.id,
+          fromAgentSlug: ctx.agent.slug,
+          toAgentSlug: target.slug,
+          toAgentName: target.name,
+          createdAt: msg.createdAt,
+          delivery,
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_read_inbox': {
+      const status =
+        args.status === 'read' || args.status === 'all' ? args.status : 'unread';
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(50, Math.round(args.limit)))
+          : 20;
+      const markAsRead = args.markAsRead !== false;
+      const includeSent = args.includeSent === true;
+      const unreadCountBefore = ctx.store.countUnreadAgentInboxMessages(ctx.agent.id);
+      const messages = ctx.store.listAgentInboxMessages(ctx.agent.id, {
+        status,
+        limit,
+        includeSent,
+      });
+      let markedAsReadCount = 0;
+      if (markAsRead) {
+        const unreadInboundIds = messages
+          .filter((m) => m.toAgentId === ctx.agent.id && m.status === 'unread')
+          .map((m) => m.id);
+        if (unreadInboundIds.length > 0) {
+          markedAsReadCount = ctx.store.markAgentInboxMessagesRead(ctx.agent.id, unreadInboundIds);
+          const remaining = ctx.store.countUnreadAgentInboxMessages(ctx.agent.id);
+          ctx.eventBus?.emitEvent({
+            type: 'agent_inbox_updated',
+            data: {
+              toAgentId: ctx.agent.id,
+              fromAgentId: ctx.agent.id,
+              messageId: unreadInboundIds[0],
+              unreadCount: remaining,
+            },
+          });
+        }
+      }
+      return {
+        output: JSON.stringify({
+          agentSlug: ctx.agent.slug,
+          unreadCountBefore,
+          markedAsReadCount,
+          messages,
+        }),
+        tainted: true,
         mutatedBrain: false,
       };
     }

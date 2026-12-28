@@ -59,7 +59,8 @@
   --user-bubble-border: rgba(96, 165, 250, 0.24);
   --agent-bubble-bg: transparent;
   --agent-bubble-border: rgba(255, 255, 255, 0.07);
-  --chat-shield-bg: rgba(9, 10, 13, 0.78);
+  --chat-shield-bg: rgba(9, 10, 13, 0.55);
+  --chat-bubble-blur: 0px;
 
   --ring-success: 0 0 0 1px rgba(52, 211, 153, 0.30);
   --ring-accent: 0 0 0 1px rgba(96, 165, 250, 0.28);
@@ -346,6 +347,20 @@ select:focus-visible {
   padding-right: 0.7rem !important;
 }
 
+/* Per-bubble frosted glass blur & low-opacity readability guardrail (#48) */
+[data-has-bg="true"][data-bubble-blur="true"] .cc-chat-bubble {
+  backdrop-filter: blur(var(--chat-bubble-blur));
+  -webkit-backdrop-filter: blur(var(--chat-bubble-blur));
+}
+
+[data-has-bg="true"][data-chat-low-opacity="true"] .cc-chat-bubble {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.72);
+}
+
+[data-theme="light"][data-has-bg="true"][data-chat-low-opacity="true"] .cc-chat-bubble {
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.85);
+}
+
 [data-chat-density="compact"] .cc-chat-feed {
   gap: 0.75rem;
 }
@@ -480,6 +495,11 @@ select:focus-visible {
 @keyframes pulse-pip {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.4; transform: scale(0.88); }
+}
+
+.pip-online {
+  background-color: var(--status-success);
+  box-shadow: var(--ring-success);
 }
 
 .pip-executing {
@@ -744,8 +764,8 @@ select:focus-visible {
 }
 
 @keyframes cc-frame-alert {
-  0%, 100% { box-shadow: 0 0 0 1px var(--status-warning-border); border-color: var(--status-warning); }
-  50% { box-shadow: none; border-color: rgba(245, 158, 11, 0.35); }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
 }
 
 @keyframes cc-type-line {

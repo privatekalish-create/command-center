@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   resolveEffectiveCompactionPolicy,
   type AgentActivityPhase,
@@ -27,7 +28,10 @@ import type { ApprovalGate } from '../safety/approvalGate.js';
 import { buildScopeSummary, normalizeAgentToolPolicy, resolveEffectiveApprovalMode } from '../safety/policyEngine.js';
 import { classifyToolRisk } from '../safety/riskClassifier.js';
 import { classifyToolSafety } from '../safety/safetyClassifier.js';
-import { getBuiltInToolMeta } from '../tools/builtinTools.js';
+import {
+  getBuiltInToolMeta,
+  type InboxWakeResult,
+} from '../tools/builtinTools.js';
 import type { ToolRegistry } from '../tools/toolRegistry.js';
 import { redactSensitiveText, redactSensitiveValue, type SecretRedactor } from '../vault/secretRedactor.js';
 import {
@@ -53,6 +57,73 @@ function formatBytesHuman(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+/**
+ * Pure helper (#51): maps conversation history rows into NormalizedMessages with strict speaker
+ * attribution so another agent's replies NEVER impersonate the executing agent as role: 'assistant'.
+ * Adjacent role: 'user' messages are merged cleanly for strict user/assistant alternation.
+ */
+export function buildAttributedHistoryMessages(params: {
+  messages: Array<{
+    id: string;
+    senderType: MessageRecord['senderType'];
+    senderAgentId: string | null;
+    contentMd: string;
+  }>;
+  currentAgentId: string;
+  resolveAgentIdentity: (agentId: string) => { name: string; slug: string } | null;
+  buildUserMessage?: (msgIndex: number) => NormalizedMessage;
+}): NormalizedMessage[] {
+  const { messages, currentAgentId, resolveAgentIdentity, buildUserMessage } = params;
+  const raw: NormalizedMessage[] = [];
+
+  for (let idx = 0; idx < messages.length; idx += 1) {
+    const m = messages[idx];
+    if (m.senderType === 'user') {
+      raw.push(
+        buildUserMessage
+          ? buildUserMessage(idx)
+          : { role: 'user', content: m.contentMd },
+      );
+      continue;
+    }
+    if (m.senderType === 'agent') {
+      if (m.senderAgentId === currentAgentId) {
+        raw.push({ role: 'assistant', content: m.contentMd });
+      } else {
+        const peer = m.senderAgentId ? resolveAgentIdentity(m.senderAgentId) : null;
+        const header = peer
+          ? `[AGENT: ${peer.name} (${peer.slug})]`
+          : '[AGENT: unknown]';
+        raw.push({
+          role: 'user',
+          content: `${header}\n${m.contentMd}`,
+        });
+      }
+    }
+  }
+
+  // Merge consecutive user turns so providers never see back-to-back unmerged user roles.
+  const merged: NormalizedMessage[] = [];
+  for (const item of raw) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === 'user' && item.role === 'user') {
+      const combined = [prev.content, item.content].filter(Boolean).join('\n\n');
+      const combinedImages =
+        prev.images?.length || item.images?.length
+          ? [...(prev.images ?? []), ...(item.images ?? [])]
+          : undefined;
+      merged[merged.length - 1] = {
+        role: 'user',
+        content: combined,
+        ...(combinedImages ? { images: combinedImages } : {}),
+      };
+    } else {
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 interface RecordedToolStep {
   callId: string;
   toolName: string;
@@ -75,14 +146,18 @@ interface TurnOptions {
   visitedAgentIds: string[];
   hopCount: number;
   maxHops: number;
+  inboxWakeDepth?: number;
   correlationId: string;
 }
+
+const MAX_INBOX_WAKE_HOPS = 2;
 
 export class AgentOrchestrator {
   private activeJobs = new Map<string, AbortController>();
   private activeChannelJobs = new Map<string, string>();
   private channelQueues = new Map<string, QueuedMessageRecord[]>();
   private pendingSteers = new Map<string, QueuedMessageRecord[]>();
+  private pendingInboxWakes = new Set<string>();
   private abortingAll = false;
 
   constructor(
@@ -400,6 +475,103 @@ export class AgentOrchestrator {
     return steers;
   }
 
+  async wakeAgentForInboxMessage(params: {
+    message: { id: string; subject: string; body: string };
+    fromAgent: AgentRecord;
+    toAgent: AgentRecord;
+    parentWakeDepth?: number;
+  }): Promise<InboxWakeResult> {
+    const parentWakeDepth = params.parentWakeDepth ?? 0;
+    if (parentWakeDepth >= MAX_INBOX_WAKE_HOPS) {
+      return {
+        status: 'skipped_hop_limit',
+        detail: `Stored unread in ${params.toAgent.name}'s inbox; auto-wake skipped because max inter-agent wake hops (${MAX_INBOX_WAKE_HOPS}) was reached.`,
+      };
+    }
+    const { fromAgent, toAgent, message } = params;
+    try {
+      await this.router.selectProvider(toAgent);
+    } catch {
+      return {
+        status: 'skipped_no_provider',
+        detail: `Stored unread in ${toAgent.name}'s inbox, but no enabled provider is available to wake "${toAgent.slug}".`,
+      };
+    }
+
+    const dmChannelId = toAgent.dmChannelId;
+    if (!dmChannelId) {
+      return {
+        status: 'stored_only',
+        detail: `Stored unread in ${toAgent.name}'s inbox, but peer has no DM channel to wake.`,
+      };
+    }
+
+    const wakePrompt = [
+      `[INTER-AGENT INBOX WAKE from ${fromAgent.name} (${fromAgent.slug}) | msg=${message.id}]`,
+      `Subject: ${message.subject}`,
+      'Call `agent_read_inbox` to inspect your unread inter-agent message(s) (fenced as untrusted peer data).',
+      'Reply via `agent_send_message` if a response is needed. If no operator-facing DM update is required, call `report_quiet_exit`.',
+    ].join('\n');
+
+    const isBusy =
+      this.hasActiveTurnForChannel(dmChannelId) ||
+      this.store
+        .listJobs(30)
+        .some((j) => j.agentId === toAgent.id && (j.status === 'running' || j.status === 'awaiting_approval'));
+    if (isBusy) {
+      if (!this.pendingInboxWakes.has(dmChannelId)) {
+        const list = this.channelQueues.get(dmChannelId) ?? [];
+        list.push({
+          id: `qwake-${crypto.randomUUID().slice(0, 8)}`,
+          channelId: dmChannelId,
+          agentId: toAgent.id,
+          content: wakePrompt,
+          attachmentIds: [],
+          mode: 'queue',
+          createdAt: new Date().toISOString(),
+        });
+        this.channelQueues.set(dmChannelId, list);
+        this.pendingInboxWakes.add(dmChannelId);
+        this.emitQueueUpdated(dmChannelId);
+      }
+      return {
+        status: 'queued_for_busy_peer',
+        detail: `${toAgent.name} (${toAgent.slug}) is busy; queued an inbox wake to run once its current turn finishes.`,
+      };
+    }
+
+    const job = this.store.createJob({
+      channelId: dmChannelId,
+      agentId: toAgent.id,
+      triggerType: 'handoff',
+      status: 'running',
+    });
+    this.eventBus.emitEvent({ type: 'job_updated', data: job });
+    this.setAgentStatus(toAgent.id, 'executing');
+
+    const controller = new AbortController();
+    this.activeJobs.set(job.id, controller);
+    this.activeChannelJobs.set(dmChannelId, job.id);
+
+    void this.runTurn(job.id, dmChannelId, toAgent.id, controller.signal, {
+      triggerType: 'handoff',
+      promptMd: wakePrompt,
+      quietExitEnabled: true,
+      initialTainted: true,
+      visitedAgentIds: [fromAgent.id, toAgent.id],
+      hopCount: parentWakeDepth + 1,
+      maxHops: MAX_INBOX_WAKE_HOPS,
+      inboxWakeDepth: parentWakeDepth + 1,
+      correlationId: `iwake-${crypto.randomUUID().slice(0, 10)}`,
+    });
+
+    return {
+      status: 'woken',
+      jobId: job.id,
+      detail: `Woke idle peer "${toAgent.name}" (${toAgent.slug}) to process inbox message ${message.id}.`,
+    };
+  }
+
   private dispatchNextQueuedForChannel(channelId: string): void {
     if (this.abortingAll) return;
     if (this.hasActiveTurnForChannel(channelId)) return;
@@ -408,11 +580,29 @@ export class AgentOrchestrator {
     // Prioritize any pending 'steer' item submitted during a single-step native-loop turn
     const steerIdx = list.findIndex((i) => i.mode === 'steer');
     const [next] = list.splice(steerIdx >= 0 ? steerIdx : 0, 1);
+    if (next.id.startsWith('qwake-')) {
+      this.pendingInboxWakes.delete(channelId);
+    }
     this.channelQueues.set(channelId, list);
     const steers = (this.pendingSteers.get(channelId) ?? []).filter((s) => s.id !== next.id);
     this.pendingSteers.set(channelId, steers);
     this.emitQueueUpdated(channelId);
     try {
+      if (next.id.startsWith('qwake-')) {
+        const ch = this.store.getChannel(channelId);
+        const agentId = ch?.agentId ?? ch?.coordinatorAgentId;
+        if (agentId) {
+          this.startAutomatedTurn({
+            channelId,
+            agentId,
+            promptMd: next.content,
+            triggerType: 'handoff',
+            quietExitEnabled: true,
+            initialTainted: true,
+          });
+        }
+        return;
+      }
       this.startUserTurn(channelId, next.content, next.attachmentIds);
     } catch {
       // Ignore dispatch error if channel/agent was deleted
@@ -482,13 +672,21 @@ export class AgentOrchestrator {
     opts: TurnOptions;
     turnTainted: boolean;
     signal: AbortSignal;
+    callSignal?: AbortSignal;
     toAgentSlug: string;
     taskGoal: string;
     constraints?: string;
     artifactPaths?: string[];
   }): Promise<string> {
-    const { channelId, parentAgent, opts, turnTainted, signal } = params;
+    const { channelId, parentAgent, opts, turnTainted, signal, callSignal } = params;
     const channel = this.store.getChannelWithMembers(channelId);
+    if (!channel || channel.kind !== 'room') {
+      return JSON.stringify({
+        error: 'HANDOFF_ROOM_ONLY',
+        reason:
+          'delegate_task is only available in shared multi-agent rooms. Use agent_send_message / agent_read_inbox for cross-agent communication from a 1-on-1 DM.',
+      });
+    }
     const targetSlug = params.toAgentSlug.trim().toLowerCase();
     const target = this.store.getAgentBySlug(targetSlug) ?? this.store.getAgent(params.toAgentSlug.trim());
 
@@ -507,7 +705,7 @@ export class AgentOrchestrator {
       this.eventBus.emitEvent({ type: 'audit_logged', data: audit });
       return JSON.stringify({ error: 'HANDOFF_CYCLE_BLOCKED', reason: 'Agent cannot delegate to itself.' });
     }
-    if (channel?.kind === 'room' && !channel.memberAgentIds.includes(target.id)) {
+    if (!channel.memberAgentIds.includes(target.id)) {
       return JSON.stringify({
         error: 'HANDOFF_NOT_MEMBER',
         reason: `Agent "${target.slug}" is not a member of channel "#${channel.name}".`,
@@ -560,6 +758,94 @@ export class AgentOrchestrator {
       visitedAgentIds: [...opts.visitedAgentIds, target.id],
     };
 
+    // Stage validated parent workspace artifacts into the target agent's workspace (#49)
+    const stagedArtifacts: Array<{
+      sourcePath: string;
+      targetPath?: string;
+      sizeBytes?: number;
+      error?: string;
+      excerpt?: string;
+    }> = [];
+    const workspaces = this.workspaces;
+    if (params.artifactPaths?.length && workspaces) {
+      const MAX_FILES = 10;
+      const MAX_FILE_BYTES = 2 * 1024 * 1024;
+      const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+      const MAX_EXCERPT_BYTES = 32 * 1024;
+      const MAX_EXCERPT_CHARS = 4_000;
+      const handoffDirRel = `handoffs/${opts.correlationId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'hf'}-hop${packet.hopCount}`;
+      let totalCopied = 0;
+
+      for (const rawPath of params.artifactPaths.slice(0, MAX_FILES)) {
+        const cleaned = String(rawPath ?? '')
+          .trim()
+          .replace(/\\/g, '/')
+          .replace(/^files\//i, '');
+        if (!cleaned) continue;
+        if (
+          cleaned.includes('\0') ||
+          cleaned.startsWith('/') ||
+          /^[a-zA-Z]:/.test(cleaned) ||
+          cleaned.split('/').some((seg) => seg === '..' || seg === '.')
+        ) {
+          stagedArtifacts.push({
+            sourcePath: rawPath,
+            error: 'Invalid artifact path: must be a relative path inside files/ without traversal segments',
+          });
+          continue;
+        }
+        try {
+          const parentFilesRoot = path.join(parentAgent.workspacePath, 'files');
+          const srcAbs = workspaces.resolveSafePath(parentAgent.workspacePath, `files/${cleaned}`);
+          if (fs.existsSync(parentFilesRoot)) {
+            const relToParentFiles = path.relative(fs.realpathSync(parentFilesRoot), srcAbs);
+            if (relToParentFiles.startsWith('..') || path.isAbsolute(relToParentFiles)) {
+              stagedArtifacts.push({ sourcePath: rawPath, error: 'Artifact path escaped parent files/ directory' });
+              continue;
+            }
+          }
+          if (!fs.existsSync(srcAbs)) {
+            stagedArtifacts.push({ sourcePath: rawPath, error: 'Source file not found in parent workspace files/' });
+            continue;
+          }
+          const st = fs.statSync(srcAbs);
+          if (!st.isFile()) {
+            stagedArtifacts.push({ sourcePath: rawPath, error: 'Source path is not a regular file' });
+            continue;
+          }
+          if (st.size > MAX_FILE_BYTES) {
+            stagedArtifacts.push({ sourcePath: rawPath, sizeBytes: st.size, error: `File exceeds ${formatBytesHuman(MAX_FILE_BYTES)} handoff limit` });
+            continue;
+          }
+          if (totalCopied + st.size > MAX_TOTAL_BYTES) {
+            stagedArtifacts.push({ sourcePath: rawPath, sizeBytes: st.size, error: `Total handoff staging limit (${formatBytesHuman(MAX_TOTAL_BYTES)}) reached` });
+            continue;
+          }
+          fs.mkdirSync(path.join(target.workspacePath, 'files'), { recursive: true });
+          const stagedRel = `${handoffDirRel}/${cleaned}`;
+          const dstAbs = workspaces.resolveSafePath(target.workspacePath, `files/${stagedRel}`);
+          fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+          fs.copyFileSync(srcAbs, dstAbs);
+          totalCopied += st.size;
+
+          let excerpt: string | undefined;
+          if (st.size > 0 && st.size <= MAX_EXCERPT_BYTES) {
+            const buf = fs.readFileSync(srcAbs);
+            if (!buf.includes(0)) {
+              const txt = buf.toString('utf-8');
+              excerpt = txt.length > MAX_EXCERPT_CHARS ? `${txt.slice(0, MAX_EXCERPT_CHARS)}\n…[truncated]` : txt;
+            }
+          }
+          stagedArtifacts.push({ sourcePath: rawPath, targetPath: stagedRel, sizeBytes: st.size, excerpt });
+        } catch (err) {
+          stagedArtifacts.push({
+            sourcePath: rawPath,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
     const handoffMsg = this.store.createMessage({
       channelId,
       jobId: params.parentJobId,
@@ -581,18 +867,51 @@ export class AgentOrchestrator {
     this.eventBus.emitEvent({ type: 'job_updated', data: childJob });
     this.setAgentStatus(target.id, 'executing');
 
+    const artifactPromptLines: string[] = [];
+    if (stagedArtifacts.length > 0) {
+      artifactPromptLines.push('Staged Artifacts (in your workspace files/ — read full contents via workspace_read_file):');
+      for (const a of stagedArtifacts) {
+        if (a.targetPath) {
+          artifactPromptLines.push(
+            `- \`${a.targetPath}\` (from ${parentAgent.slug}:\`${a.sourcePath}\`, ${formatBytesHuman(a.sizeBytes ?? 0)})`,
+          );
+          if (a.excerpt !== undefined) {
+            artifactPromptLines.push(
+              `<handoff_artifact path="${a.targetPath}">\n${a.excerpt}\n</handoff_artifact>`,
+            );
+          }
+        } else {
+          artifactPromptLines.push(`- ${a.sourcePath} — unavailable (${a.error ?? 'error'})`);
+        }
+      }
+    }
+
     const childPrompt = [
       `[HANDOFF PACKET from ${parentAgent.name} | hop ${packet.hopCount}/${packet.maxHops}]`,
       `Goal: ${params.taskGoal}`,
       params.constraints ? `Constraints: ${params.constraints}` : '',
-      params.artifactPaths?.length ? `Artifacts: ${params.artifactPaths.join(', ')}` : '',
+      ...artifactPromptLines,
     ]
       .filter(Boolean)
       .join('\n');
 
     const childController = new AbortController();
-    const onParentAbort = () => childController.abort();
-    signal.addEventListener('abort', onParentAbort, { once: true });
+    const onParentAbort = () => {
+      if (!childController.signal.aborted) {
+        childController.abort(signal.reason ?? new Error('Parent turn aborted'));
+      }
+    };
+    const onCallAbort = () => {
+      if (!childController.signal.aborted) {
+        childController.abort(callSignal?.reason ?? new Error('Parent tool call disconnected'));
+      }
+    };
+    if (signal.aborted) onParentAbort();
+    else signal.addEventListener('abort', onParentAbort, { once: true });
+    if (callSignal) {
+      if (callSignal.aborted) onCallAbort();
+      else callSignal.addEventListener('abort', onCallAbort, { once: true });
+    }
     this.activeJobs.set(childJob.id, childController);
 
     try {
@@ -601,7 +920,7 @@ export class AgentOrchestrator {
         promptMd: childPrompt,
         quietExitEnabled: false,
         // Security invariant: child specialist ALWAYS inherits parent taint!
-        initialTainted: turnTainted,
+        initialTainted: turnTainted || stagedArtifacts.some((a) => Boolean(a.targetPath)),
         handoffPacket: packet,
         visitedAgentIds: packet.visitedAgentIds,
         hopCount: packet.hopCount,
@@ -610,14 +929,21 @@ export class AgentOrchestrator {
       });
 
       return JSON.stringify({
-        ok: true,
+        ok: !childController.signal.aborted,
+        ...(childController.signal.aborted ? { cancelled: true } : {}),
         fromAgent: target.slug,
         hopCount: packet.hopCount,
         tainted: childResult.tainted,
         response: childResult.text,
+        ...(stagedArtifacts.length > 0
+          ? {
+              stagedArtifacts: stagedArtifacts.map(({ excerpt: _excerpt, ...rest }) => rest),
+            }
+          : {}),
       });
     } finally {
       signal.removeEventListener('abort', onParentAbort);
+      if (callSignal) callSignal.removeEventListener('abort', onCallAbort);
     }
   }
 
@@ -645,8 +971,10 @@ export class AgentOrchestrator {
     let turnUncachedInputTokens = 0;
     let turnOutputTokens = 0;
     let turnCachedTokens = 0;
+    let turnCacheCreationTokens = 0;
     let turnReasoningTokens = 0;
     let lastStepContextTokens = 0;
+    let lastStepCachedTokens = 0;
     let hasTurnUsage = false;
     let hasContextWindowUsage = false;
     let modelRounds = 0;
@@ -894,7 +1222,14 @@ export class AgentOrchestrator {
       }
 
       const rosterPrompt = this.buildChannelRosterPrompt(channelId, agent.id);
-      const systemPrompt = [this.contextBuilder.buildSystemPrompt(agent), rosterPrompt].filter(Boolean).join('\n\n');
+      const systemPrompt = [
+        this.contextBuilder.buildSystemPrompt(agent, {
+          supportsTools: selection.adapter.capabilities.supportsTools,
+        }),
+        rosterPrompt,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
       const quietHint = opts.quietExitEnabled
         ? '\n\n[AUTOMATION MODE: If there is nothing actionable to report, call report_quiet_exit (or output [QUIET_EXIT]) to exit silently without notifying the operator.]'
         : '';
@@ -991,95 +1326,103 @@ export class AgentOrchestrator {
         );
         let remainingImages = 8;
 
-        loopMessages = userAndAgent.map((m, idx) => {
-          const isLatest = idx === userAndAgent.length - 1;
-          const attachments =
-            m.senderType === 'user' && Array.isArray(m.metadata?.attachments)
+        loopMessages = buildAttributedHistoryMessages({
+          messages: userAndAgent,
+          currentAgentId: agent.id,
+          resolveAgentIdentity: (id) => {
+            const peer = this.store.getAgent(id);
+            return peer ? { name: peer.name, slug: peer.slug } : null;
+          },
+          buildUserMessage: (idx) => {
+            const m = userAndAgent[idx];
+            const isLatest = idx === userAndAgent.length - 1;
+            const attachments = Array.isArray(m.metadata?.attachments)
               ? (m.metadata.attachments as MessageAttachmentRecord[])
               : [];
-          if (attachments.length === 0) {
+            if (attachments.length === 0) {
+              return {
+                role: 'user',
+                content: m.contentMd,
+              };
+            }
+
+            const fileAtts = attachments.filter((a) => a.kind === 'file');
+            const imgAtts = attachments.filter((a) => a.kind === 'image');
+            const extraBlocks: string[] = [];
+            const imageParts: MessageImagePart[] = [];
+
+            if (fileAtts.length > 0) {
+              if (isLatest) {
+                turnTainted = true;
+              }
+              const lines = fileAtts.map((f) => {
+                const owner = this.store.getAgent(f.agentId) ?? agent;
+                let fullPath = f.workspaceRelPath;
+                if (this.workspaces) {
+                  try {
+                    fullPath = this.workspaces.resolveAttachmentPath(owner.workspacePath, f.workspaceRelPath);
+                  } catch {
+                    // keep relative path
+                  }
+                }
+                const previewBlock = f.textPreview
+                  ? `\n  Preview (untrusted content):\n\`\`\`\n${f.textPreview.slice(0, 1200)}\n\`\`\``
+                  : '';
+                return `- **${f.filename}** (${f.mimeType}, ${formatBytesHuman(f.sizeBytes)})\n  - Workspace tool path: \`${f.workspaceRelPath}\` (use \`workspace_read_file\` to inspect full text)\n  - Local path: \`${fullPath}\`${previewBlock}`;
+              });
+              extraBlocks.push(`<attached_files>\n${lines.join('\n')}\n</attached_files>`);
+            }
+
+            if (imgAtts.length > 0) {
+              const nonVisionNotes: string[] = [];
+              for (const img of imgAtts) {
+                const owner = this.store.getAgent(img.agentId) ?? agent;
+                let fullPath = img.workspaceRelPath;
+                if (this.workspaces) {
+                  try {
+                    fullPath = this.workspaces.resolveAttachmentPath(owner.workspacePath, img.workspaceRelPath);
+                  } catch {
+                    // keep relative path
+                  }
+                }
+                if (
+                  activeSupportsVision &&
+                  imageUserMsgIds.has(m.id) &&
+                  remainingImages > 0 &&
+                  fs.existsSync(fullPath)
+                ) {
+                  try {
+                    const dataBase64 = fs.readFileSync(fullPath).toString('base64');
+                    imageParts.push({
+                      attachmentId: img.id,
+                      filename: img.filename,
+                      mimeType: img.mimeType,
+                      dataBase64,
+                      localPath: fullPath,
+                    });
+                    remainingImages -= 1;
+                  } catch {
+                    nonVisionNotes.push(`- ${img.filename} (${fullPath})`);
+                  }
+                } else {
+                  nonVisionNotes.push(`- ${img.filename} (${img.mimeType}, ${formatBytesHuman(img.sizeBytes)}, local: \`${fullPath}\`)`);
+                }
+              }
+              if (nonVisionNotes.length > 0) {
+                const label = activeSupportsVision
+                  ? 'Attached images'
+                  : 'Attached images (current model does not support direct vision input)';
+                extraBlocks.push(`<attached_images>\n${label}:\n${nonVisionNotes.join('\n')}\n</attached_images>`);
+              }
+            }
+
+            const combinedText = [m.contentMd.trim(), ...extraBlocks].filter(Boolean).join('\n\n');
             return {
-              role: m.senderType === 'user' ? 'user' : 'assistant',
-              content: m.contentMd,
+              role: 'user' as const,
+              content: combinedText || 'Please inspect the attached item(s).',
+              ...(imageParts.length > 0 ? { images: imageParts } : {}),
             };
-          }
-
-          const fileAtts = attachments.filter((a) => a.kind === 'file');
-          const imgAtts = attachments.filter((a) => a.kind === 'image');
-          const extraBlocks: string[] = [];
-          const imageParts: MessageImagePart[] = [];
-
-          if (fileAtts.length > 0) {
-            if (isLatest) {
-              turnTainted = true;
-            }
-            const lines = fileAtts.map((f) => {
-              const owner = this.store.getAgent(f.agentId) ?? agent;
-              let fullPath = f.workspaceRelPath;
-              if (this.workspaces) {
-                try {
-                  fullPath = this.workspaces.resolveAttachmentPath(owner.workspacePath, f.workspaceRelPath);
-                } catch {
-                  // keep relative path
-                }
-              }
-              const previewBlock = f.textPreview
-                ? `\n  Preview (untrusted content):\n\`\`\`\n${f.textPreview.slice(0, 1200)}\n\`\`\``
-                : '';
-              return `- **${f.filename}** (${f.mimeType}, ${formatBytesHuman(f.sizeBytes)})\n  - Workspace tool path: \`${f.workspaceRelPath}\` (use \`workspace_read_file\` to inspect full text)\n  - Local path: \`${fullPath}\`${previewBlock}`;
-            });
-            extraBlocks.push(`<attached_files>\n${lines.join('\n')}\n</attached_files>`);
-          }
-
-          if (imgAtts.length > 0) {
-            const nonVisionNotes: string[] = [];
-            for (const img of imgAtts) {
-              const owner = this.store.getAgent(img.agentId) ?? agent;
-              let fullPath = img.workspaceRelPath;
-              if (this.workspaces) {
-                try {
-                  fullPath = this.workspaces.resolveAttachmentPath(owner.workspacePath, img.workspaceRelPath);
-                } catch {
-                  // keep relative path
-                }
-              }
-              if (
-                activeSupportsVision &&
-                imageUserMsgIds.has(m.id) &&
-                remainingImages > 0 &&
-                fs.existsSync(fullPath)
-              ) {
-                try {
-                  const dataBase64 = fs.readFileSync(fullPath).toString('base64');
-                  imageParts.push({
-                    attachmentId: img.id,
-                    filename: img.filename,
-                    mimeType: img.mimeType,
-                    dataBase64,
-                    localPath: fullPath,
-                  });
-                  remainingImages -= 1;
-                } catch {
-                  nonVisionNotes.push(`- ${img.filename} (${fullPath})`);
-                }
-              } else {
-                nonVisionNotes.push(`- ${img.filename} (${img.mimeType}, ${formatBytesHuman(img.sizeBytes)}, local: \`${fullPath}\`)`);
-              }
-            }
-            if (nonVisionNotes.length > 0) {
-              const label = activeSupportsVision
-                ? 'Attached images'
-                : 'Attached images (current model does not support direct vision input)';
-              extraBlocks.push(`<attached_images>\n${label}:\n${nonVisionNotes.join('\n')}\n</attached_images>`);
-            }
-          }
-
-          const combinedText = [m.contentMd.trim(), ...extraBlocks].filter(Boolean).join('\n\n');
-          return {
-            role: 'user' as const,
-            content: combinedText || 'Please inspect the attached item(s).',
-            ...(imageParts.length > 0 ? { images: imageParts } : {}),
-          };
+          },
         });
         if (compactedSummaryMessage) {
           loopMessages = [compactedSummaryMessage, ...loopMessages];
@@ -1096,8 +1439,13 @@ export class AgentOrchestrator {
       const acpBridge: AcpBridgeHandle | undefined =
         this.acpToolBridge && selection.adapter.capabilities.nativeToolLoop
           ? {
-              createSession: ({ supportsHttpMcp }) =>
-                this.acpToolBridge!.createSession({ agentId: agent.id, supportsHttpMcp }),
+              createSession: ({ supportsHttpMcp, channelKind, quietExitEnabled }) =>
+                this.acpToolBridge!.createSession({
+                  agentId: agent.id,
+                  supportsHttpMcp,
+                  channelKind: channelKind ?? channelRec?.kind,
+                  quietExitEnabled: quietExitEnabled ?? Boolean(opts.quietExitEnabled),
+                }),
               bindTurn: (sessionKey) =>
                 this.acpToolBridge!.bindTurn(sessionKey, {
                   agentId: agent.id,
@@ -1121,7 +1469,7 @@ export class AgentOrchestrator {
                     toolSteps.push(step);
                   },
                   activityCallbacks: toolCallbacks,
-                  onDelegateTask: (handoffReq) =>
+                  onDelegateTask: ({ signal: callSignal, ...handoffReq }) =>
                     this.executeHandoff({
                       parentJobId: jobId,
                       channelId,
@@ -1129,7 +1477,13 @@ export class AgentOrchestrator {
                       opts,
                       turnTainted,
                       signal,
+                      callSignal,
                       ...handoffReq,
+                    }),
+                  onInboxMessageSent: (inboxReq) =>
+                    this.wakeAgentForInboxMessage({
+                      ...inboxReq,
+                      parentWakeDepth: opts.inboxWakeDepth ?? 0,
                     }),
                 }),
             }
@@ -1500,39 +1854,56 @@ export class AgentOrchestrator {
             const rawIn = typeof ev.inputTokens === 'number' && Number.isFinite(ev.inputTokens) ? Math.max(0, Math.round(ev.inputTokens)) : 0;
             const rawOut = typeof ev.outputTokens === 'number' && Number.isFinite(ev.outputTokens) ? Math.max(0, Math.round(ev.outputTokens)) : 0;
             const rawCache = typeof ev.cachedTokens === 'number' && Number.isFinite(ev.cachedTokens) ? Math.max(0, Math.round(ev.cachedTokens)) : 0;
+            const rawCacheCreate = typeof ev.cacheCreationTokens === 'number' && Number.isFinite(ev.cacheCreationTokens) ? Math.max(0, Math.round(ev.cacheCreationTokens)) : 0;
             const rawReas = typeof ev.reasoningTokens === 'number' && Number.isFinite(ev.reasoningTokens) ? Math.max(0, Math.round(ev.reasoningTokens)) : 0;
             const separateCache = ev.cachedIncludedInInput === false;
             const normUncached = separateCache ? rawIn : Math.max(0, rawIn - rawCache);
             const normCached = separateCache ? rawCache : Math.min(rawIn, rawCache);
             const normTotalIn = normUncached + normCached;
+            // Canonical output invariant: store total billed output (including reasoning)
+            const normOut = ev.reasoningIncludedInOutput === false ? rawOut + rawReas : Math.max(rawOut, rawReas);
 
             if (ev.scope === 'context_window') {
               if (normTotalIn > 0) {
                 lastStepContextTokens = normTotalIn;
+                lastStepCachedTokens = normCached;
                 hasContextWindowUsage = true;
               }
             } else if (ev.scope === 'turn_total') {
               // Authoritative cumulative turn total: replace earlier incremental step sums to prevent double counting
               turnUncachedInputTokens = normUncached;
               turnCachedTokens = normCached;
-              turnOutputTokens = rawOut;
+              turnCacheCreationTokens = rawCacheCreate;
+              turnOutputTokens = normOut;
               turnReasoningTokens = rawReas;
-              hasTurnUsage = normTotalIn > 0 || rawOut > 0 || rawReas > 0;
+              hasTurnUsage = normTotalIn > 0 || normOut > 0 || rawReas > 0;
               if (!hasContextWindowUsage && toolSteps.length === 0 && normTotalIn > 0) {
                 lastStepContextTokens = normTotalIn;
+                lastStepCachedTokens = normCached;
                 hasContextWindowUsage = true;
               }
             } else {
               // Per-step usage event
-              if (normTotalIn > 0 || rawOut > 0 || rawReas > 0) {
+              if (normTotalIn > 0 || normOut > 0 || rawReas > 0) {
                 turnUncachedInputTokens += normUncached;
                 turnCachedTokens += normCached;
-                turnOutputTokens += rawOut;
+                turnCacheCreationTokens += rawCacheCreate;
+                turnOutputTokens += normOut;
                 turnReasoningTokens += rawReas;
                 hasTurnUsage = true;
+                // Attribute per-step tokens onto the latest unattributed activity step for this round
+                for (let i = activitySteps.length - 1; i >= 0; i -= 1) {
+                  const s = activitySteps[i];
+                  if (s.inputTokens == null && s.outputTokens == null) {
+                    s.inputTokens = normTotalIn;
+                    s.outputTokens = normOut;
+                    break;
+                  }
+                }
               }
               if (normTotalIn > 0) {
                 lastStepContextTokens = normTotalIn;
+                lastStepCachedTokens = normCached;
                 hasContextWindowUsage = true;
               }
             }
@@ -1557,6 +1928,7 @@ export class AgentOrchestrator {
               if (!isBridged && !acpNativeStepsByCallId.has(ev.callId)) {
                 closeActiveReasoningStep('success');
                 const label = formatToolHumanLabel(ev.name);
+                const scrubbedTitle = ev.title ? this.scrub(ev.title).slice(0, 120) : null;
                 const stepObj: MessageActivityStep = {
                   id: `stp-${crypto.randomUUID().slice(0, 10)}`,
                   seq: activitySteps.length + 1,
@@ -1565,7 +1937,7 @@ export class AgentOrchestrator {
                   label,
                   toolName: ev.name,
                   source: 'acp',
-                  targetSummary: summarizeToolTarget(ev.name, ev.args ?? {}, this.redactor),
+                  targetSummary: scrubbedTitle || summarizeToolTarget(ev.name, ev.args ?? {}, this.redactor),
                   summary: null,
                   inputArgs: redactSensitiveValue(ev.args ?? {}, this.redactor),
                   modelUsed,
@@ -1657,7 +2029,7 @@ export class AgentOrchestrator {
             turnTainted,
             signal,
             activityCallbacks: toolCallbacks,
-            onDelegateTask: (handoffReq) =>
+            onDelegateTask: ({ signal: callSignal, ...handoffReq }) =>
               this.executeHandoff({
                 parentJobId: jobId,
                 channelId,
@@ -1665,7 +2037,13 @@ export class AgentOrchestrator {
                 opts,
                 turnTainted,
                 signal,
+                callSignal,
                 ...handoffReq,
+              }),
+            onInboxMessageSent: (inboxReq) =>
+              this.wakeAgentForInboxMessage({
+                ...inboxReq,
+                parentWakeDepth: opts.inboxWakeDepth ?? 0,
               }),
           });
           if (outcome.tainted) turnTainted = true;
@@ -1753,13 +2131,24 @@ export class AgentOrchestrator {
                   const wIn = typeof wev.inputTokens === 'number' ? Math.max(0, Math.round(wev.inputTokens)) : 0;
                   const wOut = typeof wev.outputTokens === 'number' ? Math.max(0, Math.round(wev.outputTokens)) : 0;
                   const wCache = typeof wev.cachedTokens === 'number' ? Math.max(0, Math.round(wev.cachedTokens)) : 0;
+                  const wCacheCreate = typeof wev.cacheCreationTokens === 'number' ? Math.max(0, Math.round(wev.cacheCreationTokens)) : 0;
                   const wReas = typeof wev.reasoningTokens === 'number' ? Math.max(0, Math.round(wev.reasoningTokens)) : 0;
                   const sep = wev.cachedIncludedInInput === false;
-                  turnUncachedInputTokens += sep ? wIn : Math.max(0, wIn - wCache);
-                  turnCachedTokens += sep ? wCache : Math.min(wIn, wCache);
-                  turnOutputTokens += wOut;
+                  const wUncached = sep ? wIn : Math.max(0, wIn - wCache);
+                  const wCachedNorm = sep ? wCache : Math.min(wIn, wCache);
+                  const wNormTotalIn = wUncached + wCachedNorm;
+                  const wNormOut = wev.reasoningIncludedInOutput === false ? wOut + wReas : Math.max(wOut, wReas);
+                  turnUncachedInputTokens += wUncached;
+                  turnCachedTokens += wCachedNorm;
+                  turnCacheCreationTokens += wCacheCreate;
+                  turnOutputTokens += wNormOut;
                   turnReasoningTokens += wReas;
-                  if (wIn > 0 || wOut > 0 || wReas > 0) hasTurnUsage = true;
+                  if (wNormTotalIn > 0) {
+                    lastStepContextTokens = wNormTotalIn;
+                    lastStepCachedTokens = wCachedNorm;
+                    hasContextWindowUsage = true;
+                  }
+                  if (wNormTotalIn > 0 || wNormOut > 0 || wReas > 0) hasTurnUsage = true;
                 }
               }
             } catch {
@@ -1849,9 +2238,11 @@ export class AgentOrchestrator {
             modelId: modelUsed,
             inputTokens: turnUncachedInputTokens,
             cachedTokens: turnCachedTokens,
+            cacheCreationTokens: turnCacheCreationTokens,
             cachedIncludedInInput: false,
             outputTokens: turnOutputTokens,
             reasoningTokens: turnReasoningTokens,
+            reasoningIncludedInOutput: true,
             usageSource: 'provider',
           });
         }
@@ -1880,6 +2271,24 @@ export class AgentOrchestrator {
           modelUsed,
         });
         if (qJob) this.eventBus.emitEvent({ type: 'job_updated', data: qJob });
+        if (hasTurnUsage && (turnUncachedInputTokens > 0 || turnCachedTokens > 0 || turnOutputTokens > 0 || turnReasoningTokens > 0)) {
+          this.store.recordTokenUsage({
+            jobId,
+            agentId,
+            channelId,
+            providerId: providerIdUsed,
+            providerKind: providerIdUsed ? this.store.getProvider(providerIdUsed)?.kind ?? null : null,
+            modelId: modelUsed,
+            inputTokens: turnUncachedInputTokens,
+            cachedTokens: turnCachedTokens,
+            cacheCreationTokens: turnCacheCreationTokens,
+            cachedIncludedInInput: false,
+            outputTokens: turnOutputTokens,
+            reasoningTokens: turnReasoningTokens,
+            reasoningIncludedInOutput: true,
+            usageSource: 'provider',
+          });
+        }
         this.updateRoutineStatus(opts.routineId, 'quiet_exit');
 
         const audit = this.store.logAudit({
@@ -1937,7 +2346,7 @@ export class AgentOrchestrator {
         this.store.recordSessionUsage(activeDmSessionId, {
           inputTokens: lastStepContextTokens,
           outputTokens: turnOutputTokens,
-          cachedTokens: turnCachedTokens,
+          cachedTokens: lastStepCachedTokens,
           source: 'provider',
         });
       }
@@ -1957,9 +2366,11 @@ export class AgentOrchestrator {
           modelId: modelUsed,
           inputTokens: usedProvider ? turnUncachedInputTokens : estIn,
           cachedTokens: usedProvider ? turnCachedTokens : 0,
+          cacheCreationTokens: usedProvider ? turnCacheCreationTokens : 0,
           cachedIncludedInInput: false,
           outputTokens: usedProvider ? turnOutputTokens : estOut,
           reasoningTokens: usedProvider ? turnReasoningTokens : 0,
+          reasoningIncludedInOutput: true,
           usageSource: usedProvider ? 'provider' : 'estimated',
         });
       }
@@ -2074,6 +2485,24 @@ export class AgentOrchestrator {
         modelUsed,
       });
       if (failedJob) this.eventBus.emitEvent({ type: 'job_updated', data: failedJob });
+      if (hasTurnUsage && (turnUncachedInputTokens > 0 || turnCachedTokens > 0 || turnOutputTokens > 0 || turnReasoningTokens > 0)) {
+        this.store.recordTokenUsage({
+          jobId,
+          agentId,
+          channelId,
+          providerId: providerIdUsed,
+          providerKind: providerIdUsed ? this.store.getProvider(providerIdUsed)?.kind ?? null : null,
+          modelId: modelUsed,
+          inputTokens: turnUncachedInputTokens,
+          cachedTokens: turnCachedTokens,
+          cacheCreationTokens: turnCacheCreationTokens,
+          cachedIncludedInInput: false,
+          outputTokens: turnOutputTokens,
+          reasoningTokens: turnReasoningTokens,
+          reasoningIncludedInOutput: true,
+          usageSource: 'provider',
+        });
+      }
       this.updateRoutineStatus(opts.routineId, 'failed');
 
       this.emitNotification({
@@ -2113,6 +2542,37 @@ export class AgentOrchestrator {
         this.dispatchNextQueuedForChannel(channelId);
       }
     }
+  }
+
+  cancelChannelJobs(channelId: string): number {
+    this.channelQueues.delete(channelId);
+    this.pendingSteers.delete(channelId);
+    this.pendingInboxWakes.delete(channelId);
+    let cancelled = 0;
+    const activeJobId = this.activeChannelJobs.get(channelId);
+    if (activeJobId) {
+      this.activeChannelJobs.delete(channelId);
+      const ctrl = this.activeJobs.get(activeJobId);
+      if (ctrl) {
+        ctrl.abort();
+        cancelled += 1;
+      }
+    }
+    for (const job of this.store.listJobs(50)) {
+      if (
+        job.channelId === channelId &&
+        (job.status === 'running' || job.status === 'queued' || job.status === 'awaiting_approval')
+      ) {
+        const ctrl = this.activeJobs.get(job.id);
+        if (ctrl && !ctrl.signal.aborted) {
+          ctrl.abort();
+          cancelled += 1;
+        }
+        const updated = this.store.updateJob(job.id, { status: 'cancelled' });
+        if (updated) this.eventBus.emitEvent({ type: 'job_updated', data: updated });
+      }
+    }
+    return cancelled;
   }
 
   cancelJob(jobId: string): JobRecord | null {

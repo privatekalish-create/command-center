@@ -258,13 +258,20 @@ function WidgetBody({
   if (widget.type === 'table') {
     const resolved = widget.tableSlug ? resolvedTables[widget.tableSlug] : undefined;
     const limit = widget.limit ?? 20;
+    const inlineRows = widget.rows?.slice(0, limit) ?? [];
+    const inlineCols =
+      (widget.columns && widget.columns.length > 0
+        ? widget.columns
+        : inlineRows.length > 0
+          ? Array.from({ length: inlineRows[0].length }, (_, idx) => `Col ${idx + 1}`)
+          : []);
     const columns = widget.tableSlug
       ? (resolved?.table.columns.map((c) => c.label) ?? [])
-      : (widget.columns ?? []);
+      : inlineCols;
     const keys = widget.tableSlug ? (resolved?.table.columns.map((c) => c.key) ?? []) : [];
     const rows = widget.tableSlug
       ? (resolved?.rows.slice(0, limit).map((r) => keys.map((k) => r.data[k] ?? '')) ?? [])
-      : (widget.rows?.slice(0, limit) ?? []);
+      : inlineRows;
 
     if (columns.length === 0) {
       return (

@@ -221,7 +221,7 @@ description: Classify incoming notes or updates and exit quietly when no action 
         toolPolicy: {
           allowedBuiltInTools: [...DEFAULT_BUILTIN_TOOLS],
           autoApproveWorkspaceWrites: false,
-          maxToolSteps: 8,
+          maxToolSteps: 20,
         },
       });
       for (const item of def.memoryItems) {

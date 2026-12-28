@@ -102,12 +102,21 @@ export interface WslStatusInfo {
   distros: string[];
 }
 
+export interface OciOfflineDiagnostic {
+  splitBrain: boolean;
+  machineRunning?: boolean;
+  proxyRunning?: boolean;
+  staleSocketPath?: string | null;
+  message: string;
+}
+
 export interface OciEngineTransport {
   readonly engineKind?: OciEngineKind;
   readonly displayName?: string;
   readonly endpoint: string;
   ping(): Promise<boolean>;
   isInstalled?(): boolean | Promise<boolean>;
+  diagnoseOffline?(): Promise<OciOfflineDiagnostic | null>;
   resolveTargetEngine?(): Promise<{
     engineKind: OciEngineKind;
     displayName: string;

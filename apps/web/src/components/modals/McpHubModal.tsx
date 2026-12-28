@@ -75,7 +75,7 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
   const [allowedBuiltIns, setAllowedBuiltIns] = useState<string[]>([]);
   const [autoApproveWrites, setAutoApproveWrites] = useState(false);
   const [autoApproveBenignClicks, setAutoApproveBenignClicks] = useState(false);
-  const [maxToolSteps, setMaxToolSteps] = useState(8);
+  const [maxToolSteps, setMaxToolSteps] = useState(20);
   const [agentComposioMode, setAgentComposioMode] = useState<'inherit' | 'enabled' | 'disabled'>('inherit');
   const [agentComposioToolkits, setAgentComposioToolkits] = useState<string[]>([]);
 
@@ -151,7 +151,7 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
       );
       setAutoApproveWrites(Boolean(pol.autoApproveWorkspaceWrites));
       setAutoApproveBenignClicks(Boolean(pol.autoApproveBenignBrowserClicks));
-      setMaxToolSteps(typeof pol.maxToolSteps === 'number' ? pol.maxToolSteps : 8);
+      setMaxToolSteps(typeof pol.maxToolSteps === 'number' ? Math.max(1, Math.min(100, pol.maxToolSteps)) : 20);
       const comp = pol.composio as { mode?: string; allowedToolkits?: string[] } | undefined;
       setAgentComposioMode(
         comp?.mode === 'enabled' ? 'enabled' : comp?.mode === 'disabled' ? 'disabled' : 'inherit',
@@ -1418,7 +1418,7 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
                                 <span
                                   className={`w-2 h-2 rounded-full ${
                                     srv.status === 'connected'
-                                      ? 'pip-executing'
+                                      ? 'pip-online'
                                       : srv.status === 'error'
                                         ? 'pip-awaiting'
                                         : 'pip-offline'
@@ -1755,9 +1755,9 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
                     <input
                       type="number"
                       min={1}
-                      max={20}
+                      max={100}
                       value={maxToolSteps}
-                      onChange={(e) => setMaxToolSteps(Math.max(1, Math.min(20, Number(e.target.value) || 8)))}
+                      onChange={(e) => setMaxToolSteps(Math.max(1, Math.min(100, Number(e.target.value) || 20)))}
                       className="w-14 px-1.5 py-0.5 border outline-none"
                       style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
                     />

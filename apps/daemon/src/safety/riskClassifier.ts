@@ -13,7 +13,7 @@ export interface ToolRiskAnnotations {
   openWorldHint?: boolean;
 }
 
-const BUILTIN_RISK_MAP: Record<string, RiskTier> = {
+export const BUILTIN_RISK_MAP: Record<string, RiskTier> = {
   workspace_list_files: 'READ_ONLY',
   workspace_read_file: 'READ_ONLY',
   memory_search: 'READ_ONLY',
@@ -65,6 +65,9 @@ const BUILTIN_RISK_MAP: Record<string, RiskTier> = {
   desktop_request_takeover: 'READ_ONLY',
   agent_list_creation_options: 'READ_ONLY',
   agent_create: 'SETTINGS_CHANGE',
+  agent_list_peers: 'READ_ONLY',
+  agent_send_message: 'WORKSPACE_WRITE',
+  agent_read_inbox: 'READ_ONLY',
   feedback_list_reports: 'READ_ONLY',
   feedback_submit_report: 'WORKSPACE_WRITE',
   composio_list_toolkits: 'READ_ONLY',

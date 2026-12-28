@@ -209,6 +209,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     environmentRuntime,
     desktopRuntime,
   );
+  toolRegistry.setDefaultInboxWakeHandler((req) => orchestrator.wakeAgentForInboxMessage(req));
   const routineScheduler = new RoutineScheduler(store, orchestrator, eventBus);
 
   const app = Fastify({ logger: options?.logger ?? false, bodyLimit: 32 * 1024 * 1024 });

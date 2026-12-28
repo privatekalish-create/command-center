@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { APP_VERSION, type RiskCategory, type RiskTier } from '@command-center/shared';
 import type { CommandCenterStore } from '../db/database.js';
-import type { DelegateTaskHandler } from '../tools/builtinTools.js';
+import type { DelegateTaskHandler, InboxWakeHandler } from '../tools/builtinTools.js';
 import type { ToolExecutionOutcome, ToolRegistry } from '../tools/toolRegistry.js';
 
 export interface AcpBridgeToolStep {
@@ -29,6 +29,7 @@ export interface AcpBridgeTurnContext {
   setQuietExitReason: (reason: string) => void;
   recordToolStep: (step: AcpBridgeToolStep) => void;
   onDelegateTask?: DelegateTaskHandler;
+  onInboxMessageSent?: InboxWakeHandler;
   activityCallbacks?: {
     onStart?: (info: { callId: string; toolName: string; source: 'builtin' | 'mcp'; args: Record<string, unknown> }) => void;
     onApprovalWait?: (info: {
@@ -46,6 +47,8 @@ export interface AcpBridgeTurnContext {
 interface BridgeSession {
   sessionKey: string;
   agentId: string;
+  defaultChannelKind?: 'dm' | 'room';
+  defaultQuietExitEnabled?: boolean;
   tokenHash: Buffer;
   activeTurn: AcpBridgeTurnContext | null;
 }
@@ -160,7 +163,12 @@ export class AcpToolBridge {
     return this.loopbackBaseUrl;
   }
 
-  createSession(params: { agentId: string; supportsHttpMcp: boolean }): {
+  createSession(params: {
+    agentId: string;
+    supportsHttpMcp: boolean;
+    channelKind?: 'dm' | 'room';
+    quietExitEnabled?: boolean;
+  }): {
     sessionKey: string;
     mcpServerConfig: Record<string, unknown>;
     dispose: () => void;
@@ -172,6 +180,8 @@ export class AcpToolBridge {
     this.sessions.set(sessionKey, {
       sessionKey,
       agentId: params.agentId,
+      defaultChannelKind: params.channelKind,
+      defaultQuietExitEnabled: params.quietExitEnabled ?? false,
       tokenHash: sha256Buf(token),
       activeTurn: null,
     });
@@ -304,8 +314,8 @@ export class AcpToolBridge {
         }
         const tools = this.toolRegistry
           .listAllowedToolsForAgent(agent, {
-            channelKind: session.activeTurn?.channelKind,
-            quietExitEnabled: session.activeTurn?.quietExitEnabled,
+            channelKind: session.activeTurn?.channelKind ?? session.defaultChannelKind,
+            quietExitEnabled: session.activeTurn?.quietExitEnabled ?? session.defaultQuietExitEnabled ?? false,
           })
           .map((t) => ({
             name: t.name,
@@ -338,23 +348,95 @@ export class AcpToolBridge {
         }
 
         const toolName = typeof params.name === 'string' ? params.name : '';
+        const effectiveChannelKind = turn.channelKind ?? session.defaultChannelKind;
+        const effectiveQuietExit = turn.quietExitEnabled ?? session.defaultQuietExitEnabled ?? false;
+        if (toolName === 'report_quiet_exit' && !effectiveQuietExit) {
+          return reply.code(200).send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    error: 'POLICY_DENIED',
+                    reason:
+                      'report_quiet_exit is only available on automated background routines/webhooks and quiet-exit inbox wakes.',
+                  }),
+                },
+              ],
+              isError: true,
+            },
+          });
+        }
+        if (toolName === 'delegate_task' && effectiveChannelKind === 'dm') {
+          return reply.code(200).send({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    error: 'POLICY_DENIED',
+                    reason:
+                      'delegate_task is only available in shared multi-agent rooms. Use agent_send_message / agent_read_inbox to communicate with other agents from a 1-on-1 DM.',
+                  }),
+                },
+              ],
+              isError: true,
+            },
+          });
+        }
+
         const rawArgs = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
           ? (params.arguments as Record<string, unknown>)
           : {};
         const callId = `acp-mcp-${crypto.randomUUID().slice(0, 8)}`;
 
-        const outcome = await this.toolRegistry.executeToolCall({
-          agent,
-          jobId: turn.jobId,
-          channelId: turn.channelId,
-          callId,
-          qualifiedName: toolName,
-          args: rawArgs,
-          turnTainted: turn.getTurnTainted(),
-          signal: turn.signal,
-          onDelegateTask: turn.onDelegateTask,
-          activityCallbacks: turn.activityCallbacks,
-        });
+        // Bind per-call AbortController to BOTH turn.signal and client HTTP disconnect
+        // (Node 22 pitfall: listen to reply.raw 'close' checking !writableEnded + req.raw 'aborted', NOT req.raw 'close').
+        const callAbort = new AbortController();
+        let callSettled = false;
+        const onTurnAbort = () => {
+          if (!callAbort.signal.aborted) {
+            callAbort.abort(turn.signal.reason ?? new Error('Turn aborted'));
+          }
+        };
+        const onDisconnect = () => {
+          if (!callSettled && !reply.raw.writableEnded && !callAbort.signal.aborted) {
+            callAbort.abort(new Error('MCP client disconnected or timed out'));
+          }
+        };
+        if (turn.signal.aborted) {
+          onTurnAbort();
+        } else {
+          turn.signal.addEventListener('abort', onTurnAbort, { once: true });
+        }
+        reply.raw.on('close', onDisconnect);
+        req.raw.on('aborted', onDisconnect);
+
+        let outcome: ToolExecutionOutcome;
+        try {
+          outcome = await this.toolRegistry.executeToolCall({
+            agent,
+            jobId: turn.jobId,
+            channelId: turn.channelId,
+            callId,
+            qualifiedName: toolName,
+            args: rawArgs,
+            turnTainted: turn.getTurnTainted(),
+            signal: callAbort.signal,
+            onDelegateTask: turn.onDelegateTask,
+            onInboxMessageSent: turn.onInboxMessageSent,
+            activityCallbacks: turn.activityCallbacks,
+          });
+        } finally {
+          callSettled = true;
+          turn.signal.removeEventListener('abort', onTurnAbort);
+          reply.raw.removeListener('close', onDisconnect);
+          req.raw.removeListener('aborted', onDisconnect);
+        }
 
         if (outcome.tainted) turn.markTainted();
         if (outcome.mutatedBrain) turn.markMutatedBrain();
@@ -369,6 +451,10 @@ export class AcpToolBridge {
           tainted: outcome.tainted,
           durationMs: outcome.durationMs,
         });
+
+        if (reply.raw.destroyed || reply.raw.writableEnded) {
+          return;
+        }
 
         return reply.code(200).send({
           jsonrpc: '2.0',

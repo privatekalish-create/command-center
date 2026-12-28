@@ -13,6 +13,7 @@ import {
   CreateApprovalGrantInputSchema,
   CreateBrowserProfileInputSchema,
   CreateChannelInputSchema,
+  UpdateChannelInputSchema,
   CreateDashboardInputSchema,
   CreateFeedbackReportInputSchema,
   CreateMcpServerInputSchema,
@@ -114,7 +115,7 @@ import {
   VAULT_LOGIN_GRANT_TOOLS,
 } from '../safety/policyEngine.js';
 import { classifyToolRisk } from '../safety/riskClassifier.js';
-import { BUILTIN_TOOL_CATALOG } from '../tools/builtinTools.js';
+import { BUILTIN_TOOL_CATALOG, validateDashboardWidgetTableBinding } from '../tools/builtinTools.js';
 import type { VaultService } from '../vault/vaultService.js';
 
 function slugify(name: string): string {
@@ -755,6 +756,43 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { agent: updated };
   });
 
+  app.get('/api/agents/:id/inbox', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id) ?? store.getAgentBySlug(id.toLowerCase());
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const q = (req.query ?? {}) as { status?: string; limit?: string; includeSent?: string };
+    const status = q.status === 'read' || q.status === 'all' ? q.status : 'unread';
+    const limit = q.limit ? Math.max(1, Math.min(100, Number(q.limit) || 20)) : 20;
+    const includeSent = q.includeSent === 'true' || q.includeSent === '1';
+    const messages = store.listAgentInboxMessages(agent.id, { status, limit, includeSent });
+    const unreadCount = store.countUnreadAgentInboxMessages(agent.id);
+    return { messages, unreadCount };
+  });
+
+  app.post('/api/agents/:id/inbox/mark-read', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id) ?? store.getAgentBySlug(id.toLowerCase());
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const body = (req.body ?? {}) as { messageIds?: unknown };
+    const messageIds = Array.isArray(body.messageIds)
+      ? body.messageIds.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+      : [];
+    const markedCount = store.markAgentInboxMessagesRead(agent.id, messageIds);
+    const unreadCount = store.countUnreadAgentInboxMessages(agent.id);
+    if (markedCount > 0) {
+      eventBus.emitEvent({
+        type: 'agent_inbox_updated',
+        data: {
+          toAgentId: agent.id,
+          fromAgentId: agent.id,
+          messageId: messageIds[0] ?? '',
+          unreadCount,
+        },
+      });
+    }
+    return { ok: true, markedCount, unreadCount };
+  });
+
   app.patch('/api/agents/:agentId/approval-mode', async (req, reply) => {
     const { agentId } = req.params as { agentId: string };
     const input = SetAgentApprovalModeInputSchema.parse(req.body);
@@ -1080,8 +1118,15 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const agent = store.getAgent(id);
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
     // Inspect the raw URL portion as well, because Fastify/URL normalization can collapse `..` segments!
-    const rawAfterFiles = req.raw.url?.split('/files/')[1]?.split('?')[0] ?? wildcard ?? '';
-    const decoded = decodeURIComponent(rawAfterFiles);
+    const rawUrlPath = (req.raw.url ?? '').split('?')[0];
+    const filesIdx = rawUrlPath.indexOf('/files/');
+    const rawAfterFiles = filesIdx >= 0 ? rawUrlPath.slice(filesIdx + '/files/'.length) : (wildcard ?? '');
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawAfterFiles);
+    } catch {
+      return reply.code(400).send({ error: 'Malformed percent-encoding in file path.' });
+    }
     const file = workspaces.readWorkspaceFile(agent.workspacePath, decoded);
     return file;
   });
@@ -1111,10 +1156,49 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return reply.code(201).send({ channel });
   });
 
+  app.patch('/api/channels/:id', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getChannelWithMembers(id);
+    if (!existing || existing.kind !== 'room') {
+      return reply.code(404).send({ error: 'Room channel not found' });
+    }
+    const patch = UpdateChannelInputSchema.parse(req.body);
+    if (patch.coordinatorAgentId && !store.getAgent(patch.coordinatorAgentId)) {
+      return reply.code(404).send({ error: 'Coordinator agent not found' });
+    }
+    const updated = store.updateRoomChannel(id, {
+      name: patch.name?.trim().replace(/^#+/, ''),
+      coordinatorAgentId: patch.coordinatorAgentId,
+      memberAgentIds: patch.memberAgentIds,
+      maxHandoffHops: patch.maxHandoffHops,
+    });
+    if (!updated) return reply.code(404).send({ error: 'Room channel not found' });
+    eventBus.emitEvent({ type: 'channel_updated', data: updated });
+    return { channel: updated };
+  });
+
+  app.delete('/api/channels/:id/messages', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getChannel(id);
+    if (!existing || existing.kind !== 'room') {
+      return reply.code(404).send({ error: 'Room channel not found' });
+    }
+    orchestrator.cancelChannelJobs(id);
+    const res = store.clearChannelMessages(id);
+    eventBus.emitEvent({ type: 'channel_cleared', data: { channelId: id, deletedCount: res.deletedCount } });
+    return { ok: true, deletedCount: res.deletedCount };
+  });
+
   app.delete('/api/channels/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
+    const existing = store.getChannel(id);
+    if (!existing || existing.kind !== 'room') {
+      return reply.code(404).send({ error: 'Room channel not found' });
+    }
+    orchestrator.cancelChannelJobs(id);
     const deleted = store.deleteChannel(id);
     if (!deleted) return reply.code(404).send({ error: 'Room channel not found' });
+    eventBus.emitEvent({ type: 'channel_deleted', data: { channelId: id } });
     return { ok: true };
   });
 
@@ -1122,8 +1206,10 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const { id } = req.params as { id: string };
     const channel = store.getChannel(id);
     if (!channel) return reply.code(404).send({ error: 'Channel not found' });
-    const limit = Number((req.query as Record<string, unknown>)?.limit ?? 100);
-    return { messages: store.listMessages(id, Number.isFinite(limit) ? limit : 100) };
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const limit = Number(q.limit ?? 100);
+    const includeSteps = q.includeSteps !== 'false' && q.includeSteps !== '0';
+    return { messages: store.listMessages(id, Number.isFinite(limit) ? limit : 100, { includeSteps }) };
   });
 
   app.post('/api/channels/:id/messages', async (req, reply) => {
@@ -1193,7 +1279,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
 
   app.get('/api/messages/:messageId/steps', async (req, reply) => {
     const { messageId } = req.params as { messageId: string };
-    const message = store.getMessage(messageId);
+    const message = store.getMessage(messageId, { includeSteps: false });
     if (!message) return reply.code(404).send({ error: 'Message not found' });
     const steps = store.listMessageSteps(messageId);
     return { messageId, steps };
@@ -1382,8 +1468,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const relPath = String(q.path ?? '');
     if (!relPath) return reply.code(400).send({ error: 'path query param is required' });
     if (q.scope === 'agent_workspace') {
-      const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-      const full = workspaces.resolveSafePath(agent.workspacePath, `files/${norm}`);
+      const { fullPath: full, normalizedPath: norm } = workspaces.resolveFilesPath(agent.workspacePath, relPath);
       if (!fs.existsSync(full)) return reply.code(404).send({ error: `File not found: ${relPath}` });
       const stat = fs.statSync(full);
       if (stat.isDirectory()) return reply.code(400).send({ error: `Path is a directory: ${relPath}` });
@@ -1449,24 +1534,39 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const body = (req.body ?? {}) as { scope?: string; path?: string; dataBase64?: string; content?: string };
     const relPath = String(body.path ?? '').trim();
     if (!relPath) return reply.code(400).send({ error: 'path is required' });
-    const bytes =
+    const rawB64 =
       typeof body.dataBase64 === 'string'
-        ? Buffer.from(body.dataBase64, 'base64')
+        ? body.dataBase64.replace(/^data:[^;,]+;base64,/i, '')
+        : null;
+    const bytes =
+      rawB64 !== null
+        ? Buffer.from(rawB64, 'base64')
         : Buffer.from(String(body.content ?? ''), 'utf-8');
     if (bytes.length > 20 * 1024 * 1024) {
       return reply.code(413).send({ error: 'File exceeds 20 MB upload limit' });
     }
     if (body.scope === 'agent_workspace') {
-      const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-      const full = workspaces.resolveSafePath(agent.workspacePath, `files/${norm}`);
+      const { fullPath: full, normalizedPath: norm } = workspaces.resolveFilesPath(agent.workspacePath, relPath);
       fs.mkdirSync(path.dirname(full), { recursive: true });
-      fs.writeFileSync(full, bytes);
-      const stat = fs.statSync(full);
+      const { fullPath: verified } = workspaces.resolveFilesPath(agent.workspacePath, norm);
+      const existed = fs.existsSync(verified);
+      fs.writeFileSync(verified, bytes);
+      const stat = fs.statSync(verified);
+      eventBus.emitEvent({
+        type: 'env_file_changed',
+        data: {
+          agentId: agent.id,
+          scope: 'workspace',
+          path: norm,
+          event: existed ? 'modified' : 'created',
+          timestamp: new Date().toISOString(),
+        },
+      });
       return reply.code(201).send({
         file: {
           scope: 'workspace' as const,
           path: norm,
-          name: path.basename(full),
+          name: path.basename(verified),
           size: stat.size,
           isDirectory: false,
           updatedAt: stat.mtime.toISOString(),
@@ -1487,10 +1587,13 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const relPath = String(q.path ?? '');
     if (!relPath) return reply.code(400).send({ error: 'path query param is required' });
     if (q.scope === 'agent_workspace') {
-      const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-      const full = workspaces.resolveSafePath(agent.workspacePath, `files/${norm}`);
+      const { fullPath: full } = workspaces.resolveFilesPath(agent.workspacePath, relPath);
       if (!fs.existsSync(full)) return { ok: true, deleted: false };
-      fs.rmSync(full, { recursive: true, force: true });
+      const stat = fs.statSync(full);
+      if (stat.isDirectory()) {
+        return reply.code(400).send({ error: 'Refusing to recursively delete a directory via scope=agent_workspace.' });
+      }
+      fs.unlinkSync(full);
       return { ok: true, deleted: true };
     }
     const scope: 'workspace' | 'shared' = q.scope === 'shared' ? 'shared' : 'workspace';
@@ -2054,10 +2157,14 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         seen.add(col.key);
       }
     }
-    const table = store.updateSharedTable(id, input);
-    if (!table) return reply.code(404).send({ error: 'Table not found' });
-    eventBus.emitEvent({ type: 'table_updated', data: { tableId: table.id, tableSlug: table.slug } });
-    return { table };
+    const res = store.updateSharedTableWithReport(id, input);
+    if (!res) return reply.code(404).send({ error: 'Table not found' });
+    eventBus.emitEvent({ type: 'table_updated', data: { tableId: res.table.id, tableSlug: res.table.slug } });
+    return {
+      table: res.table,
+      ...(res.migrationReport ? { migrationReport: res.migrationReport } : {}),
+      ...(res.migrationReport?.warning ? { warning: res.migrationReport.warning } : {}),
+    };
   });
 
   app.delete('/api/tables/:id', async (req, reply) => {
@@ -2095,6 +2202,9 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const { id, rowId } = req.params as { id: string; rowId: string };
     const table = store.getSharedTable(id);
     if (!table) return reply.code(404).send({ error: 'Table not found' });
+    if (!store.getSharedRow(table.id, rowId)) {
+      return reply.code(404).send({ error: 'Row not found' });
+    }
     const input = UpsertSharedRowInputSchema.parse(req.body);
     const row = store.upsertSharedRow({
       tableId: table.id,
@@ -2135,6 +2245,9 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (store.getDashboard(slug)) {
       slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
     }
+    for (const w of input.widgets ?? []) {
+      validateDashboardWidgetTableBinding(store, w);
+    }
     const dashboard = store.createDashboard({
       slug,
       title: input.title,
@@ -2150,6 +2263,9 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   app.patch('/api/dashboards/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
     const patch = UpdateDashboardInputSchema.parse(req.body);
+    for (const w of patch.widgets ?? []) {
+      validateDashboardWidgetTableBinding(store, w);
+    }
     const updated = store.updateDashboard(id, patch);
     if (!updated) return reply.code(404).send({ error: 'Dashboard not found' });
     eventBus.emitEvent({ type: 'dashboard_updated', data: updated });
@@ -2159,6 +2275,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   app.post('/api/dashboards/:id/widgets', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { widget } = UpsertDashboardWidgetInputSchema.parse(req.body);
+    validateDashboardWidgetTableBinding(store, widget);
     const result = store.upsertDashboardWidget(id, widget, 'user');
     if (!result) return reply.code(404).send({ error: 'Dashboard not found' });
     eventBus.emitEvent({ type: 'dashboard_updated', data: result.dashboard });
@@ -2167,10 +2284,11 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
 
   app.delete('/api/dashboards/:id/widgets/:widgetId', async (req, reply) => {
     const { id, widgetId } = req.params as { id: string; widgetId: string };
-    const updated = store.deleteDashboardWidget(id, widgetId);
-    if (!updated) return reply.code(404).send({ error: 'Dashboard not found' });
-    eventBus.emitEvent({ type: 'dashboard_updated', data: updated });
-    return { dashboard: updated };
+    const res = store.deleteDashboardWidget(id, widgetId);
+    if (!res) return reply.code(404).send({ error: 'Dashboard not found' });
+    if (!res.deleted) return reply.code(404).send({ error: `Widget not found: ${widgetId}` });
+    eventBus.emitEvent({ type: 'dashboard_updated', data: res.dashboard });
+    return { dashboard: res.dashboard };
   });
 
   app.delete('/api/dashboards/:id', async (req, reply) => {

@@ -268,6 +268,7 @@ export class XaiApiAdapter implements ModelProviderAdapter {
         model,
         messages,
         stream: true,
+        stream_options: { include_usage: true },
       };
       if (req.reasoningEffort && /grok-3-mini|grok-4|grok-build/i.test(model)) {
         if (/grok-3-mini/i.test(model)) {
@@ -316,6 +317,15 @@ export class XaiApiAdapter implements ModelProviderAdapter {
       const decoder = new TextDecoder();
       let buffer = '';
       const toolCallBuffers = new Map<number, { id: string; name: string; argsRaw: string }>();
+      let finalUsage:
+        | {
+            prompt_tokens?: number;
+            completion_tokens?: number;
+            prompt_tokens_details?: { cached_tokens?: number };
+            completion_tokens_details?: { reasoning_tokens?: number };
+            model: string;
+          }
+        | undefined;
 
       while (true) {
         const { value, done } = await reader.read();
@@ -365,21 +375,26 @@ export class XaiApiAdapter implements ModelProviderAdapter {
               }
             }
             if (parsed.usage) {
-              yield {
-                type: 'usage',
-                inputTokens: parsed.usage.prompt_tokens,
-                outputTokens: parsed.usage.completion_tokens,
-                cachedTokens: parsed.usage.prompt_tokens_details?.cached_tokens,
-                reasoningTokens: parsed.usage.completion_tokens_details?.reasoning_tokens,
-                cachedIncludedInInput: true,
-                scope: 'step',
-                model: parsed.model ?? model,
-              };
+              finalUsage = { ...parsed.usage, model: parsed.model ?? model };
             }
           } catch {
             // ignore malformed SSE chunk
           }
         }
+      }
+
+      if (finalUsage) {
+        yield {
+          type: 'usage',
+          inputTokens: finalUsage.prompt_tokens,
+          outputTokens: finalUsage.completion_tokens,
+          cachedTokens: finalUsage.prompt_tokens_details?.cached_tokens,
+          reasoningTokens: finalUsage.completion_tokens_details?.reasoning_tokens,
+          cachedIncludedInInput: true,
+          reasoningIncludedInOutput: true,
+          scope: 'step',
+          model: finalUsage.model,
+        };
       }
 
       for (const [, tc] of Array.from(toolCallBuffers.entries()).sort((a, b) => a[0] - b[0])) {

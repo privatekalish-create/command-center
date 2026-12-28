@@ -243,7 +243,7 @@ Header: X-Webhook-Secret: ${createdSecret.secret}`}
                       <div key={r.id} className="p-3 border control-radius flex items-start justify-between gap-2" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
                         <div className="min-w-0 space-y-1">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className={`w-2 h-2 rounded-full ${r.enabled ? 'pip-executing' : 'pip-offline'}`} />
+                            <span className={`w-2 h-2 rounded-full ${r.enabled ? 'pip-online' : 'pip-offline'}`} />
                             <span className="font-semibold text-sm" style={{ color: 'var(--text-primary)' }}>{r.name}</span>
                             <code className="font-mono-tech text-[10px] px-1.5 py-0.5 border" style={{ borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}>
                               {r.cronExpr}
@@ -323,7 +323,7 @@ Header: X-Webhook-Secret: ${createdSecret.secret}`}
                     <div key={w.id} className="p-3 border control-radius flex items-start justify-between gap-2" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
                       <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className={`w-2 h-2 rounded-full ${w.enabled ? 'pip-executing' : 'pip-offline'}`} />
+                          <span className={`w-2 h-2 rounded-full ${w.enabled ? 'pip-online' : 'pip-offline'}`} />
                           <span className="font-semibold text-sm" style={{ color: 'var(--text-primary)' }}>{w.name}</span>
                           <code className="font-mono-tech text-[10px] px-1.5 py-0.5 border" style={{ borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}>
                             POST /hooks/{w.slug}

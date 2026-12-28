@@ -77,7 +77,7 @@ function inferMime(filePath: string): string {
 function isWithinBase(baseReal: string, target: string): boolean {
   const rel = path.relative(baseReal, target);
   if (rel === '') return true;
-  return !rel.startsWith('..') && !path.isAbsolute(rel);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 function resolveContainedPath(rootDir: string, rawRelPath: string): string {
@@ -660,7 +660,11 @@ export class LocalEnvironmentRuntime implements EnvironmentRuntime {
 
   writeFile(agent: AgentRecord, scope: 'workspace' | 'shared', relPath: string, bytes: Buffer): EnvironmentFileEntry {
     const root = this.getScopeRoot(agent, scope);
+    const rootReal = fs.realpathSync(root);
     const target = resolveContainedPath(root, relPath);
+    if (path.resolve(target) === rootReal) {
+      throw new SandboxViolationError('Cannot overwrite the root directory');
+    }
     const existed = fs.existsSync(target);
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const verified = resolveContainedPath(root, relPath);

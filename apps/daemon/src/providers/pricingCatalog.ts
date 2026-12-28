@@ -102,8 +102,15 @@ export function computeEstimatedCostUsd(input: {
   uncachedInputTokens?: number;
   outputTokens: number;
   cachedTokens?: number;
+  cacheCreationTokens?: number;
   reasoningTokens?: number;
   cachedIncludedInInput?: boolean;
+  /**
+   * When false (e.g. Gemini `thoughtsTokenCount`), reasoningTokens are additive on top of outputTokens.
+   * When true or omitted (canonical ledger & OpenAI/Anthropic/Fireworks/xAI/OpenRouter),
+   * reasoningTokens are already included inside outputTokens and MUST NOT be double-billed.
+   */
+  reasoningIncludedInOutput?: boolean;
 }): number {
   if (input.billingMode === 'local') return 0;
   const rate = resolveModelPricing(input.modelId, input.billingMode);
@@ -111,6 +118,10 @@ export function computeEstimatedCostUsd(input: {
   const safeOutput = Math.max(0, Number.isFinite(input.outputTokens) ? input.outputTokens : 0);
   const safeReasoning = Math.max(0, Number.isFinite(input.reasoningTokens ?? 0) ? (input.reasoningTokens ?? 0) : 0);
   const rawCached = Math.max(0, Number.isFinite(input.cachedTokens ?? 0) ? (input.cachedTokens ?? 0) : 0);
+  const safeCacheCreate = Math.max(
+    0,
+    Number.isFinite(input.cacheCreationTokens ?? 0) ? (input.cacheCreationTokens ?? 0) : 0,
+  );
 
   let uncachedInput: number;
   let safeCached: number;
@@ -126,9 +137,15 @@ export function computeEstimatedCostUsd(input: {
     uncachedInput = Math.max(0, totalInput - safeCached);
   }
 
+  const billedOutput =
+    input.reasoningIncludedInOutput === false
+      ? safeOutput + safeReasoning
+      : Math.max(safeOutput, safeReasoning);
+
   const usd =
     (uncachedInput / 1_000_000) * rate.inputPerMillionUsd +
     (safeCached / 1_000_000) * rate.cachedInputPerMillionUsd +
-    ((safeOutput + safeReasoning) / 1_000_000) * rate.outputPerMillionUsd;
+    (safeCacheCreate / 1_000_000) * (rate.inputPerMillionUsd * 1.25) +
+    (billedOutput / 1_000_000) * rate.outputPerMillionUsd;
   return Math.round(usd * 1_000_000) / 1_000_000;
 }

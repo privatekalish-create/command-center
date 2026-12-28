@@ -68,7 +68,11 @@ export interface AcpBridgeSessionRegistration {
 }
 
 export interface AcpBridgeHandle {
-  createSession(opts: { supportsHttpMcp: boolean }): AcpBridgeSessionRegistration | null;
+  createSession(opts: {
+    supportsHttpMcp: boolean;
+    channelKind?: 'dm' | 'room';
+    quietExitEnabled?: boolean;
+  }): AcpBridgeSessionRegistration | null;
   bindTurn(sessionKey: string): () => void;
 }
 
@@ -92,7 +96,14 @@ export interface AgentTurnRequest {
 export type TurnEvent =
   | { type: 'text_delta'; text: string }
   | { type: 'reasoning_delta'; text: string }
-  | { type: 'tool_call_requested'; callId: string; name: string; args: Record<string, unknown> }
+  | {
+      type: 'tool_call_requested';
+      callId: string;
+      name: string;
+      kind?: string;
+      title?: string;
+      args: Record<string, unknown>;
+    }
   | {
       type: 'tool_call_updated';
       callId: string;
@@ -108,6 +119,8 @@ export type TurnEvent =
       cachedTokens?: number;
       reasoningTokens?: number;
       cachedIncludedInInput?: boolean;
+      reasoningIncludedInOutput?: boolean;
+      cacheCreationTokens?: number;
       scope?: 'step' | 'turn_total' | 'context_window';
       model: string;
     }
@@ -144,6 +157,7 @@ export interface ModelProviderAdapter {
   seedModelCatalog?(models: ModelCatalogEntry[]): void;
   getRuntimeProbe?(): ProviderRuntimeProbe;
   getPooledSessionCount?(): number;
+  hasActivePersistentSession?(agentId: string): boolean;
   invalidateAgentSessions?(agentId: string): Promise<number>;
   resetPool?(): Promise<number>;
   dispose?(): Promise<void>;

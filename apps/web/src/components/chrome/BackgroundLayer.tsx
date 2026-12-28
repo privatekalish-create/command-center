@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { AppearanceSettings } from '@command-center/shared';
 import { BACKGROUND_PRESETS } from '../../lib/themeEngine.js';
 
@@ -5,7 +6,7 @@ interface BackgroundLayerProps {
   appearance: AppearanceSettings;
 }
 
-export function BackgroundLayer({ appearance }: BackgroundLayerProps) {
+export const BackgroundLayer = memo(function BackgroundLayer({ appearance }: BackgroundLayerProps) {
   if (appearance.backgroundSource === 'none') return null;
 
   const scrimAlpha = Math.max(0, Math.min(0.9, appearance.dimOpacity / 100));
@@ -90,4 +91,4 @@ export function BackgroundLayer({ appearance }: BackgroundLayerProps) {
   }
 
   return null;
-}
+});

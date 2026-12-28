@@ -70,6 +70,8 @@ const ALWAYS_SAFE_READ_ONLY_TOOLS = new Set<string>([
   'desktop_screenshot',
   'desktop_request_takeover',
   'agent_list_creation_options',
+  'agent_list_peers',
+  'agent_read_inbox',
   'feedback_list_reports',
   'composio_list_toolkits',
   'composio_search_tools',
@@ -136,7 +138,7 @@ function isPathInsideBase(candidate: string, baseDir: string): boolean {
     ? path.resolve(candidate)
     : path.resolve(normBase, candidate);
   const rel = path.relative(normBase, normTarget);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function hasPathEscapeOrTraversal(
@@ -290,6 +292,7 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
     'to',
     'source',
     'destination',
+    'workspaceImagePath',
   ]);
   for (const p of pathArgs) {
     if (SECRET_FILE_RE.test(p)) {
@@ -499,6 +502,30 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
       safeToAutoApprove: true,
       riskCategory: 'MANUAL_APPROVAL',
       riskReason: 'Saving non-secret memory entry for this agent.',
+      neverPermanentBypass: false,
+    };
+  }
+
+  if (source === 'builtin' && rawToolName === 'agent_send_message') {
+    const combined = [
+      args.subject,
+      args.body,
+      args.payload !== undefined ? JSON.stringify(args.payload) : '',
+    ]
+      .filter((v): v is string => typeof v === 'string')
+      .join('\n');
+    if (SECRET_VALUE_RE.test(combined)) {
+      return {
+        safeToAutoApprove: false,
+        riskCategory: 'PRIVILEGE_SECRETS',
+        riskReason: 'Inter-agent inbox message appears to contain an API key, token, or private key.',
+        neverPermanentBypass: true,
+      };
+    }
+    return {
+      safeToAutoApprove: true,
+      riskCategory: 'MANUAL_APPROVAL',
+      riskReason: 'Inter-agent inbox message on clean turn.',
       neverPermanentBypass: false,
     };
   }

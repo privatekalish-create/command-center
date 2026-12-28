@@ -91,6 +91,33 @@ class AsyncEventQueue<T> {
   }
 }
 
+function resolveCanonicalAcpToolName(name: unknown, kind: unknown, title: unknown): string {
+  const isCleanIdent = (v: unknown): v is string =>
+    typeof v === 'string' && /^[a-zA-Z0-9_.:-]{1,64}$/.test(v.trim());
+  if (isCleanIdent(name)) return name.trim();
+  if (typeof title === 'string') {
+    const mcpMatch = title.trim().match(/^MCP\s+Tool\s+([a-zA-Z0-9_.:-]{1,64})$/i);
+    if (mcpMatch) return mcpMatch[1];
+  }
+  if (typeof kind === 'string' && kind.trim()) {
+    const k = kind.trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
+    const mapped: Record<string, string> = {
+      execute: 'acp_execute',
+      exec: 'acp_execute',
+      shell: 'acp_execute',
+      read: 'acp_read',
+      edit: 'acp_edit',
+      write: 'acp_edit',
+      delete: 'acp_delete',
+      search: 'acp_search',
+      fetch: 'acp_fetch',
+    };
+    return mapped[k] ?? `acp_${k.slice(0, 48)}`;
+  }
+  if (isCleanIdent(title)) return title.trim();
+  return 'acp_tool';
+}
+
 function attachLineReader(stream: NodeJS.ReadableStream, onLine: (line: string) => void): void {
   let buffer = '';
   stream.on('data', (chunk: Buffer | string) => {
@@ -521,6 +548,15 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
     return count;
   }
 
+  hasActivePersistentSession(agentId: string): boolean {
+    if (!this.persistentSessions) return false;
+    const prefix = `${agentId}::`;
+    for (const [key, session] of this.sessions.entries()) {
+      if (key.startsWith(prefix) && session.alive && !session.disposed) return true;
+    }
+    return false;
+  }
+
   private emitTelemetry(): void {
     this.onSlotChange?.(this.semaphore.getMetrics());
   }
@@ -936,10 +972,14 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
             (update.rawInput as Record<string, unknown>) ??
             (update.arguments as Record<string, unknown>) ??
             {};
+          const rawTitle = typeof update.title === 'string' ? update.title : undefined;
+          const rawKind = typeof update.kind === 'string' ? update.kind : undefined;
           sink.events.push({
             type: 'tool_call_requested',
             callId: String(update.toolCallId ?? `acp-${Date.now()}`),
-            name: String(update.title ?? update.name ?? update.kind ?? 'acp_tool'),
+            name: resolveCanonicalAcpToolName(update.name, rawKind, rawTitle),
+            kind: rawKind,
+            title: rawTitle,
             args,
           });
         } else if (kind === 'tool_call_update') {
@@ -998,6 +1038,7 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
                 cachedTokens: parsedUsage.cachedTokens,
                 reasoningTokens: parsedUsage.reasoningTokens,
                 cachedIncludedInInput: false,
+                reasoningIncludedInOutput: false,
                 scope: 'step',
                 model: activeModel,
               });
@@ -1042,7 +1083,7 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
         void sink
           .onToolAuthorization({
             callId: String(toolCall.toolCallId ?? msg.id),
-            toolName: String(toolCall.title ?? toolCall.kind ?? 'acp_tool'),
+            toolName: resolveCanonicalAcpToolName(toolCall.name, toolCall.kind, toolCall.title),
             kind: typeof toolCall.kind === 'string' ? toolCall.kind : undefined,
             title: typeof toolCall.title === 'string' ? toolCall.title : undefined,
             args: (toolCall.rawInput as Record<string, unknown>) ?? {},
@@ -1334,6 +1375,7 @@ export class GoogleAcpAdapter implements ModelProviderAdapter {
               cachedTokens,
               reasoningTokens,
               cachedIncludedInInput: false,
+              reasoningIncludedInOutput: false,
               scope: 'turn_total',
               model: activeModel,
             });

@@ -277,6 +277,14 @@ export class GeminiApiAdapter implements ModelProviderAdapter {
       });
 
       let fcIdx = 0;
+      let latestUsageMeta:
+        | {
+            promptTokenCount?: number;
+            candidatesTokenCount?: number;
+            cachedContentTokenCount?: number;
+            thoughtsTokenCount?: number;
+          }
+        | undefined;
       for await (const chunk of stream) {
         if (req.signal.aborted) break;
         const meta = (chunk as {
@@ -288,16 +296,7 @@ export class GeminiApiAdapter implements ModelProviderAdapter {
           };
         }).usageMetadata;
         if (meta) {
-          yield {
-            type: 'usage',
-            inputTokens: typeof meta.promptTokenCount === 'number' ? meta.promptTokenCount : undefined,
-            outputTokens: typeof meta.candidatesTokenCount === 'number' ? meta.candidatesTokenCount : undefined,
-            cachedTokens: typeof meta.cachedContentTokenCount === 'number' ? meta.cachedContentTokenCount : undefined,
-            reasoningTokens: typeof meta.thoughtsTokenCount === 'number' ? meta.thoughtsTokenCount : undefined,
-            cachedIncludedInInput: true,
-            scope: 'step',
-            model,
-          };
+          latestUsageMeta = meta;
         }
         const text = chunk.text;
         if (text) {
@@ -314,6 +313,30 @@ export class GeminiApiAdapter implements ModelProviderAdapter {
             };
           }
         }
+      }
+
+      if (latestUsageMeta) {
+        yield {
+          type: 'usage',
+          inputTokens:
+            typeof latestUsageMeta.promptTokenCount === 'number' ? latestUsageMeta.promptTokenCount : undefined,
+          outputTokens:
+            typeof latestUsageMeta.candidatesTokenCount === 'number'
+              ? latestUsageMeta.candidatesTokenCount
+              : undefined,
+          cachedTokens:
+            typeof latestUsageMeta.cachedContentTokenCount === 'number'
+              ? latestUsageMeta.cachedContentTokenCount
+              : undefined,
+          reasoningTokens:
+            typeof latestUsageMeta.thoughtsTokenCount === 'number'
+              ? latestUsageMeta.thoughtsTokenCount
+              : undefined,
+          cachedIncludedInInput: true,
+          reasoningIncludedInOutput: false,
+          scope: 'step',
+          model,
+        };
       }
 
       yield {

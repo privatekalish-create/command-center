@@ -202,10 +202,17 @@ export class GrokCliAdapter implements ModelProviderAdapter {
             } else if (ev.type === 'reasoning_delta' && typeof ev.text === 'string') {
               yield { type: 'reasoning_delta', text: ev.text };
             } else if (ev.type === 'usage') {
+              const cached = Number(ev.cached_tokens ?? ev.cache_read_tokens ?? 0) || undefined;
+              const reasoning = Number(ev.reasoning_tokens ?? 0) || undefined;
               yield {
                 type: 'usage',
                 inputTokens: Number(ev.input_tokens ?? 0) || undefined,
                 outputTokens: Number(ev.output_tokens ?? 0) || undefined,
+                cachedTokens: cached,
+                reasoningTokens: reasoning,
+                cachedIncludedInInput: true,
+                reasoningIncludedInOutput: true,
+                scope: 'turn_total',
                 model,
               };
             } else if (ev.type === 'error') {

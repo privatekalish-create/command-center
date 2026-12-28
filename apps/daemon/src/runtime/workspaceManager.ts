@@ -22,7 +22,7 @@ export interface WorkspaceDefaults {
 function isWithinBase(baseReal: string, target: string): boolean {
   const rel = path.relative(baseReal, target);
   if (rel === '') return true;
-  if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
   return true;
 }
 
@@ -240,21 +240,111 @@ export class WorkspaceManager {
     };
   }
 
-  listFiles(workspaceDir: string): WorkspaceFileEntry[] {
+  resolveFilesPath(
+    workspaceDir: string,
+    rawRelativePath: string,
+    opts?: { allowRoot?: boolean },
+  ): { fullPath: string; filesRoot: string; normalizedPath: string } {
+    if (typeof rawRelativePath !== 'string' || rawRelativePath.includes('\0')) {
+      throw new SandboxViolationError('Null byte rejected in path');
+    }
+    const rawTrim = rawRelativePath.trim();
+    if (
+      rawTrim.startsWith('/') ||
+      rawTrim.startsWith('\\') ||
+      /^[a-zA-Z]:/.test(rawTrim) ||
+      path.isAbsolute(rawTrim)
+    ) {
+      throw new SandboxViolationError(`Absolute or drive-qualified path rejected: ${rawRelativePath}`);
+    }
+    const normalized = rawTrim.replace(/\\/g, '/').replace(/\/+/g, '/');
+    const segments = normalized.split('/').filter((s) => s.length > 0);
+    if (segments.some((seg) => seg === '..' || seg === '.')) {
+      throw new SandboxViolationError(`Path traversal outside files/ rejected: ${rawRelativePath}`);
+    }
+    const filesDir = path.join(workspaceDir, 'files');
+    fs.mkdirSync(filesDir, { recursive: true });
+    const filesReal = fs.realpathSync(filesDir);
+    const normalizedPath = segments.join('/');
+    if (!normalizedPath) {
+      if (opts?.allowRoot) {
+        return { fullPath: filesReal, filesRoot: filesReal, normalizedPath: '' };
+      }
+      throw new SandboxViolationError('Cannot target the files/ root directory');
+    }
+    const resolved = path.resolve(filesReal, normalizedPath);
+    if (!isWithinBase(filesReal, resolved)) {
+      throw new SandboxViolationError(`Path traversal outside files/ rejected: ${rawRelativePath}`);
+    }
+    if (!opts?.allowRoot && resolved === filesReal) {
+      throw new SandboxViolationError('Cannot target the files/ root directory');
+    }
+    if (fs.existsSync(resolved)) {
+      const targetReal = fs.realpathSync(resolved);
+      if (!isWithinBase(filesReal, targetReal)) {
+        throw new SandboxViolationError(`Symlink escape outside files/ rejected: ${rawRelativePath}`);
+      }
+      if (!opts?.allowRoot && targetReal === filesReal) {
+        throw new SandboxViolationError('Cannot target the files/ root directory');
+      }
+      return { fullPath: targetReal, filesRoot: filesReal, normalizedPath };
+    }
+    let ancestor = path.dirname(resolved);
+    while (!fs.existsSync(ancestor)) {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) break;
+      ancestor = parent;
+    }
+    if (fs.existsSync(ancestor)) {
+      const ancestorReal = fs.realpathSync(ancestor);
+      if (!isWithinBase(filesReal, ancestorReal)) {
+        throw new SandboxViolationError(`Ancestor symlink escape outside files/ rejected: ${rawRelativePath}`);
+      }
+    }
+    return { fullPath: resolved, filesRoot: filesReal, normalizedPath };
+  }
+
+  listFilesDetailed(
+    workspaceDir: string,
+    opts?: { maxDepth?: number; maxEntries?: number },
+  ): {
+    files: WorkspaceFileEntry[];
+    truncated: boolean;
+    truncatedByDepth: boolean;
+    truncatedByLimit: boolean;
+    maxDepth: number;
+    maxEntries: number;
+  } {
+    const maxDepth = opts?.maxDepth ?? 3;
+    const maxEntries = opts?.maxEntries ?? 200;
     const filesDir = this.resolveSafePath(workspaceDir, 'files');
-    if (!fs.existsSync(filesDir)) return [];
+    if (!fs.existsSync(filesDir)) {
+      return { files: [], truncated: false, truncatedByDepth: false, truncatedByLimit: false, maxDepth, maxEntries };
+    }
     const results: WorkspaceFileEntry[] = [];
+    let truncatedByDepth = false;
+    let truncatedByLimit = false;
 
     const walk = (dir: string, relPrefix: string, depth: number): void => {
-      if (depth > 3 || results.length > 200) return;
+      if (depth > maxDepth) {
+        truncatedByDepth = true;
+        return;
+      }
+      if (results.length >= maxEntries) {
+        truncatedByLimit = true;
+        return;
+      }
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (entry.name.startsWith('.')) continue;
+        if (results.length >= maxEntries) {
+          truncatedByLimit = true;
+          return;
+        }
         const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         const full = path.join(dir, entry.name);
         let stat: fs.Stats;
         try {
-          // Enforce symlink containment check
-          const safe = this.resolveSafePath(workspaceDir, `files/${relPath}`);
+          const safe = this.resolveFilesPath(workspaceDir, relPath).fullPath;
           stat = fs.statSync(safe);
         } catch {
           continue;
@@ -273,16 +363,22 @@ export class WorkspaceManager {
     };
 
     walk(filesDir, '', 0);
-    return results.sort((a, b) => a.path.localeCompare(b.path));
+    return {
+      files: results.sort((a, b) => a.path.localeCompare(b.path)),
+      truncated: truncatedByDepth || truncatedByLimit,
+      truncatedByDepth,
+      truncatedByLimit,
+      maxDepth,
+      maxEntries,
+    };
+  }
+
+  listFiles(workspaceDir: string): WorkspaceFileEntry[] {
+    return this.listFilesDetailed(workspaceDir).files;
   }
 
   readWorkspaceFile(workspaceDir: string, rawRelativePath: string): { path: string; content: string; size: number } {
-    // Reject any attempt to traverse out of the agent workspace BEFORE checking files/.
-    const normalized = rawRelativePath.replace(/\\/g, '/');
-    if (normalized.includes('..') || normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
-      throw new SandboxViolationError(`Path traversal outside workspace rejected: ${rawRelativePath}`);
-    }
-    const targetPath = this.resolveSafePath(workspaceDir, `files/${normalized}`);
+    const { fullPath: targetPath, normalizedPath: normalized } = this.resolveFilesPath(workspaceDir, rawRelativePath);
     if (!fs.existsSync(targetPath)) {
       const err = new Error(`File not found: ${normalized}`) as Error & { statusCode?: number };
       err.statusCode = 404;
@@ -307,24 +403,10 @@ export class WorkspaceManager {
   }
 
   writeWorkspaceFile(workspaceDir: string, rawRelativePath: string, content: string): { path: string; bytes: number } {
-    const normalized = rawRelativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (
-      !normalized ||
-      rawRelativePath.startsWith('/') ||
-      normalized.includes('..') ||
-      /^[a-zA-Z]:/.test(normalized) ||
-      normalized.includes('\0')
-    ) {
-      throw new SandboxViolationError(`Path traversal outside workspace rejected: ${rawRelativePath}`);
-    }
-    const targetPath = this.resolveSafePath(workspaceDir, `files/${normalized}`);
-    const filesRoot = this.resolveSafePath(workspaceDir, 'files');
-    if (path.resolve(targetPath) === path.resolve(filesRoot)) {
-      throw new SandboxViolationError('Cannot overwrite the files/ root directory');
-    }
+    const { fullPath: targetPath, normalizedPath: normalized } = this.resolveFilesPath(workspaceDir, rawRelativePath);
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     // Re-check symlink containment after creating parent directories
-    const verified = this.resolveSafePath(workspaceDir, `files/${normalized}`);
+    const { fullPath: verified } = this.resolveFilesPath(workspaceDir, normalized);
     fs.writeFileSync(verified, content, 'utf-8');
     return {
       path: normalized,
@@ -333,21 +415,7 @@ export class WorkspaceManager {
   }
 
   deleteWorkspaceFile(workspaceDir: string, rawRelativePath: string): { path: string; deleted: boolean } {
-    const normalized = rawRelativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (
-      !normalized ||
-      rawRelativePath.startsWith('/') ||
-      normalized.includes('..') ||
-      /^[a-zA-Z]:/.test(normalized) ||
-      normalized.includes('\0')
-    ) {
-      throw new SandboxViolationError(`Path traversal outside workspace rejected: ${rawRelativePath}`);
-    }
-    const targetPath = this.resolveSafePath(workspaceDir, `files/${normalized}`);
-    const filesRoot = this.resolveSafePath(workspaceDir, 'files');
-    if (path.resolve(targetPath) === path.resolve(filesRoot)) {
-      throw new SandboxViolationError('Cannot delete the files/ root directory');
-    }
+    const { fullPath: targetPath, normalizedPath: normalized } = this.resolveFilesPath(workspaceDir, rawRelativePath);
     if (!fs.existsSync(targetPath)) {
       return { path: normalized, deleted: false };
     }

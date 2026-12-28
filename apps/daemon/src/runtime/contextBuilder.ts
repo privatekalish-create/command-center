@@ -5,6 +5,10 @@ import { normalizeAgentToolPolicy } from '../safety/policyEngine.js';
 import type { VaultService } from '../vault/vaultService.js';
 import type { WorkspaceManager } from './workspaceManager.js';
 
+export interface BuildSystemPromptOptions {
+  supportsTools?: boolean;
+}
+
 export class ContextBuilder {
   constructor(
     private readonly store: CommandCenterStore,
@@ -13,7 +17,12 @@ export class ContextBuilder {
     private readonly composioService?: ComposioService,
   ) {}
 
-  buildSystemPrompt(agent: AgentRecord): string {
+  buildSystemPrompt(agent: AgentRecord, opts?: BuildSystemPromptOptions): string {
+    const supportsTools = opts?.supportsTools !== false;
+    const allowedBuiltIns = new Set(normalizeAgentToolPolicy(agent.toolPolicy).allowedBuiltInTools);
+    const hasAnyTool = (...names: string[]) => supportsTools && names.some((n) => allowedBuiltIns.has(n));
+    const hasToolPrefix = (prefix: string) =>
+      supportsTools && Array.from(allowedBuiltIns).some((n) => n.startsWith(prefix));
     const soulMd = this.workspaces.readSoul(agent.workspacePath).trim();
     const agentsMd = this.workspaces.readAgentsMd(agent.workspacePath).trim();
     const memoryMd = this.workspaces.readMemoryMd(agent.workspacePath).trim();
@@ -94,12 +103,12 @@ export class ContextBuilder {
       );
     }
 
-    if (this.vault) {
+    if (this.vault && (hasToolPrefix('vault_fill_') || hasAnyTool('browser_vault_fill'))) {
       const handles = this.vault.listHandlesForAgent(agent.id);
       if (handles.length > 0) {
         sections.push(
           '<vault_handles>\n' +
-            'Secrets are NEVER shown to you. Pass only the handle name to browser_vault_fill.\n' +
+            'Secrets are NEVER shown to you. Pass only the handle name to the matching tool: `vault_fill_login` / `browser_vault_fill` (login), `vault_fill_totp` (totp), `vault_fill_card` (card), or `vault_fill_contact` (contact).\n' +
             handles
               .map(
                 (h) =>
@@ -111,39 +120,49 @@ export class ContextBuilder {
       }
     }
 
-    const dashboards = this.store.listDashboards();
-    if (dashboards.length > 0) {
+    if (hasToolPrefix('dashboard_')) {
+      const dashboards = this.store.listDashboards();
+      if (dashboards.length > 0 || hasAnyTool('dashboard_create')) {
+        sections.push(
+          '<dashboards>\n' +
+            'You can create, inspect, and maintain live visual dashboards (KPI cards, bar/line charts, tables, status lists, markdown notes) via `dashboard_list`, `dashboard_create`, `dashboard_upsert_widget`, and `dashboard_delete_widget`.' +
+            (dashboards.length > 0
+              ? '\n' + dashboards.map((d) => `- slug=\`${d.slug}\` | **${d.title}** (${d.widgets.length} widgets)`).join('\n')
+              : '') +
+            '\n</dashboards>',
+        );
+      }
+    }
+
+    if (hasToolPrefix('table_')) {
+      const sharedTables = this.store.listSharedTables();
       sections.push(
-        '<dashboards>\n' +
-          'You can create, inspect, and maintain live visual dashboards (KPI cards, bar/line charts, tables, status lists, markdown notes) via `dashboard_list`, `dashboard_create`, `dashboard_upsert_widget`, and `dashboard_delete_widget`:\n' +
-          dashboards.map((d) => `- slug=\`${d.slug}\` | **${d.title}** (${d.widgets.length} widgets)`).join('\n') +
-          '\n</dashboards>',
+        '<shared_tables>\n' +
+          'You can create, inspect, and maintain shared structured SQLite tables via `table_query`, `table_create`, `table_update_schema`, `table_upsert_row`, `table_delete_row`, and `table_delete`.' +
+          (sharedTables.length > 0
+            ? '\n' + sharedTables.map((t) => `- slug=\`${t.slug}\` | **${t.name}** (${t.rowCount} rows)`).join('\n')
+            : '') +
+          '\n</shared_tables>',
       );
     }
 
-    const sharedTables = this.store.listSharedTables();
-    sections.push(
-      '<shared_tables>\n' +
-        'You can create, inspect, and maintain shared structured SQLite tables via `table_query`, `table_create`, `table_update_schema`, `table_upsert_row`, `table_delete_row`, and `table_delete`.' +
-        (sharedTables.length > 0
-          ? '\n' + sharedTables.map((t) => `- slug=\`${t.slug}\` | **${t.name}** (${t.rowCount} rows)`).join('\n')
-          : '') +
-        '\n</shared_tables>',
-    );
+    if (hasAnyTool('ui_get_appearance', 'ui_update_appearance')) {
+      sections.push(
+        '<ui_appearance>\n' +
+          'When the user asks to change the app theme, colors, accent preset, chat density, avatar motion, readability shield, dim/blur, or background/wallpaper, use `ui_get_appearance` to inspect current options/presets/uploaded backgrounds and `ui_update_appearance` to apply changes live (including setting a workspace image via `workspaceImagePath` or sandboxed CSS/HTML backdrop via `backgroundHtml`).\n' +
+          '</ui_appearance>',
+      );
+    }
 
-    sections.push(
-      '<ui_appearance>\n' +
-        'When the user asks to change the app theme, colors, accent preset, chat density, avatar motion, readability shield, dim/blur, or background/wallpaper, use `ui_get_appearance` to inspect current options/presets/uploaded backgrounds and `ui_update_appearance` to apply changes live (including setting a workspace image via `workspaceImagePath` or sandboxed CSS/HTML backdrop via `backgroundHtml`).\n' +
-        '</ui_appearance>',
-    );
+    if (hasAnyTool('agent_create', 'agent_list_creation_options')) {
+      sections.push(
+        '<agent_creation>\n' +
+          'When the user explicitly asks you to create a new agent, first call `agent_list_creation_options` to inspect available providers, current models, supported effort levels, 20 animated icons, shared browser profiles, and environment modes (`native` or `isolated_desktop`). Then call `agent_create` with the requested customizations (`name`, `division`, `role`, `icon`, `primaryProviderId`, `fallbackProviderId`, `modelOverride`, `reasoningEffort`, `privacyStrict`, `createIsolatedBrowser`, `browserProfileId`, `autoApproveBenignBrowserClicks`, `environment`, `contextCompaction`, `soulMd`, `agentsMd`, `memoryMd`). Every `agent_create` call pauses for explicit operator approval via an Approval card before the agent is created. Never call `agent_create` unless the user asks you to create an agent.\n' +
+          '</agent_creation>',
+      );
+    }
 
-    sections.push(
-      '<agent_creation>\n' +
-        'When the user explicitly asks you to create a new agent, first call `agent_list_creation_options` to inspect available providers, current models, supported effort levels, 20 animated icons, shared browser profiles, and environment modes (`native` or `isolated_desktop`). Then call `agent_create` with the requested customizations (`name`, `division`, `role`, `icon`, `primaryProviderId`, `fallbackProviderId`, `modelOverride`, `reasoningEffort`, `privacyStrict`, `createIsolatedBrowser`, `browserProfileId`, `autoApproveBenignBrowserClicks`, `environment`, `contextCompaction`, `soulMd`, `agentsMd`, `memoryMd`). Every `agent_create` call pauses for explicit operator approval via an Approval card before the agent is created. Never call `agent_create` unless the user asks you to create an agent.\n' +
-        '</agent_creation>',
-    );
-
-    if (agent.environment?.mode === 'isolated_desktop') {
+    if (agent.environment?.mode === 'isolated_desktop' && hasToolPrefix('desktop_')) {
       sections.push(
         '<isolated_desktop>\n' +
           'You run inside an on-demand isolated Linux desktop container (`/home/agent` with `Desktop/`, `Documents/`, `Downloads/`).\n' +
@@ -155,19 +174,32 @@ export class ContextBuilder {
       );
     }
 
-    sections.push(
-      '<feedback_reports>\n' +
-        'When the user asks you to file a bug report or feature request, or when you want to report a Command Center bug from chat, use `feedback_list_reports` to check for duplicates and `feedback_submit_report` to save a structured report (with sanitized non-secret diagnostics) into the local Feedback Hub.\n' +
-        '</feedback_reports>',
-    );
+    if (hasAnyTool('feedback_list_reports', 'feedback_submit_report')) {
+      sections.push(
+        '<feedback_reports>\n' +
+          'When the user asks you to file a bug report or feature request, or when you want to report a Command Center bug from chat, use `feedback_list_reports` to check for duplicates and `feedback_submit_report` to save a structured report (with sanitized non-secret diagnostics) into the local Feedback Hub.\n' +
+          '</feedback_reports>',
+      );
+    }
 
-    const allowedBuiltIns = new Set(normalizeAgentToolPolicy(agent.toolPolicy).allowedBuiltInTools);
-    const hasComposioTools = [
+    if (hasAnyTool('agent_send_message', 'agent_read_inbox')) {
+      const unreadCount = this.store.countUnreadAgentInboxMessages(agent.id);
+      sections.push(
+        '<inter_agent_messaging>\n' +
+          'You can communicate directly with sibling agents via durable inbox messages using `agent_list_peers`, `agent_send_message`, and `agent_read_inbox` (works from any DM or Room without shared tables or workspace file drops).' +
+          (unreadCount > 0
+            ? `\n- **Notice:** You currently have ${unreadCount} unread inter-agent message${unreadCount === 1 ? '' : 's'} — call \`agent_read_inbox\` to inspect them.`
+            : '') +
+          '\n</inter_agent_messaging>',
+      );
+    }
+
+    const hasComposioTools = hasAnyTool(
       'composio_list_toolkits',
       'composio_search_tools',
       'composio_get_connect_link',
       'composio_execute_tool',
-    ].some((t) => allowedBuiltIns.has(t));
+    );
     if (this.composioService?.isAvailableForAgent(agent) && hasComposioTools) {
       const scope = this.composioService.resolveAgentScope(agent);
       const tkLabel =

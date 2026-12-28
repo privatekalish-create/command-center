@@ -51,7 +51,8 @@ export function AgentModal({
   const [division, setDivision] = useState('Command');
   const [role, setRole] = useState('');
   const [icon, setIcon] = useState<AgentIconId>('terminal-dev');
-  const [previewStatus, setPreviewStatus] = useState<AgentStatus>('executing');
+  const [previewStatus, setPreviewStatus] = useState<AgentStatus>('idle');
+  const [confirmDeleteAgent, setConfirmDeleteAgent] = useState(false);
   const [primaryProviderId, setPrimaryProviderId] = useState<string>('');
   const [fallbackProviderId, setFallbackProviderId] = useState<string>('');
   const [modelOverride, setModelOverride] = useState('');
@@ -61,6 +62,7 @@ export function AgentModal({
   const [privacyStrict, setPrivacyStrict] = useState(false);
   const [deploymentProfile, setDeploymentProfile] = useState<DeploymentProfile>(defaultDeploymentProfile);
   const [approvalMode, setApprovalMode] = useState<AgentApprovalMode>('inherit_global');
+  const [maxToolSteps, setMaxToolSteps] = useState(20);
   const [createIsolatedBrowser, setCreateIsolatedBrowser] = useState(true);
   const [autoApproveBenignBrowserClicks, setAutoApproveBenignBrowserClicks] = useState(false);
   const [compactMode, setCompactMode] = useState<'inherit' | 'custom'>('inherit');
@@ -93,6 +95,7 @@ export function AgentModal({
 
   useEffect(() => {
     if (!open) return;
+    setConfirmDeleteAgent(false);
     setError(null);
     setModelSearch('');
     setRefreshingModels(false);
@@ -117,6 +120,12 @@ export function AgentModal({
       setPrivacyStrict(currentEditing.privacyStrict);
       setDeploymentProfile(currentEditing.deploymentProfile ?? 'personal');
       setApprovalMode(currentEditing.approvalMode ?? 'inherit_global');
+      const rawMaxSteps = currentEditing.toolPolicy?.maxToolSteps;
+      setMaxToolSteps(
+        typeof rawMaxSteps === 'number' && Number.isFinite(rawMaxSteps)
+          ? Math.max(1, Math.min(100, Math.round(rawMaxSteps)))
+          : 20,
+      );
       setAutoApproveBenignBrowserClicks(Boolean(currentEditing.toolPolicy?.autoApproveBenignBrowserClicks));
       const cc = currentEditing.toolPolicy?.contextCompaction as
         | { mode?: string; compactThresholdPercent?: number; keepRecentTurns?: number; excludeFromAutoReset?: boolean }
@@ -154,6 +163,7 @@ export function AgentModal({
       setPrivacyStrict(false);
       setDeploymentProfile(defaultDeploymentProfile);
       setApprovalMode(defaultDeploymentProfile === 'enterprise' ? 'manual' : 'inherit_global');
+      setMaxToolSteps(20);
       setCreateIsolatedBrowser(true);
       setAutoApproveBenignBrowserClicks(false);
       setCompactMode('inherit');
@@ -241,6 +251,7 @@ export function AgentModal({
           toolPolicy: {
             ...(editingAgent.toolPolicy ?? {}),
             autoApproveBenignBrowserClicks,
+            maxToolSteps: Math.max(1, Math.min(100, Math.round(maxToolSteps || 20))),
             composio: {
               ...((editingAgent.toolPolicy?.composio as Record<string, unknown> | undefined) ?? {}),
               mode: composioMode,
@@ -275,6 +286,7 @@ export function AgentModal({
           approvalMode,
           createIsolatedBrowser: browserProfileId ? false : createIsolatedBrowser,
           autoApproveBenignBrowserClicks,
+          maxToolSteps: Math.max(1, Math.min(100, Math.round(maxToolSteps || 20))),
           environment: {
             mode: envMode,
             mountSharedFolder,
@@ -1068,6 +1080,62 @@ export function AgentModal({
             )}
           </label>
 
+          <div
+            className="p-2.5 border control-radius space-y-2"
+            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <div className="font-mono-tech text-[10px] font-semibold tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                  MAX TOOL STEPS PER TURN
+                </div>
+                <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                  Safety bound on tool rounds per turn (1–100). Raise to 40–60 for long QA sweeps.
+                </div>
+              </div>
+              <input
+                type="number"
+                data-testid="agent-max-tool-steps-input"
+                aria-label="Max Tool Steps per Turn"
+                min={1}
+                max={100}
+                value={maxToolSteps}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  if (Number.isFinite(next)) {
+                    setMaxToolSteps(Math.max(1, Math.min(100, Math.round(next))));
+                  }
+                }}
+                className="w-20 px-2 py-1 border font-mono-tech text-[11px] outline-none tabular-nums text-right"
+                style={{
+                  backgroundColor: 'var(--bg-input)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              />
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {[12, 20, 40, 60, 100].map((preset) => {
+                const active = maxToolSteps === preset;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setMaxToolSteps(preset)}
+                    className="px-2 py-0.5 border control-radius font-mono-tech text-[10px] cursor-pointer tabular-nums"
+                    style={{
+                      backgroundColor: active ? 'var(--accent-bg)' : 'var(--bg-input)',
+                      borderColor: active ? 'var(--border-focus)' : 'var(--border-subtle)',
+                      color: active ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                    }}
+                  >
+                    {preset}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <label
             className="flex items-start gap-2.5 p-2.5 border cursor-pointer"
             style={{
@@ -1336,16 +1404,43 @@ export function AgentModal({
 
           <div className="pt-2 flex items-center justify-between gap-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
             {editingAgent ? (
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => void handleDelete()}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 border font-mono-tech text-[10px] cursor-pointer"
-                style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger)' }}
-              >
-                <Trash2 className="w-3 h-3" />
-                DELETE AGENT
-              </button>
+              !confirmDeleteAgent ? (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setConfirmDeleteAgent(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 border font-mono-tech text-[10px] cursor-pointer"
+                  style={{ borderColor: 'var(--status-danger)', color: 'var(--status-danger)' }}
+                >
+                  <Trash2 className="w-3 h-3" />
+                  DELETE AGENT
+                </button>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono-tech text-[10px]" style={{ color: 'var(--status-danger-text)' }}>
+                    Delete agent &ldquo;{editingAgent.name}&rdquo;? Removes workspace &amp; DM history permanently.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => setConfirmDeleteAgent(false)}
+                    className="px-2 py-1 border font-mono-tech text-[9.5px] cursor-pointer"
+                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                  >
+                    CANCEL
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleDelete()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                    style={{ backgroundColor: 'var(--status-danger)', borderColor: 'var(--status-danger)', color: '#fff' }}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    CONFIRM DELETE AGENT
+                  </button>
+                </div>
+              )
             ) : (
               <div />
             )}

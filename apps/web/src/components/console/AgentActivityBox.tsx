@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import type {
   AgentActivityPhase,
   MessageActivityStep,
   MessageActivitySummary,
 } from '@command-center/shared';
+import { api } from '../../lib/api.js';
 import {
   AlertTriangle,
   Brain,
@@ -19,6 +20,7 @@ import {
 
 interface AgentActivityBoxProps {
   mode: 'live' | 'completed';
+  messageId?: string;
   phase?: AgentActivityPhase;
   phaseLabel?: string;
   startedAt?: string;
@@ -330,8 +332,9 @@ function ActivityStepRow({ step, verboseMode }: { step: MessageActivityStep; ver
   );
 }
 
-export function AgentActivityBox({
+export const AgentActivityBox = memo(function AgentActivityBox({
   mode,
+  messageId,
   phase = 'thinking',
   phaseLabel,
   startedAt,
@@ -343,6 +346,8 @@ export function AgentActivityBox({
 }: AgentActivityBoxProps) {
   const [manualOverride, setManualOverride] = useState<boolean | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [lazySteps, setLazySteps] = useState<MessageActivityStep[] | null>(null);
+  const [lazyLoading, setLazyLoading] = useState(false);
 
   // Reset manual override when switching between live/completed or toggling verbose mode live
   useEffect(() => {
@@ -356,6 +361,37 @@ export function AgentActivityBox({
   }, [mode]);
 
   const expanded = manualOverride !== null ? manualOverride : mode === 'live' && verboseMode;
+  const effectiveSteps = steps.length > 0 ? steps : lazySteps ?? [];
+
+  useEffect(() => {
+    if (
+      mode !== 'completed' ||
+      !expanded ||
+      !messageId ||
+      steps.length > 0 ||
+      lazySteps !== null ||
+      lazyLoading ||
+      (summary?.stepCount ?? 0) <= 0
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setLazyLoading(true);
+    void api
+      .getMessageSteps(messageId)
+      .then((res) => {
+        if (!cancelled) setLazySteps(res.steps ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setLazySteps([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLazyLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, expanded, messageId, steps.length, lazySteps, lazyLoading, summary?.stepCount]);
   const startMs = startedAt ? new Date(startedAt).getTime() : nowMs;
   const elapsedMs = mode === 'live' ? Math.max(0, nowMs - startMs) : summary?.durationMs ?? 0;
   const stepCount = mode === 'live' ? steps.length : summary?.stepCount ?? steps.length;
@@ -499,12 +535,17 @@ export function AgentActivityBox({
               )}
             </div>
           )}
-          {steps.length === 0 ? (
+          {lazyLoading ? (
+            <div className="text-[10.5px] px-1 py-1 flex items-center gap-1.5" style={{ color: 'var(--text-muted)' }}>
+              <Loader2 className="w-3 h-3 animate-spin" />
+              Loading activity steps…
+            </div>
+          ) : effectiveSteps.length === 0 ? (
             <div className="text-[10.5px] px-1 py-1" style={{ color: 'var(--text-muted)' }}>
               {mode === 'live' ? 'Preparing next step…' : 'No tool or reasoning steps recorded.'}
             </div>
           ) : (
-            steps.map((step) => (
+            effectiveSteps.map((step) => (
               <ActivityStepRow key={step.id} step={step} verboseMode={verboseMode} />
             ))
           )}
@@ -512,4 +553,4 @@ export function AgentActivityBox({
       )}
     </div>
   );
-}
+});

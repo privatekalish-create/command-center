@@ -223,12 +223,24 @@ export class ClaudeCliAdapter implements ModelProviderAdapter {
               if (ev.is_error && typeof ev.result === 'string') {
                 sawError = ev.result;
               }
-              const usage = ev.usage as { input_tokens?: number; output_tokens?: number } | undefined;
+              const usage = ev.usage as
+                | {
+                    input_tokens?: number;
+                    output_tokens?: number;
+                    cache_read_input_tokens?: number;
+                    cache_creation_input_tokens?: number;
+                  }
+                | undefined;
               if (usage) {
                 yield {
                   type: 'usage',
                   inputTokens: usage.input_tokens,
                   outputTokens: usage.output_tokens,
+                  cachedTokens: usage.cache_read_input_tokens,
+                  cacheCreationTokens: usage.cache_creation_input_tokens,
+                  cachedIncludedInInput: false,
+                  reasoningIncludedInOutput: true,
+                  scope: 'turn_total',
                   model,
                 };
               }

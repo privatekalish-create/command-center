@@ -1,7 +1,12 @@
-import type { AppearanceSettings, ThemeMode } from '@command-center/shared';
+import type {
+  AccentPresetId,
+  AppearanceSettings,
+  BackgroundPresetId,
+  ThemeMode,
+} from '@command-center/shared';
 
 export interface AccentPreset {
-  id: string;
+  id: Exclude<AccentPresetId, 'custom'>;
   label: string;
   accentColor: string;
   surfaceTint: string;
@@ -19,7 +24,7 @@ export const ACCENT_PRESETS: readonly AccentPreset[] = [
 ] as const;
 
 export interface BackgroundPreset {
-  id: string;
+  id: BackgroundPresetId;
   label: string;
   description: string;
   className: string;
@@ -146,6 +151,14 @@ export function applyAppearanceSettings(appearance: AppearanceSettings): { effec
     (appearance.backgroundSource === 'html' && appearance.backgroundHtml.trim().length > 0);
   root.setAttribute('data-has-bg', hasBg ? 'true' : 'false');
 
+  const bubbleOpacity = Math.max(0, Math.min(100, Math.round(appearance.chatBubbleOpacity ?? 72)));
+  const bubbleBlurPx = Math.max(0, Math.min(20, Math.round(appearance.chatBubbleBlurPx ?? 4)));
+  const shieldOpacity = Math.max(0, Math.min(90, Math.round(appearance.chatShieldOpacity ?? 55)));
+  const surfaceOpacity = Math.max(40, Math.min(100, Math.round(appearance.surfaceOpacity ?? 88)));
+
+  root.setAttribute('data-bubble-blur', hasBg && bubbleBlurPx > 0 ? 'true' : 'false');
+  root.setAttribute('data-chat-low-opacity', hasBg && bubbleOpacity < 35 ? 'true' : 'false');
+
   // Clear custom inline tokens when in high-contrast mode for strict accessibility
   if (effectiveTheme === 'high-contrast') {
     for (const k of [
@@ -160,6 +173,7 @@ export function applyAppearanceSettings(appearance: AppearanceSettings): { effec
       '--agent-bubble-bg',
       '--agent-bubble-border',
       '--chat-shield-bg',
+      '--chat-bubble-blur',
     ]) {
       root.style.removeProperty(k);
     }
@@ -185,27 +199,54 @@ export function applyAppearanceSettings(appearance: AppearanceSettings): { effec
     : relativeLuminance(appearance.surfaceTint) > 0.16
       ? mixHex(appearance.surfaceTint, '#090a0d', 0.84)
       : appearance.surfaceTint;
-  root.style.setProperty('--bg-surface', hasBg ? hexToRgba(safeSurface, isLight ? 0.90 : 0.88) : safeSurface);
+  root.style.setProperty('--bg-surface', hasBg ? hexToRgba(safeSurface, surfaceOpacity / 100) : safeSurface);
 
-  // Refined low-opacity user tint & subtle editorial agent surface
-  const safeUserBubble = isLight
-    ? hexToRgba(mixHex(appearance.userBubbleColor, '#ffffff', 0.72), 0.72)
-    : hexToRgba(readableAccent.hex, 0.10);
+  // Respect user's configured agentBubbleColor / userBubbleColor and apply configurable glass opacity (#48)
+  const safeAgentBase = isLight
+    ? relativeLuminance(appearance.agentBubbleColor) < 0.65
+      ? mixHex(appearance.agentBubbleColor, '#ffffff', 0.88)
+      : appearance.agentBubbleColor
+    : relativeLuminance(appearance.agentBubbleColor) > 0.22
+      ? mixHex(appearance.agentBubbleColor, '#13161c', 0.78)
+      : appearance.agentBubbleColor;
+
+  const safeUserBase = isLight
+    ? mixHex(appearance.userBubbleColor, '#ffffff', 0.72)
+    : mixHex(appearance.userBubbleColor, readableAccent.hex, 0.22);
+
+  const safeUserBubble = hasBg
+    ? bubbleOpacity === 0
+      ? 'transparent'
+      : hexToRgba(safeUserBase, Math.min(1, (bubbleOpacity / 100) * (isLight ? 0.95 : 0.92)))
+    : isLight
+      ? hexToRgba(mixHex(appearance.userBubbleColor, '#ffffff', 0.72), 0.72)
+      : hexToRgba(readableAccent.hex, 0.10);
+
   const safeAgentBubble = hasBg
-    ? isLight
-      ? 'rgba(255, 255, 255, 0.82)'
-      : 'rgba(19, 22, 28, 0.72)'
+    ? bubbleOpacity === 0
+      ? 'transparent'
+      : hexToRgba(safeAgentBase, bubbleOpacity / 100)
     : 'transparent';
 
   root.style.setProperty('--user-bubble-bg', safeUserBubble);
-  root.style.setProperty('--user-bubble-border', hexToRgba(readableAccent.hex, isLight ? 0.24 : 0.24));
+  root.style.setProperty(
+    '--user-bubble-border',
+    hasBg && bubbleOpacity === 0
+      ? hexToRgba(readableAccent.hex, 0.18)
+      : hexToRgba(readableAccent.hex, 0.24),
+  );
   root.style.setProperty('--agent-bubble-bg', safeAgentBubble);
   root.style.setProperty('--agent-bubble-border', isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.07)');
+  root.style.setProperty('--chat-bubble-blur', hasBg && bubbleBlurPx > 0 ? `${bubbleBlurPx}px` : '0px');
 
-  const shieldAlpha = isLight ? 0.84 : 0.78;
+  const shieldEnabled = Boolean(appearance.chatReadabilityShield) && shieldOpacity > 0;
   root.style.setProperty(
     '--chat-shield-bg',
-    isLight ? `rgba(250, 250, 250, ${shieldAlpha})` : `rgba(9, 10, 13, ${shieldAlpha})`,
+    !shieldEnabled
+      ? 'transparent'
+      : isLight
+        ? `rgba(250, 250, 250, ${shieldOpacity / 100})`
+        : `rgba(9, 10, 13, ${shieldOpacity / 100})`,
   );
 
   return { effectiveTheme, accentAdjusted: readableAccent.adjusted, accentRatio: readableAccent.ratio };

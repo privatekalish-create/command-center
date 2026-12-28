@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   APP_VERSION,
   CHANGELOG,
@@ -34,7 +34,6 @@ import {
   type TeachRecordingRecord,
   type TerminalSessionState,
   type ThemeMode,
-  type ToolActivityEvent,
 } from '@command-center/shared';
 import {
   BarChart3,
@@ -132,7 +131,6 @@ export function App() {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<ApprovalRecord[]>([]);
-  const [toolActivitiesByChannel, setToolActivitiesByChannel] = useState<Record<string, ToolActivityEvent[]>>({});
   const [queueByChannel, setQueueByChannel] = useState<Record<string, QueuedMessageRecord[]>>({});
   const [outdatedCliCount, setOutdatedCliCount] = useState(0);
   const [toasts, setToasts] = useState<NotificationRecord[]>([]);
@@ -175,6 +173,7 @@ export function App() {
   const [tablesModalOpen, setTablesModalOpen] = useState(false);
   const [telemetryModalOpen, setTelemetryModalOpen] = useState(false);
   const [channelModalOpen, setChannelModalOpen] = useState(false);
+  const [editingChannel, setEditingChannel] = useState<ChannelWithMembers | null>(null);
   const [dashboardModalOpen, setDashboardModalOpen] = useState(false);
   const [agentModalOpen, setAgentModalOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentRecord | null>(null);
@@ -297,7 +296,7 @@ export function App() {
   }, []);
 
   const refreshMessages = useCallback(async (channelId: string) => {
-    const msgs = await api.listMessages(channelId);
+    const msgs = await api.listMessages(channelId, { includeSteps: false });
     setMessagesByChannel((prev) => ({ ...prev, [channelId]: msgs }));
   }, []);
 
@@ -485,9 +484,118 @@ export function App() {
       .catch(() => {});
   }, [activeChannelId, refreshMessages]);
 
-  // Real-time SSE stream
+  // Real-time SSE stream with requestAnimationFrame delta batching
   useEffect(() => {
     if (authState !== 'ready') return;
+    let deltaRafId: number | null = null;
+    type PendingDelta =
+      | { kind: 'message_delta'; channelId: string; messageId: string; jobId: string; deltaKind: 'text' | 'reasoning'; delta: string }
+      | { kind: 'thinking_delta'; channelId: string; messageId: string; jobId: string; stepId: string; delta: string; summary?: string }
+      | { kind: 'tool_output'; channelId: string; messageId: string; stepId: string; chunk: string };
+    let pendingDeltas: PendingDelta[] = [];
+
+    const flushDeltas = () => {
+      if (deltaRafId !== null) {
+        cancelAnimationFrame(deltaRafId);
+        deltaRafId = null;
+      }
+      if (pendingDeltas.length === 0) return;
+      const batch = pendingDeltas;
+      pendingDeltas = [];
+      setStreaming((prev) => {
+        let cur = prev;
+        for (const d of batch) {
+          if (d.kind === 'message_delta') {
+            const adoptingOptimistic =
+              cur && cur.channelId === d.channelId && cur.messageId.startsWith('optimistic-');
+            if (!cur || (!adoptingOptimistic && cur.messageId !== d.messageId)) {
+              cur = {
+                channelId: d.channelId,
+                messageId: d.messageId,
+                jobId: d.jobId,
+                phase: d.deltaKind === 'text' ? 'writing' : 'thinking',
+                phaseLabel: d.deltaKind === 'text' ? 'Writing' : 'Thinking',
+                startedAt: new Date().toISOString(),
+                modelUsed: null,
+                steps: [],
+                text: d.deltaKind === 'text' ? d.delta : '',
+                reasoning: d.deltaKind === 'reasoning' ? d.delta : '',
+              };
+            } else {
+              cur = {
+                ...cur,
+                messageId: d.messageId,
+                jobId: d.jobId,
+                phase: d.deltaKind === 'text' ? 'writing' : cur.phase,
+                phaseLabel: d.deltaKind === 'text' ? 'Writing' : cur.phaseLabel,
+                text: d.deltaKind === 'text' ? cur.text + d.delta : cur.text,
+                reasoning: d.deltaKind === 'reasoning' ? cur.reasoning + d.delta : cur.reasoning,
+              };
+            }
+          } else if (d.kind === 'thinking_delta') {
+            const adoptingOptimistic =
+              cur && cur.channelId === d.channelId && cur.messageId.startsWith('optimistic-');
+            const base: LiveTurnActivity =
+              !cur || (!adoptingOptimistic && cur.messageId !== d.messageId)
+                ? {
+                    channelId: d.channelId,
+                    messageId: d.messageId,
+                    jobId: d.jobId,
+                    phase: 'thinking',
+                    phaseLabel: 'Thinking',
+                    startedAt: new Date().toISOString(),
+                    modelUsed: null,
+                    steps: [],
+                    text: '',
+                    reasoning: '',
+                  }
+                : { ...cur, messageId: d.messageId, jobId: d.jobId };
+            const exists = base.steps.some((s) => s.id === d.stepId);
+            const steps = exists
+              ? base.steps.map((s) =>
+                  s.id === d.stepId
+                    ? {
+                        ...s,
+                        reasoningText: `${s.reasoningText ?? ''}${d.delta}`,
+                        summary: d.summary ?? s.summary,
+                      }
+                    : s,
+                )
+              : [
+                  ...base.steps,
+                  {
+                    id: d.stepId,
+                    seq: base.steps.length + 1,
+                    kind: 'reasoning' as const,
+                    status: 'running' as const,
+                    label: 'Reasoning',
+                    summary: d.summary ?? null,
+                    reasoningText: d.delta,
+                    startedAt: new Date().toISOString(),
+                  },
+                ];
+            cur = { ...base, steps, reasoning: `${base.reasoning}${d.delta}` };
+          } else if (d.kind === 'tool_output') {
+            if (cur && cur.messageId === d.messageId) {
+              cur = {
+                ...cur,
+                steps: cur.steps.map((s) =>
+                  s.id === d.stepId ? { ...s, outputText: d.chunk } : s,
+                ),
+              };
+            }
+          }
+        }
+        return cur;
+      });
+    };
+
+    const scheduleDeltaFlush = () => {
+      if (deltaRafId === null) {
+        deltaRafId = requestAnimationFrame(flushDeltas);
+      }
+    };
+
     const handleEvent = (ev: SseEvent) => {
       switch (ev.type) {
         case 'telemetry_snapshot':
@@ -625,53 +733,20 @@ export function App() {
           break;
 
         case 'thinking_delta':
-          setStreaming((prev) => {
-            const adoptingOptimistic =
-              prev && prev.channelId === ev.data.channelId && prev.messageId.startsWith('optimistic-');
-            const base: LiveTurnActivity =
-              !prev || (!adoptingOptimistic && prev.messageId !== ev.data.messageId)
-                ? {
-                    channelId: ev.data.channelId,
-                    messageId: ev.data.messageId,
-                    jobId: ev.data.jobId,
-                    phase: 'thinking',
-                    phaseLabel: 'Thinking',
-                    startedAt: new Date().toISOString(),
-                    modelUsed: null,
-                    steps: [],
-                    text: '',
-                    reasoning: '',
-                  }
-                : { ...prev, messageId: ev.data.messageId, jobId: ev.data.jobId };
-            const exists = base.steps.some((s) => s.id === ev.data.stepId);
-            const steps = exists
-              ? base.steps.map((s) =>
-                  s.id === ev.data.stepId
-                    ? {
-                        ...s,
-                        reasoningText: `${s.reasoningText ?? ''}${ev.data.delta}`,
-                        summary: ev.data.summary ?? s.summary,
-                      }
-                    : s,
-                )
-              : [
-                  ...base.steps,
-                  {
-                    id: ev.data.stepId,
-                    seq: base.steps.length + 1,
-                    kind: 'reasoning' as const,
-                    status: 'running' as const,
-                    label: 'Reasoning',
-                    summary: ev.data.summary ?? null,
-                    reasoningText: ev.data.delta,
-                    startedAt: new Date().toISOString(),
-                  },
-                ];
-            return { ...base, steps, reasoning: `${base.reasoning}${ev.data.delta}` };
+          pendingDeltas.push({
+            kind: 'thinking_delta',
+            channelId: ev.data.channelId,
+            messageId: ev.data.messageId,
+            jobId: ev.data.jobId,
+            stepId: ev.data.stepId,
+            delta: ev.data.delta,
+            summary: ev.data.summary,
           });
+          scheduleDeltaFlush();
           break;
 
         case 'tool_start':
+          flushDeltas();
           setStreaming((prev) => {
             const adoptingOptimistic =
               prev && prev.channelId === ev.data.channelId && prev.messageId.startsWith('optimistic-');
@@ -699,18 +774,18 @@ export function App() {
           break;
 
         case 'tool_output':
-          setStreaming((prev) => {
-            if (!prev || prev.messageId !== ev.data.messageId) return prev;
-            return {
-              ...prev,
-              steps: prev.steps.map((s) =>
-                s.id === ev.data.stepId ? { ...s, outputText: ev.data.chunk } : s,
-              ),
-            };
+          pendingDeltas.push({
+            kind: 'tool_output',
+            channelId: ev.data.channelId,
+            messageId: ev.data.messageId,
+            stepId: ev.data.stepId,
+            chunk: ev.data.chunk,
           });
+          scheduleDeltaFlush();
           break;
 
         case 'tool_end':
+          flushDeltas();
           setStreaming((prev) => {
             if (!prev || prev.messageId !== ev.data.messageId) return prev;
             const exists = prev.steps.some((s) => s.id === ev.data.step.id);
@@ -724,6 +799,7 @@ export function App() {
           break;
 
         case 'approval_wait':
+          flushDeltas();
           setStreaming((prev) => {
             if (!prev || prev.messageId !== ev.data.messageId) return prev;
             return {
@@ -746,6 +822,7 @@ export function App() {
           break;
 
         case 'turn_summary':
+          flushDeltas();
           setStreaming((prev) => {
             if (!prev || prev.messageId !== ev.data.messageId) return prev;
             if (ev.data.summary.status === 'error') return null;
@@ -758,36 +835,19 @@ export function App() {
           break;
 
         case 'message_delta':
-          setStreaming((prev) => {
-            const adoptingOptimistic =
-              prev && prev.channelId === ev.data.channelId && prev.messageId.startsWith('optimistic-');
-            if (!prev || (!adoptingOptimistic && prev.messageId !== ev.data.messageId)) {
-              return {
-                channelId: ev.data.channelId,
-                messageId: ev.data.messageId,
-                jobId: ev.data.jobId,
-                phase: ev.data.kind === 'text' ? 'writing' : 'thinking',
-                phaseLabel: ev.data.kind === 'text' ? 'Writing' : 'Thinking',
-                startedAt: new Date().toISOString(),
-                modelUsed: null,
-                steps: [],
-                text: ev.data.kind === 'text' ? ev.data.delta : '',
-                reasoning: ev.data.kind === 'reasoning' ? ev.data.delta : '',
-              };
-            }
-            return {
-              ...prev,
-              messageId: ev.data.messageId,
-              jobId: ev.data.jobId,
-              phase: ev.data.kind === 'text' ? 'writing' : prev.phase,
-              phaseLabel: ev.data.kind === 'text' ? 'Writing' : prev.phaseLabel,
-              text: ev.data.kind === 'text' ? prev.text + ev.data.delta : prev.text,
-              reasoning: ev.data.kind === 'reasoning' ? prev.reasoning + ev.data.delta : prev.reasoning,
-            };
+          pendingDeltas.push({
+            kind: 'message_delta',
+            channelId: ev.data.channelId,
+            messageId: ev.data.messageId,
+            jobId: ev.data.jobId,
+            deltaKind: ev.data.kind,
+            delta: ev.data.delta,
           });
+          scheduleDeltaFlush();
           break;
 
         case 'message_completed':
+          flushDeltas();
           setStreaming((prev) => (prev && prev.messageId === ev.data.id ? null : prev));
           setMessagesByChannel((prev) => {
             const existing = prev[ev.data.channelId] ?? [];
@@ -799,7 +859,6 @@ export function App() {
             }
             return { ...prev, [ev.data.channelId]: [...existing, ev.data] };
           });
-          setToolActivitiesByChannel((prev) => ({ ...prev, [ev.data.channelId]: [] }));
           if (ev.data.metadata?.mutatedBrain && ev.data.senderAgentId) {
             void refreshBrain(ev.data.senderAgentId);
           }
@@ -831,11 +890,6 @@ export function App() {
           break;
 
         case 'tool_activity':
-          setToolActivitiesByChannel((prev) => {
-            const list = prev[ev.data.channelId] ?? [];
-            const filtered = list.filter((item) => item.callId !== ev.data.callId);
-            return { ...prev, [ev.data.channelId]: [...filtered, ev.data].slice(-8) };
-          });
           break;
 
         case 'browser_state':
@@ -859,6 +913,30 @@ export function App() {
 
         case 'channel_created':
           setChannels((prev) => (prev.some((c) => c.id === ev.data.id) ? prev : [...prev, ev.data]));
+          break;
+
+        case 'channel_updated':
+          setChannels((prev) => prev.map((c) => (c.id === ev.data.id ? ev.data : c)));
+          break;
+
+        case 'channel_cleared':
+          setMessagesByChannel((prev) => ({ ...prev, [ev.data.channelId]: [] }));
+          setQueueByChannel((prev) => ({ ...prev, [ev.data.channelId]: [] }));
+          break;
+
+        case 'channel_deleted':
+          setChannels((prev) => prev.filter((c) => c.id !== ev.data.channelId));
+          setMessagesByChannel((prev) => {
+            const next = { ...prev };
+            delete next[ev.data.channelId];
+            return next;
+          });
+          setQueueByChannel((prev) => {
+            const next = { ...prev };
+            delete next[ev.data.channelId];
+            return next;
+          });
+          setSelectedRoomId((prev) => (prev === ev.data.channelId ? null : prev));
           break;
 
         case 'dashboard_updated':
@@ -977,6 +1055,7 @@ export function App() {
           break;
 
         case 'error':
+          flushDeltas();
           setStreaming((prev) => (prev && prev.jobId === ev.data.jobId ? null : prev));
           if (
             ev.data.channelId &&
@@ -999,7 +1078,15 @@ export function App() {
       }
     };
 
-    return subscribeSse(handleEvent, setConnected);
+    const unsubscribe = subscribeSse(handleEvent, setConnected);
+    return () => {
+      if (deltaRafId !== null) {
+        cancelAnimationFrame(deltaRafId);
+        deltaRafId = null;
+      }
+      pendingDeltas = [];
+      unsubscribe();
+    };
   }, [authState, authEpoch, refreshBrain, refreshRoutinesCount, refreshAgentSessions, refreshMessages]);
 
   const handleSendMessage = async (content: string, attachmentIds: string[] = []) => {
@@ -1063,7 +1150,6 @@ export function App() {
   const activeChannelApprovals = activeChannelId
     ? pendingApprovals.filter((a) => a.channelId === activeChannelId)
     : [];
-  const activeToolActivities = activeChannelId ? toolActivitiesByChannel[activeChannelId] ?? [] : [];
   const activeStream = streaming && streaming.channelId === activeChannelId ? streaming : null;
   const activeQueuedMessages = activeChannelId ? queueByChannel[activeChannelId] ?? [] : [];
   const activeJob = activeChannelId
@@ -1105,7 +1191,9 @@ export function App() {
   const hasRateLimitedProvider = providerTelemetry.some((p) => p.enabled && p.healthStatus === 'rate_limited');
   const openFeedbackCount = feedbackReports.filter((r) => r.status === 'open').length;
 
-  const commandItems: CommandItem[] = [
+  const commandItems: CommandItem[] = useMemo(() => {
+    if (!commandPaletteOpen) return [];
+    return [
     ...agents.map((a) => ({
       id: `agent-${a.id}`,
       group: 'Agents',
@@ -1280,6 +1368,7 @@ export function App() {
       onSelect: () => setFeedbackModalOpen(true),
     },
   ];
+  }, [commandPaletteOpen, agents, channels, dashboards, selectedAgent, activeRoom, intelOpen, themeMode, scheduledRoutines, openFeedbackCount]);
 
   const hasActiveBackground =
     globalSettings.appearance.backgroundSource === 'preset' ||
@@ -1521,7 +1610,10 @@ export function App() {
             setEditingAgent(null);
             setAgentModalOpen(true);
           }}
-          onNewChannel={() => setChannelModalOpen(true)}
+          onNewChannel={() => {
+            setEditingChannel(null);
+            setChannelModalOpen(true);
+          }}
           onNewDashboard={() => setDashboardModalOpen(true)}
           onOpenSettings={() => {
             setSettingsInitialTab('appearance');
@@ -1569,8 +1661,26 @@ export function App() {
             providerAlert={activeChannelId ? providerAlertByChannel[activeChannelId] ?? null : null}
             messages={activeMessages}
             pendingApprovals={activeChannelApprovals}
-            toolActivities={activeToolActivities}
             streaming={activeStream}
+            onEditRoom={(room) => {
+              setEditingChannel(room);
+              setChannelModalOpen(true);
+            }}
+            onClearRoomMessages={async (roomId) => {
+              await api.clearChannelMessages(roomId);
+              setMessagesByChannel((prev) => ({ ...prev, [roomId]: [] }));
+              setQueueByChannel((prev) => ({ ...prev, [roomId]: [] }));
+            }}
+            onDeleteRoom={async (roomId) => {
+              await api.deleteChannel(roomId);
+              setChannels((prev) => prev.filter((c) => c.id !== roomId));
+              setMessagesByChannel((prev) => {
+                const next = { ...prev };
+                delete next[roomId];
+                return next;
+              });
+              setSelectedRoomId((prev) => (prev === roomId ? null : prev));
+            }}
             activeJob={activeJob}
             sending={sending}
             activeTeachRecording={activeTeachRecording}
@@ -1727,6 +1837,7 @@ export function App() {
             }}
             hasBackground={hasActiveBackground}
             chatReadabilityShield={globalSettings.appearance.chatReadabilityShield}
+            chatShieldOpacity={globalSettings.appearance.chatShieldOpacity ?? 55}
           />
         )}
 
@@ -1854,11 +1965,31 @@ export function App() {
       <ChannelModal
         open={channelModalOpen}
         agents={agents}
-        onClose={() => setChannelModalOpen(false)}
+        editingChannel={editingChannel}
+        onClose={() => {
+          setChannelModalOpen(false);
+          setEditingChannel(null);
+        }}
         onCreated={(channel) => {
           void refreshChannels();
           setSelectedDashboardId(null);
           setSelectedRoomId(channel.id);
+        }}
+        onUpdated={(channel) => {
+          setChannels((prev) => prev.map((c) => (c.id === channel.id ? channel : c)));
+        }}
+        onCleared={(channelId) => {
+          setMessagesByChannel((prev) => ({ ...prev, [channelId]: [] }));
+          setQueueByChannel((prev) => ({ ...prev, [channelId]: [] }));
+        }}
+        onDeleted={(channelId) => {
+          setChannels((prev) => prev.filter((c) => c.id !== channelId));
+          setMessagesByChannel((prev) => {
+            const next = { ...prev };
+            delete next[channelId];
+            return next;
+          });
+          setSelectedRoomId((prev) => (prev === channelId ? null : prev));
         }}
       />
 

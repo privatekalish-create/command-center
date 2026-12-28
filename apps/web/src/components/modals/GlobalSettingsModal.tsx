@@ -834,14 +834,113 @@ export function GlobalSettingsModal({
                           <option value="tile">Tile</option>
                         </select>
                       </label>
-                      <label className="flex items-center gap-2 cursor-pointer pt-4">
+                      <label className="space-y-1">
+                        <div className="flex justify-between font-mono-tech text-[10px]">
+                          <span style={{ color: 'var(--text-muted)' }}>CHAT BOX OPACITY</span>
+                          <span style={{ color: 'var(--accent-primary)' }}>
+                            {draft.appearance.chatBubbleOpacity ?? 72}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Chat Box Opacity"
+                          min={0}
+                          max={100}
+                          value={draft.appearance.chatBubbleOpacity ?? 72}
+                          onChange={(e) =>
+                            updateSection('appearance', { chatBubbleOpacity: Number(e.target.value) })
+                          }
+                          className="w-full"
+                        />
+                        {(draft.appearance.chatBubbleOpacity ?? 72) < 35 && (
+                          <div className="text-[10px]" style={{ color: 'var(--status-warning-text)' }}>
+                            Low opacity: subtle text shadow enabled for readability.
+                          </div>
+                        )}
+                      </label>
+                      <label className="space-y-1">
+                        <div className="flex justify-between font-mono-tech text-[10px]">
+                          <span style={{ color: 'var(--text-muted)' }}>CHAT BOX GLASS BLUR</span>
+                          <span style={{ color: 'var(--accent-primary)' }}>
+                            {draft.appearance.chatBubbleBlurPx ?? 4}px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Chat Box Glass Blur"
+                          min={0}
+                          max={20}
+                          value={draft.appearance.chatBubbleBlurPx ?? 4}
+                          onChange={(e) =>
+                            updateSection('appearance', { chatBubbleBlurPx: Number(e.target.value) })
+                          }
+                          className="w-full"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <div className="flex justify-between font-mono-tech text-[10px]">
+                          <span style={{ color: 'var(--text-muted)' }}>READABILITY SHIELD OPACITY</span>
+                          <span style={{ color: 'var(--accent-primary)' }}>
+                            {draft.appearance.chatReadabilityShield
+                              ? `${draft.appearance.chatShieldOpacity ?? 55}%`
+                              : '0% (Off)'}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Readability Shield Opacity"
+                          min={0}
+                          max={90}
+                          value={
+                            draft.appearance.chatReadabilityShield
+                              ? (draft.appearance.chatShieldOpacity ?? 55)
+                              : 0
+                          }
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            updateSection('appearance', {
+                              chatShieldOpacity: val,
+                              chatReadabilityShield: val > 0,
+                            });
+                          }}
+                          className="w-full"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <div className="flex justify-between font-mono-tech text-[10px]">
+                          <span style={{ color: 'var(--text-muted)' }}>PANEL / CHROME OPACITY</span>
+                          <span style={{ color: 'var(--accent-primary)' }}>
+                            {draft.appearance.surfaceOpacity ?? 88}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Panel Opacity"
+                          min={40}
+                          max={100}
+                          value={draft.appearance.surfaceOpacity ?? 88}
+                          onChange={(e) =>
+                            updateSection('appearance', { surfaceOpacity: Number(e.target.value) })
+                          }
+                          className="w-full"
+                        />
+                      </label>
+                      <label className="flex items-center gap-2 cursor-pointer pt-2 sm:col-span-2">
                         <input
                           type="checkbox"
                           checked={draft.appearance.chatReadabilityShield}
-                          onChange={(e) => updateSection('appearance', { chatReadabilityShield: e.target.checked })}
+                          onChange={(e) =>
+                            updateSection('appearance', {
+                              chatReadabilityShield: e.target.checked,
+                              chatShieldOpacity:
+                                e.target.checked && (draft.appearance.chatShieldOpacity ?? 55) === 0
+                                  ? 55
+                                  : draft.appearance.chatShieldOpacity,
+                            })
+                          }
                         />
                         <span className="text-[11px]" style={{ color: 'var(--text-primary)' }}>
-                          Center Chat Readability Shield (frosted backing)
+                          Center Chat Readability Shield (0% = completely off)
                         </span>
                       </label>
                     </div>

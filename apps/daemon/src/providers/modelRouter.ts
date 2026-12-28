@@ -464,6 +464,13 @@ export class ModelRouter {
     return cleared;
   }
 
+  hasActivePersistentSession(agentId: string): boolean {
+    for (const adapter of this.adapters.values()) {
+      if (adapter.hasActivePersistentSession?.(agentId)) return true;
+    }
+    return false;
+  }
+
   async invalidateAgentSessions(agentId: string): Promise<number> {
     let total = 0;
     for (const [id, adapter] of this.adapters.entries()) {

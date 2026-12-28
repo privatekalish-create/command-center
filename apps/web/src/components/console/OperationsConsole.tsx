@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -36,6 +36,7 @@ import {
   Clock,
   Copy,
   Download,
+  Eraser,
   Eye,
   FileText,
   Hash,
@@ -112,15 +113,24 @@ function MarkdownCodePre({ children }: { children?: React.ReactNode }) {
 const MARKDOWN_COMPONENTS: Components = {
   pre: ({ children }) => <MarkdownCodePre>{children}</MarkdownCodePre>,
 };
+const REMARK_PLUGINS = [remarkGfm];
+const MemoizedMarkdown = memo(function MemoizedMarkdown({ content }: { content: string }) {
+  return (
+    <div className="markdown-body">
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+});
 import { api } from '../../lib/api.js';
 import { AgentAvatarIcon } from '../icons/AgentAvatarIcon.js';
 import { MemoryIcon, SoulIcon } from '../icons/BrandIcons.js';
-import { ApprovalModeSwitcher } from './ApprovalModeSwitcher.js';
 import { AgentActivityBox } from './AgentActivityBox.js';
 import { AttachmentPreviewModal } from './AttachmentPreviewModal.js';
 import { BrowserTakeoverCard } from './BrowserTakeoverCard.js';
 import { ApprovalCard } from './ApprovalCard.js';
-import { ComposerActionMenu } from './ComposerActionMenu.js';
+import { ChatComposer, type ChatComposerHandle } from './ChatComposer.js';
 import { TeachDraftCard } from './TeachDraftCard.js';
 
 interface StreamingState {
@@ -162,7 +172,6 @@ interface OperationsConsoleProps {
   providerAlert?: ProviderAlert | null;
   messages: MessageRecord[];
   pendingApprovals: ApprovalRecord[];
-  toolActivities: ToolActivityEvent[];
   streaming: StreamingState | null;
   activeJob: JobRecord | null;
   sending: boolean;
@@ -182,6 +191,9 @@ interface OperationsConsoleProps {
   onTeachSkillSaved: (agentId: string) => Promise<void>;
   onDismissTeachDraft: (recordingId: string, channelId: string) => Promise<void>;
   onEditAgent: () => void;
+  onEditRoom?: (room: ChannelWithMembers) => void;
+  onClearRoomMessages?: (roomId: string) => Promise<void>;
+  onDeleteRoom?: (roomId: string) => Promise<void>;
   sessionSnapshot?: AgentSessionsSnapshot | null;
   onCompactSession?: () => Promise<void>;
   onFreshChat?: (carryOverSummary: boolean) => Promise<void>;
@@ -200,6 +212,7 @@ interface OperationsConsoleProps {
   onJumpToTab: (tab: 'soul' | 'memory' | 'orders' | 'browser' | 'ops') => void;
   hasBackground?: boolean;
   chatReadabilityShield?: boolean;
+  chatShieldOpacity?: number;
 }
 
 const IMAGE_ACCEPT = '.png,.jpg,.jpeg,.webp,.gif,image/png,image/jpeg,image/webp,image/gif';
@@ -252,7 +265,7 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
-export function OperationsConsole({
+export const OperationsConsole = memo(function OperationsConsole({
   agent,
   agents,
   activeRoom,
@@ -261,7 +274,6 @@ export function OperationsConsole({
   providerAlert,
   messages,
   pendingApprovals,
-  toolActivities,
   streaming,
   activeJob,
   sending,
@@ -281,6 +293,9 @@ export function OperationsConsole({
   onTeachSkillSaved,
   onDismissTeachDraft,
   onEditAgent,
+  onEditRoom,
+  onClearRoomMessages,
+  onDeleteRoom,
   sessionSnapshot = null,
   onCompactSession,
   onFreshChat,
@@ -299,69 +314,50 @@ export function OperationsConsole({
   onJumpToTab,
   hasBackground = false,
   chatReadabilityShield = true,
+  chatShieldOpacity = 55,
 }: OperationsConsoleProps) {
-  const [draft, setDraft] = useState('');
-  const [pendingItems, setPendingItems] = useState<PendingAttachmentItem[]>([]);
-  const [attachError, setAttachError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<MessageAttachmentRecord | null>(null);
-  const [teachNameDraft, setTeachNameDraft] = useState('');
-  const [teachBusy, setTeachBusy] = useState(false);
   const [freshMenuOpen, setFreshMenuOpen] = useState(false);
   const [carryOverSummary, setCarryOverSummary] = useState(false);
   const [confirmDeleteActive, setConfirmDeleteActive] = useState(false);
+  const [confirmClearRoom, setConfirmClearRoom] = useState(false);
+  const [confirmDeleteRoom, setConfirmDeleteRoom] = useState(false);
+  const [roomActionBusy, setRoomActionBusy] = useState(false);
   const [sessionBusy, setSessionBusy] = useState<'compact' | 'fresh' | 'delete' | null>(null);
   const [sessionToast, setSessionToast] = useState<string | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelMenuSearch, setModelMenuSearch] = useState('');
   const [modelMenuBusy, setModelMenuBusy] = useState(false);
-  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
-  const [editingQueueDraft, setEditingQueueDraft] = useState('');
   const [resendingMsgId, setResendingMsgId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [modelMenuRefreshing, setModelMenuRefreshing] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(60);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const freshMenuRef = useRef<HTMLDivElement>(null);
   const dragCounterRef = useRef(0);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const composerInputRef = useRef<HTMLTextAreaElement>(null);
+  const composerRef = useRef<ChatComposerHandle>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const endRef = useRef<HTMLDivElement>(null);
-  const pendingRef = useRef<PendingAttachmentItem[]>([]);
 
-  pendingRef.current = pendingItems;
+  const agentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
 
-  // Auto-grow composer textarea cleanly between 44px and 200px
+  // Reset transient header menus and scroll window when switching channels
   useEffect(() => {
-    const el = composerInputRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
-  }, [draft, activeChannelId]);
-
-  useEffect(() => {
-    if (activeTeachRecording) {
-      setTeachNameDraft(activeTeachRecording.name);
-    }
-  }, [activeTeachRecording?.id]);
-
-  // Reset pending attachments and snap scroll to bottom when switching channels
-  useEffect(() => {
-    for (const item of pendingRef.current) {
-      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-    }
-    setPendingItems([]);
-    setAttachError(null);
     setFreshMenuOpen(false);
     setModelMenuOpen(false);
     setModelMenuSearch('');
     setConfirmDeleteActive(false);
+    setConfirmClearRoom(false);
+    setConfirmDeleteRoom(false);
     setCarryOverSummary(false);
     setSessionToast(null);
     setShowJumpToLatest(false);
+    setVisibleCount(60);
     isNearBottomRef.current = true;
   }, [activeChannelId]);
 
@@ -409,7 +405,8 @@ export function OperationsConsole({
 
   useEffect(() => {
     if (!isNearBottomRef.current) return;
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    // Instant scroll during live streaming deltas to avoid restarting smooth scroll animations on every token
+    endRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth', block: 'end' });
   }, [messages.length, streaming?.text, streaming?.steps.length, pendingApprovals.length]);
 
   if (!agent) {
@@ -433,95 +430,7 @@ export function OperationsConsole({
     );
   }
 
-  const enqueueFiles = async (files: FileList | File[]) => {
-    const arr = Array.from(files);
-    if (arr.length === 0 || !activeChannelId) return;
-    setAttachError(null);
-
-    const remainingSlots = MAX_ATTACHMENTS - pendingRef.current.length;
-    if (remainingSlots <= 0) {
-      setAttachError(`You can attach up to ${MAX_ATTACHMENTS} items per message.`);
-      return;
-    }
-
-    const accepted = arr.slice(0, remainingSlots);
-    if (arr.length > remainingSlots) {
-      setAttachError(`Only the first ${remainingSlots} item(s) were added (max ${MAX_ATTACHMENTS} per message).`);
-    }
-
-    for (const file of accepted) {
-      const mimeType = inferMimeType(file);
-      const isImage = ALLOWED_IMAGE_MIMES.has(mimeType);
-      const maxBytes = isImage ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
-      if (file.size === 0) {
-        setAttachError(`"${file.name}" is empty and was skipped.`);
-        continue;
-      }
-      if (file.size > maxBytes) {
-        setAttachError(
-          `"${file.name}" (${formatBytes(file.size)}) exceeds the ${isImage ? '10 MB image' : '20 MB file'} limit.`,
-        );
-        continue;
-      }
-
-      const localId = `p-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
-      setPendingItems((prev) => [
-        ...prev,
-        {
-          localId,
-          filename: file.name || (isImage ? 'pasted-image.png' : 'attachment'),
-          mimeType,
-          sizeBytes: file.size,
-          kind: isImage ? 'image' : 'file',
-          previewUrl,
-          status: 'uploading',
-        },
-      ]);
-
-      void (async () => {
-        try {
-          const dataBase64 = await fileToBase64(file);
-          const uploaded = await api.uploadAttachment({
-            agentId: agent.id,
-            channelId: activeChannelId,
-            filename: file.name || (isImage ? 'pasted-image.png' : 'attachment'),
-            mimeType,
-            dataBase64,
-          });
-          setPendingItems((prev) =>
-            prev.map((item) =>
-              item.localId === localId ? { ...item, status: 'ready', uploaded } : item,
-            ),
-          );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          setPendingItems((prev) =>
-            prev.map((item) =>
-              item.localId === localId ? { ...item, status: 'error', error: msg } : item,
-            ),
-          );
-          setAttachError(msg);
-        }
-      })();
-    }
-  };
-
-  const removePendingItem = (localId: string) => {
-    const target = pendingItems.find((i) => i.localId === localId);
-    if (!target) return;
-    if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
-    setPendingItems((prev) => prev.filter((i) => i.localId !== localId));
-    if (target.uploaded) {
-      void api.deleteAttachment(target.uploaded.id).catch(() => {});
-    }
-  };
-
-  const hasUploading = pendingItems.some((i) => i.status === 'uploading');
-  const readyAttachments = pendingItems
-    .filter((i) => i.status === 'ready' && i.uploaded)
-    .map((i) => i.uploaded!);
-  const hasPendingImages = pendingItems.some((i) => i.kind === 'image' && i.status !== 'error');
+  const setAttachError = (msg: string | null) => composerRef.current?.setError(msg);
   const defaultProviderModelId =
     typeof provider?.config?.model === 'string' && provider.config.model.trim()
       ? provider.config.model.trim()
@@ -530,57 +439,7 @@ export function OperationsConsole({
   const matchedCatalogEntry = provider?.modelCatalog?.find(
     (m) => m.id.toLowerCase() === rawModelId.toLowerCase(),
   );
-  const activeSupportsVision = matchedCatalogEntry
-    ? matchedCatalogEntry.supportsVision
-    : provider?.supportsVision;
-  const showNonVisionNotice = hasPendingImages && provider && activeSupportsVision === false;
   const turnActive = Boolean(activeJob || streaming);
-  const canSend = !sending && !hasUploading && (draft.trim().length > 0 || readyAttachments.length > 0);
-
-  const handleSubmit = async (queueMode?: QueuedMessageMode) => {
-    if (!canSend) return;
-    const text = draft.trim();
-    const attachmentIds = readyAttachments.map((a) => a.id);
-    const snapshot = [...pendingItems];
-
-    setDraft('');
-    setPendingItems([]);
-    setAttachError(null);
-    isNearBottomRef.current = true;
-    try {
-      if (turnActive && onQueueOrSteer) {
-        await onQueueOrSteer(text, attachmentIds, queueMode ?? 'queue');
-      } else {
-        await onSendMessage(text, attachmentIds);
-      }
-      for (const item of snapshot) {
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-      }
-    } catch (err) {
-      setDraft(text);
-      setPendingItems(snapshot);
-      setAttachError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const imageFiles: File[] = [];
-    for (const item of items) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const f = item.getAsFile();
-        if (f) {
-          const ext = f.type === 'image/jpeg' ? 'jpg' : f.type.split('/')[1] || 'png';
-          const named = f.name && f.name !== 'image.png' ? f : new File([f], `clipboard-${Date.now()}.${ext}`, { type: f.type });
-          imageFiles.push(named);
-        }
-      }
-    }
-    if (imageFiles.length > 0) {
-      e.preventDefault();
-      void enqueueFiles(imageFiles);
-    }
-  };
 
   const handleDragEnter = (e: React.DragEvent) => {
     if (!e.dataTransfer?.types?.includes('Files')) return;
@@ -606,15 +465,7 @@ export function OperationsConsole({
     e.preventDefault();
     dragCounterRef.current = 0;
     setDragActive(false);
-    void enqueueFiles(e.dataTransfer.files);
-  };
-
-  const handleStartTeachClick = () => {
-    setAttachError(null);
-    setTeachBusy(true);
-    void onStartTeach()
-      .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
-      .finally(() => setTeachBusy(false));
+    composerRef.current?.triggerFiles(e.dataTransfer.files);
   };
 
   const providerOnline = provider?.healthStatus === 'healthy';
@@ -723,7 +574,7 @@ export function OperationsConsole({
         className="hidden"
         data-testid="composer-image-input"
         onChange={(e) => {
-          if (e.target.files) void enqueueFiles(e.target.files);
+          if (e.target.files) composerRef.current?.triggerFiles(e.target.files);
           e.target.value = '';
         }}
       />
@@ -735,7 +586,7 @@ export function OperationsConsole({
         className="hidden"
         data-testid="composer-file-input"
         onChange={(e) => {
-          if (e.target.files) void enqueueFiles(e.target.files);
+          if (e.target.files) composerRef.current?.triggerFiles(e.target.files);
           e.target.value = '';
         }}
       />
@@ -804,7 +655,7 @@ export function OperationsConsole({
           </div>
           <div className="flex items-center gap-2 mt-0.5 font-mono-tech text-[11px]">
             <span
-              className={`w-1.5 h-1.5 rounded-full shrink-0 ${providerOnline ? 'pip-executing' : 'pip-offline'}`}
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${providerOnline ? 'pip-online' : 'pip-offline'}`}
             />
             {activeRoom || !provider ? (
               <span className="truncate" style={{ color: providerOnline ? 'var(--text-secondary)' : 'var(--text-muted)' }}>
@@ -1308,45 +1159,163 @@ export function OperationsConsole({
             );
           })()}
 
-          <button
-            type="button"
-            onClick={() => onJumpToTab('soul')}
-            className="flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
-            style={{
-              borderColor: 'var(--border-subtle)',
-              backgroundColor: 'var(--bg-elevated)',
-              color: 'var(--accent-primary)',
-            }}
-          >
-            <SoulIcon className="w-3.5 h-3.5" />
-            SOUL
-          </button>
-          <button
-            type="button"
-            onClick={() => onJumpToTab('memory')}
-            className="flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
-            style={{
-              borderColor: 'var(--border-subtle)',
-              backgroundColor: 'var(--bg-elevated)',
-              color: 'var(--status-success)',
-            }}
-          >
-            <MemoryIcon className="w-3.5 h-3.5" />
-            MEMORY
-          </button>
-          <button
-            type="button"
-            onClick={onEditAgent}
-            className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
-            style={{
-              borderColor: 'var(--border-subtle)',
-              backgroundColor: 'var(--bg-elevated)',
-              color: 'var(--text-secondary)',
-            }}
-            title="Edit agent routing & profile"
-          >
-            <Settings2 className="w-3.5 h-3.5" />
-          </button>
+          {!activeRoom ? (
+            <>
+              <button
+                type="button"
+                onClick={() => onJumpToTab('soul')}
+                className="flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--accent-primary)',
+                }}
+              >
+                <SoulIcon className="w-3.5 h-3.5" />
+                SOUL
+              </button>
+              <button
+                type="button"
+                onClick={() => onJumpToTab('memory')}
+                className="flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--status-success)',
+                }}
+              >
+                <MemoryIcon className="w-3.5 h-3.5" />
+                MEMORY
+              </button>
+              <button
+                type="button"
+                onClick={onEditAgent}
+                className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
+                style={{
+                  borderColor: 'var(--border-subtle)',
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-secondary)',
+                }}
+                title="Edit agent routing & profile"
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+              </button>
+            </>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              {onEditRoom && (
+                <button
+                  type="button"
+                  data-testid="room-settings-btn"
+                  onClick={() => onEditRoom(activeRoom)}
+                  className="flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
+                  style={{
+                    borderColor: 'var(--border-subtle)',
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-secondary)',
+                  }}
+                  title="Channel settings, members & coordinator"
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                  Channel
+                </button>
+              )}
+              {onClearRoomMessages && (
+                !confirmClearRoom ? (
+                  <button
+                    type="button"
+                    data-testid="room-clear-btn"
+                    onClick={() => { setConfirmClearRoom(true); setConfirmDeleteRoom(false); }}
+                    className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-115"
+                    style={{
+                      borderColor: 'var(--border-subtle)',
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: 'var(--text-secondary)',
+                    }}
+                    title={`Clear messages in #${activeRoom.name} (does NOT delete agents)`}
+                  >
+                    <Eraser className="w-3.5 h-3.5" />
+                    Clear
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1 px-2 py-0.5 border control-radius" style={{ borderColor: 'var(--border-default)', backgroundColor: 'var(--bg-panel)' }}>
+                    <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-primary)' }}>
+                      Clear #{activeRoom.name}?
+                    </span>
+                    <button
+                      type="button"
+                      disabled={roomActionBusy}
+                      onClick={() => setConfirmClearRoom(false)}
+                      className="px-1.5 py-0.5 font-mono-tech text-[9px] cursor-pointer"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={roomActionBusy}
+                      onClick={() => {
+                        setRoomActionBusy(true);
+                        void onClearRoomMessages(activeRoom.id)
+                          .finally(() => { setRoomActionBusy(false); setConfirmClearRoom(false); });
+                      }}
+                      className="px-1.5 py-0.5 border font-mono-tech text-[9px] font-semibold cursor-pointer"
+                      style={{ backgroundColor: 'var(--accent-bg-strong)', borderColor: 'var(--border-focus)', color: 'var(--accent-primary)' }}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )
+              )}
+              {onDeleteRoom && (
+                !confirmDeleteRoom ? (
+                  <button
+                    type="button"
+                    data-testid="room-delete-btn"
+                    onClick={() => { setConfirmDeleteRoom(true); setConfirmClearRoom(false); }}
+                    className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer hover:brightness-115"
+                    style={{
+                      borderColor: 'var(--status-danger)',
+                      backgroundColor: 'var(--status-danger-bg)',
+                      color: 'var(--status-danger-text)',
+                    }}
+                    title={`Delete channel #${activeRoom.name} only (agents are NOT deleted)`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-1.5 px-2 py-0.5 border control-radius" style={{ borderColor: 'var(--status-danger)', backgroundColor: 'var(--status-danger-bg)' }}>
+                    <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--status-danger-text)' }}>
+                      Delete channel #{activeRoom.name}? (Agents kept)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={roomActionBusy}
+                      onClick={() => setConfirmDeleteRoom(false)}
+                      className="px-1.5 py-0.5 font-mono-tech text-[9px] cursor-pointer"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={roomActionBusy}
+                      onClick={() => {
+                        setRoomActionBusy(true);
+                        void onDeleteRoom(activeRoom.id)
+                          .finally(() => { setRoomActionBusy(false); setConfirmDeleteRoom(false); });
+                      }}
+                      className="px-1.5 py-0.5 border font-mono-tech text-[9px] font-semibold cursor-pointer"
+                      style={{ backgroundColor: 'var(--status-danger)', borderColor: 'var(--status-danger)', color: '#fff' }}
+                    >
+                      Delete Channel
+                    </button>
+                  </div>
+                )
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1390,11 +1359,9 @@ export function OperationsConsole({
           isNearBottomRef.current = nearBottom;
           setShowJumpToLatest(!nearBottom && el.scrollHeight > el.clientHeight + 200);
         }}
-        className={`relative flex-1 overflow-y-auto px-4 sm:px-6 pt-5 pb-6 ${
-          hasBackground && chatReadabilityShield ? 'backdrop-blur-md' : ''
-        }`}
+        className="relative flex-1 overflow-y-auto px-4 sm:px-6 pt-5 pb-6"
         style={
-          hasBackground && chatReadabilityShield
+          hasBackground && chatReadabilityShield && chatShieldOpacity > 0
             ? { backgroundColor: 'var(--chat-shield-bg)' }
             : undefined
         }
@@ -1425,7 +1392,7 @@ export function OperationsConsole({
                       color: 'var(--text-muted)',
                     }}
                   >
-                    <span className={`w-1.5 h-1.5 rounded-full ${providerOnline ? 'pip-executing' : 'pip-offline'}`} />
+                    <span className={`w-1.5 h-1.5 rounded-full ${providerOnline ? 'pip-online' : 'pip-offline'}`} />
                     {modelLabel}
                   </span>
                 </div>
@@ -1443,8 +1410,7 @@ export function OperationsConsole({
                   key={s.label}
                   type="button"
                   onClick={() => {
-                    setDraft(s.prompt);
-                    composerInputRef.current?.focus();
+                    composerRef.current?.loadDraft(s.prompt);
                   }}
                   className="text-left px-3.5 py-2.5 rounded-xl border text-[12.5px] cursor-pointer cc-interactive-card"
                   style={{
@@ -1466,7 +1432,24 @@ export function OperationsConsole({
           </div>
         )}
 
-        {messages.map((msg) => {
+        {messages.length > visibleCount && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              onClick={() => setVisibleCount((prev) => prev + 60)}
+              className="px-3 py-1 rounded-full border font-mono-tech text-[10.5px] cursor-pointer cc-hover-surface"
+              style={{
+                backgroundColor: 'var(--bg-panel)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              Show earlier messages ({messages.length - visibleCount} more)
+            </button>
+          </div>
+        )}
+
+        {messages.slice(-visibleCount).map((msg) => {
           const takeoverPayload = msg.metadata?.browserTakeover as BrowserTakeoverCardPayload | undefined;
           if (takeoverPayload) {
             return (
@@ -1507,7 +1490,7 @@ export function OperationsConsole({
             : [];
           const imageAttachments = attachments.filter((a) => a.kind === 'image');
           const fileAttachments = attachments.filter((a) => a.kind === 'file');
-          const senderObj = msg.senderAgentId ? agents.find((a) => a.id === msg.senderAgentId) : null;
+          const senderObj = msg.senderAgentId ? agentsById.get(msg.senderAgentId) ?? null : null;
 
           return (
             <div
@@ -1641,28 +1624,10 @@ export function OperationsConsole({
                         type="button"
                         data-testid={`edit-resend-btn-${msg.id}`}
                         onClick={() => {
-                          setDraft(msg.contentMd ?? '');
                           const existingAtts = Array.isArray(msg.metadata?.attachments)
                             ? (msg.metadata.attachments as MessageAttachmentRecord[])
                             : [];
-                          if (existingAtts.length > 0) {
-                            setPendingItems(
-                              existingAtts.map((att) => ({
-                                localId: `reuse-${att.id}-${Date.now()}`,
-                                kind: att.kind,
-                                filename: att.filename,
-                                mimeType: att.mimeType,
-                                sizeBytes: att.sizeBytes,
-                                previewUrl:
-                                  att.kind === 'image'
-                                    ? `/api/attachments/${encodeURIComponent(att.id)}/content`
-                                    : undefined,
-                                status: 'ready',
-                                uploaded: att,
-                              })),
-                            );
-                          }
-                          composerInputRef.current?.focus();
+                          composerRef.current?.loadDraft(msg.contentMd ?? '', existingAtts);
                         }}
                         className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded border cursor-pointer cc-hover-surface transition-opacity"
                         style={{
@@ -1791,6 +1756,7 @@ export function OperationsConsole({
                 return (
                   <AgentActivityBox
                     mode="completed"
+                    messageId={msg.id}
                     modelUsed={msg.modelUsed}
                     steps={boxSteps}
                     summary={activitySummary}
@@ -1800,11 +1766,7 @@ export function OperationsConsole({
               })()}
 
               {msg.contentMd.trim() && (
-                <div className="markdown-body">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                    {msg.contentMd}
-                  </ReactMarkdown>
-                </div>
+                <MemoizedMarkdown content={msg.contentMd} />
               )}
             </div>
           );
@@ -1857,13 +1819,7 @@ export function OperationsConsole({
               verboseMode={verboseMode}
               onToggleVerboseMode={onToggleVerboseMode}
             />
-            {streaming.text && (
-              <div className="markdown-body">
-                <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                  {streaming.text}
-                </ReactMarkdown>
-              </div>
-            )}
+            {streaming.text && <MemoizedMarkdown content={streaming.text} />}
           </div>
         )}
 
@@ -1981,510 +1937,33 @@ export function OperationsConsole({
           </div>
         )}
 
-        {/* Active Teach a Task Recording Status Bar */}
-        {activeTeachRecording && (
-          <div
-            className="px-3 py-2 border control-radius flex flex-wrap items-center justify-between gap-2 text-xs"
-            style={{
-              backgroundColor: 'var(--status-danger-bg)',
-              borderColor: 'var(--status-danger)',
-            }}
-          >
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <span className="w-2.5 h-2.5 rounded-full pip-awaiting shrink-0" />
-              <span className="font-mono-tech text-[10.5px] font-semibold shrink-0" style={{ color: 'var(--status-danger-text)' }}>
-                RECORDING:
-              </span>
-              <input
-                value={teachNameDraft}
-                onChange={(e) => setTeachNameDraft(e.target.value)}
-                aria-label="Workflow recording name"
-                className="min-w-[120px] flex-1 max-w-[220px] px-1.5 py-0.5 border font-mono-tech text-[10.5px] outline-none"
-                style={{
-                  backgroundColor: 'var(--bg-input)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
-              />
-              <span
-                className="px-1.5 py-0.5 border font-mono-tech text-[10px] shrink-0"
-                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
-              >
-                {activeTeachRecording.steps.length} step{activeTeachRecording.steps.length === 1 ? '' : 's'}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={teachBusy}
-                onClick={() => {
-                  setTeachBusy(true);
-                  void onStopTeach(activeTeachRecording.id, teachNameDraft.trim() || activeTeachRecording.name)
-                    .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
-                    .finally(() => setTeachBusy(false));
-                }}
-                className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
-                style={{
-                  backgroundColor: 'var(--accent-bg-strong)',
-                  borderColor: 'var(--accent-primary)',
-                  color: 'var(--accent-primary)',
-                }}
-              >
-                <Square className="w-2.5 h-2.5 fill-current" />
-                STOP &amp; DRAFT SKILL/ROUTINE
-              </button>
-              <button
-                type="button"
-                disabled={teachBusy}
-                onClick={() => {
-                  setTeachBusy(true);
-                  void onCancelTeach(activeTeachRecording.id)
-                    .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
-                    .finally(() => setTeachBusy(false));
-                }}
-                className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
-                style={{
-                  borderColor: 'var(--status-danger)',
-                  color: 'var(--status-danger-text)',
-                }}
-              >
-                CANCEL
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Validation / Upload Error Notice */}
-        {attachError && (
-          <div
-            className="px-3 py-1.5 border control-radius flex items-center justify-between gap-2 text-[11px]"
-            style={{
-              backgroundColor: 'var(--status-danger-bg)',
-              borderColor: 'var(--status-danger)',
-              color: 'var(--status-danger-text)',
-            }}
-          >
-            <span>{attachError}</span>
-            <button
-              type="button"
-              onClick={() => setAttachError(null)}
-              aria-label="Dismiss attachment error"
-              className="p-0.5 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-        {/* Non-Blocking Non-Vision Model Notice */}
-        {showNonVisionNotice && (
-          <div
-            className="px-3 py-1.5 border control-radius flex items-center gap-2 text-[11px]"
-            style={{
-              backgroundColor: 'var(--accent-bg)',
-              borderColor: 'var(--border-default)',
-              color: 'var(--accent-primary)',
-            }}
-          >
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              <strong>{provider?.name}</strong> is not marked vision-capable. Attached images will still be saved in this agent&apos;s workspace and passed by path.
-            </span>
-          </div>
-        )}
-
-        {/* Pending Attachments Tray */}
-        {pendingItems.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2" data-testid="pending-attachments-tray">
-            {pendingItems.map((item) =>
-              item.kind === 'image' ? (
-                <div
-                  key={item.localId}
-                  title={`${item.filename} (${formatBytes(item.sizeBytes)})`}
-                  className="relative w-14 h-14 border control-radius overflow-hidden shrink-0 bg-black/30"
-                  style={{
-                    borderColor:
-                      item.status === 'error'
-                        ? 'var(--status-danger)'
-                        : item.status === 'uploading'
-                          ? 'var(--accent-primary)'
-                          : 'var(--border-default)',
-                  }}
-                >
-                  {item.previewUrl && (
-                    <img
-                      src={item.previewUrl}
-                      alt={item.filename}
-                      className={`w-full h-full object-cover ${item.status === 'uploading' ? 'opacity-50' : ''}`}
-                    />
-                  )}
-                  {item.status === 'uploading' && (
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/40">
-                      <Loader2 className="w-4 h-4 animate-spin" style={{ color: 'var(--accent-primary)' }} />
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => removePendingItem(item.localId)}
-                    aria-label={`Remove ${item.filename}`}
-                    title={`Remove ${item.filename}`}
-                    className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/80 flex items-center justify-center cursor-pointer"
-                    style={{ color: '#fff' }}
-                  >
-                    <X className="w-2.5 h-2.5" />
-                  </button>
-                </div>
-              ) : (
-                <div
-                  key={item.localId}
-                  className="inline-flex items-center gap-2 px-2.5 py-1.5 border control-radius max-w-[260px]"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    borderColor:
-                      item.status === 'error'
-                        ? 'var(--status-danger)'
-                        : item.status === 'uploading'
-                          ? 'var(--accent-primary)'
-                          : 'var(--border-default)',
-                  }}
-                >
-                  {item.status === 'uploading' ? (
-                    <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" style={{ color: 'var(--accent-primary)' }} />
-                  ) : (
-                    <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[11px] font-medium truncate" style={{ color: 'var(--text-primary)' }} title={item.filename}>
-                      {item.filename}
-                    </div>
-                    <div className="font-mono-tech text-[9.5px]" style={{ color: item.status === 'error' ? 'var(--status-danger-text)' : 'var(--text-muted)' }}>
-                      {item.status === 'error' ? 'Upload failed' : formatBytes(item.sizeBytes)}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => removePendingItem(item.localId)}
-                    aria-label={`Remove ${item.filename}`}
-                    className="p-0.5 cursor-pointer shrink-0"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-              ),
-            )}
-          </div>
-        )}
-
-        {/* Pending Queue Tray (#19) */}
-        {queuedMessages.length > 0 && (
-          <div
-            data-testid="pending-queue-tray"
-            className="p-2 border control-radius space-y-1.5"
-            style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-default)' }}
-          >
-            <div className="flex items-center justify-between gap-2 font-mono-tech text-[9.5px]">
-              <span style={{ color: 'var(--accent-primary)' }}>
-                PENDING QUEUE ({queuedMessages.length})
-              </span>
-              <span style={{ color: 'var(--text-muted)' }}>
-                STEER injects before next tool step, or runs next with priority on native-loop providers
-              </span>
-            </div>
-            <div className="space-y-1 max-h-36 overflow-y-auto">
-              {queuedMessages.map((q, idx) => {
-                const isEditing = editingQueueId === q.id;
-                const isSteer = q.mode === 'steer';
-                return (
-                  <div
-                    key={q.id}
-                    className="flex items-center gap-2 px-2 py-1.5 border control-radius text-[11px]"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      borderColor: isSteer ? '#f59e0b' : 'var(--border-subtle)',
-                    }}
-                  >
-                    <span
-                      className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 border font-mono-tech text-[8.5px] font-semibold uppercase"
-                      style={{
-                        borderColor: isSteer ? '#f59e0b' : 'var(--border-subtle)',
-                        color: isSteer ? '#fbbf24' : 'var(--text-muted)',
-                      }}
-                    >
-                      {isSteer ? <Zap className="w-2.5 h-2.5" /> : <Clock className="w-2.5 h-2.5" />}
-                      {isSteer ? 'STEER' : 'QUEUE'}
-                    </span>
-                    {isEditing ? (
-                      <input
-                        value={editingQueueDraft}
-                        onChange={(e) => setEditingQueueDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && editingQueueDraft.trim()) {
-                            void onUpdateQueuedMessage?.(q.id, { content: editingQueueDraft.trim() });
-                            setEditingQueueId(null);
-                          } else if (e.key === 'Escape') {
-                            setEditingQueueId(null);
-                          }
-                        }}
-                        className="flex-1 min-w-0 px-1.5 py-0.5 border bg-transparent outline-none text-[11px]"
-                        style={{ borderColor: 'var(--accent-primary)', color: 'var(--text-primary)' }}
-                        autoFocus
-                      />
-                    ) : (
-                      <span className="flex-1 min-w-0 truncate" style={{ color: 'var(--text-primary)' }}>
-                        {q.content}
-                      </span>
-                    )}
-                    <div className="shrink-0 flex items-center gap-0.5">
-                      {isEditing ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (editingQueueDraft.trim()) {
-                              void onUpdateQueuedMessage?.(q.id, { content: editingQueueDraft.trim() });
-                            }
-                            setEditingQueueId(null);
-                          }}
-                          className="p-1 cursor-pointer"
-                          style={{ color: 'var(--status-success)' }}
-                          title="Save edit"
-                        >
-                          <Check className="w-3 h-3" />
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingQueueId(q.id);
-                            setEditingQueueDraft(q.content);
-                          }}
-                          className="p-1 cursor-pointer"
-                          style={{ color: 'var(--text-muted)' }}
-                          title="Edit queued message"
-                        >
-                          <Pencil className="w-3 h-3" />
-                        </button>
-                      )}
-                      {onUpdateQueuedMessage && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => void onUpdateQueuedMessage(q.id, { direction: 'up' })}
-                            className="p-1 cursor-pointer disabled:opacity-30"
-                            style={{ color: 'var(--text-muted)' }}
-                            title="Move up"
-                          >
-                            <ArrowUp className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === queuedMessages.length - 1}
-                            onClick={() => void onUpdateQueuedMessage(q.id, { direction: 'down' })}
-                            className="p-1 cursor-pointer disabled:opacity-30"
-                            style={{ color: 'var(--text-muted)' }}
-                            title="Move down"
-                          >
-                            <ArrowDown className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void onUpdateQueuedMessage(q.id, { mode: isSteer ? 'queue' : 'steer' })
-                            }
-                            className="px-1.5 py-0.5 border font-mono-tech text-[8.5px] cursor-pointer"
-                            style={{
-                              borderColor: 'var(--border-subtle)',
-                              color: isSteer ? 'var(--text-muted)' : '#fbbf24',
-                            }}
-                            title={isSteer ? 'Demote to queue' : 'Promote to mid-run steer'}
-                          >
-                            {isSteer ? 'Demote' : 'Steer'}
-                          </button>
-                        </>
-                      )}
-                      {onRemoveQueuedMessage && (
-                        <button
-                          type="button"
-                          onClick={() => void onRemoveQueuedMessage(q.id)}
-                          className="p-1 cursor-pointer"
-                          style={{ color: 'var(--status-danger)' }}
-                          title="Remove from queue"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* Floating Composer Card */}
-        <div
-          className="rounded-2xl border p-2.5 transition-all focus-within:border-[var(--border-focus)]"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            borderColor: 'var(--border-default)',
-            boxShadow: 'var(--shadow-composer)',
-          }}
-        >
-        <div className="flex items-end gap-2">
-          <ComposerActionMenu
-            disabled={teachBusy}
-            onInsertImage={() => imageInputRef.current?.click()}
-            onInsertFile={() => fileInputRef.current?.click()}
-            onTeachTask={handleStartTeachClick}
-          />
-          <textarea
-            ref={composerInputRef}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onPaste={handlePaste}
-            spellCheck={spellCheckEnabled}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-                e.preventDefault();
-                void handleSubmit(turnActive ? 'queue' : undefined);
-              } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                void handleSubmit(turnActive ? 'steer' : undefined);
-              }
-            }}
-            rows={1}
-            placeholder={
-              turnActive
-                ? `${agent.name} is working… Enter to queue, Ctrl+Enter to steer`
-                : `Message ${agent.name}…`
-            }
-            className="flex-1 min-w-0 min-h-[44px] max-h-[200px] bg-transparent resize-none outline-none text-[14px] leading-relaxed px-1.5 py-2"
-            style={{ color: 'var(--text-primary)', boxShadow: 'none' }}
-          />
-          {turnActive && draft.trim().length === 0 && pendingItems.length === 0 && activeJob ? (
-            <button
-              type="button"
-              onClick={() => onCancelJob(activeJob.id)}
-              className="shrink-0 h-8 flex items-center gap-1.5 px-3 rounded-lg border text-[12px] font-medium cursor-pointer hover:brightness-110"
-              style={{
-                backgroundColor: 'var(--status-danger-bg)',
-                borderColor: 'rgba(244,63,94,0.4)',
-                color: 'var(--status-danger-text)',
-              }}
-            >
-              <Square className="w-3 h-3 fill-current" />
-              Stop
-            </button>
-          ) : turnActive && onQueueOrSteer ? (
-            <div className="shrink-0 flex items-center gap-1.5">
-              {activeJob && (
-                <button
-                  type="button"
-                  onClick={() => onCancelJob(activeJob.id)}
-                  className="w-8 h-8 flex items-center justify-center rounded-lg border cursor-pointer hover:brightness-110"
-                  style={{
-                    backgroundColor: 'var(--status-danger-bg)',
-                    borderColor: 'rgba(244,63,94,0.4)',
-                    color: 'var(--status-danger-text)',
-                  }}
-                  title="Stop current run"
-                >
-                  <Square className="w-3 h-3 fill-current" />
-                </button>
-              )}
-              <button
-                type="button"
-                data-testid="composer-queue-btn"
-                onClick={() => void handleSubmit('queue')}
-                disabled={!canSend}
-                className="h-8 flex items-center gap-1 px-2.5 rounded-lg border text-[12px] font-medium cursor-pointer disabled:opacity-40 hover:brightness-110"
-                style={{
-                  backgroundColor: 'var(--accent-bg)',
-                  borderColor: 'var(--border-focus)',
-                  color: 'var(--accent-primary)',
-                }}
-                title="Queue message to run after the current turn completes"
-              >
-                <Clock className="w-3 h-3" />
-                Queue
-              </button>
-              <button
-                type="button"
-                data-testid="composer-steer-btn"
-                onClick={() => void handleSubmit('steer')}
-                disabled={!canSend}
-                className="h-8 flex items-center gap-1 px-2.5 rounded-lg border text-[12px] font-medium cursor-pointer disabled:opacity-40 hover:brightness-110"
-                style={{
-                  backgroundColor: 'var(--status-warning-bg)',
-                  borderColor: 'var(--status-warning-border)',
-                  color: 'var(--status-warning-text)',
-                }}
-                title="Inject before next tool step, or run next with priority on native-loop providers"
-              >
-                <Zap className="w-3 h-3" />
-                Steer
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void handleSubmit()}
-              disabled={!canSend}
-              className="shrink-0 h-8 flex items-center gap-1.5 px-3.5 rounded-lg text-[12.5px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:brightness-110 transition-all"
-              style={{
-                backgroundColor: canSend ? 'var(--accent-primary)' : 'var(--bg-panel)',
-                color: canSend ? '#090a0d' : 'var(--text-muted)',
-              }}
-            >
-              {hasUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-              Send
-            </button>
-          )}
-        </div>
-        </div>
-
-        {/* Subtle Composer Footer: Verbose Mode + Per-Agent Approval Mode on Right Side */}
-        {agent && (onSetAgentApprovalMode || onToggleVerboseMode) && (
-          <div
-            data-testid="composer-footer-bar"
-            className="flex items-center justify-between gap-2 pt-0.5 px-1"
-          >
-            <span className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
-              Enter to send · Shift+Enter for newline
-            </span>
-            <div className="flex items-center gap-2 shrink-0">
-              {onToggleVerboseMode && (
-                <button
-                  type="button"
-                  data-testid="verbose-mode-toggle"
-                  aria-pressed={verboseMode}
-                  onClick={onToggleVerboseMode}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 border rounded-md text-[11px] font-medium cursor-pointer cc-hover-surface"
-                  style={{
-                    backgroundColor: verboseMode ? 'var(--accent-bg)' : 'transparent',
-                    borderColor: verboseMode ? 'var(--border-focus)' : 'var(--border-subtle)',
-                    color: verboseMode ? 'var(--accent-primary)' : 'var(--text-muted)',
-                  }}
-                  title="Verbose Mode auto-expands live activity and shows raw reasoning, tool args, outputs, and verdicts"
-                >
-                  {verboseMode ? 'Verbose: On' : 'Verbose: Off'}
-                </button>
-              )}
-              {onSetAgentApprovalMode && (
-                <ApprovalModeSwitcher
-                  agentId={agent.id}
-                  agentName={agent.name}
-                  mode={agent.approvalMode ?? 'inherit_global'}
-                  globalDefault={globalDefaultApprovalMode}
-                  deploymentProfile={agent.deploymentProfile ?? 'personal'}
-                  onChange={onSetAgentApprovalMode}
-                />
-              )}
-            </div>
-          </div>
-        )}
+        <ChatComposer
+          ref={composerRef}
+          agent={agent}
+          activeChannelId={activeChannelId}
+          provider={provider}
+          activeJob={activeJob}
+          turnActive={turnActive}
+          sending={sending}
+          spellCheckEnabled={spellCheckEnabled}
+          activeTeachRecording={activeTeachRecording}
+          queuedMessages={queuedMessages}
+          globalDefaultApprovalMode={globalDefaultApprovalMode}
+          verboseMode={verboseMode}
+          onSendMessage={onSendMessage}
+          onQueueOrSteer={onQueueOrSteer}
+          onUpdateQueuedMessage={onUpdateQueuedMessage}
+          onRemoveQueuedMessage={onRemoveQueuedMessage}
+          onCancelJob={onCancelJob}
+          onStartTeach={onStartTeach}
+          onStopTeach={onStopTeach}
+          onCancelTeach={onCancelTeach}
+          onToggleVerboseMode={onToggleVerboseMode}
+          onSetAgentApprovalMode={onSetAgentApprovalMode}
+          onOpenImagePicker={() => imageInputRef.current?.click()}
+          onOpenFilePicker={() => fileInputRef.current?.click()}
+          onUserSubmitScroll={() => { isNearBottomRef.current = true; }}
+        />
       </div>
       </div>
 
@@ -2494,4 +1973,4 @@ export function OperationsConsole({
       />
     </main>
   );
-}
+});

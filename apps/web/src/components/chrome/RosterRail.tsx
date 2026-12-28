@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import type { AgentRecord, ChannelWithMembers, DashboardRecord, ProviderKind, ProviderRecord } from '@command-center/shared';
 import {
   BarChart3,
@@ -77,7 +77,7 @@ interface RosterRailProps {
   onCloseMobile: () => void;
 }
 
-export function RosterRail({
+export const RosterRail = memo(function RosterRail({
   agents,
   channels,
   dashboards,
@@ -764,4 +764,4 @@ export function RosterRail({
       )}
     </>
   );
-}
+});

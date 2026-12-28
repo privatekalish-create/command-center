@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type {
   AgentBrainSnapshot,
   AgentRecord,
@@ -86,7 +86,7 @@ const SOUL_PRESETS = [
   },
 ];
 
-export function IntelDrawer({
+export const IntelDrawer = memo(function IntelDrawer({
   open,
   activeTab,
   onTabChange,
@@ -1181,4 +1181,4 @@ export function IntelDrawer({
       )}
     </>
   );
-}
+});

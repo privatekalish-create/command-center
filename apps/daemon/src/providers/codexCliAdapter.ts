@@ -209,12 +209,24 @@ export class CodexCliAdapter implements ModelProviderAdapter {
               emittedText = true;
               yield { type: 'text_delta', text: ev.text };
             } else if (ev.type === 'turn.completed') {
-              const usage = ev.usage as { input_tokens?: number; output_tokens?: number } | undefined;
+              const usage = ev.usage as
+                | {
+                    input_tokens?: number;
+                    output_tokens?: number;
+                    cached_input_tokens?: number;
+                    reasoning_output_tokens?: number;
+                  }
+                | undefined;
               if (usage) {
                 yield {
                   type: 'usage',
                   inputTokens: usage.input_tokens,
                   outputTokens: usage.output_tokens,
+                  cachedTokens: usage.cached_input_tokens,
+                  reasoningTokens: usage.reasoning_output_tokens,
+                  cachedIncludedInInput: true,
+                  reasoningIncludedInOutput: true,
+                  scope: 'turn_total',
                   model,
                 };
               }

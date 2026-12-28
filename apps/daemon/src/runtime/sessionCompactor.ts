@@ -70,6 +70,12 @@ export function sliceUncompactedMessages(
 export interface EstimateSessionTokensOptions {
   stepsByMessageId?: Map<string, MessageActivityStep[]>;
   systemBaselineTokens?: number;
+  /**
+   * Only count historical `message_steps` payloads when a live, un-invalidated
+   * persistent ACP subprocess still holds them in memory. Stateless API adapters
+   * and freshly compacted sessions only resend `contentMd` + recent images.
+   */
+  includeHistoricalSteps?: boolean;
 }
 
 export function estimateSessionTokens(
@@ -79,39 +85,59 @@ export function estimateSessionTokens(
 ): number {
   let chars = compactedSummary ? compactedSummary.length : 0;
   let imageTokens = 0;
+  const includeSteps = opts?.includeHistoricalSteps === true;
+
+  // Match orchestrator image window: only images in the last 3 user messages carrying images, capped at 8
+  const eligibleImageMsgIds = new Set(
+    uncompactedMessages
+      .filter(
+        (m) =>
+          m.senderType === 'user' &&
+          Array.isArray(m.metadata?.attachments) &&
+          (m.metadata.attachments as MessageAttachmentRecord[]).some((a) => a.kind === 'image'),
+      )
+      .slice(-3)
+      .map((m) => m.id),
+  );
+  let remainingImages = 8;
 
   for (const m of uncompactedMessages) {
     chars += (m.contentMd ?? '').length;
 
-    const reasoningMetaLen = typeof m.metadata?.reasoning === 'string' ? m.metadata.reasoning.length : 0;
-    const steps =
-      opts?.stepsByMessageId?.get(m.id) ??
-      (Array.isArray(m.metadata?.activitySteps) ? (m.metadata.activitySteps as MessageActivityStep[]) : []);
-    if (steps.length > 0) {
-      let stepReasoningLen = 0;
-      for (const st of steps) {
-        if (st.inputArgs) {
-          try {
-            chars += JSON.stringify(st.inputArgs).length;
-          } catch {
-            // ignore
+    if (includeSteps) {
+      const reasoningMetaLen = typeof m.metadata?.reasoning === 'string' ? m.metadata.reasoning.length : 0;
+      const steps =
+        opts?.stepsByMessageId?.get(m.id) ??
+        (Array.isArray(m.metadata?.activitySteps) ? (m.metadata.activitySteps as MessageActivityStep[]) : []);
+      if (steps.length > 0) {
+        let stepReasoningLen = 0;
+        for (const st of steps) {
+          if (st.inputArgs) {
+            try {
+              chars += JSON.stringify(st.inputArgs).length;
+            } catch {
+              // ignore
+            }
           }
+          if (st.outputText) chars += st.outputText.length;
+          if (st.reasoningText) stepReasoningLen += st.reasoningText.length;
         }
-        if (st.outputText) chars += st.outputText.length;
-        if (st.reasoningText) stepReasoningLen += st.reasoningText.length;
-      }
-      chars += Math.max(reasoningMetaLen, stepReasoningLen);
-    } else {
-      chars += reasoningMetaLen;
-      if (Array.isArray(m.metadata?.toolSteps)) {
-        chars += m.metadata.toolSteps.length * TOOL_STEP_FALLBACK_CHARS;
+        chars += Math.max(reasoningMetaLen, stepReasoningLen);
+      } else {
+        chars += reasoningMetaLen;
+        if (Array.isArray(m.metadata?.toolSteps)) {
+          chars += m.metadata.toolSteps.length * TOOL_STEP_FALLBACK_CHARS;
+        }
       }
     }
 
     if (Array.isArray(m.metadata?.attachments)) {
       for (const att of m.metadata.attachments as MessageAttachmentRecord[]) {
         if (att.kind === 'image') {
-          imageTokens += IMAGE_EST_TOKENS;
+          if (eligibleImageMsgIds.has(m.id) && remainingImages > 0) {
+            imageTokens += IMAGE_EST_TOKENS;
+            remainingImages -= 1;
+          }
         } else {
           chars += att.textPreview ? att.textPreview.length : Math.min(Number(att.sizeBytes ?? 0), 8_000);
         }
@@ -126,6 +152,7 @@ export function estimateSessionTokens(
 export function estimateAgentSystemBaselineTokens(
   store: CommandCenterStore,
   agent: AgentRecord,
+  router?: ModelRouter,
 ): number {
   let chars = 0;
   try {
@@ -136,9 +163,14 @@ export function estimateAgentSystemBaselineTokens(
   } catch {
     // ignore if unavailable
   }
+  const provider = agent.primaryProviderId ? store.getProvider(agent.primaryProviderId) : null;
+  const adapter = provider ? router?.getAdapter(provider.id) : undefined;
+  const supportsTools = adapter ? adapter.capabilities.supportsTools !== false : true;
+  const isAcp = provider?.kind === 'google_acp';
   const policy = normalizeAgentToolPolicy(agent.toolPolicy);
   const toolCount = Array.isArray(policy.allowedBuiltInTools) ? policy.allowedBuiltInTools.length : 0;
-  return SYSTEM_BASE_FRAMING_TOKENS + Math.ceil(chars / 4) + toolCount * TOOL_SCHEMA_TOKENS_EACH;
+  const perToolTokens = !supportsTools ? 0 : isAcp ? 35 : TOOL_SCHEMA_TOKENS_EACH;
+  return SYSTEM_BASE_FRAMING_TOKENS + Math.ceil(chars / 4) + toolCount * perToolTokens;
 }
 
 function truncateLine(text: string, maxLen: number): string {
@@ -162,9 +194,9 @@ export function buildStructuredCompactionSummary(params: {
   }
 
   if (params.priorSummary?.trim()) {
-    // Strip any previously nested "### Prior Compacted Context" headers so summaries stay flat
+    // Strip ALL previously nested "### Prior Compacted Context" headers globally (inline or line-start)
     const flattenedPrior = params.priorSummary
-      .replace(/(?:^|\n)#{1,4}\s*Prior Compacted Context\s*\n?/gi, '\n')
+      .replace(/#{1,4}\s*Prior Compacted Context\s*:?\s*/gi, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     if (flattenedPrior) {
@@ -262,20 +294,25 @@ export function computeAgentContextUsage(
   const { isLocal, maxContextTokens: providerCtx } = resolveAgentContextWindow(store, agent, router);
   const effective = resolveEffectiveCompactionPolicy(agent, settings, isLocal);
   const session = sessionOverride ?? store.ensureActiveSessionForAgent(agent.id);
-  const allMessages = store.listMessagesForSession(session.channelId, session.id, 500);
+  const allMessages = store.listMessagesForSession(session.channelId, session.id, 500, { includeSteps: false });
   const conversational = allMessages.filter((m) => m.senderType === 'user' || m.senderType === 'agent');
   const systemMessageCount = allMessages.length - conversational.length;
   const uncompacted = sliceUncompactedMessages(allMessages, session.compactedUpToMsgId);
   const compactedMessageCount = Math.max(0, conversational.length - uncompacted.length);
 
   const hasContext = uncompacted.length > 0 || Boolean(session.compactedSummary);
-  const stepsByMessageId = hasContext
+  const includeHistoricalSteps = hasContext && Boolean(router?.hasActivePersistentSession(agent.id));
+  const stepsByMessageId = includeHistoricalSteps
     ? store.listMessageStepsByMessageIds(uncompacted.map((m) => m.id))
     : new Map<string, MessageActivityStep[]>();
-  const systemBaselineTokens = hasContext ? estimateAgentSystemBaselineTokens(store, agent) : 0;
+  const systemBaselineTokens = hasContext ? estimateAgentSystemBaselineTokens(store, agent, router) : 0;
   const compactedSummaryTokens = session.compactedSummary ? Math.ceil(session.compactedSummary.length / 4) : 0;
   const messagesAndMediaTokens = hasContext
-    ? estimateSessionTokens(uncompacted, null, { stepsByMessageId, systemBaselineTokens: 0 })
+    ? estimateSessionTokens(uncompacted, null, {
+        stepsByMessageId,
+        systemBaselineTokens: 0,
+        includeHistoricalSteps,
+      })
     : 0;
   const estimatedTokens = hasContext
     ? systemBaselineTokens + compactedSummaryTokens + messagesAndMediaTokens
@@ -362,9 +399,13 @@ export async function compactActiveSession(params: {
   const { isLocal } = resolveAgentContextWindow(store, agent, router);
   const effective = resolveEffectiveCompactionPolicy(agent, settings, isLocal);
   const session = store.ensureActiveSessionForAgent(agent.id);
-  const allMessages = store.listMessagesForSession(session.channelId, session.id, 500);
+  const allMessages = store.listMessagesForSession(session.channelId, session.id, 500, { includeSteps: false });
   const uncompacted = sliceUncompactedMessages(allMessages, session.compactedUpToMsgId);
-  const beforeTokens = estimateSessionTokens(uncompacted, session.compactedSummary);
+  const baselineTokens = estimateAgentSystemBaselineTokens(store, agent, router);
+  const beforeTokens = estimateSessionTokens(uncompacted, session.compactedSummary, {
+    systemBaselineTokens: baselineTokens,
+    includeHistoricalSteps: false,
+  });
 
   const source = params.source ?? 'manual';
   const defaultKeep =
@@ -409,7 +450,10 @@ export async function compactActiveSession(params: {
   // Reset pooled provider/ACP sessions so the next turn starts cleanly from the compacted summary
   await router.invalidateAgentSessions(agentId);
 
-  const afterTokens = estimateSessionTokens(kept, summary);
+  const afterTokens = estimateSessionTokens(kept, summary, {
+    systemBaselineTokens: baselineTokens,
+    includeHistoricalSteps: false,
+  });
   const receiptMsg = store.createMessage({
     channelId: session.channelId,
     sessionId: session.id,

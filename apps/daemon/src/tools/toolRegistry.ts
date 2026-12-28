@@ -31,7 +31,13 @@ import { classifyToolRisk } from '../safety/riskClassifier.js';
 import { wrapUntrustedOutput } from '../safety/untrustedData.js';
 import type { SecretRedactor } from '../vault/secretRedactor.js';
 import type { VaultService } from '../vault/vaultService.js';
-import { BUILTIN_TOOL_CATALOG, executeBuiltInTool, getBuiltInToolMeta, type DelegateTaskHandler } from './builtinTools.js';
+import {
+  BUILTIN_TOOL_CATALOG,
+  executeBuiltInTool,
+  getBuiltInToolMeta,
+  type DelegateTaskHandler,
+  type InboxWakeHandler,
+} from './builtinTools.js';
 
 export interface ToolExecutionOutcome {
   output: string;
@@ -49,6 +55,8 @@ export interface ToolExecutionOutcome {
 }
 
 export class ToolRegistry {
+  private defaultInboxWakeHandler?: InboxWakeHandler;
+
   constructor(
     private readonly store: CommandCenterStore,
     private readonly workspaces: WorkspaceManager,
@@ -65,6 +73,10 @@ export class ToolRegistry {
     private readonly sandboxRegistry?: SandboxRegistry,
     private readonly composioService?: ComposioService,
   ) {}
+
+  setDefaultInboxWakeHandler(handler: InboxWakeHandler): void {
+    this.defaultInboxWakeHandler = handler;
+  }
 
   private scrub(text: string): string {
     return this.redactor ? this.redactor.redact(text) : text;
@@ -147,6 +159,7 @@ export class ToolRegistry {
     turnTainted: boolean;
     signal: AbortSignal;
     onDelegateTask?: DelegateTaskHandler;
+    onInboxMessageSent?: InboxWakeHandler;
     activityCallbacks?: {
       onStart?: (info: { callId: string; toolName: string; source: 'builtin' | 'mcp'; args: Record<string, unknown> }) => void;
       onApprovalWait?: (info: {
@@ -161,7 +174,18 @@ export class ToolRegistry {
     };
   }): Promise<ToolExecutionOutcome> {
     const startedAt = Date.now();
-    const { agent, jobId, channelId, callId, qualifiedName, turnTainted, signal, onDelegateTask, activityCallbacks } = params;
+    const {
+      agent,
+      jobId,
+      channelId,
+      callId,
+      qualifiedName,
+      turnTainted,
+      signal,
+      onDelegateTask,
+      onInboxMessageSent,
+      activityCallbacks,
+    } = params;
     const args = params.args && typeof params.args === 'object' && !Array.isArray(params.args) ? params.args : {};
 
     const builtIn = getBuiltInToolMeta(qualifiedName);
@@ -215,7 +239,7 @@ export class ToolRegistry {
     const mcpServer = !builtIn ? this.store.getMcpServer(mcpResolved!.serverId) : null;
     const binding = mcpServer ? this.store.getAgentMcpBinding(agent.id, mcpServer.id) : null;
     let riskTier: RiskTier = builtIn
-      ? builtIn.riskTier
+      ? classifyToolRisk(builtIn.name, builtIn.description)
       : mcpServer?.discoveredTools.find((t) => t.name === rawToolName)?.inferredRiskTier ??
         classifyToolRisk(rawToolName);
     let browserTargetBenign = false;
@@ -711,6 +735,7 @@ export class ToolRegistry {
           redactor: this.redactor,
           router: this.router,
           composioService: this.composioService,
+          onInboxMessageSent: onInboxMessageSent ?? this.defaultInboxWakeHandler,
         });
         rawOutput = res.output;
         isTainted = res.tainted;

@@ -757,6 +757,7 @@ export const CreateAgentInputSchema = z.object({
   deploymentProfile: DeploymentProfileSchema.optional(),
   createIsolatedBrowser: z.boolean().default(true),
   autoApproveBenignBrowserClicks: z.boolean().default(false),
+  maxToolSteps: z.number().int().min(1).max(100).optional(),
   environment: AgentEnvironmentConfigSchema.optional(),
   contextCompaction: z
     .object({
@@ -1147,7 +1148,7 @@ export const AgentToolPolicySchema = z.object({
   ]),
   autoApproveWorkspaceWrites: z.boolean().default(false),
   autoApproveBenignBrowserClicks: z.boolean().default(false),
-  maxToolSteps: z.number().int().min(1).max(50).default(20),
+  maxToolSteps: z.number().int().min(1).max(100).default(20),
   contextCompaction: AgentContextCompactionPolicySchema.optional(),
   environment: AgentEnvironmentConfigSchema.optional(),
 });
@@ -1538,6 +1539,14 @@ export const CreateChannelInputSchema = z.object({
   maxHandoffHops: z.number().int().min(1).max(10).default(4),
 });
 export type CreateChannelInput = z.infer<typeof CreateChannelInputSchema>;
+
+export const UpdateChannelInputSchema = z.object({
+  name: z.string().min(1).max(80).optional(),
+  coordinatorAgentId: z.string().min(1).optional(),
+  memberAgentIds: z.array(z.string().min(1)).min(1).optional(),
+  maxHandoffHops: z.number().int().min(1).max(10).optional(),
+});
+export type UpdateChannelInput = z.infer<typeof UpdateChannelInputSchema>;
 
 export interface ChannelWithMembers extends ChannelRecord {
   memberAgentIds: string[];
@@ -2301,6 +2310,9 @@ export type SseEvent =
   | { type: 'teach_recording_updated'; data: TeachRecordingRecord }
   | { type: 'teach_recording_removed'; data: { recordingId: string; agentId: string } }
   | { type: 'channel_created'; data: ChannelWithMembers }
+  | { type: 'channel_updated'; data: ChannelWithMembers }
+  | { type: 'channel_deleted'; data: { channelId: string } }
+  | { type: 'channel_cleared'; data: { channelId: string; deletedCount: number } }
   | { type: 'dashboard_updated'; data: DashboardRecord }
   | { type: 'dashboard_deleted'; data: { dashboardId: string } }
   | { type: 'table_updated'; data: { tableId: string; tableSlug: string } }
@@ -2339,6 +2351,15 @@ export type SseEvent =
   | { type: 'feedback_created'; data: FeedbackReportRecord }
   | { type: 'feedback_updated'; data: FeedbackReportRecord }
   | { type: 'feedback_deleted'; data: { id: string } }
+  | {
+      type: 'agent_inbox_updated';
+      data: {
+        toAgentId: string;
+        fromAgentId: string;
+        messageId: string;
+        unreadCount: number;
+      };
+    }
   | { type: 'error'; data: { channelId?: string; jobId?: string; agentId?: string; providerId?: string; code: string; message: string } };
 
 // ============================================================================
@@ -2375,23 +2396,68 @@ export type ApprovalStrictness = z.infer<typeof ApprovalStrictnessSchema>;
 export const LogVerbositySchema = z.enum(['error', 'warn', 'info', 'debug']);
 export type LogVerbosity = z.infer<typeof LogVerbositySchema>;
 
+export const ACCENT_PRESET_IDS = [
+  'slate-blue',
+  'emerald',
+  'amber',
+  'crimson',
+  'violet',
+  'neutral',
+] as const;
+export const AccentPresetIdSchema = z.enum([...ACCENT_PRESET_IDS, 'custom']);
+export type AccentPresetId = z.infer<typeof AccentPresetIdSchema>;
+
+export const BACKGROUND_PRESET_IDS = [
+  'subtle-grid',
+  'radial-aurora',
+  'dot-matrix',
+  'horizon-glow',
+  'blueprint-mesh',
+] as const;
+export const BackgroundPresetIdSchema = z.enum(BACKGROUND_PRESET_IDS);
+export type BackgroundPresetId = z.infer<typeof BackgroundPresetIdSchema>;
+
+export const AgentInboxMessageStatusSchema = z.enum(['unread', 'read', 'archived']);
+export type AgentInboxMessageStatus = z.infer<typeof AgentInboxMessageStatusSchema>;
+
+export interface AgentInboxMessageRecord {
+  id: string;
+  fromAgentId: string;
+  fromAgentSlug: string;
+  fromAgentName: string;
+  toAgentId: string;
+  toAgentSlug: string;
+  toAgentName: string;
+  subject: string;
+  body: string;
+  payload: Record<string, unknown> | null;
+  status: AgentInboxMessageStatus;
+  replyToId: string | null;
+  createdAt: string;
+  readAt: string | null;
+}
+
 const HexColorSchema = z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Must be a 6-digit hex color like #60a5fa');
 
 export const AppearanceSettingsSchema = z.object({
   baseTheme: BaseThemeSchema.default('dark'),
-  accentPreset: z.string().max(40).default('slate-blue'),
+  accentPreset: AccentPresetIdSchema.default('slate-blue'),
   accentColor: HexColorSchema.default('#60a5fa'),
   surfaceTint: HexColorSchema.default('#11141b'),
   userBubbleColor: HexColorSchema.default('#1d3557'),
   agentBubbleColor: HexColorSchema.default('#191e29'),
   backgroundSource: BackgroundSourceSchema.default('none'),
-  backgroundPresetId: z.string().max(60).default('subtle-grid'),
+  backgroundPresetId: BackgroundPresetIdSchema.default('subtle-grid'),
   backgroundImageId: z.string().max(100).nullable().default(null),
   backgroundHtml: z.string().max(32_000).default(''),
   dimOpacity: z.number().min(0).max(90).default(45),
   blurPx: z.number().min(0).max(24).default(0),
   fitMode: BackgroundFitSchema.default('cover'),
   chatReadabilityShield: z.boolean().default(true),
+  chatBubbleOpacity: z.number().int().min(0).max(100).default(72),
+  chatBubbleBlurPx: z.number().int().min(0).max(20).default(4),
+  chatShieldOpacity: z.number().int().min(0).max(90).default(55),
+  surfaceOpacity: z.number().int().min(40).max(100).default(88),
   avatarMotion: AvatarMotionSchema.default('full'),
   chatDensity: ChatDensitySchema.default('comfortable'),
   verboseActivityMode: z.boolean().default(false),

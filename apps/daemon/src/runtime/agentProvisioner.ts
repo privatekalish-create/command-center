@@ -131,14 +131,14 @@ export function provisionAgent(
         allowedBuiltInTools: [...DEFAULT_BUILTIN_TOOLS],
         autoApproveWorkspaceWrites: false,
         autoApproveBenignBrowserClicks: Boolean(input.autoApproveBenignBrowserClicks),
-        maxToolSteps: 8,
+        maxToolSteps: input.maxToolSteps ?? 20,
         deploymentProfile,
       }
     : {
         allowedBuiltInTools: DEFAULT_BUILTIN_TOOLS.filter((t) => !t.startsWith('browser_')),
         autoApproveWorkspaceWrites: false,
         autoApproveBenignBrowserClicks: Boolean(input.autoApproveBenignBrowserClicks),
-        maxToolSteps: 8,
+        maxToolSteps: input.maxToolSteps ?? 20,
         isolatedBrowser: false,
         deploymentProfile,
       };

@@ -196,6 +196,7 @@ async function main(): Promise<void> {
       cachedIncludedInInput: false,
       outputTokens: 12_321,
       reasoningTokens: 4_000,
+      reasoningIncludedInOutput: false,
       usageSource: 'provider',
     });
 
@@ -203,7 +204,7 @@ async function main(): Promise<void> {
     const totals = analytics.data.tokenAnalytics!.totals;
     assert.equal(totals.cachedTokens, 634_772, 'Cached tokens must not be clamped to uncached input tokens');
     assert.equal(totals.inputTokens, 92_998 + 634_772);
-    assert.equal(totals.outputTokens, 12_321);
+    assert.equal(totals.outputTokens, 12_321 + 4_000);
     assert.equal(totals.reasoningTokens, 4_000);
     assert.equal(totals.totalTokens, 92_998 + 634_772 + 12_321 + 4_000);
     const expectedCost = computeEstimatedCostUsd({
@@ -213,6 +214,7 @@ async function main(): Promise<void> {
       cachedTokens: 634_772,
       outputTokens: 12_321,
       reasoningTokens: 4_000,
+      reasoningIncludedInOutput: false,
       inputTokens: 92_998 + 634_772,
     });
     assert.ok(expectedCost > 0.25, `Expected realistic cost > $0.25, got ${expectedCost}`);

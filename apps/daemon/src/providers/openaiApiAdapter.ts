@@ -391,6 +391,7 @@ export class OpenAIApiAdapter implements ModelProviderAdapter {
                   cachedTokens: resp.usage.input_tokens_details?.cached_tokens,
                   reasoningTokens: resp.usage.output_tokens_details?.reasoning_tokens,
                   cachedIncludedInInput: true,
+                  reasoningIncludedInOutput: true,
                   scope: 'step',
                   model,
                 };

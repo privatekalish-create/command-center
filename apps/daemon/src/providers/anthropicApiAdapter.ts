@@ -323,6 +323,7 @@ export class AnthropicApiAdapter implements ModelProviderAdapter {
       const toolBlocks = new Map<number, { id: string; name: string; jsonBuf: string }>();
       let inputTokens = 0;
       let cachedTokens = 0;
+      let cacheCreationTokens = 0;
       let outputTokens = 0;
 
       while (true) {
@@ -342,10 +343,15 @@ export class AnthropicApiAdapter implements ModelProviderAdapter {
             const ev = JSON.parse(payload) as Record<string, unknown>;
             if (ev.type === 'message_start') {
               const u = (ev.message as {
-                usage?: { input_tokens?: number; cache_read_input_tokens?: number };
+                usage?: {
+                  input_tokens?: number;
+                  cache_read_input_tokens?: number;
+                  cache_creation_input_tokens?: number;
+                };
               } | undefined)?.usage;
               if (u?.input_tokens) inputTokens = u.input_tokens;
               if (u?.cache_read_input_tokens) cachedTokens = u.cache_read_input_tokens;
+              if (u?.cache_creation_input_tokens) cacheCreationTokens = u.cache_creation_input_tokens;
             } else if (ev.type === 'content_block_start') {
               const idx = Number(ev.index ?? 0);
               const block = ev.content_block as { type?: string; id?: string; name?: string } | undefined;
@@ -377,13 +383,15 @@ export class AnthropicApiAdapter implements ModelProviderAdapter {
         }
       }
 
-      if (inputTokens > 0 || outputTokens > 0 || cachedTokens > 0) {
+      if (inputTokens > 0 || outputTokens > 0 || cachedTokens > 0 || cacheCreationTokens > 0) {
         yield {
           type: 'usage',
           inputTokens,
           cachedTokens: cachedTokens > 0 ? cachedTokens : undefined,
+          cacheCreationTokens: cacheCreationTokens > 0 ? cacheCreationTokens : undefined,
           outputTokens,
           cachedIncludedInInput: false,
+          reasoningIncludedInOutput: true,
           scope: 'step',
           model,
         };

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { AgentRecord, ApprovalRecord, JobRecord, ProviderTelemetry, ResolveApprovalInput, ThemeMode } from '@command-center/shared';
 import {
   Activity,
@@ -88,7 +88,7 @@ function ThemeIcon({ mode }: { mode: ThemeMode }) {
   return <Moon className="w-3.5 h-3.5" />;
 }
 
-export function TopStatusBar({
+export const TopStatusBar = memo(function TopStatusBar({
   connected,
   activeContext,
   onlineAgents,
@@ -984,4 +984,4 @@ export function TopStatusBar({
       </div>
     </header>
   );
-}
+});

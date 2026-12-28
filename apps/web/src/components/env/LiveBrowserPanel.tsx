@@ -353,7 +353,7 @@ export function LiveBrowserPanel({
                 : isTakeOver
                   ? 'pip-awaiting'
                   : profile.mode === 'headless'
-                    ? 'pip-executing'
+                    ? 'pip-online'
                     : 'pip-offline'
             }`}
           />

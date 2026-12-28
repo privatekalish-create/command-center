@@ -1,11 +1,15 @@
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  ACCENT_PRESET_IDS,
   AgentIconIdSchema,
   AgentApprovalModeSchema,
+  BACKGROUND_PRESET_IDS,
   DashboardWidgetInputSchema,
   DashboardWidgetSchema,
   normalizeAgentEnvironmentConfig,
+  type AgentInboxMessageRecord,
+  type AgentInboxMessageStatus,
   type AgentApprovalMode,
   type AgentIconId,
   type AgentMcpBindingRecord,
@@ -821,6 +825,25 @@ export class CommandCenterStore {
       CREATE INDEX IF NOT EXISTS idx_token_usage_created ON token_usage_ledger(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_token_usage_provider_created ON token_usage_ledger(provider_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_token_usage_agent_created ON token_usage_ledger(agent_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_inbox_messages (
+        id TEXT PRIMARY KEY,
+        from_agent_id TEXT NOT NULL,
+        from_agent_slug TEXT NOT NULL,
+        from_agent_name TEXT NOT NULL,
+        to_agent_id TEXT NOT NULL,
+        to_agent_slug TEXT NOT NULL,
+        to_agent_name TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        payload_json TEXT,
+        status TEXT NOT NULL DEFAULT 'unread',
+        reply_to_id TEXT,
+        created_at TEXT NOT NULL,
+        read_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_inbox_to_status_created ON agent_inbox_messages(to_agent_id, status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_agent_inbox_from_created ON agent_inbox_messages(from_agent_id, created_at DESC);
     `);
 
     // Idempotent column upgrades for pre-Phase-2 SQLite databases
@@ -1504,6 +1527,61 @@ export class CommandCenterStore {
       this.db
         .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
         .run('migration_composio_tools_v1', now);
+    }
+
+    // One-time backfill adding native inter-agent messaging tools to existing agents
+    const inboxToolsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_agent_inbox_tools_v1') as unknown as { value: string } | undefined;
+    if (!inboxToolsMig) {
+      const inboxTools = ['agent_list_peers', 'agent_send_message', 'agent_read_inbox'];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of inboxTools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_agent_inbox_tools_v1', now);
+    }
+
+    // One-time upgrade of legacy default maxToolSteps (missing or 8) to 20, leaving custom values untouched
+    const maxStepsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_max_tool_steps_default_v1') as unknown as { value: string } | undefined;
+    if (!maxStepsMig) {
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (policy.maxToolSteps === undefined || policy.maxToolSteps === null || policy.maxToolSteps === 8) {
+          policy.maxToolSteps = 20;
+          upd.run(JSON.stringify(policy), now, ar.id);
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_max_tool_steps_default_v1', now);
     }
   }
 
@@ -2273,7 +2351,12 @@ export class CommandCenterStore {
     return { deleted: true, wasActive, newActiveSession };
   }
 
-  listMessagesForSession(channelId: string, sessionId: string, limit = 200): MessageRecord[] {
+  listMessagesForSession(
+    channelId: string,
+    sessionId: string,
+    limit = 200,
+    opts?: { includeSteps?: boolean },
+  ): MessageRecord[] {
     const rows = this.db
       .prepare(
         `SELECT * FROM (
@@ -2282,23 +2365,25 @@ export class CommandCenterStore {
       )
       .all(channelId, sessionId, limit) as unknown as RawMessageRow[];
     const messages = rows.map((r) => this.mapMessage(r));
-    const stepMap = this.listMessageStepsByMessageIds(messages.map((m) => m.id));
-    for (const msg of messages) {
-      const steps = stepMap.get(msg.id);
-      if (steps && steps.length > 0) {
-        msg.metadata = { ...msg.metadata, activitySteps: steps };
+    if (opts?.includeSteps !== false) {
+      const stepMap = this.listMessageStepsByMessageIds(messages.map((m) => m.id));
+      for (const msg of messages) {
+        const steps = stepMap.get(msg.id);
+        if (steps && steps.length > 0) {
+          msg.metadata = { ...msg.metadata, activitySteps: steps };
+        }
       }
     }
     return messages;
   }
 
-  listMessages(channelId: string, limit = 100): MessageRecord[] {
+  listMessages(channelId: string, limit = 100, opts?: { includeSteps?: boolean }): MessageRecord[] {
     const ch = this.db
       .prepare('SELECT kind, agent_id FROM channels WHERE id = ?')
       .get(channelId) as unknown as { kind: string; agent_id: string | null } | undefined;
     if (ch?.kind === 'dm' && ch.agent_id) {
       const active = this.ensureActiveSessionForDmChannel(channelId, ch.agent_id);
-      return this.listMessagesForSession(channelId, active.id, limit);
+      return this.listMessagesForSession(channelId, active.id, limit, opts);
     }
     const rows = this.db
       .prepare(
@@ -2308,11 +2393,13 @@ export class CommandCenterStore {
       )
       .all(channelId, limit) as unknown as RawMessageRow[];
     const messages = rows.map((r) => this.mapMessage(r));
-    const stepMap = this.listMessageStepsByMessageIds(messages.map((m) => m.id));
-    for (const msg of messages) {
-      const steps = stepMap.get(msg.id);
-      if (steps && steps.length > 0) {
-        msg.metadata = { ...msg.metadata, activitySteps: steps };
+    if (opts?.includeSteps !== false) {
+      const stepMap = this.listMessageStepsByMessageIds(messages.map((m) => m.id));
+      for (const msg of messages) {
+        const steps = stepMap.get(msg.id);
+        if (steps && steps.length > 0) {
+          msg.metadata = { ...msg.metadata, activitySteps: steps };
+        }
       }
     }
     return messages;
@@ -2383,13 +2470,15 @@ export class CommandCenterStore {
     return this.mapMessage(row);
   }
 
-  getMessage(id: string): MessageRecord | null {
+  getMessage(id: string, opts?: { includeSteps?: boolean }): MessageRecord | null {
     const row = this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as unknown as RawMessageRow | undefined;
     if (!row) return null;
     const msg = this.mapMessage(row);
-    const steps = this.listMessageSteps(id);
-    if (steps.length > 0) {
-      msg.metadata = { ...msg.metadata, activitySteps: steps };
+    if (opts?.includeSteps !== false) {
+      const steps = this.listMessageSteps(id);
+      if (steps.length > 0) {
+        msg.metadata = { ...msg.metadata, activitySteps: steps };
+      }
     }
     return msg;
   }
@@ -2966,8 +3055,23 @@ export class CommandCenterStore {
       return GlobalSettingsSchema.parse({ updatedAt: nowIso() });
     }
 
+    const rawAppearance = safeJsonParse<Record<string, unknown>>(row.appearance_json, {});
+    if (
+      typeof rawAppearance.accentPreset === 'string' &&
+      rawAppearance.accentPreset !== 'custom' &&
+      !(ACCENT_PRESET_IDS as readonly string[]).includes(rawAppearance.accentPreset)
+    ) {
+      rawAppearance.accentPreset = 'slate-blue';
+    }
+    if (
+      typeof rawAppearance.backgroundPresetId === 'string' &&
+      !(BACKGROUND_PRESET_IDS as readonly string[]).includes(rawAppearance.backgroundPresetId)
+    ) {
+      rawAppearance.backgroundPresetId = 'subtle-grid';
+    }
+
     return GlobalSettingsSchema.parse({
-      appearance: safeJsonParse<Record<string, unknown>>(row.appearance_json, {}),
+      appearance: rawAppearance,
       contextMemory: safeJsonParse<Record<string, unknown>>(row.context_memory_json, {}),
       providers: safeJsonParse<Record<string, unknown>>(row.providers_json, {}),
       composio: safeJsonParse<Record<string, unknown>>(row.composio_json, {}),
@@ -4232,6 +4336,48 @@ export class CommandCenterStore {
     return this.getChannelWithMembers(id)!;
   }
 
+  updateRoomChannel(
+    id: string,
+    patch: {
+      name?: string;
+      coordinatorAgentId?: string;
+      memberAgentIds?: string[];
+      maxHandoffHops?: number;
+    },
+  ): ChannelWithMembers | null {
+    const existing = this.getChannelWithMembers(id);
+    if (!existing || existing.kind !== 'room') return null;
+    const nextName = patch.name !== undefined ? patch.name : existing.name;
+    const nextCoord = patch.coordinatorAgentId ?? existing.coordinatorAgentId ?? existing.memberAgentIds[0];
+    const nextHops = patch.maxHandoffHops !== undefined ? patch.maxHandoffHops : existing.maxHandoffHops;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE channels
+         SET name = ?, coordinator_agent_id = ?, max_handoff_hops = ?, updated_at = ?
+         WHERE id = ? AND kind = 'room'`,
+      )
+      .run(nextName, nextCoord, nextHops, now, id);
+    if (patch.memberAgentIds !== undefined || patch.coordinatorAgentId !== undefined) {
+      const members = Array.from(
+        new Set([nextCoord, ...(patch.memberAgentIds ?? existing.memberAgentIds)].filter(Boolean)),
+      );
+      this.db.prepare('DELETE FROM channel_members WHERE channel_id = ?').run(id);
+      const ins = this.db.prepare('INSERT OR IGNORE INTO channel_members (channel_id, agent_id) VALUES (?, ?)');
+      for (const agentId of members) {
+        ins.run(id, agentId);
+      }
+    }
+    return this.getChannelWithMembers(id);
+  }
+
+  clearChannelMessages(id: string): { cleared: boolean; deletedCount: number } {
+    const ch = this.getChannel(id);
+    if (!ch || ch.kind !== 'room') return { cleared: false, deletedCount: 0 };
+    const info = this.db.prepare('DELETE FROM messages WHERE channel_id = ?').run(id);
+    return { cleared: true, deletedCount: Number(info.changes ?? 0) };
+  }
+
   deleteChannel(id: string): boolean {
     const info = this.db.prepare("DELETE FROM channels WHERE id = ? AND kind = 'room'").run(id);
     return info.changes > 0;
@@ -4374,10 +4520,13 @@ export class CommandCenterStore {
     return this.getSharedTable(id)!;
   }
 
-  updateSharedTable(
+  updateSharedTableWithReport(
     idOrSlug: string,
-    patch: { name?: string; description?: string; columns?: TableColumnDef[] },
-  ): SharedTableRecord | null {
+    patch: { name?: string; description?: string; columns?: TableColumnDef[]; pruneDroppedColumns?: boolean },
+  ): {
+    table: SharedTableRecord;
+    migrationReport?: ReturnType<CommandCenterStore['reconcileSharedTableRowsAfterSchemaUpdate']>;
+  } | null {
     const existing = this.getSharedTable(idOrSlug);
     if (!existing) return null;
     const nextName = patch.name !== undefined ? patch.name : existing.name;
@@ -4391,7 +4540,104 @@ export class CommandCenterStore {
          WHERE id = ?`,
       )
       .run(nextName, nextDescription, JSON.stringify(nextColumns), now, existing.id);
-    return this.getSharedTable(existing.id);
+    let migrationReport:
+      | ReturnType<CommandCenterStore['reconcileSharedTableRowsAfterSchemaUpdate']>
+      | undefined;
+    if (patch.columns !== undefined) {
+      migrationReport = this.reconcileSharedTableRowsAfterSchemaUpdate(
+        existing.id,
+        nextColumns,
+        patch.pruneDroppedColumns !== false,
+      );
+    }
+    const table = this.getSharedTable(existing.id);
+    if (!table) return null;
+    return { table, ...(migrationReport ? { migrationReport } : {}) };
+  }
+
+  updateSharedTable(
+    idOrSlug: string,
+    patch: { name?: string; description?: string; columns?: TableColumnDef[]; pruneDroppedColumns?: boolean },
+  ): SharedTableRecord | null {
+    return this.updateSharedTableWithReport(idOrSlug, patch)?.table ?? null;
+  }
+
+  reconcileSharedTableRowsAfterSchemaUpdate(
+    tableId: string,
+    columns: TableColumnDef[],
+    pruneDroppedColumns = true,
+  ): {
+    totalRows: number;
+    prunedRows: number;
+    droppedColumns: string[];
+    nonConformingRowCount: number;
+    nonConformingRows: Array<{ rowId: string; error: string }>;
+    warning?: string;
+  } {
+    const allowedKeys = new Set(columns.map((c) => c.key));
+    const rows = this.db
+      .prepare('SELECT id, data_json FROM shared_rows WHERE table_id = ?')
+      .all(tableId) as unknown as Array<{ id: string; data_json: string }>;
+
+    const droppedSet = new Set<string>();
+    const nonConformingRows: Array<{ rowId: string; error: string }> = [];
+    let prunedRows = 0;
+    const now = nowIso();
+
+    for (const r of rows) {
+      const parsed = safeJsonParse<Record<string, unknown>>(r.data_json, {});
+      let changed = false;
+      const nextData: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (allowedKeys.has(k)) {
+          nextData[k] = v;
+        } else {
+          droppedSet.add(k);
+          if (pruneDroppedColumns) {
+            changed = true;
+          } else {
+            nextData[k] = v;
+          }
+        }
+      }
+      if (changed) {
+        prunedRows += 1;
+        this.db
+          .prepare('UPDATE shared_rows SET data_json = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(nextData), now, r.id);
+      }
+      try {
+        validateSharedRowData(columns, nextData);
+      } catch (err) {
+        nonConformingRows.push({
+          rowId: r.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    const droppedColumns = Array.from(droppedSet);
+    const warnings: string[] = [];
+    if (droppedColumns.length > 0) {
+      warnings.push(
+        pruneDroppedColumns
+          ? `Pruned dropped column(s) [${droppedColumns.join(', ')}] from ${prunedRows} existing row(s).`
+          : `Dropped column(s) [${droppedColumns.join(', ')}] are still present on existing rows.`,
+      );
+    }
+    if (nonConformingRows.length > 0) {
+      warnings.push(
+        `${nonConformingRows.length} existing row(s) violate the updated schema and should be updated or deleted.`,
+      );
+    }
+    return {
+      totalRows: rows.length,
+      prunedRows,
+      droppedColumns,
+      nonConformingRowCount: nonConformingRows.length,
+      nonConformingRows: nonConformingRows.slice(0, 20),
+      ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}),
+    };
   }
 
   deleteSharedTable(id: string): boolean {
@@ -4424,14 +4670,15 @@ export class CommandCenterStore {
     createdBy: string;
   }): SharedRowRecord {
     const tbl = this.db
-      .prepare('SELECT columns_json FROM shared_tables WHERE id = ?')
-      .get(input.tableId) as unknown as { columns_json: string } | undefined;
+      .prepare('SELECT slug, columns_json FROM shared_tables WHERE id = ?')
+      .get(input.tableId) as unknown as { slug: string; columns_json: string } | undefined;
     if (!tbl) {
       const err = new Error(`Shared table not found: ${input.tableId}`) as Error & { statusCode?: number };
       err.statusCode = 404;
       throw err;
     }
     const columns = safeJsonParse<TableColumnDef[]>(tbl.columns_json, []);
+    const allowedKeys = new Set(columns.map((c) => c.key));
     const validatedData = validateSharedRowData(columns, input.data);
 
     const now = nowIso();
@@ -4440,12 +4687,27 @@ export class CommandCenterStore {
         .prepare('SELECT * FROM shared_rows WHERE id = ? AND table_id = ?')
         .get(input.rowId, input.tableId) as unknown as RawSharedRowRecord | undefined;
       if (existing) {
-        const merged = { ...safeJsonParse<Record<string, unknown>>(existing.data_json, {}), ...validatedData };
+        const prevClean: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(safeJsonParse<Record<string, unknown>>(existing.data_json, {}))) {
+          if (allowedKeys.has(k)) prevClean[k] = v;
+        }
+        const merged = { ...prevClean, ...validatedData };
         this.db
           .prepare('UPDATE shared_rows SET data_json = ?, updated_at = ? WHERE id = ?')
           .run(JSON.stringify(merged), now, input.rowId);
         const row = this.db.prepare('SELECT * FROM shared_rows WHERE id = ?').get(input.rowId) as unknown as RawSharedRowRecord;
         return this.mapSharedRow(row);
+      }
+      // Prevent raw SQLite UNIQUE constraint crash when rowId belongs to a different table
+      const otherRow = this.db
+        .prepare('SELECT table_id FROM shared_rows WHERE id = ?')
+        .get(input.rowId) as unknown as { table_id: string } | undefined;
+      if (otherRow && otherRow.table_id !== input.tableId) {
+        const err = new Error(
+          `Row "${input.rowId}" belongs to another table and cannot be upserted into "${tbl.slug}".`,
+        ) as Error & { statusCode?: number };
+        err.statusCode = 409;
+        throw err;
       }
     }
     const id = input.rowId ?? genId('row');
@@ -4457,6 +4719,13 @@ export class CommandCenterStore {
       .run(id, input.tableId, JSON.stringify(validatedData), input.createdBy, now, now);
     const row = this.db.prepare('SELECT * FROM shared_rows WHERE id = ?').get(id) as unknown as RawSharedRowRecord;
     return this.mapSharedRow(row);
+  }
+
+  getSharedRow(tableId: string, rowId: string): SharedRowRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM shared_rows WHERE id = ? AND table_id = ?')
+      .get(rowId, tableId) as unknown as RawSharedRowRecord | undefined;
+    return row ? this.mapSharedRow(row) : null;
   }
 
   deleteSharedRow(tableId: string, rowId: string): boolean {
@@ -4611,12 +4880,18 @@ export class CommandCenterStore {
     return { dashboard: updated, widget: normalized };
   }
 
-  deleteDashboardWidget(idOrSlug: string, widgetId: string): DashboardRecord | null {
+  deleteDashboardWidget(
+    idOrSlug: string,
+    widgetId: string,
+  ): { dashboard: DashboardRecord; deleted: boolean } | null {
     const existing = this.getDashboard(idOrSlug);
     if (!existing) return null;
     const nextWidgets = existing.widgets.filter((w) => w.id !== widgetId);
-    if (nextWidgets.length === existing.widgets.length) return existing;
-    return this.updateDashboard(existing.id, { widgets: nextWidgets });
+    if (nextWidgets.length === existing.widgets.length) {
+      return { dashboard: existing, deleted: false };
+    }
+    const updated = this.updateDashboard(existing.id, { widgets: nextWidgets });
+    return updated ? { dashboard: updated, deleted: true } : null;
   }
 
   deleteDashboard(idOrSlug: string): boolean {
@@ -4663,15 +4938,20 @@ export class CommandCenterStore {
     uncachedInputTokens?: number;
     outputTokens: number;
     cachedTokens?: number;
+    cacheCreationTokens?: number;
     reasoningTokens?: number;
     cachedIncludedInInput?: boolean;
+    reasoningIncludedInOutput?: boolean;
     usageSource: 'provider' | 'estimated';
     createdAt?: string;
   }): void {
     const rawInput = Math.max(0, Math.round(entry.inputTokens));
-    const outputTokens = Math.max(0, Math.round(entry.outputTokens));
+    const rawOutput = Math.max(0, Math.round(entry.outputTokens));
     const rawCached = Math.max(0, Math.round(entry.cachedTokens ?? 0));
+    const rawCacheCreate = Math.max(0, Math.round(entry.cacheCreationTokens ?? 0));
     const reasoningTokens = Math.max(0, Math.round(entry.reasoningTokens ?? 0));
+    const outputTokens =
+      entry.reasoningIncludedInOutput === false ? rawOutput + reasoningTokens : Math.max(rawOutput, reasoningTokens);
 
     let uncachedInput: number;
     let cachedTokens: number;
@@ -4700,7 +4980,9 @@ export class CommandCenterStore {
       uncachedInputTokens: uncachedInput,
       outputTokens,
       cachedTokens,
+      cacheCreationTokens: rawCacheCreate,
       reasoningTokens,
+      reasoningIncludedInOutput: true,
     });
 
     this.db
@@ -4842,7 +5124,8 @@ export class CommandCenterStore {
       cur.outputTokens += out;
       cur.cachedTokens += cac;
       cur.reasoningTokens = (cur.reasoningTokens ?? 0) + reas;
-      cur.totalTokens += inp + out + reas;
+      // Canonical invariant: output_tokens already includes reasoning_tokens (subset breakdown only)
+      cur.totalTokens += inp + out;
       cur.estimatedCostUsd += usd;
       cur.requestCount += 1;
       if (r.usage_source === 'provider') cur.providerReportedCount += 1;
@@ -4861,7 +5144,7 @@ export class CommandCenterStore {
       totals.outputTokens += out;
       totals.cachedTokens += cac;
       totals.reasoningTokens += reas;
-      totals.totalTokens += inp + out + reas;
+      totals.totalTokens += inp + out;
       totals.estimatedCostUsd += usd;
       totals.requestCount += 1;
       if (r.usage_source === 'provider') totals.providerReportedCount += 1;
@@ -4886,9 +5169,9 @@ export class CommandCenterStore {
         };
         dailyMap.set(dateKey, day);
       }
-      if (mode === 'subscription') day.subscriptionTokens += inp + out + reas;
-      else if (mode === 'api') day.apiTokens += inp + out + reas;
-      else day.localTokens += inp + out + reas;
+      if (mode === 'subscription') day.subscriptionTokens += inp + out;
+      else if (mode === 'api') day.apiTokens += inp + out;
+      else day.localTokens += inp + out;
       day.estimatedCostUsd += usd;
       day.requestCount += 1;
     }
@@ -5085,6 +5368,148 @@ export class CommandCenterStore {
       tokenAnalytics: this.getTokenAnalytics(options),
       generatedAt: nowIso(),
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Inter-Agent Durable Inbox (#47)
+  // -------------------------------------------------------------------------
+
+  private mapAgentInboxRow(row: {
+    id: string;
+    from_agent_id: string;
+    from_agent_slug: string;
+    from_agent_name: string;
+    to_agent_id: string;
+    to_agent_slug: string;
+    to_agent_name: string;
+    subject: string;
+    body: string;
+    payload_json: string | null;
+    status: string;
+    reply_to_id: string | null;
+    created_at: string;
+    read_at: string | null;
+  }): AgentInboxMessageRecord {
+    return {
+      id: row.id,
+      fromAgentId: row.from_agent_id,
+      fromAgentSlug: row.from_agent_slug,
+      fromAgentName: row.from_agent_name,
+      toAgentId: row.to_agent_id,
+      toAgentSlug: row.to_agent_slug,
+      toAgentName: row.to_agent_name,
+      subject: row.subject,
+      body: row.body,
+      payload: row.payload_json ? safeJsonParse<Record<string, unknown> | null>(row.payload_json, null) : null,
+      status: (row.status === 'read' || row.status === 'archived' ? row.status : 'unread') as AgentInboxMessageStatus,
+      replyToId: row.reply_to_id ?? null,
+      createdAt: row.created_at,
+      readAt: row.read_at ?? null,
+    };
+  }
+
+  createAgentInboxMessage(input: {
+    fromAgentId: string;
+    fromAgentSlug: string;
+    fromAgentName: string;
+    toAgentId: string;
+    toAgentSlug: string;
+    toAgentName: string;
+    subject: string;
+    body: string;
+    payload?: Record<string, unknown> | null;
+    replyToId?: string | null;
+  }): AgentInboxMessageRecord {
+    const id = genId('aim');
+    const createdAt = nowIso();
+    const payloadJson = input.payload ? JSON.stringify(input.payload) : null;
+    this.db
+      .prepare(
+        `INSERT INTO agent_inbox_messages (
+          id, from_agent_id, from_agent_slug, from_agent_name,
+          to_agent_id, to_agent_slug, to_agent_name,
+          subject, body, payload_json, status, reply_to_id, created_at, read_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        input.fromAgentId,
+        input.fromAgentSlug,
+        input.fromAgentName,
+        input.toAgentId,
+        input.toAgentSlug,
+        input.toAgentName,
+        input.subject,
+        input.body,
+        payloadJson,
+        input.replyToId ?? null,
+        createdAt,
+      );
+    return this.getAgentInboxMessage(id)!;
+  }
+
+  getAgentInboxMessage(id: string): AgentInboxMessageRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM agent_inbox_messages WHERE id = ?')
+      .get(id) as unknown as Parameters<CommandCenterStore['mapAgentInboxRow']>[0] | undefined;
+    return row ? this.mapAgentInboxRow(row) : null;
+  }
+
+  listAgentInboxMessages(
+    agentId: string,
+    opts?: { status?: 'unread' | 'read' | 'all'; limit?: number; includeSent?: boolean },
+  ): AgentInboxMessageRecord[] {
+    const status = opts?.status ?? 'unread';
+    const limit = Math.max(1, Math.min(100, Math.round(opts?.limit ?? 20)));
+    const includeSent = Boolean(opts?.includeSent);
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (includeSent) {
+      clauses.push('(to_agent_id = ? OR from_agent_id = ?)');
+      params.push(agentId, agentId);
+    } else {
+      clauses.push('to_agent_id = ?');
+      params.push(agentId);
+    }
+    if (status === 'unread' || status === 'read') {
+      clauses.push('status = ?');
+      params.push(status);
+    }
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM agent_inbox_messages
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(...params) as unknown as Array<Parameters<CommandCenterStore['mapAgentInboxRow']>[0]>;
+    return rows.map((r) => this.mapAgentInboxRow(r));
+  }
+
+  markAgentInboxMessagesRead(agentId: string, messageIds: string[]): number {
+    if (!messageIds.length) return 0;
+    const now = nowIso();
+    const upd = this.db.prepare(
+      `UPDATE agent_inbox_messages
+       SET status = 'read', read_at = COALESCE(read_at, ?)
+       WHERE id = ? AND to_agent_id = ? AND status = 'unread'`,
+    );
+    let count = 0;
+    for (const id of messageIds) {
+      const info = upd.run(now, id, agentId);
+      count += Number(info.changes ?? 0);
+    }
+    return count;
+  }
+
+  countUnreadAgentInboxMessages(agentId: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM agent_inbox_messages WHERE to_agent_id = ? AND status = 'unread'`)
+      .get(agentId) as unknown as { cnt: number };
+    return Number(row?.cnt ?? 0);
   }
 
   close(): void {

@@ -315,12 +315,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }).then((r) => r.channel),
+  updateChannel: (
+    id: string,
+    patch: { name?: string; coordinatorAgentId?: string; memberAgentIds?: string[]; maxHandoffHops?: number },
+  ) =>
+    apiFetch<{ channel: ChannelWithMembers }>(`/api/channels/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.channel),
+  clearChannelMessages: (id: string) =>
+    apiFetch<{ ok: boolean; deletedCount: number }>(`/api/channels/${encodeURIComponent(id)}/messages`, {
+      method: 'DELETE',
+    }),
   deleteChannel: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/channels/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  listMessages: (channelId: string) =>
-    apiFetch<{ messages: MessageRecord[] }>(`/api/channels/${encodeURIComponent(channelId)}/messages`).then(
-      (r) => r.messages,
-    ),
+  listMessages: (channelId: string, opts?: { includeSteps?: boolean }) => {
+    const qs = opts?.includeSteps === false ? '?includeSteps=false' : '';
+    return apiFetch<{ messages: MessageRecord[] }>(
+      `/api/channels/${encodeURIComponent(channelId)}/messages${qs}`,
+    ).then((r) => r.messages);
+  },
   sendMessage: (channelId: string, content: string, attachmentIds: string[] = []) =>
     apiFetch<{ userMessage: MessageRecord; job: JobRecord }>(
       `/api/channels/${encodeURIComponent(channelId)}/messages`,
@@ -1089,6 +1103,9 @@ const SSE_EVENT_TYPE_MAP: Record<SseEvent['type'], true> = {
   teach_recording_updated: true,
   teach_recording_removed: true,
   channel_created: true,
+  channel_updated: true,
+  channel_deleted: true,
+  channel_cleared: true,
   dashboard_updated: true,
   dashboard_deleted: true,
   table_updated: true,
@@ -1105,6 +1122,7 @@ const SSE_EVENT_TYPE_MAP: Record<SseEvent['type'], true> = {
   feedback_created: true,
   feedback_updated: true,
   feedback_deleted: true,
+  agent_inbox_updated: true,
   error: true,
 };
 

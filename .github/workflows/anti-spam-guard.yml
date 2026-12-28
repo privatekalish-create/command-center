@@ -1,0 +1,88 @@
+name: Anti-Spam Malware Guard
+
+on:
+  issue_comment:
+    types: [created, edited]
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Scan non-maintainer content for malware droppers
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const isComment = context.eventName === 'issue_comment';
+            const item = isComment ? context.payload.comment : context.payload.issue;
+            const assoc = item?.author_association || '';
+            const author = item?.user?.login || '';
+
+            // Always allow repo owner, org members, collaborators, and Dependabot
+            if (['OWNER', 'MEMBER', 'COLLABORATOR'].includes(assoc) || author === 'dependabot[bot]') {
+              core.info(`Skipping trusted author ${author} (${assoc}).`);
+              return;
+            }
+
+            const text = [isComment ? '' : (item?.title || ''), item?.body || ''].join('\n');
+
+            const rules = [
+              {
+                name: 'powershell-remote-exec',
+                re: /\b(irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring|webclient)\b[\s\S]{0,200}(\||;|\n)[\s\S]{0,80}\b(iex|invoke-expression)\b/i,
+              },
+              {
+                name: 'powershell-encoded-command',
+                re: /\b(powershell|pwsh)(\.exe)?\b[^\n]{0,120}(?:-e|-en|-enc|-encodedcommand)\s+[A-Za-z0-9+/=]{24,}/i,
+              },
+              {
+                name: 'lolbin-downloader',
+                re: /\b(mshta(\.exe)?\s+https?:|certutil(\.exe)?\s+[^\n]*-urlcache|bitsadmin(\.exe)?\s+[^\n]*\/transfer|regsvr32(\.exe)?\s+[^\n]*\/i:https?:)/i,
+              },
+              {
+                name: 'shell-pipe-dropper',
+                re: /\b(curl|wget)\b[^\n]{0,160}https?:\/\/[^\s"'`]+[^\n]{0,80}\|\s*(ba)?sh\b/i,
+              },
+              {
+                name: 'suspicious-tld-dropper',
+                re: /https?:\/\/[^\s"'`]+\.(sbs|cfd|icu|top|click)\/[^\s"'`]+[\s\S]{0,160}\b(powershell|pwsh|iex|irm|iwr|cmd|bash|mshta)\b|\b(powershell|pwsh|iex|irm|iwr|cmd|bash|mshta)\b[\s\S]{0,160}https?:\/\/[^\s"'`]+\.(sbs|cfd|icu|top|click)\//i,
+              },
+            ];
+
+            const matched = rules.filter((r) => r.re.test(text)).map((r) => r.name);
+            if (matched.length === 0) {
+              core.info(`No malware-dropper patterns detected from ${author}.`);
+              return;
+            }
+
+            core.warning(`Malware spam detected from @${author} (rules: ${matched.join(', ')}).`);
+
+            if (isComment) {
+              await github.rest.issues.deleteComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: item.id,
+              });
+              core.info(`Deleted spam comment ${item.id} on issue #${context.payload.issue.number}.`);
+            } else {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: item.number,
+                title: '[Removed by anti-spam guard]',
+                body: '_This issue was automatically closed and cleared because it matched a malware-dropper spam rule._',
+                state: 'closed',
+                state_reason: 'not_planned',
+              });
+              await github.rest.issues.lock({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: item.number,
+                lock_reason: 'spam',
+              });
+              core.info(`Closed, cleared, and locked spam issue #${item.number}.`);
+            }

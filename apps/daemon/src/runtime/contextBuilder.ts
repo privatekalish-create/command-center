@@ -191,6 +191,7 @@ export class ContextBuilder {
           `- Shared folder mount mode: \`${agent.environment.mountSharedFolder}\`.\n` +
           '- Prefer snapshot-driven `browser_*` tools for web browsing (your container Chromium is bridged to the host Encrypted Vault — secrets are never placed inside the container).\n' +
           '- For non-browser Linux apps (LibreOffice, PDF viewers, desktop scripts), use `desktop_screenshot`, `desktop_open_file`, `desktop_exec`, `desktop_click`, `desktop_type`, `desktop_hotkey`, and `desktop_request_takeover`.\n' +
+          '- Shell tools (`terminal_exec` and `desktop_exec`) both execute inside `/home/agent` in the Linux desktop container and cannot directly see host-side workspace files (`files/` or chat `attachments/`); use `workspace_*` and `attachment_*` tools to read host workspace files and attachments.\n' +
           '- If the container engine is offline when you need your desktop or browser, call `desktop_start_engine` to start Podman / the configured local OCI engine and wait until it is ready.\n' +
           '</isolated_desktop>',
       );

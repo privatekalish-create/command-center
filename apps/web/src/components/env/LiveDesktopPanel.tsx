@@ -77,6 +77,8 @@ export function LiveDesktopPanel({
   const [vncReconnecting, setVncReconnecting] = useState(false);
   const [frameSrc, setFrameSrc] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [startingEngine, setStartingEngine] = useState(false);
+  const [engineActionStatus, setEngineActionStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [viewportFocused, setViewportFocused] = useState(false);
   const [mobileText, setMobileText] = useState('');
@@ -590,6 +592,45 @@ export function LiveDesktopPanel({
     }
   };
 
+  const handleStartEngine = async () => {
+    if (startingEngine || busy) return;
+    setStartingEngine(true);
+    setError(null);
+    setEngineActionStatus('Starting / recovering local container engine (10–45s on Windows)...');
+    try {
+      const res = await api.startContainerEngine({ waitForReady: true, timeoutMs: 60_000 });
+      await api.getDesktopState(agent.id).then(onDesktopStateUpdated).catch(() => {});
+      if (!res.ok) {
+        setError(res.error ?? res.message ?? 'Failed to start container engine.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      await api.getDesktopState(agent.id).then(onDesktopStateUpdated).catch(() => {});
+    } finally {
+      setStartingEngine(false);
+      setEngineActionStatus(null);
+    }
+  };
+
+  const handleStartAndWake = async () => {
+    if (startingEngine || busy) return;
+    setStartingEngine(true);
+    setBusy(true);
+    setError(null);
+    setEngineActionStatus('Starting container engine & waking desktop VM...');
+    try {
+      const next = await api.wakeDesktop(agent.id, { autoStartEngine: true });
+      onDesktopStateUpdated(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      await api.getDesktopState(agent.id).then(onDesktopStateUpdated).catch(() => {});
+    } finally {
+      setStartingEngine(false);
+      setBusy(false);
+      setEngineActionStatus(null);
+    }
+  };
+
   const handleTakeOver = async () => {
     onTakeOverAutoWiden?.();
     if (!sendWs({ type: 'takeover' })) {
@@ -787,16 +828,39 @@ export function LiveDesktopPanel({
 
             <div className="flex items-center gap-1 flex-wrap">
               {status === 'engine_offline' ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleRecheck()}
-                  className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
-                  style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
-                >
-                  <RefreshCw className={`w-3 h-3 ${busy ? 'animate-spin' : ''}`} />
-                  Recheck
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid="desktop-start-engine-btn"
+                    disabled={busy || startingEngine}
+                    onClick={() => void handleStartEngine()}
+                    className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                    style={{ backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success)', color: 'var(--status-success)' }}
+                  >
+                    {startingEngine ? (
+                      <>
+                        <RefreshCw className="w-3 h-3 animate-spin" />
+                        Starting Engine...
+                      </>
+                    ) : (
+                      <>
+                        <Power className="w-3 h-3" />
+                        Start Engine
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="desktop-recheck-btn"
+                    disabled={busy || startingEngine}
+                    onClick={() => void handleRecheck()}
+                    className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
+                    style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
+                  >
+                    <RefreshCw className={`w-3 h-3 ${busy && !startingEngine ? 'animate-spin' : ''}`} />
+                    Recheck
+                  </button>
+                </>
               ) : status === 'running' ? (
                 <>
                   {!isTakeOver && (
@@ -1133,11 +1197,43 @@ export function LiveDesktopPanel({
             <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
               Start <strong>Podman</strong> (recommended, Apache 2.0, rootless) or another compatible OCI engine to wake this isolated Linux desktop. All Tier 1 Built-in Sandbox agents continue working normally with zero container engine required.
             </p>
-            <div className="flex items-center justify-center gap-2">
+            {engineActionStatus && (
+              <div
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 border control-radius font-mono-tech text-[10px] w-full"
+                style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}
+              >
+                <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
+                <span>{engineActionStatus}</span>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
+                data-testid="desktop-start-and-wake-btn"
+                disabled={busy || startingEngine}
+                onClick={() => void handleStartAndWake()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                style={{ backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success)', color: 'var(--status-success)' }}
+              >
+                <Power className="w-3 h-3" />
+                Start &amp; Wake
+              </button>
+              <button
+                type="button"
+                data-testid="desktop-offline-start-engine-btn"
+                disabled={busy || startingEngine}
+                onClick={() => void handleStartEngine()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--accent-primary)', color: 'var(--accent-primary)' }}
+              >
+                {startingEngine ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Power className="w-3 h-3" />}
+                Start / Recover Engine
+              </button>
+              <button
+                type="button"
+                disabled={busy || startingEngine}
                 onClick={() => void handleRecheck()}
-                className="px-2.5 py-1 border font-mono-tech text-[10px] cursor-pointer"
+                className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
                 style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
               >
                 Recheck
@@ -1146,7 +1242,7 @@ export function LiveDesktopPanel({
                 <button
                   type="button"
                   onClick={onOpenEnvironmentsSettings}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 border font-mono-tech text-[10px] cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
                   style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
                 >
                   <Settings className="w-3 h-3" />

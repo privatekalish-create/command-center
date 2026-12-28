@@ -269,6 +269,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     void mcpHub.connectAllEnabled();
   }
   if (config.healthCheckIntervalMs > 0) {
+    void desktopRuntime.ensureInitialHealthChecked().catch(() => {});
     void desktopRuntime.maybeAutoBuildImage().catch(() => {});
     cliUpdateChecker.startDailySchedule();
   }

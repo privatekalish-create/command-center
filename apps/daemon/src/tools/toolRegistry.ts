@@ -242,6 +242,29 @@ export class ToolRegistry {
       if (meta.name === 'delegate_task' && ctx?.channelKind === 'dm') continue;
       if (meta.name === 'report_quiet_exit' && ctx?.quietExitEnabled === false) continue;
       if (VAULT_FILL_TOOLS.has(meta.name) && !hasVaultHandles) continue;
+      if (meta.name === 'terminal_exec') {
+        const baseProps = (meta.inputSchema.properties ?? {}) as Record<string, unknown>;
+        const baseCmd = (baseProps.command ?? {}) as Record<string, unknown>;
+        descriptors.push({
+          name: meta.name,
+          description: isIsolatedDesktop
+            ? "Execute a shell command inside /home/agent in this agent's isolated Linux desktop container (same container filesystem as desktop_exec; wakes container on demand; streamed live to the Terminal tab; respects Kill Switch and human Take Over). Note: this runs inside the Linux VM, not the host workspace files/ directory — use workspace_* and attachment_* tools to access host workspace files or chat attachments."
+            : "Execute a shell command inside this agent's scoped host workspace files/ directory (streamed live to the Terminal tab; respects Kill Switch and human Take Over).",
+          inputSchema: {
+            ...meta.inputSchema,
+            properties: {
+              ...baseProps,
+              command: {
+                ...baseCmd,
+                description: isIsolatedDesktop
+                  ? 'Shell command to execute inside /home/agent in the isolated Linux desktop container'
+                  : "Shell command to execute inside this agent's scoped host workspace files/ directory",
+              },
+            },
+          },
+        });
+        continue;
+      }
       descriptors.push({
         name: meta.name,
         description: meta.description,

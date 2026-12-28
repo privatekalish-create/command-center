@@ -1095,22 +1095,57 @@ export const api = {
     }),
   stopAllSandboxes: () =>
     apiFetch<{ ok: boolean; stopped: number }>('/api/sandboxes/stop-all', { method: 'POST' }),
-  startContainerEngine: (providerId?: 'oci-podman' | 'oci-containerd') =>
-    apiFetch<{ started: boolean; providerId: string | null; error?: string }>(
-      '/api/environments/engine/start',
-      {
-        method: 'POST',
-        body: JSON.stringify(providerId ? { providerId } : {}),
-      },
-    ),
+  startContainerEngine: (
+    input?:
+      | 'oci-podman'
+      | 'oci-containerd'
+      | {
+          providerId?: 'oci-podman' | 'oci-containerd';
+          waitForReady?: boolean;
+          timeoutMs?: number;
+        },
+  ) => {
+    const body =
+      typeof input === 'string'
+        ? { providerId: input }
+        : input
+          ? {
+              ...(input.providerId ? { providerId: input.providerId } : {}),
+              ...(input.waitForReady !== undefined ? { waitForReady: input.waitForReady } : {}),
+              ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+            }
+          : {};
+    return apiFetch<{
+      ok?: boolean;
+      started: boolean;
+      ready?: boolean;
+      alreadyRunning?: boolean;
+      providerId: string | null;
+      engineName?: string | null;
+      engineInstalled?: boolean;
+      elapsedMs?: number;
+      message?: string;
+      error?: string;
+      health?: ContainerEngineHealthStatus;
+      sandboxSnapshot?: SandboxRegistrySnapshot;
+    }>('/api/environments/engine/start', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
 
   // On-Demand Isolated Desktop Containers
   getContainerEngineHealth: () => apiFetch<ContainerEngineHealthStatus>('/api/desktops/health'),
   listDesktops: () => apiFetch<{ desktops: DesktopContainerState[] }>('/api/desktops').then((r) => r.desktops),
   getDesktopState: (agentId: string) =>
     apiFetch<{ desktop: DesktopContainerState }>(`/api/desktops/${encodeURIComponent(agentId)}`).then((r) => r.desktop),
-  wakeDesktop: (agentId: string) =>
-    apiFetch<{ desktop: DesktopContainerState }>(`/api/desktops/${encodeURIComponent(agentId)}/wake`, { method: 'POST' }).then((r) => r.desktop),
+  wakeDesktop: (agentId: string, opts?: { autoStartEngine?: boolean }) =>
+    apiFetch<{ desktop: DesktopContainerState }>(
+      `/api/desktops/${encodeURIComponent(agentId)}/wake`,
+      opts?.autoStartEngine
+        ? { method: 'POST', body: JSON.stringify({ autoStartEngine: true }) }
+        : { method: 'POST' },
+    ).then((r) => r.desktop),
   sleepDesktop: (agentId: string) =>
     apiFetch<{ desktop: DesktopContainerState | null }>(`/api/desktops/${encodeURIComponent(agentId)}/sleep`, { method: 'POST' }).then((r) => r.desktop),
   takeOverDesktop: (agentId: string) =>

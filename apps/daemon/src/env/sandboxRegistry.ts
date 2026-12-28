@@ -4,6 +4,7 @@ import {
   networkPolicyExceedsCeiling,
   normalizeAgentEnvironmentConfig,
   type AgentRecord,
+  type ContainerEngineHealthStatus,
   type SandboxCapabilities,
   type SandboxHealth,
   type SandboxPolicySettings,
@@ -130,13 +131,149 @@ export class SandboxRegistry {
     };
   }
 
-  async startTier2Engine(requestedId?: OciEngineKind): Promise<{
+  async startTier2Engine(
+    requestedId?: OciEngineKind,
+    opts?: { waitForReady?: boolean; timeoutMs?: number },
+  ): Promise<{
+    ok: boolean;
     started: boolean;
+    ready: boolean;
+    alreadyRunning: boolean;
     providerId: OciEngineKind | null;
+    engineName: string | null;
+    engineInstalled: boolean;
+    elapsedMs: number;
+    message: string;
     error?: string;
+    health?: ContainerEngineHealthStatus;
+    sandboxSnapshot?: SandboxRegistrySnapshot;
   }> {
+    const startTs = Date.now();
+    const waitForReady = opts?.waitForReady !== false;
+    const timeoutMs = Math.min(120_000, Math.max(5_000, opts?.timeoutMs ?? 60_000));
     this.tier2Selector.invalidateCache();
-    return this.tier2Selector.startEngine(requestedId);
+
+    const policy = this.getEffectivePolicy();
+    if (requestedId && policy.blockedProviders.includes(requestedId)) {
+      const msg = `Container engine '${requestedId}' is blocked by active sandbox policy.`;
+      return {
+        ok: false,
+        started: false,
+        ready: false,
+        alreadyRunning: false,
+        providerId: requestedId,
+        engineName: this.tier2Selector.providers[requestedId]?.transport.displayName ?? requestedId,
+        engineInstalled: false,
+        elapsedMs: Date.now() - startTs,
+        message: msg,
+        error: msg,
+      };
+    }
+
+    const activeOrRequested = requestedId
+      ? this.tier2Selector.providers[requestedId]
+      : await this.tier2Selector.resolveActiveProvider(true);
+    const alreadyOnline = activeOrRequested
+      ? await activeOrRequested.transport.ping().catch(() => false)
+      : false;
+    if (alreadyOnline && activeOrRequested) {
+      this.tier2Selector.invalidateCache();
+      const health = this.desktopRuntime ? await this.desktopRuntime.getEngineHealth() : undefined;
+      const sandboxSnapshot = await this.getSnapshot();
+      const engineName = activeOrRequested.transport.displayName ?? activeOrRequested.engineKind;
+      return {
+        ok: true,
+        started: false,
+        ready: true,
+        alreadyRunning: true,
+        providerId: activeOrRequested.engineKind,
+        engineName,
+        engineInstalled: true,
+        elapsedMs: Date.now() - startTs,
+        message: `${engineName} is already running.`,
+        health,
+        sandboxSnapshot,
+      };
+    }
+
+    const launch = await this.tier2Selector.startEngine(requestedId);
+    const resolvedProv = launch.providerId ? this.tier2Selector.providers[launch.providerId] : null;
+    const engineName = resolvedProv
+      ? (resolvedProv.transport.displayName ?? launch.providerId)
+      : null;
+    const engineInstalled = resolvedProv
+      ? resolvedProv.transport.isInstalled
+        ? await Promise.resolve(resolvedProv.transport.isInstalled()).catch(() => false)
+        : Boolean(resolvedProv.transport.startEngine)
+      : false;
+
+    if (!launch.started) {
+      const msg = launch.error ?? `Unable to start ${engineName ?? 'container engine'}.`;
+      return {
+        ok: false,
+        started: false,
+        ready: false,
+        alreadyRunning: false,
+        providerId: launch.providerId,
+        engineName,
+        engineInstalled,
+        elapsedMs: Date.now() - startTs,
+        message: msg,
+        error: launch.error ?? msg,
+      };
+    }
+
+    let ready = false;
+    if (waitForReady) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const isUp = resolvedProv
+          ? await resolvedProv.transport.ping().catch(() => false)
+          : (await this.tier2Selector.resolveActiveKind(true)) !== null;
+        if (isUp) {
+          ready = true;
+          break;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 500));
+      }
+    }
+
+    this.tier2Selector.invalidateCache();
+    const health = this.desktopRuntime ? await this.desktopRuntime.getEngineHealth() : undefined;
+    const sandboxSnapshot = await this.getSnapshot();
+    const label = engineName ?? launch.providerId ?? 'Container engine';
+
+    if (waitForReady && !ready) {
+      const msg = `Launched ${label}, but it did not respond within ${Math.round(timeoutMs / 1000)}s.`;
+      return {
+        ok: false,
+        started: true,
+        ready: false,
+        alreadyRunning: false,
+        providerId: launch.providerId,
+        engineName: label,
+        engineInstalled: true,
+        elapsedMs: Date.now() - startTs,
+        message: msg,
+        error: msg,
+        health,
+        sandboxSnapshot,
+      };
+    }
+
+    return {
+      ok: true,
+      started: true,
+      ready,
+      alreadyRunning: false,
+      providerId: launch.providerId,
+      engineName: label,
+      engineInstalled: true,
+      elapsedMs: Date.now() - startTs,
+      message: ready ? `${label} started and is ready.` : `Launched ${label} (not waiting for readiness).`,
+      health,
+      sandboxSnapshot,
+    };
   }
 
   async getSnapshot(): Promise<SandboxRegistrySnapshot> {

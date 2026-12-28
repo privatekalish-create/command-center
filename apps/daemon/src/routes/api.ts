@@ -915,6 +915,9 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         sandboxRegistry,
         eventBus,
       });
+      if (result.agent.environment?.mode === 'isolated_desktop' && desktopRuntime) {
+        await desktopRuntime.syncAgentDesktopState(result.agent);
+      }
       return reply.code(201).send(result);
     } catch (err) {
       if (err instanceof AgentProvisionError) {
@@ -1007,8 +1010,12 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       ...(nextToolPolicy ? { toolPolicy: nextToolPolicy } : {}),
     });
     if (!updated) return reply.code(404).send({ error: 'Agent not found' });
-    if (updated.environment?.mode === 'isolated_desktop' && desktopRuntime) {
-      desktopRuntime.ensureHomeDirs(updated.id);
+    if (
+      desktopRuntime &&
+      (updated.environment?.mode === 'isolated_desktop' ||
+        existing.environment?.mode === 'isolated_desktop')
+    ) {
+      await desktopRuntime.syncAgentDesktopState(updated);
     }
     if (
       patch.primaryProviderId !== undefined ||
@@ -2939,6 +2946,8 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!sandboxRegistry) return reply.code(503).send({ error: 'Sandbox registry not initialized' });
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       providerId?: 'oci-podman' | 'oci-containerd';
+      waitForReady?: boolean;
+      timeoutMs?: number;
     };
     const requested = body.providerId;
     if (requested) {
@@ -2951,7 +2960,10 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         });
       }
     }
-    const res = await sandboxRegistry.startTier2Engine(requested);
+    const res = await sandboxRegistry.startTier2Engine(requested, {
+      waitForReady: body.waitForReady,
+      timeoutMs: body.timeoutMs,
+    });
     return res;
   });
 
@@ -2961,9 +2973,14 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return desktopRuntime.getEngineHealth();
   });
 
-  app.get('/api/desktops', async () => ({
-    desktops: desktopRuntime ? desktopRuntime.listDesktopStates() : [],
-  }));
+  app.get('/api/desktops', async () => {
+    if (desktopRuntime) {
+      await desktopRuntime.ensureInitialHealthChecked({ maxOfflineStaleMs: 5_000 });
+    }
+    return {
+      desktops: desktopRuntime ? desktopRuntime.listDesktopStates() : [],
+    };
+  });
 
   app.get('/api/desktops/image/status', async () => {
     if (!desktopRuntime) return { running: false, imageName: '', startedAt: null, finishedAt: null, exitCode: null, error: 'Unavailable', logs: [] };
@@ -2996,6 +3013,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const { agentId } = req.params as { agentId: string };
     const agent = store.getAgent(agentId);
     if (!agent || !desktopRuntime) return reply.code(404).send({ error: 'Desktop not found' });
+    await desktopRuntime.ensureInitialHealthChecked({ maxOfflineStaleMs: 5_000 });
     return { desktop: desktopRuntime.getDesktopState(agent) };
   });
 
@@ -3003,8 +3021,13 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     const { agentId } = req.params as { agentId: string };
     const agent = store.getAgent(agentId);
     if (!agent || !desktopRuntime) return reply.code(404).send({ error: 'Agent not found' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      autoStartEngine?: boolean;
+    };
     try {
-      const desktop = await desktopRuntime.wakeDesktop(agent);
+      const desktop = await desktopRuntime.wakeDesktop(agent, {
+        autoStartEngine: Boolean(body.autoStartEngine),
+      });
       return { desktop };
     } catch (err) {
       return reply.code(503).send({ error: err instanceof Error ? err.message : String(err) });

@@ -835,6 +835,19 @@ export function App() {
 
         case 'agent_updated':
           setAgents((prev) => prev.map((a) => (a.id === ev.data.id ? ev.data : a)));
+          if (ev.data.environment?.mode === 'isolated_desktop') {
+            void api
+              .listDesktops()
+              .then((dk) => setDesktopStatesByAgent(Object.fromEntries(dk.map((d) => [d.agentId, d]))))
+              .catch(() => {});
+          } else {
+            setDesktopStatesByAgent((prev) => {
+              if (!(ev.data.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[ev.data.id];
+              return next;
+            });
+          }
           break;
 
         case 'agent_created':

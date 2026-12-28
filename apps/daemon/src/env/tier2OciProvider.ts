@@ -337,6 +337,10 @@ export class Tier2OciSelector {
   private cachedActive: { kind: OciEngineKind | null; at: number } | null = null;
   private cachedPreferredInstalledKind: { kind: OciEngineKind | null; at: number } | null = null;
   private lastKnownKind: OciEngineKind = 'oci-podman';
+  private inFlightStarts = new Map<
+    string,
+    Promise<{ started: boolean; providerId: OciEngineKind | null; error?: string }>
+  >();
 
   constructor(
     transports: Record<OciEngineKind, OciEngineTransport>,
@@ -518,6 +522,11 @@ export class Tier2OciSelector {
       this.cachedPreferredInstalledKind = { kind: target.engineKind, at: Date.now() };
       return { started: true, providerId: target.engineKind };
     }
+    const lockKey = target.engineKind ?? requestedId ?? '__auto__';
+    const existingStart = this.inFlightStarts.get(lockKey);
+    if (existingStart) {
+      return existingStart;
+    }
     if (target.transport.isInstalled && !(await target.transport.isInstalled())) {
       this.cachedPreferredInstalledKind = { kind: null, at: Date.now() };
       return {
@@ -534,18 +543,28 @@ export class Tier2OciSelector {
         error: `${target.capabilities.displayName} cannot be started automatically.`,
       };
     }
-    this.cachedPreferredInstalledKind = { kind: target.engineKind, at: Date.now() };
-    const res = await starter.call(target.transport);
-    this.invalidateCache();
-    if (res.started) {
-      this.lastKnownKind = target.engineKind;
-      this.cachedPreferredInstalledKind = { kind: target.engineKind, at: Date.now() };
+    const existingAfterCheck = this.inFlightStarts.get(lockKey);
+    if (existingAfterCheck) {
+      return existingAfterCheck;
     }
-    return {
-      started: res.started,
-      providerId: target.engineKind,
-      error: res.error,
-    };
+    this.cachedPreferredInstalledKind = { kind: target.engineKind, at: Date.now() };
+    const startPromise = (async () => {
+      const res = await starter.call(target.transport);
+      this.invalidateCache();
+      if (res.started) {
+        this.lastKnownKind = target.engineKind;
+        this.cachedPreferredInstalledKind = { kind: target.engineKind, at: Date.now() };
+      }
+      return {
+        started: res.started,
+        providerId: target.engineKind,
+        error: res.error,
+      };
+    })().finally(() => {
+      this.inFlightStarts.delete(lockKey);
+    });
+    this.inFlightStarts.set(lockKey, startPromise);
+    return startPromise;
   }
 
   async stopAll(): Promise<number> {

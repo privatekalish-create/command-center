@@ -181,7 +181,7 @@ run_chromium_loop() {
     # --no-sandbox is required under OCI CapDrop=ALL + no-new-privileges:true;
     # the hardened container itself is the outer security sandbox.
     # --test-type suppresses the unsupported-flag infobar without adding --disable-setuid-sandbox.
-    chromium \
+    /usr/bin/chromium \
       --no-sandbox \
       --test-type \
       --hide-crash-restore-bubble \

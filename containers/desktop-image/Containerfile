@@ -99,6 +99,10 @@ RUN cp /etc/xdg/tint2/tint2rc /home/agent/.config/tint2/tint2rc \
     && for f in /usr/share/applications/libreoffice-*.desktop; do \
          [ -f "$f" ] && sed -i 's|^Exec=libreoffice |Exec=libreoffice --norestore --nologo |g' "$f" || true; \
        done \
+    && printf '#!/bin/sh\nexec /usr/bin/chromium --no-sandbox --test-type --disable-gpu --disable-software-rasterizer --password-store=basic --disable-dev-shm-usage --no-first-run --no-default-browser-check --user-data-dir="${HOME:-/home/agent}/.config/chromium-profile" "$@"\n' > /usr/local/bin/chromium \
+    && chmod +x /usr/local/bin/chromium \
+    && ln -sf /usr/local/bin/chromium /usr/local/bin/chromium-browser \
+    && if [ -f /usr/share/applications/chromium.desktop ]; then sed -i -E 's|^Exec=(/usr/bin/)?chromium([[:space:]]|$)|Exec=/usr/local/bin/chromium\2|g' /usr/share/applications/chromium.desktop; fi \
     && chmod +x /etc/xdg/openbox/autostart /usr/local/bin/cc-desktop-entrypoint.sh
 
 USER agent

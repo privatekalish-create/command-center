@@ -139,6 +139,8 @@ export function GlobalSettingsModal({
   const [imageBuild, setImageBuild] = useState<DesktopImageBuildStatus | null>(null);
   const [stoppingDesktops, setStoppingDesktops] = useState(false);
   const [installingPodman, setInstallingPodman] = useState(false);
+  const [startingEngineId, setStartingEngineId] = useState<string | null>(null);
+  const [recheckingEnv, setRecheckingEnv] = useState(false);
   const [composioStatus, setComposioStatus] = useState<ComposioStatusSnapshot | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -287,6 +289,56 @@ export function GlobalSettingsModal({
     }
   };
 
+  const refreshEnvironmentState = async () => {
+    setRecheckingEnv(true);
+    try {
+      await Promise.all([
+        api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {}),
+        api.getContainerEngineHealth().then(setEngineHealth).catch(() => {}),
+        api.listDesktops().then(setDesktopsList).catch(() => {}),
+      ]);
+    } finally {
+      setRecheckingEnv(false);
+    }
+  };
+
+  const handleStartEngine = async (providerId?: 'oci-podman' | 'oci-containerd') => {
+    if (startingEngineId) return;
+    setStartingEngineId(providerId ?? 'auto');
+    setError(null);
+    setNotice('Starting / recovering container engine (this may take 10–45s on Windows)...');
+    try {
+      const r = await api.startContainerEngine({
+        providerId,
+        waitForReady: true,
+        timeoutMs: 60_000,
+      });
+      if (r.sandboxSnapshot) {
+        setSandboxSnapshot(r.sandboxSnapshot);
+      }
+      if (r.health) {
+        setEngineHealth(r.health);
+      }
+      if (r.sandboxSnapshot && r.health) {
+        void api.listDesktops().then(setDesktopsList).catch(() => {});
+      } else {
+        await refreshEnvironmentState();
+      }
+      if (r.ok && r.ready) {
+        setNotice(r.message ?? 'Container engine is online and ready.');
+        setError(null);
+      } else {
+        setError(r.error ?? r.message ?? 'Failed to start container engine.');
+        setNotice(null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setNotice(null);
+    } finally {
+      setStartingEngineId(null);
+    }
+  };
+
   const handleResetSection = async () => {
     setSaving(true);
     setError(null);
@@ -298,6 +350,9 @@ export function GlobalSettingsModal({
       setDirty(false);
       onSettingsSaved(res.settings, res.compactionStatus);
       setNotice(`Reset "${TAB_ITEMS.find((t) => t.id === activeTab)?.label ?? activeTab}" section to defaults.`);
+      if (activeTab === 'desktopEnvironments') {
+        void refreshEnvironmentState();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1986,6 +2041,9 @@ export function GlobalSettingsModal({
               const t1 = providers.find((p) => p.capabilities.tier === 'tier1_builtin');
               const t2List = providers.filter((p) => p.capabilities.tier === 'tier2_local_oci');
               const anyTier2Online = Boolean(sandboxSnapshot?.activeTier2ProviderId || engineHealth?.available);
+              const stoppedAutoStartProvider = !anyTier2Online
+                ? t2List.find((p) => p.health.status === 'stopped' && p.health.canAutoStart) ?? null
+                : null;
               const lockedFields = new Set(sandboxSnapshot?.lockedFields ?? []);
               const policy = draft.desktopEnvironments.sandboxPolicy ?? {
                 preferredOciEngine: 'auto_podman_first' as PreferredOciEngine,
@@ -2139,25 +2197,22 @@ export function GlobalSettingsModal({
                           {p.health.status === 'stopped' && p.health.canAutoStart && (
                             <button
                               type="button"
+                              disabled={Boolean(startingEngineId)}
                               onClick={() => {
                                 const pid = p.capabilities.providerId as 'oci-podman' | 'oci-containerd';
-                                void api
-                                  .startContainerEngine(pid)
-                                  .then((r) => {
-                                    if (r.started) {
-                                      setNotice(`Starting ${p.capabilities.displayName} — click Recheck once it finishes booting.`);
-                                    } else {
-                                      setError(r.error ?? `Failed to start ${p.capabilities.displayName}.`);
-                                    }
-                                    void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
-                                    void api.getContainerEngineHealth().then(setEngineHealth).catch(() => {});
-                                  })
-                                  .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+                                void handleStartEngine(pid);
                               }}
-                              className="px-2 py-0.5 border font-mono-tech text-[9px] font-semibold cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 border font-mono-tech text-[9px] font-semibold cursor-pointer disabled:opacity-50"
                               style={{ backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success)', color: 'var(--status-success)' }}
                             >
-                              START ENGINE
+                              {startingEngineId === p.capabilities.providerId ? (
+                                <>
+                                  <RefreshCw className="w-3 h-3 animate-spin" />
+                                  STARTING / RECOVERING...
+                                </>
+                              ) : (
+                                'START ENGINE'
+                              )}
                             </button>
                           )}
                         </div>
@@ -2225,20 +2280,40 @@ export function GlobalSettingsModal({
                       Agents default to the zero-install Tier 1 Built-in Sandbox, or can opt into a local Tier 2 Isolated Desktop VM (Podman / containerd).
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     <button
                       type="button"
-                      onClick={() => {
-                        void api.getSandboxProviders().then(setSandboxSnapshot).catch(() => {});
-                        void api.getContainerEngineHealth().then(setEngineHealth).catch(() => {});
-                        void api.listDesktops().then(setDesktopsList).catch(() => {});
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                      disabled={recheckingEnv || Boolean(startingEngineId)}
+                      onClick={() => void refreshEnvironmentState()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
                       style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
                     >
-                      <RefreshCw className="w-3 h-3" />
+                      <RefreshCw className={`w-3 h-3 ${recheckingEnv ? 'animate-spin' : ''}`} />
                       RECHECK
                     </button>
+                    {stoppedAutoStartProvider && (
+                      <button
+                        type="button"
+                        data-testid="env-top-start-engine-btn"
+                        disabled={Boolean(startingEngineId)}
+                        onClick={() =>
+                          void handleStartEngine(
+                            stoppedAutoStartProvider.capabilities.providerId as 'oci-podman' | 'oci-containerd',
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success)', color: 'var(--status-success)' }}
+                      >
+                        {startingEngineId ? (
+                          <>
+                            <RefreshCw className="w-3 h-3 animate-spin" />
+                            STARTING ENGINE...
+                          </>
+                        ) : (
+                          'START / RECOVER ENGINE'
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       data-testid="build-desktop-image-btn"
@@ -2257,6 +2332,50 @@ export function GlobalSettingsModal({
                     </button>
                   </div>
                 </div>
+
+                {stoppedAutoStartProvider && (
+                  <div
+                    className="p-3 border control-radius flex items-center justify-between gap-3 flex-wrap"
+                    style={{
+                      backgroundColor: 'var(--status-warning-bg)',
+                      borderColor: 'var(--status-warning-border)',
+                    }}
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="font-mono-tech text-[10.5px] font-semibold" style={{ color: 'var(--status-warning-text)' }}>
+                        {stoppedAutoStartProvider.capabilities.displayName.toUpperCase()} IS INSTALLED BUT OFFLINE
+                      </div>
+                      <div className="text-[10.5px]" style={{ color: 'var(--text-secondary)' }}>
+                        {stoppedAutoStartProvider.health.detail ?? 'Start or recover the local container engine to enable isolated desktop VMs and image builds.'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="env-offline-banner-start-btn"
+                      disabled={Boolean(startingEngineId)}
+                      onClick={() =>
+                        void handleStartEngine(
+                          stoppedAutoStartProvider.capabilities.providerId as 'oci-podman' | 'oci-containerd',
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer shrink-0 disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--status-success-bg)',
+                        borderColor: 'var(--status-success)',
+                        color: 'var(--status-success)',
+                      }}
+                    >
+                      {startingEngineId ? (
+                        <>
+                          <RefreshCw className="w-3 h-3 animate-spin" />
+                          STARTING / RECOVERING...
+                        </>
+                      ) : (
+                        `START / RECOVER ${stoppedAutoStartProvider.capabilities.providerId === 'oci-podman' ? 'PODMAN' : 'ENGINE'}`
+                      )}
+                    </button>
+                  </div>
+                )}
 
                 {tier1Section}
                 {tier2Section}

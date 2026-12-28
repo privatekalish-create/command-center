@@ -565,13 +565,13 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   },
   {
     name: 'terminal_exec',
-    description: "Execute a shell command inside this agent's scoped workspace files/ directory (streamed live to the Terminal tab; respects Kill Switch and human Take Over).",
+    description: "Execute a shell command in this agent's runtime environment: inside workspace files/ for native (Tier 1) agents, or inside /home/agent in the isolated Linux desktop container for isolated_desktop (Tier 2) agents (streamed live to the Terminal tab; respects Kill Switch and human Take Over).",
     riskTier: 'EXTERNAL_SIDE_EFFECT',
     tainted: false,
     inputSchema: {
       type: 'object',
       properties: {
-        command: { type: 'string', description: 'Shell command to execute inside workspace files/' },
+        command: { type: 'string', description: 'Shell command to execute (runs in workspace files/ for native agents, or in /home/agent inside the desktop container for isolated_desktop agents)' },
         timeoutMs: { type: 'number', description: 'Optional timeout in milliseconds (default 60000)' },
       },
       required: ['command'],
@@ -991,7 +991,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   },
   {
     name: 'desktop_exec',
-    description: "Run a shell command inside this agent's isolated Linux desktop container (wakes container on demand). Requires operator approval.",
+    description: "Run a shell command inside /home/agent in this agent's isolated Linux desktop container (shares the container filesystem and Terminal tab with terminal_exec; wakes container on demand). Requires operator approval.",
     riskTier: 'EXTERNAL_SIDE_EFFECT',
     tainted: false,
     inputSchema: {
@@ -2278,8 +2278,11 @@ export async function executeBuiltInTool(
         signal: ctx.signal,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
       });
+      const termState = ctx.environmentRuntime.getTerminalState(ctx.agent);
       const compactRes = {
         ...res,
+        cwd: termState.cwd,
+        runtimeKind: termState.runtimeKind,
         stdout: truncateToolOutputForLlm(res.stdout ?? '', 16_000, 4_000),
         stderr: truncateToolOutputForLlm(res.stderr ?? '', 8_000, 2_000),
       };
@@ -3039,8 +3042,11 @@ export async function executeBuiltInTool(
         signal: ctx.signal,
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
       });
+      const termState = ctx.desktopRuntime.getTerminalState(ctx.agent);
       const compactRes = {
         ...res,
+        cwd: termState.cwd,
+        runtimeKind: termState.runtimeKind,
         stdout: truncateToolOutputForLlm(res.stdout ?? '', 16_000, 4_000),
         stderr: truncateToolOutputForLlm(res.stderr ?? '', 8_000, 2_000),
       };

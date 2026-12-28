@@ -372,6 +372,9 @@ export function registerWsRoutes(app: FastifyInstance, deps: WsRoutesDependencie
 
     sendJson({ type: 'state', state: desktopRuntime.getDesktopState(agent) });
     const detach = desktopRuntime.attachDesktopWatcher(agent, ws);
+    if (!desktopRuntime.hasCheckedEngineHealth()) {
+      void desktopRuntime.ensureInitialHealthChecked({ maxOfflineStaleMs: 5_000 }).catch(() => {});
+    }
 
     ws.on('message', (raw) => {
       let msg: Record<string, unknown>;

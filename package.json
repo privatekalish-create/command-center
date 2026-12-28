@@ -45,6 +45,7 @@
     "verify:wave4": "tsx apps/daemon/src/dev/verifyWave4Issues.ts",
     "verify:wave5-bugs": "tsx apps/daemon/src/dev/verifyWave5Bugs.ts",
     "verify:wave5-features": "tsx apps/daemon/src/dev/verifyWave5Features.ts",
+    "verify:wave6-bugs": "tsx apps/daemon/src/dev/verifyWave6Bugs.ts",
     "verify:updater": "tsx apps/desktop/scripts/verifyUpdater.ts",
     "verify:mobile-pairing": "tsx apps/daemon/src/dev/verifyMobilePairing.ts",
     "mobile:sync": "npm run build:web && npm run cap:sync -w apps/mobile",

@@ -293,6 +293,25 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
   private beforeSleepHook: ((agentId: string) => Promise<void>) | null = null;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   private lastEngineOnline = false;
+  private engineHealthChecked = false;
+  private lastEngineCheckAt = 0;
+  private initialProbePromise: Promise<boolean> | null = null;
+  private engineStartPromises = new Map<
+    string,
+    Promise<{
+      ok: boolean;
+      alreadyRunning: boolean;
+      started: boolean;
+      ready: boolean;
+      engineKind: string;
+      engineName: string;
+      engineInstalled: boolean;
+      engineVersion: string | null;
+      imagePresent: boolean;
+      elapsedMs: number;
+      message: string;
+    }>
+  >();
   private buildAbort: AbortController | null = null;
   private buildStatus: DesktopImageBuildStatus = {
     running: false,
@@ -522,10 +541,55 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     return { engineKind, engineName, endpoint, installed, canAutoStart, message };
   }
 
+  public hasCheckedEngineHealth(): boolean {
+    return this.engineHealthChecked;
+  }
+
+  public async ensureInitialHealthChecked(opts?: { maxOfflineStaleMs?: number }): Promise<boolean> {
+    if (
+      this.engineHealthChecked &&
+      (this.lastEngineOnline ||
+        opts?.maxOfflineStaleMs === undefined ||
+        Date.now() - this.lastEngineCheckAt < opts.maxOfflineStaleMs)
+    ) {
+      return this.lastEngineOnline;
+    }
+    if (this.initialProbePromise) {
+      return this.initialProbePromise;
+    }
+    const task = (async () => {
+      const online = await this.transport.ping().catch(() => false);
+      this.lastEngineOnline = online;
+      this.engineHealthChecked = true;
+      this.lastEngineCheckAt = Date.now();
+      for (const ag of this.store.listAgents()) {
+        const cfg = normalizeAgentEnvironmentConfig(ag.environment ?? ag.toolPolicy?.environment);
+        if (cfg.mode !== 'isolated_desktop') continue;
+        const m = this.metas.get(ag.id);
+        if (!m) continue;
+        if (online && m.status === 'engine_offline') {
+          m.status = 'asleep';
+          m.lastError = null;
+          this.emitState(ag);
+        } else if (!online && m.status === 'asleep') {
+          m.status = 'engine_offline';
+          this.emitState(ag);
+        }
+      }
+      return online;
+    })().finally(() => {
+      this.initialProbePromise = null;
+    });
+    this.initialProbePromise = task;
+    return task;
+  }
+
   async getEngineHealth(): Promise<ContainerEngineHealthStatus> {
     const settings = this.store.getGlobalSettings().desktopEnvironments;
     const online = await this.transport.ping();
     this.lastEngineOnline = online;
+    this.engineHealthChecked = true;
+    this.lastEngineCheckAt = Date.now();
 
     const wsl = await this.transport.checkWslStatus();
     const wslConfigExists = fs.existsSync(path.join(os.homedir(), '.wslconfig'));
@@ -576,6 +640,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       const m = this.ensureMeta(ag);
       if (m.status === 'engine_offline') {
         m.status = 'asleep';
+        m.lastError = null;
         this.emitState(ag);
       }
     }
@@ -635,6 +700,64 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     waitForReady?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
+  }): Promise<{
+    ok: boolean;
+    alreadyRunning: boolean;
+    started: boolean;
+    ready: boolean;
+    engineKind: string;
+    engineName: string;
+    engineInstalled: boolean;
+    engineVersion: string | null;
+    imagePresent: boolean;
+    elapsedMs: number;
+    message: string;
+  }> {
+    const target = this.transport.resolveTargetEngine
+      ? await this.transport.resolveTargetEngine()
+      : null;
+    const lockKey = target?.engineKind ?? this.transport.engineKind ?? '__auto__';
+
+    let shared = this.engineStartPromises.get(lockKey);
+    if (!shared) {
+      shared = this.doEnsureEngineStarted({
+        agentId: opts?.agentId,
+        waitForReady: opts?.waitForReady,
+        timeoutMs: opts?.timeoutMs,
+      }).finally(() => {
+        this.engineStartPromises.delete(lockKey);
+      });
+      this.engineStartPromises.set(lockKey, shared);
+    }
+
+    if (!opts?.signal) {
+      return shared;
+    }
+    if (opts.signal.aborted) {
+      throw new Error(`Aborted while waiting for ${target?.displayName ?? 'container engine'} to start.`);
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        reject(new Error(`Aborted while waiting for ${target?.displayName ?? 'container engine'} to start.`));
+      };
+      opts.signal!.addEventListener('abort', onAbort, { once: true });
+      shared!.then(
+        (res) => {
+          opts.signal!.removeEventListener('abort', onAbort);
+          resolve(res);
+        },
+        (err) => {
+          opts.signal!.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  private async doEnsureEngineStarted(opts?: {
+    agentId?: string;
+    waitForReady?: boolean;
+    timeoutMs?: number;
   }): Promise<{
     ok: boolean;
     alreadyRunning: boolean;
@@ -769,9 +892,6 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
 
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (opts?.signal?.aborted) {
-        throw new Error(`Aborted while waiting for ${engineName} to start.`);
-      }
       if (await this.transport.ping()) {
         const health = await this.getEngineHealth();
         const resolvedKind = health.engineKind ?? engineKind;
@@ -791,14 +911,7 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
         };
       }
       await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, 500);
-        if (opts?.signal) {
-          const onAbort = () => {
-            clearTimeout(t);
-            resolve();
-          };
-          opts.signal.addEventListener('abort', onAbort, { once: true });
-        }
+        setTimeout(resolve, 500);
       });
     }
 
@@ -977,6 +1090,30 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     return this.toState(agent, this.ensureMeta(agent));
   }
 
+  public async syncAgentDesktopState(agent: AgentRecord): Promise<DesktopContainerState> {
+    const mode = normalizeAgentEnvironmentConfig(agent.environment ?? agent.toolPolicy?.environment).mode;
+    if (mode === 'isolated_desktop') {
+      this.ensureHomeDirs(agent.id);
+      await this.ensureInitialHealthChecked({ maxOfflineStaleMs: 5_000 });
+      const m = this.ensureMeta(agent);
+      if (m.status === 'engine_offline' || m.status === 'asleep') {
+        m.status = this.lastEngineOnline ? 'asleep' : 'engine_offline';
+        if (this.lastEngineOnline) {
+          m.lastError = null;
+        }
+      }
+      return this.emitState(agent);
+    }
+    if (this.metas.has(agent.id)) {
+      const m = this.metas.get(agent.id)!;
+      if (m.status === 'running' || m.status === 'waking') {
+        await this.sleepDesktop(agent.id, 'mode_changed_to_native');
+      }
+      return this.emitState(agent);
+    }
+    return this.getDesktopState(agent);
+  }
+
   getVncProxyTarget(agentId: string): { url: string; controlMode: 'agent' | 'human_takeover' } | null {
     const m = this.metas.get(agentId);
     if (!m || m.status !== 'running' || !m.vncPort) return null;
@@ -1140,18 +1277,24 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
     }
   }
 
-  async wakeDesktop(agent: AgentRecord): Promise<DesktopContainerState> {
+  async wakeDesktop(
+    agent: AgentRecord,
+    opts?: { autoStartEngine?: boolean; signal?: AbortSignal },
+  ): Promise<DesktopContainerState> {
     const existingWake = this.wakePromises.get(agent.id);
     if (existingWake) return existingWake;
 
-    const task = this.doWakeDesktop(agent).finally(() => {
+    const task = this.doWakeDesktop(agent, opts).finally(() => {
       this.wakePromises.delete(agent.id);
     });
     this.wakePromises.set(agent.id, task);
     return task;
   }
 
-  private async doWakeDesktop(agent: AgentRecord): Promise<DesktopContainerState> {
+  private async doWakeDesktop(
+    agent: AgentRecord,
+    opts?: { autoStartEngine?: boolean; signal?: AbortSignal },
+  ): Promise<DesktopContainerState> {
     const m = this.ensureMeta(agent);
     const { cfg, settings, memoryLimitMb, cpuCores } = this.getEffectiveLimits(agent);
     if (cfg.mode !== 'isolated_desktop') {
@@ -1176,14 +1319,50 @@ export class ContainerDesktopRuntime implements EnvironmentRuntime {
       m.cdpPort = null;
     }
 
-    const online = await this.transport.ping();
+    let online = await this.transport.ping();
     this.lastEngineOnline = online;
+    this.engineHealthChecked = true;
+    this.lastEngineCheckAt = Date.now();
     if (!online) {
-      const offline = await this.describeOfflineEngine();
-      m.status = 'engine_offline';
-      m.lastError = offline.message;
-      this.emitState(agent);
-      throw new Error(m.lastError);
+      if (opts?.autoStartEngine === true) {
+        const target = this.transport.resolveTargetEngine
+          ? await this.transport.resolveTargetEngine()
+          : null;
+        const canTryAutoStart = target
+          ? target.installed && target.canAutoStart
+          : Boolean(
+              this.transport.startEngine &&
+                (!this.transport.isInstalled || (await this.transport.isInstalled())),
+            );
+        if (canTryAutoStart) {
+          m.status = 'waking';
+          m.lastError = null;
+          this.emitState(agent);
+          const startRes = await this.ensureEngineStarted({
+            agentId: agent.id,
+            waitForReady: true,
+            timeoutMs: 60_000,
+            signal: opts.signal,
+          });
+          if (!startRes.ok || !startRes.ready) {
+            m.status = 'engine_offline';
+            m.lastError = startRes.message;
+            this.emitState(agent);
+            throw new Error(startRes.message);
+          }
+          online = true;
+          this.lastEngineOnline = true;
+          this.engineHealthChecked = true;
+          this.lastEngineCheckAt = Date.now();
+        }
+      }
+      if (!online) {
+        const offline = await this.describeOfflineEngine();
+        m.status = 'engine_offline';
+        m.lastError = offline.message;
+        this.emitState(agent);
+        throw new Error(m.lastError);
+      }
     }
 
     const activeKind = this.transport.engineKind ?? null;

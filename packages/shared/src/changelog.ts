@@ -41,9 +41,21 @@ export const AppChangelogResponseSchema = z.object({
 });
 export type AppChangelogResponse = z.infer<typeof AppChangelogResponseSchema>;
 
-export const APP_VERSION = '0.22.0';
+export const APP_VERSION = '0.23.0';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.23.0',
+    date: '2026-12-28',
+    title: 'Live Portrait Typing Animations & 6 Meta Muse-Inspired 3D Avatars',
+    changes: {
+      added: [
+        '**Live Portrait Typing Animations (`apps/web/src/lib/portraits3d/renderer.ts`, `packages/shared/src/types.ts`, `AgentAvatarIcon.tsx`, `OperationsConsole.tsx`, `RosterRail.tsx`, `App.tsx`, `theme.css`):** Added `isAgentActivityTypingPhase` and `LiveTurnActivity.agentId` to drive live 3D depth-mesh typing kinematics directly on agent portraits (forward focus lean, alternating shoulder typing cadence, keystroke nod/scan, cyan-emerald console screen bounce & Fresnel rim pulse, smooth settle to idle), throttled 2D fallback typing loop, `data-portrait-typing` sync, `prefers-reduced-motion` support, and `waiting_approval` / `offline` / `freeze` precedence rules.',
+        '**6 New Meta Muse-Inspired 3D Avatars — 12 Total (`apps/web/src/assets/portraits3d/`, `catalog.ts`, `PortraitStudio.tsx`):** Added 6 new offline Meta Muse-inspired character portrait sets (`muse-oracle`, `solaris-muse`, `kestrel-synth`, `vesper-automaton`, `helios-curator`, `lyra-nexus`) compiled into 30 new `512×512` WebP assets (`60` total offline WebPs, `2.20 MB`), expanding `PORTRAIT_3D_MODEL_IDS` to 12 selectable models.',
+        '**Expanded 3D Portrait Verification Suite (`verify3dPortraits.ts`):** Expanded `npm run verify:portraits-3d` (8/8) covering 12-model persistence, idle→typing→settled-idle cadence, waiting_approval precedence, DM↔Room hero transitions, clipping bounds, and 2D fallback animation.',
+      ],
+    },
+  },
   {
     version: '0.22.0',
     date: '2026-12-28',

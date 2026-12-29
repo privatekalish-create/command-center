@@ -41,9 +41,20 @@ export const AppChangelogResponseSchema = z.object({
 });
 export type AppChangelogResponse = z.infer<typeof AppChangelogResponseSchema>;
 
-export const APP_VERSION = '0.23.0';
+export const APP_VERSION = '0.23.1';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.23.1',
+    date: '2026-12-29',
+    title: 'Workstation Typing Portrait Animations & 3D Renderer Polish',
+    changes: {
+      changed: [
+        '**Seated-at-Keyboard Typing Poses Across All 12 Models (`apps/web/src/assets/portraits3d/`, `catalog.ts`, `types.ts`, `buildPortraitAssets.py`, `renderer.ts`):** Reworked typing animations with identity-locked seated workstation frames (`typing_a.webp`, `typing_b.webp`, `typing_depth_normal.webp` across all 12 characters — 96 offline WebP assets / `3.10 MB`), scale-matched camera dolly pullback and bust crossfade, motion-compensated alternating hand/fingertip strikes, backlit mechanical keycap LED flares, per-model keyboard bounds, overscan orbit backdrop skirt geometry (`PLANE_OUTER_SIZE = 2.24`), and 2D fallback typing playback.',
+        '**3D Renderer Performance & Idle Polish (`renderer.ts`):** Added eye-strip masked blinking (`eyeMaskY`/`eyeMaskX`), two-tier geometry LOD (`28×28` for `<= 96px` thumbnails vs `96×96` for large portraits), settled idle thumbnail pacing (`~10fps` when `> 4` slots are active), clamped simulation clock (`simTimeSec`) to avoid wall-clock stall phase aliasing, and per-slot delta timing for smooth `subtle` motion mode transitions.',
+      ],
+    },
+  },
   {
     version: '0.23.0',
     date: '2026-12-28',

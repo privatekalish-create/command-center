@@ -12,11 +12,17 @@ const MAX_RENDER_SIZE = 512;
 const MIN_RENDER_SIZE = 48;
 const INITIAL_GL_SIZE = 256;
 const SUBTLE_MIN_FRAME_MS = 50; // <= 20fps in 'subtle' mode
+const IDLE_THUMB_MIN_FRAME_MS = 100; // ~10fps for settled <=64px idle thumbnails when >4 slots are active
 const FALLBACK_MIN_FRAME_MS = 42; // ~24fps in 2D fallback mode
 const MAX_DELTA_SECONDS = 0.08;
 
 const PLANE_SIZE = 1.26;
+const PLANE_OUTER_SIZE = 2.24;
 const PLANE_SEGMENTS = 96;
+const SKIRT_RINGS = 6;
+const PLANE_SEGMENTS_SMALL = 28;
+const SKIRT_RINGS_SMALL = 2;
+const SMALL_LOD_MAX_DIM = 96;
 const CAMERA_FOV = 28;
 const CAMERA_RADIUS = 2.02;
 const CAMERA_TARGET = new THREE.Vector3(0, 0.02, 0.1);
@@ -24,6 +30,51 @@ const DEFAULT_ORBIT_YAW = 0;
 const DEFAULT_ORBIT_PITCH = 0;
 const MAX_ORBIT_YAW = 0.46;
 const MAX_ORBIT_PITCH = 0.26;
+const DEFAULT_KEYBOARD_RANGE: readonly [number, number] = [0.12, 0.88];
+
+function createOverscanPortraitGeometry(
+  segments = PLANE_SEGMENTS,
+  skirtRings = SKIRT_RINGS,
+): THREE.PlaneGeometry {
+  const geom = new THREE.PlaneGeometry(1, 1, segments, segments);
+  const posAttr = geom.attributes.position as THREE.BufferAttribute;
+  const uvAttr = geom.attributes.uv as THREE.BufferAttribute;
+  const halfInner = PLANE_SIZE * 0.5;
+  const halfOuter = PLANE_OUTER_SIZE * 0.5;
+  const innerSegs = segments - skirtRings * 2;
+
+  const mapGridCoord = (idx: number): number => {
+    if (idx <= skirtRings) {
+      const t = idx / skirtRings;
+      return -halfOuter + (halfOuter - halfInner) * t;
+    }
+    if (idx >= segments - skirtRings) {
+      const t = (idx - (segments - skirtRings)) / skirtRings;
+      return halfInner + (halfOuter - halfInner) * t;
+    }
+    const t = (idx - skirtRings) / innerSegs;
+    return -halfInner + PLANE_SIZE * t;
+  };
+
+  const stride = segments + 1;
+  for (let iy = 0; iy <= segments; iy += 1) {
+    // PlaneGeometry builds vertices top-to-bottom (+Y to -Y)
+    const py = -mapGridCoord(iy);
+    const v = py / PLANE_SIZE + 0.5;
+    for (let ix = 0; ix <= segments; ix += 1) {
+      const px = mapGridCoord(ix);
+      const u = px / PLANE_SIZE + 0.5;
+      const vertIdx = iy * stride + ix;
+      posAttr.setXYZ(vertIdx, px, py, 0);
+      uvAttr.setXY(vertIdx, u, v);
+    }
+  }
+  posAttr.needsUpdate = true;
+  uvAttr.needsUpdate = true;
+  geom.computeBoundingBox();
+  geom.computeBoundingSphere();
+  return geom;
+}
 
 interface LoadedPortraitAsset {
   idleTex: THREE.Texture;
@@ -31,10 +82,15 @@ interface LoadedPortraitAsset {
   workingTex: THREE.Texture;
   waitingTex: THREE.Texture;
   depthNormalTex: THREE.Texture;
+  typingATex: THREE.Texture;
+  typingBTex: THREE.Texture;
+  typingDepthNormalTex: THREE.Texture;
   images: {
     idle: HTMLImageElement;
     working: HTMLImageElement;
     waiting: HTMLImageElement;
+    typingA: HTMLImageElement;
+    typingB: HTMLImageElement;
   };
 }
 
@@ -42,6 +98,7 @@ interface SmoothState {
   workBlend: number;
   waitBlend: number;
   typingWeight: number;
+  typingScene: number;
   leanZ: number;
   liftY: number;
   rimIntensity: number;
@@ -49,6 +106,20 @@ interface SmoothState {
   rimR: number;
   rimG: number;
   rimB: number;
+}
+
+interface TypingKinematics {
+  leftPress: number;
+  rightPress: number;
+  leftKeyX: number;
+  rightKeyX: number;
+  leftTrail: number;
+  rightTrail: number;
+  leftTrailX: number;
+  rightTrailX: number;
+  scanYaw: number;
+  nodPitch: number;
+  roll: number;
 }
 
 interface BlinkScheduler {
@@ -78,6 +149,7 @@ interface PortraitSlot {
   material: THREE.ShaderMaterial | null;
   smooth: SmoothState;
   blink: BlinkScheduler;
+  lastRenderMs: number;
   snapshotCanvas: HTMLCanvasElement | null;
   snapshotKey: string | null;
   ready: boolean;
@@ -88,7 +160,8 @@ interface PortraitSlot {
 }
 
 const VERTEX_SHADER = /* glsl */ `
-uniform sampler2D uDepthNormal;
+uniform sampler2D uActiveDepthNormal;
+uniform float uTypingScene;
 uniform float uBreath;
 uniform float uHeadYaw;
 uniform float uHeadPitch;
@@ -96,7 +169,11 @@ uniform float uHeadRoll;
 uniform float uLeanZ;
 uniform float uLiftY;
 uniform float uTypingWeight;
-uniform float uTypingPhase;
+uniform float uLeftPress;
+uniform float uRightPress;
+uniform float uLeftKeyX;
+uniform float uRightKeyX;
+uniform vec2 uKbdBounds;
 
 varying vec2 vUv;
 varying vec3 vWorldPos;
@@ -135,45 +212,92 @@ mat3 rotZ(float a) {
 
 void main() {
   vUv = uv;
-  vec4 dn = texture2D(uDepthNormal, uv);
-  float depth = dn.b;
-  float mask = dn.a;
+  vec2 sUv = clamp(uv, vec2(0.002), vec2(0.998));
+  float tScene = clamp(uTypingScene, 0.0, 1.0);
+  vec4 dn = texture2D(uActiveDepthNormal, sUv);
+
+  // Smoothly taper displacement to 0 in the overscan backdrop skirt so extreme orbit drags never expose void edges
+  float skirtX = smoothstep(-0.04, 0.02, uv.x) * (1.0 - smoothstep(0.98, 1.04, uv.x));
+  float skirtTop = 1.0 - smoothstep(0.98, 1.04, uv.y);
+  float skirtBot = smoothstep(-0.10, 0.005, uv.y);
+  float skirtFade = skirtX * skirtTop * skirtBot;
+
+  // Damp depth relief slightly at the crossfade midpoint so switching bust <-> typing depth maps is seamless
+  float transDamp = 1.0 - 0.55 * sin(tScene * 3.14159265);
+  float depth = dn.b * skirtFade * transDamp;
+  float mask = dn.a * skirtFade;
   vMask = mask;
   vDepth = depth;
 
   vec3 pos = position;
 
-  // Displace foreground bust along +Z for true 3D parallax & silhouette relief
-  pos.z += depth * 0.24;
+  // Displace foreground along +Z for true 3D parallax & silhouette relief
+  pos.z += depth * mix(0.24, 0.11, tScene);
 
-  // Three.js flipY=true: uv.y=1 is top of head, uv.y=0 is bottom of shoulders
-  float headWeight = smoothstep(0.30, 0.56, uv.y) * mask;
-  float torsoWeight = smoothstep(0.50, 0.14, uv.y) * mask;
+  // Three.js flipY=true: uv.y=1 is top of image, uv.y=0 is bottom (keyboard/shoulders)
+  float bustHeadW = smoothstep(0.30, 0.56, sUv.y) * mask;
+  float bustTorsoW = smoothstep(0.50, 0.14, sUv.y) * mask;
+
+  // Typing workstation anatomical weights (head high: 0.52..0.94, chest: 0.25..0.54, hands: 0.10..0.28, keyboard locked < 0.095)
+  float typingHeadW = smoothstep(0.50, 0.64, sUv.y) * mask;
+  float typingTorsoW = smoothstep(0.56, 0.34, sUv.y) * smoothstep(0.12, 0.28, sUv.y) * mask;
+
+  float headWeight = mix(bustHeadW, typingHeadW, tScene);
+  float torsoWeight = mix(bustTorsoW, typingTorsoW, tScene);
 
   // Gentle organic breathing expansion on chest/shoulders
-  pos.y += uBreath * 0.0085 * torsoWeight;
-  pos.z += uBreath * 0.0120 * torsoWeight;
+  pos.y += uBreath * mix(0.0042, 0.0050, tScene) * torsoWeight;
+  pos.z += uBreath * mix(0.0060, 0.0070, tScene) * torsoWeight;
 
-  // Alternating L/R shoulder/clavicle typing cadence during active generation
-  float shoulderSide = clamp((uv.x - 0.5) * 3.0, -1.0, 1.0);
-  float leftShoulder = max(-shoulderSide, 0.0);
-  float rightShoulder = max(shoulderSide, 0.0);
-  float leftLift = sin(uTypingPhase) * 0.011 * leftShoulder;
-  float rightLift = sin(uTypingPhase + 2.35) * 0.011 * rightShoulder;
-  float chestPulse = sin(uTypingPhase * 2.0 + 0.6) * 0.006;
-  pos.y += (leftLift + rightLift + chestPulse) * torsoWeight * uTypingWeight;
-  pos.z += (abs(leftLift) + abs(rightLift)) * 0.65 * torsoWeight * uTypingWeight;
+  // Articulated L/R hand, finger-strike & forearm typing kinematics (keyboard below uv.y=0.098 stays rock-solid)
+  if (tScene > 0.001 && uTypingWeight > 0.001 && skirtFade > 0.01) {
+    float kbdSpan = max(0.25, uKbdBounds.y - uKbdBounds.x);
+    float kbdMid = (uKbdBounds.x + uKbdBounds.y) * 0.5;
+    float leftHomeX = uKbdBounds.x + kbdSpan * 0.29;
+    float rightHomeX = uKbdBounds.x + kbdSpan * 0.71;
+
+    float kbdGuard = smoothstep(0.095, 0.128, sUv.y);
+    float handHeightBand = kbdGuard * (1.0 - smoothstep(0.23, 0.32, sUv.y)) * skirtFade;
+    float leftHandMask = handHeightBand
+      * smoothstep(uKbdBounds.x + 0.01, uKbdBounds.x + 0.09, sUv.x)
+      * (1.0 - smoothstep(kbdMid - 0.05, kbdMid + 0.01, sUv.x));
+    float rightHandMask = handHeightBand
+      * smoothstep(kbdMid - 0.01, kbdMid + 0.05, sUv.x)
+      * (1.0 - smoothstep(uKbdBounds.y - 0.09, uKbdBounds.y - 0.01, sUv.x));
+
+    float armBand = smoothstep(0.12, 0.20, sUv.y) * (1.0 - smoothstep(0.32, 0.44, sUv.y)) * mask;
+    float leftArmMask = armBand * (1.0 - smoothstep(kbdMid - 0.20, kbdMid - 0.06, sUv.x));
+    float rightArmMask = armBand * smoothstep(kbdMid + 0.06, kbdMid + 0.20, sUv.x);
+
+    float act = tScene * uTypingWeight;
+
+    // Whole-hand strike dip, wrist lift, and lateral travel toward active key column
+    float leftDy = -(uLeftPress - 0.42) * 0.020 * leftHandMask - (uLeftPress - 0.42) * 0.005 * leftArmMask;
+    float rightDy = -(uRightPress - 0.42) * 0.020 * rightHandMask - (uRightPress - 0.42) * 0.005 * rightArmMask;
+    float leftDx = (uLeftKeyX - leftHomeX) * 0.048 * leftHandMask;
+    float rightDx = (uRightKeyX - rightHomeX) * 0.048 * rightHandMask;
+
+    // Localized individual fingertip strike impulse centered on active key column
+    vec2 dLeftTip = (sUv - vec2(uLeftKeyX, 0.138)) / vec2(0.044, 0.040);
+    vec2 dRightTip = (sUv - vec2(uRightKeyX, 0.138)) / vec2(0.044, 0.040);
+    float leftFingerDip = exp(-dot(dLeftTip, dLeftTip)) * uLeftPress * kbdGuard * skirtFade;
+    float rightFingerDip = exp(-dot(dRightTip, dRightTip)) * uRightPress * kbdGuard * skirtFade;
+
+    pos.x += (leftDx + rightDx) * act;
+    pos.y += (leftDy + rightDy - (leftFingerDip + rightFingerDip) * 0.011) * act;
+    pos.z += ((uLeftPress * leftHandMask + uRightPress * rightHandMask) * 0.012 + (leftFingerDip + rightFingerDip) * 0.009) * act;
+  }
 
   // Head & neck 3D rotation around cervical pivot (positive pitch tilts nose UP)
-  float rotW = 0.22 * torsoWeight + 1.0 * headWeight;
-  vec3 pivot = vec3(0.0, -0.08, 0.10);
+  float rotW = mix(0.22 * torsoWeight + 1.0 * headWeight, 0.12 * torsoWeight + 0.85 * headWeight, tScene);
+  vec3 pivot = mix(vec3(0.0, -0.08, 0.10), vec3(0.0, 0.14, 0.10), tScene);
   vec3 rel = pos - pivot;
   mat3 rMat = rotY(uHeadYaw * rotW) * rotX(-uHeadPitch * rotW) * rotZ(uHeadRoll * rotW);
   pos = pivot + (rMat * rel);
 
-  // Subtle state-driven forward lean (working/waiting) & vertical lift
-  pos.z += uLeanZ * (0.45 * torsoWeight + 1.0 * headWeight);
-  pos.y += uLiftY * headWeight;
+  // Subtle state-driven forward lean & vertical lift
+  pos.z += uLeanZ * (0.35 * torsoWeight + 0.90 * headWeight) * (1.0 - 0.55 * tScene);
+  pos.y += uLiftY * headWeight * (1.0 - 0.55 * tScene);
 
   vec4 worldPos = modelMatrix * vec4(pos, 1.0);
   vWorldPos = worldPos.xyz;
@@ -183,14 +307,26 @@ void main() {
 
 const FRAGMENT_SHADER = /* glsl */ `
 uniform sampler2D uIdleTex;
+uniform sampler2D uExprTex;
 uniform sampler2D uBlinkTex;
-uniform sampler2D uWorkingTex;
-uniform sampler2D uWaitingTex;
-uniform sampler2D uDepthNormal;
+uniform sampler2D uTypingATex;
+uniform sampler2D uTypingBTex;
+uniform sampler2D uActiveDepthNormal;
 
-uniform float uWorkBlend;
-uniform float uWaitBlend;
+uniform float uExprBlend;
 uniform float uBlinkWeight;
+uniform float uTypingScene;
+uniform float uTypingWeight;
+
+uniform float uLeftPress;
+uniform float uRightPress;
+uniform float uLeftKeyX;
+uniform float uRightKeyX;
+uniform float uLeftTrail;
+uniform float uRightTrail;
+uniform float uLeftTrailX;
+uniform float uRightTrailX;
+uniform vec2 uKbdBounds;
 
 uniform float uHeadYaw;
 uniform float uHeadPitch;
@@ -247,24 +383,115 @@ mat3 rotZ(float a) {
 }
 
 void main() {
-  vec3 idleCol = srgbToLinear(texture2D(uIdleTex, vUv).rgb);
-  vec3 workCol = srgbToLinear(texture2D(uWorkingTex, vUv).rgb);
-  vec3 waitCol = srgbToLinear(texture2D(uWaitingTex, vUv).rgb);
-  vec3 blinkCol = srgbToLinear(texture2D(uBlinkTex, vUv).rgb);
+  float tScene = clamp(uTypingScene, 0.0, 1.0);
+  vec2 sUv = clamp(vUv, vec2(0.002), vec2(0.998));
 
-  vec4 dn = texture2D(uDepthNormal, vUv);
-  float mask = dn.a;
+  // Detect overscan backdrop skirt outside [0, 1] portrait bounds
+  float inX = smoothstep(-0.012, 0.012, vUv.x) * (1.0 - smoothstep(0.988, 1.012, vUv.x));
+  float inY = smoothstep(-0.012, 0.012, vUv.y) * (1.0 - smoothstep(0.988, 1.012, vUv.y));
+  float inPortrait = inX * inY;
 
-  // Pixel-locked expression crossfading
-  vec3 col = mix(idleCol, workCol, clamp(uWorkBlend, 0.0, 1.0));
-  col = mix(col, waitCol, clamp(uWaitBlend, 0.0, 1.0));
-  col = mix(col, blinkCol, clamp(uBlinkWeight, 0.0, 1.0));
+  vec4 dn = texture2D(uActiveDepthNormal, sUv);
+  float mask = dn.a * inPortrait;
+
+  // 1) Close-up bust color (scale-matched dolly pullback during Idle <-> Typing transition avoids double-head ghost)
+  vec3 bustCol = vec3(0.0);
+  if (tScene < 0.999) {
+    vec2 bustUv = sUv;
+    if (tScene > 0.001) {
+      vec2 bustCenter = mix(vec2(0.5, 0.58), vec2(0.5, 0.73), tScene);
+      bustUv = clamp((sUv - bustCenter) * (1.0 + tScene * 0.40) + vec2(0.5, 0.58), vec2(0.002), vec2(0.998));
+    }
+    vec3 idleCol = srgbToLinear(texture2D(uIdleTex, bustUv).rgb);
+    vec3 exprCol = srgbToLinear(texture2D(uExprTex, bustUv).rgb);
+    vec3 blinkCol = srgbToLinear(texture2D(uBlinkTex, bustUv).rgb);
+    bustCol = mix(idleCol, exprCol, clamp(uExprBlend, 0.0, 1.0));
+    float eyeMaskY = smoothstep(0.520, 0.538, bustUv.y) * (1.0 - smoothstep(0.654, 0.672, bustUv.y));
+    float eyeMaskX = smoothstep(0.31, 0.35, bustUv.x) * (1.0 - smoothstep(0.65, 0.69, bustUv.x));
+    float blinkMask = eyeMaskY * eyeMaskX * inPortrait;
+    bustCol = mix(bustCol, blinkCol, clamp(uBlinkWeight, 0.0, 1.0) * blinkMask);
+  }
+
+  // 2) Workstation typing color with motion-compensated L/R hand strokes & crisp mechanical keycap LEDs
+  vec3 typingCol = vec3(0.0);
+  if (tScene > 0.001) {
+    float kbdMid = (uKbdBounds.x + uKbdBounds.y) * 0.5;
+    float leftHalf = smoothstep(kbdMid + 0.03, kbdMid - 0.03, sUv.x);
+    float rightHalf = 1.0 - leftHalf;
+
+    // Snappy pose weights: typing_a = left down / right raised; typing_b = left raised / right down
+    float leftBWeight = smoothstep(0.30, 0.70, 1.0 - uLeftPress);
+    float rightBWeight = smoothstep(0.30, 0.70, uRightPress);
+    float handsZone = smoothstep(0.36, 0.24, sUv.y) * inPortrait;
+    float poseMix = handsZone * (leftHalf * leftBWeight + rightHalf * rightBWeight);
+
+    // Motion-compensated vertical UV advection aligns moving hands at mid-stroke to eliminate double-hand ghosting
+    float advZone = smoothstep(0.32, 0.22, sUv.y) * smoothstep(0.095, 0.135, sUv.y) * inPortrait * uTypingWeight;
+    float advAmp = 0.015;
+    float shiftA = advZone * (
+      -leftHalf * leftBWeight * advAmp +
+       rightHalf * rightBWeight * advAmp
+    );
+    float shiftB = advZone * (
+       leftHalf * (1.0 - leftBWeight) * advAmp -
+       rightHalf * (1.0 - rightBWeight) * advAmp
+    );
+    vec2 uvA = clamp(sUv + vec2(0.0, shiftA), vec2(0.002), vec2(0.998));
+    vec2 uvB = clamp(sUv + vec2(0.0, shiftB), vec2(0.002), vec2(0.998));
+
+    vec3 tACol = srgbToLinear(texture2D(uTypingATex, uvA).rgb);
+    vec3 tBCol = srgbToLinear(texture2D(uTypingBTex, uvB).rgb);
+    typingCol = mix(tACol, tBCol, clamp(poseMix, 0.0, 1.0));
+
+    // Crisp backlit mechanical keycap illumination strictly confined to the keyboard key plane
+    float kbdBand = smoothstep(0.042, 0.062, sUv.y) * (1.0 - smoothstep(0.096, 0.116, sUv.y))
+      * smoothstep(uKbdBounds.x, uKbdBounds.x + 0.04, sUv.x)
+      * (1.0 - smoothstep(uKbdBounds.y - 0.04, uKbdBounds.y, sUv.x))
+      * inPortrait;
+    vec2 dL = (sUv - vec2(uLeftKeyX, 0.078)) / vec2(0.026, 0.013);
+    vec2 dR = (sUv - vec2(uRightKeyX, 0.078)) / vec2(0.026, 0.013);
+    vec2 dLT = (sUv - vec2(uLeftTrailX, 0.078)) / vec2(0.032, 0.015);
+    vec2 dRT = (sUv - vec2(uRightTrailX, 0.078)) / vec2(0.032, 0.015);
+    float keyFlare =
+      exp(-dot(dL, dL)) * uLeftPress * 0.48 +
+      exp(-dot(dR, dR)) * uRightPress * 0.48 +
+      exp(-dot(dLT, dLT)) * uLeftTrail * 0.18 +
+      exp(-dot(dRT, dRT)) * uRightTrail * 0.18;
+    vec3 keyLedColor = vec3(0.14, 0.94, 0.82);
+    typingCol += keyLedColor * keyFlare * kbdBand * uTypingWeight;
+
+    // Subtle localized underside bounce on the striking fingertips (no foggy halo over wrists/torso)
+    float fingerBounceBand = smoothstep(0.092, 0.108, sUv.y) * (1.0 - smoothstep(0.145, 0.175, sUv.y)) * mask;
+    vec2 dLF = (sUv - vec2(uLeftKeyX, 0.118)) / vec2(0.042, 0.024);
+    vec2 dRF = (sUv - vec2(uRightKeyX, 0.118)) / vec2(0.042, 0.024);
+    float fingerBounce = (exp(-dot(dLF, dLF)) * uLeftPress + exp(-dot(dRF, dRF)) * uRightPress) * 0.055;
+    typingCol += keyLedColor * fingerBounce * fingerBounceBand * uTypingWeight;
+  }
+
+  float sceneMix = smoothstep(0.12, 0.88, tScene);
+  vec3 col = mix(bustCol, typingCol, sceneMix);
+
+  // Seamless studio-wall extension in the overscan skirt so extreme orbit drags show zero void edges or smeared elbows
+  float outX = max(0.0, abs(vUv.x - 0.5) - 0.5);
+  float outY = max(0.0, abs(vUv.y - 0.5) - 0.5);
+  if (outX > 0.0001) {
+    vec2 wallUv = vec2(sUv.x, 0.96);
+    vec3 wallCol = mix(
+      srgbToLinear(texture2D(uIdleTex, wallUv).rgb),
+      srgbToLinear(texture2D(uTypingATex, wallUv).rgb),
+      sceneMix
+    );
+    float sideFade = smoothstep(0.0, 0.045, outX);
+    col = mix(col, wallCol, sideFade);
+  }
+  float skirtDist = length(vec2(outX, outY));
+  col *= mix(1.0, 0.70, smoothstep(0.0, 0.28, skirtDist));
 
   // Reconstruct tangent-space normal and rotate gently with head pose
   vec2 nxy = dn.rg * 2.0 - 1.0;
   float nz = sqrt(max(0.06, 1.0 - dot(nxy, nxy)));
   vec3 N = normalize(vec3(nxy, nz));
-  float headFactor = smoothstep(0.28, 0.56, vUv.y) * mask;
+  float headFactor = mix(smoothstep(0.28, 0.56, sUv.y), smoothstep(0.50, 0.66, sUv.y), tScene) * mask;
   mat3 nRot = rotY(uHeadYaw * (0.35 + 0.65 * headFactor))
     * rotX(-uHeadPitch * (0.35 + 0.65 * headFactor))
     * rotZ(uHeadRoll * 0.65 * headFactor);
@@ -277,21 +504,27 @@ void main() {
   // Subtle key tone / exposure adjustment so skin remains natural
   col *= uKeyTint * uExposure;
 
-  // Directional state rim light along bust silhouette
+  // Directional state rim light along foreground silhouette (refined & restrained during typing)
   vec3 Lrim = normalize(uRimDir);
   float rimMask = max(dot(N, Lrim), 0.0) * 0.65 + 0.35;
   float broadFresnel = pow(1.0 - ndotv, 1.85) * mask;
-  col += uRimColor * uRimIntensity * max(fresnel, broadFresnel * 0.72) * rimMask;
+  float rimScale = mix(1.0, 0.22, tScene);
+  col += uRimColor * uRimIntensity * rimScale * max(fresnel, broadFresnel * 0.72) * rimMask;
 
-  // Modulated cyan-emerald console screen reflection bounce across lower-front face & collar
-  vec3 Lscreen = normalize(vec3(0.0, -0.52, 0.85));
-  float collarFaceBand = smoothstep(0.05, 0.24, vUv.y) * (1.0 - 0.35 * smoothstep(0.56, 0.82, vUv.y));
-  float screenFace = (0.32 + 0.68 * max(dot(N, Lscreen), 0.0)) * mask * collarFaceBand;
-  col += vec3(0.18, 0.92, 0.82) * uScreenBounce * screenFace;
+  // Subtle cool monitor catchlight on face/collar (eliminates flat green wash while keeping live screen feel)
+  vec3 Lscreen = normalize(vec3(0.0, -0.45, 0.89));
+  float faceScreenBand = mix(
+    smoothstep(0.05, 0.24, sUv.y) * (1.0 - 0.35 * smoothstep(0.56, 0.82, sUv.y)),
+    smoothstep(0.48, 0.64, sUv.y) * (1.0 - smoothstep(0.84, 0.94, sUv.y)),
+    tScene
+  );
+  float screenFace = (0.30 + 0.70 * max(dot(N, Lscreen), 0.0)) * mask * faceScreenBand;
+  vec3 screenTint = mix(vec3(0.18, 0.92, 0.82), vec3(0.45, 0.86, 0.95), tScene);
+  col += screenTint * uScreenBounce * mix(1.0, 0.28, tScene) * screenFace;
 
   // Subtle atmospheric studio rim wash behind foreground silhouette for waiting/working clarity
-  float halo = (1.0 - mask) * smoothstep(0.0, 0.85, uRimIntensity) * 0.09;
-  col += uRimColor * halo * smoothstep(0.12, 0.68, 1.0 - length(vUv - vec2(0.5, 0.45)) * 1.45);
+  float halo = (1.0 - mask) * inPortrait * smoothstep(0.0, 0.85, uRimIntensity) * mix(0.08, 0.010, tScene);
+  col += uRimColor * halo * smoothstep(0.12, 0.68, 1.0 - length(sUv - vec2(0.5, 0.45)) * 1.45);
 
   // Offline desaturation
   if (uDesat > 0.001) {
@@ -445,6 +678,132 @@ function evalBlinkEnvelope(dtSinceStart: number): { weight: number; done: boolea
   return { weight: 0, done: true };
 }
 
+const LEFT_COL_FRACS = [0.178, 0.253, 0.332, 0.411] as const;
+const RIGHT_COL_FRACS = [0.589, 0.668, 0.747, 0.822] as const;
+
+function getModelKeyboardRange(modelId: Portrait3dModelId): readonly [number, number] {
+  const meta = getPortrait3dModelMeta(modelId);
+  return meta.typingKeyboardRange ?? DEFAULT_KEYBOARD_RANGE;
+}
+
+function getKeyboardColX(
+  bounds: readonly [number, number],
+  side: 'left' | 'right',
+  colIdx: number,
+): number {
+  const frac =
+    side === 'left'
+      ? LEFT_COL_FRACS[Math.min(3, Math.max(0, colIdx))]
+      : RIGHT_COL_FRACS[Math.min(3, Math.max(0, colIdx))];
+  return bounds[0] + (bounds[1] - bounds[0]) * frac;
+}
+
+function stepHash(idx: number, salt: number): number {
+  const x = Math.sin(idx * 127.1 + salt * 311.7) * 43758.5453123;
+  return x - Math.floor(x);
+}
+
+function evalKeyStrikeEnvelope(ageSteps: number): number {
+  if (ageSteps < 0 || ageSteps > 1.35) return 0;
+  if (ageSteps < 0.24) {
+    const u = ageSteps / 0.24;
+    return u * u * (3 - 2 * u);
+  }
+  if (ageSteps < 0.52) {
+    return 1;
+  }
+  const u = 1 - (ageSteps - 0.52) / (1.35 - 0.52);
+  return u * u * (3 - 2 * u);
+}
+
+function evalTypingKinematics(
+  t: number,
+  motionScale: number,
+  kbdBounds: readonly [number, number] = DEFAULT_KEYBOARD_RANGE,
+): TypingKinematics {
+  const rate = 7.4; // ~7.4 keystrokes/sec (~88 WPM), crisp and readable at 60fps
+  const stepFloat = t * rate;
+  const curStep = Math.floor(stepFloat);
+
+  let leftPress = 0;
+  let rightPress = 0;
+  let leftKeyX: number = getKeyboardColX(kbdBounds, 'left', 2);
+  let rightKeyX: number = getKeyboardColX(kbdBounds, 'right', 1);
+  let leftFound = false;
+  let rightFound = false;
+  let leftTrail = 0;
+  let rightTrail = 0;
+  let leftTrailX: number = getKeyboardColX(kbdBounds, 'left', 1);
+  let rightTrailX: number = getKeyboardColX(kbdBounds, 'right', 2);
+
+  // Scan current and recent 5 steps so overlapping L/R strokes and keycap trails feel organic
+  for (let offset = 0; offset <= 5; offset += 1) {
+    const sIdx = curStep - offset;
+    // Brief 1-step cognitive pause once every 15 strokes (keeps every 250ms window animated)
+    if (((sIdx % 15) + 15) % 15 === 13) continue;
+
+    const age = stepFloat - sIdx;
+    const rHand = stepHash(sIdx, 1.3);
+    const rCol = stepHash(sIdx, 4.7);
+    const isLeft = (sIdx & 1) === 0 ? rHand < 0.78 : rHand < 0.22;
+    const colIdx = Math.min(3, Math.floor(rCol * 4));
+    const press = evalKeyStrikeEnvelope(age);
+    const trail = age >= 0.25 && age < 2.6 ? Math.exp(-(age - 0.25) * 1.65) : 0;
+
+    if (isLeft) {
+      if (!leftFound) {
+        leftFound = true;
+        leftKeyX = getKeyboardColX(kbdBounds, 'left', colIdx);
+        leftPress = press;
+      } else if (trail > leftTrail) {
+        leftTrail = trail;
+        leftTrailX = getKeyboardColX(kbdBounds, 'left', colIdx);
+      }
+      if (press > leftPress) {
+        leftPress = press;
+      }
+    } else {
+      if (!rightFound) {
+        rightFound = true;
+        rightKeyX = getKeyboardColX(kbdBounds, 'right', colIdx);
+        rightPress = press;
+      } else if (trail > rightTrail) {
+        rightTrail = trail;
+        rightTrailX = getKeyboardColX(kbdBounds, 'right', colIdx);
+      }
+      if (press > rightPress) {
+        rightPress = press;
+      }
+    }
+  }
+
+  // Natural line-reading eye/head scan across an off-screen monitor (sweep L->R, return left)
+  const linePeriod = 2.6;
+  const linePhase = ((t / linePeriod) % 1 + 1) % 1;
+  const scanNorm =
+    linePhase < 0.82
+      ? (linePhase / 0.82) * 2 - 1
+      : 1 - ((linePhase - 0.82) / 0.18) * 2;
+  const scanYaw = (scanNorm * 0.024 + Math.sin(t * 1.9) * 0.008) * motionScale;
+  const nodPitch =
+    -0.022 - ((leftPress + rightPress) * 0.0045 + Math.sin(t * 2.3) * 0.004) * motionScale;
+  const roll = Math.sin(t * 1.35) * 0.011 * motionScale;
+
+  return {
+    leftPress: clamp(leftPress, 0, 1),
+    rightPress: clamp(rightPress, 0, 1),
+    leftKeyX,
+    rightKeyX,
+    leftTrail: clamp(leftTrail, 0, 1),
+    rightTrail: clamp(rightTrail, 0, 1),
+    leftTrailX,
+    rightTrailX,
+    scanYaw,
+    nodPitch,
+    roll,
+  };
+}
+
 export class Portrait3dRenderer {
   private static instance: Portrait3dRenderer | null = null;
 
@@ -461,6 +820,7 @@ export class Portrait3dRenderer {
   private glCanvas: HTMLCanvasElement | null = null;
   private glRenderer: THREE.WebGLRenderer | null = null;
   private sharedGeometry: THREE.PlaneGeometry | null = null;
+  private sharedSmallGeometry: THREE.PlaneGeometry | null = null;
   private glSize = INITIAL_GL_SIZE;
   private webglUnavailable = false;
   private contextLost = false;
@@ -476,6 +836,7 @@ export class Portrait3dRenderer {
   private lastSubtleRenderMs = 0;
   private lastFallbackRenderMs = 0;
   private startTimeMs = 0;
+  private simTimeSec = 0;
 
   private docHidden = readDocumentHidden();
   private reducedMotion = readReducedMotion();
@@ -667,15 +1028,33 @@ export class Portrait3dRenderer {
     };
   }
 
-  private getFallbackImageSync(slot: PortraitSlot): HTMLImageElement | null {
+  private getFallbackImagesSync(slot: PortraitSlot): {
+    primary: HTMLImageElement | null;
+    typingB: HTMLImageElement | null;
+  } {
     const meta = getPortrait3dModelMeta(slot.modelId);
+    const typing = isSlotTyping(slot);
     const cachedAsset = this.assetCache.get(slot.modelId);
     if (cachedAsset) {
-      return slot.state === 'working'
-        ? cachedAsset.images.working
-        : slot.state === 'waiting_approval'
-          ? cachedAsset.images.waiting
-          : cachedAsset.images.idle;
+      if (typing) {
+        return {
+          primary: cachedAsset.images.typingA,
+          typingB: cachedAsset.images.typingB,
+        };
+      }
+      const primary =
+        slot.state === 'working'
+          ? cachedAsset.images.working
+          : slot.state === 'waiting_approval'
+            ? cachedAsset.images.waiting
+            : cachedAsset.images.idle;
+      return { primary, typingB: null };
+    }
+    if (typing) {
+      return {
+        primary: this.fallbackImgCache.get(meta.assets.typingAUrl) ?? null,
+        typingB: this.fallbackImgCache.get(meta.assets.typingBUrl) ?? null,
+      };
     }
     const url =
       slot.state === 'working'
@@ -683,7 +1062,7 @@ export class Portrait3dRenderer {
         : slot.state === 'waiting_approval'
           ? meta.assets.waitingUrl
           : meta.assets.idleUrl;
-    return this.fallbackImgCache.get(url) ?? null;
+    return { primary: this.fallbackImgCache.get(url) ?? null, typingB: null };
   }
 
   private paint2dFallbackCanvas(
@@ -692,6 +1071,7 @@ export class Portrait3dRenderer {
     height: number,
     img: HTMLImageElement | null,
     elapsedSec = 0,
+    typingBImg: HTMLImageElement | null = null,
   ): void {
     const ctx = slot.ctx2d;
     if (!ctx) return;
@@ -715,24 +1095,16 @@ export class Portrait3dRenderer {
         typing);
 
     const t = elapsedSec + slot.phaseOffset;
+    const kbdBounds = getModelKeyboardRange(slot.modelId);
+    const kin =
+      typing && !isFrozen ? evalTypingKinematics(t, motionScale, kbdBounds) : null;
     let bobX = 0;
     let bobY = 0;
     let tiltRad = 0;
 
-    if (animating) {
+    if (animating && !typing) {
       const maxBobPx = Math.min(1.2, width * 0.008) * motionScale;
-      if (typing) {
-        const burstEnv = 0.55 + 0.45 * Math.sin(t * 2.1);
-        bobX = Math.sin(t * 2.4) * maxBobPx * 0.85;
-        bobY = Math.sin(t * 11.5) * maxBobPx * burstEnv;
-        tiltRad =
-          clamp(
-            (Math.sin(t * 5.2) * 0.85 + Math.sin(t * 2.4) * 0.45) * motionScale,
-            -1.4,
-            1.4,
-          ) *
-          (Math.PI / 180);
-      } else if (slot.state === 'working') {
+      if (slot.state === 'working') {
         bobX = Math.sin(t * 1.8) * maxBobPx * 0.5;
         bobY = Math.sin(t * 2.6) * maxBobPx * 0.5;
         tiltRad =
@@ -767,7 +1139,54 @@ export class Portrait3dRenderer {
         ctx.filter = 'grayscale(0.75) brightness(0.84)';
       }
       ctx.imageSmoothingEnabled = true;
-      if (animating) {
+
+      if (typing && kin) {
+        // Draw workstation base frame (typingA), then independently composite L/R hand halves from typingB
+        ctx.drawImage(img, 0, 0, width, height);
+        if (typingBImg && typingBImg.complete && typingBImg.naturalWidth > 0) {
+          const handTopY = Math.floor(height * 0.64);
+          const handH = height - handTopY;
+          const midX = Math.floor(width * ((kbdBounds[0] + kbdBounds[1]) * 0.5));
+
+          const leftAlpha = clamp((1 - kin.leftPress - 0.28) / 0.44, 0, 1);
+          if (leftAlpha > 0.02) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, handTopY, midX, handH);
+            ctx.clip();
+            ctx.globalAlpha = leftAlpha;
+            ctx.drawImage(typingBImg, 0, 0, width, height);
+            ctx.restore();
+          }
+
+          const rightAlpha = clamp((kin.rightPress - 0.28) / 0.44, 0, 1);
+          if (rightAlpha > 0.02) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(midX, handTopY, width - midX, handH);
+            ctx.clip();
+            ctx.globalAlpha = rightAlpha;
+            ctx.drawImage(typingBImg, 0, 0, width, height);
+            ctx.restore();
+          }
+        }
+
+        // Crisp illuminated keycap LED glow directly under striking left/right fingers
+        const drawKeyFlare = (keyX: number, strength: number) => {
+          if (strength <= 0.04) return;
+          const cx = keyX * width;
+          const cy = height * 0.922;
+          const rad = Math.max(3, width * 0.052);
+          const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
+          const alpha = clamp(strength * 0.42 * motionScale, 0, 0.45);
+          g.addColorStop(0, `rgba(48, 240, 210, ${alpha.toFixed(3)})`);
+          g.addColorStop(1, 'rgba(48, 240, 210, 0)');
+          ctx.fillStyle = g;
+          ctx.fillRect(cx - rad, cy - rad, rad * 2, rad * 2);
+        };
+        drawKeyFlare(kin.leftKeyX, kin.leftPress);
+        drawKeyFlare(kin.rightKeyX, kin.rightPress);
+      } else if (animating) {
         const overscan = 1.04;
         const drawW = width * overscan;
         const drawH = height * overscan;
@@ -793,21 +1212,10 @@ export class Portrait3dRenderer {
       ctx.fillRect(0, 0, width, height);
     }
 
-    // Pulsing cyan-emerald console screen-bounce overlay during typing
-    if (typing && !isFrozen) {
-      const pulse = 0.5 + 0.5 * Math.sin(t * 8.4);
-      const bounceAlpha = (0.14 + 0.14 * pulse) * motionScale;
-      const bounceGrad = ctx.createLinearGradient(0, height, 0, height * 0.32);
-      bounceGrad.addColorStop(0, `rgba(46, 235, 209, ${bounceAlpha.toFixed(3)})`);
-      bounceGrad.addColorStop(1, 'rgba(46, 235, 209, 0)');
-      ctx.fillStyle = bounceGrad;
-      ctx.fillRect(0, height * 0.32, width, height * 0.68);
-    }
-
     // Subtle state-reactive edge rim gradient matching 3D shader feel
     const rimPulse =
       animating && typing
-        ? Math.round((48 + 32 * (0.5 + 0.5 * Math.sin(t * 5.2))) * motionScale + 16)
+        ? Math.round((44 + 28 * (0.5 + 0.5 * Math.sin(t * 5.2))) * motionScale + 14)
         : animating && slot.state === 'waiting_approval'
           ? Math.round((48 + 36 * (0.5 + 0.5 * Math.sin(t * 4.8))) * motionScale + 16)
           : 64;
@@ -824,50 +1232,9 @@ export class Portrait3dRenderer {
     syncSlotAttributes(slot, isFrozen, true);
   }
 
-  private draw2dBustFallback(slot: PortraitSlot, width: number, height: number): void {
-    const meta = getPortrait3dModelMeta(slot.modelId);
-    const elapsedSec =
-      this.startTimeMs > 0 && typeof performance !== 'undefined'
-        ? (performance.now() - this.startTimeMs) / 1000
-        : 0;
-
-    const cachedAsset = this.assetCache.get(slot.modelId);
-    if (cachedAsset) {
-      const img =
-        slot.state === 'working'
-          ? cachedAsset.images.working
-          : slot.state === 'waiting_approval'
-            ? cachedAsset.images.waiting
-            : cachedAsset.images.idle;
-      this.paint2dFallbackCanvas(slot, width, height, img, elapsedSec);
-      if (this.slotNeedsFallbackLoop(slot)) {
-        this.scheduleFallbackTick();
-      }
-      return;
-    }
-
-    const url =
-      slot.state === 'working'
-        ? meta.assets.workingUrl
-        : slot.state === 'waiting_approval'
-          ? meta.assets.waitingUrl
-          : meta.assets.idleUrl;
-
-    const cachedImg = this.fallbackImgCache.get(url);
-    if (cachedImg) {
-      this.paint2dFallbackCanvas(slot, width, height, cachedImg, elapsedSec);
-      if (this.slotNeedsFallbackLoop(slot)) {
-        this.scheduleFallbackTick();
-      }
-      return;
-    }
-
-    // Paint obsidian backdrop immediately so ready/fallback attributes are valid right away
-    this.paint2dFallbackCanvas(slot, width, height, null, elapsedSec);
-    if (this.slotNeedsFallbackLoop(slot)) {
-      this.scheduleFallbackTick();
-    }
-
+  private ensureFallbackImageLoaded(url: string): Promise<HTMLImageElement> {
+    const cached = this.fallbackImgCache.get(url);
+    if (cached) return Promise.resolve(cached);
     let promise = this.fallbackImgPromises.get(url);
     if (!promise) {
       promise = loadImageElement(url)
@@ -881,9 +1248,65 @@ export class Portrait3dRenderer {
         });
       this.fallbackImgPromises.set(url, promise);
     }
+    return promise;
+  }
+
+  private draw2dBustFallback(slot: PortraitSlot, width: number, height: number): void {
+    const meta = getPortrait3dModelMeta(slot.modelId);
+    const typing = isSlotTyping(slot);
+    const elapsedSec =
+      this.startTimeMs > 0 && typeof performance !== 'undefined'
+        ? (performance.now() - this.startTimeMs) / 1000
+        : 0;
+
+    const { primary, typingB } = this.getFallbackImagesSync(slot);
+    if (primary && (!typing || typingB)) {
+      this.paint2dFallbackCanvas(slot, width, height, primary, elapsedSec, typingB);
+      if (this.slotNeedsFallbackLoop(slot)) {
+        this.scheduleFallbackTick();
+      }
+      return;
+    }
+
+    // Paint available image or obsidian backdrop immediately so ready/fallback attributes are valid right away
+    this.paint2dFallbackCanvas(slot, width, height, primary, elapsedSec, typingB);
+    if (this.slotNeedsFallbackLoop(slot)) {
+      this.scheduleFallbackTick();
+    }
 
     const token = slot.loadToken;
-    promise
+    if (typing) {
+      Promise.all([
+        this.ensureFallbackImageLoaded(meta.assets.typingAUrl),
+        this.ensureFallbackImageLoaded(meta.assets.typingBUrl),
+      ])
+        .then(([imgA, imgB]) => {
+          const current = this.slots.get(slot.slotId);
+          if (!current || current.loadToken !== token) return;
+          const dims = computeTargetDimensions(current.canvas);
+          const nowSec =
+            this.startTimeMs > 0 && typeof performance !== 'undefined'
+              ? (performance.now() - this.startTimeMs) / 1000
+              : 0;
+          this.paint2dFallbackCanvas(current, dims.width, dims.height, imgA, nowSec, imgB);
+          if (this.slotNeedsFallbackLoop(current)) {
+            this.scheduleFallbackTick();
+          }
+        })
+        .catch(() => {
+          // Backdrop already drawn safely
+        });
+      return;
+    }
+
+    const url =
+      slot.state === 'working'
+        ? meta.assets.workingUrl
+        : slot.state === 'waiting_approval'
+          ? meta.assets.waitingUrl
+          : meta.assets.idleUrl;
+
+    this.ensureFallbackImageLoaded(url)
       .then((img) => {
         const current = this.slots.get(slot.slotId);
         if (!current || current.loadToken !== token) return;
@@ -929,8 +1352,8 @@ export class Portrait3dRenderer {
       if (!this.slotNeedsFallbackLoop(slot)) continue;
       anyNeedsLoop = true;
       const dims = computeTargetDimensions(slot.canvas);
-      const img = this.getFallbackImageSync(slot);
-      this.paint2dFallbackCanvas(slot, dims.width, dims.height, img, elapsedSec);
+      const { primary, typingB } = this.getFallbackImagesSync(slot);
+      this.paint2dFallbackCanvas(slot, dims.width, dims.height, primary, elapsedSec, typingB);
     }
 
     if (anyNeedsLoop) {
@@ -1016,15 +1439,15 @@ export class Portrait3dRenderer {
       renderer.setPixelRatio(1);
       renderer.setSize(this.glSize, this.glSize, false);
 
-      this.sharedGeometry = new THREE.PlaneGeometry(
-        PLANE_SIZE,
-        PLANE_SIZE,
-        PLANE_SEGMENTS,
-        PLANE_SEGMENTS,
+      this.sharedGeometry = createOverscanPortraitGeometry(PLANE_SEGMENTS, SKIRT_RINGS);
+      this.sharedSmallGeometry = createOverscanPortraitGeometry(
+        PLANE_SEGMENTS_SMALL,
+        SKIRT_RINGS_SMALL,
       );
       this.glCanvas = glCanvas;
       this.glRenderer = renderer;
       this.startTimeMs = performance.now();
+      this.simTimeSec = 0;
       return true;
     } catch {
       if (glCanvas) {
@@ -1055,7 +1478,16 @@ export class Portrait3dRenderer {
     if (existing) return existing;
 
     const meta = getPortrait3dModelMeta(modelId);
-    const { idleUrl, blinkUrl, workingUrl, waitingUrl, depthNormalUrl } = meta.assets;
+    const {
+      idleUrl,
+      blinkUrl,
+      workingUrl,
+      waitingUrl,
+      depthNormalUrl,
+      typingAUrl,
+      typingBUrl,
+      typingDepthNormalUrl,
+    } = meta.assets;
 
     const promise = Promise.all([
       loadImageElement(idleUrl),
@@ -1063,26 +1495,47 @@ export class Portrait3dRenderer {
       loadImageElement(workingUrl),
       loadImageElement(waitingUrl),
       loadImageElement(depthNormalUrl),
+      loadImageElement(typingAUrl),
+      loadImageElement(typingBUrl),
+      loadImageElement(typingDepthNormalUrl),
     ])
-      .then(([idleImg, blinkImg, workingImg, waitingImg, depthNormalImg]) => {
-        const asset: LoadedPortraitAsset = {
-          idleTex: makePortraitTexture(idleImg),
-          blinkTex: makePortraitTexture(blinkImg),
-          workingTex: makePortraitTexture(workingImg),
-          waitingTex: makePortraitTexture(waitingImg),
-          depthNormalTex: makePortraitTexture(depthNormalImg),
-          images: {
-            idle: idleImg,
-            working: workingImg,
-            waiting: waitingImg,
-          },
-        };
-        this.fallbackImgCache.set(idleUrl, idleImg);
-        this.fallbackImgCache.set(workingUrl, workingImg);
-        this.fallbackImgCache.set(waitingUrl, waitingImg);
-        this.assetCache.set(modelId, asset);
-        return asset;
-      })
+      .then(
+        ([
+          idleImg,
+          blinkImg,
+          workingImg,
+          waitingImg,
+          depthNormalImg,
+          typingAImg,
+          typingBImg,
+          typingDepthNormalImg,
+        ]) => {
+          const asset: LoadedPortraitAsset = {
+            idleTex: makePortraitTexture(idleImg),
+            blinkTex: makePortraitTexture(blinkImg),
+            workingTex: makePortraitTexture(workingImg),
+            waitingTex: makePortraitTexture(waitingImg),
+            depthNormalTex: makePortraitTexture(depthNormalImg),
+            typingATex: makePortraitTexture(typingAImg),
+            typingBTex: makePortraitTexture(typingBImg),
+            typingDepthNormalTex: makePortraitTexture(typingDepthNormalImg),
+            images: {
+              idle: idleImg,
+              working: workingImg,
+              waiting: waitingImg,
+              typingA: typingAImg,
+              typingB: typingBImg,
+            },
+          };
+          this.fallbackImgCache.set(idleUrl, idleImg);
+          this.fallbackImgCache.set(workingUrl, workingImg);
+          this.fallbackImgCache.set(waitingUrl, waitingImg);
+          this.fallbackImgCache.set(typingAUrl, typingAImg);
+          this.fallbackImgCache.set(typingBUrl, typingBImg);
+          this.assetCache.set(modelId, asset);
+          return asset;
+        },
+      )
       .catch((err) => {
         this.assetPromises.delete(modelId);
         throw err;
@@ -1112,6 +1565,7 @@ export class Portrait3dRenderer {
         workBlend: 0,
         waitBlend: 0,
         typingWeight: 0,
+        typingScene: 0,
         leanZ: -0.015,
         liftY: -0.008,
         rimIntensity: 0.14,
@@ -1128,6 +1582,7 @@ export class Portrait3dRenderer {
         workBlend: 0,
         waitBlend: 1,
         typingWeight: 0,
+        typingScene: 0,
         leanZ: 0.032,
         liftY: 0.014,
         rimIntensity: 0.78,
@@ -1145,10 +1600,11 @@ export class Portrait3dRenderer {
           workBlend: 1,
           waitBlend: 0,
           typingWeight: 1,
-          leanZ: 0.064,
-          liftY: -0.012,
-          rimIntensity: 0.68,
-          screenBounce: 0.14,
+          typingScene: 1,
+          leanZ: 0.022,
+          liftY: -0.004,
+          rimIntensity: 0.42,
+          screenBounce: 0.1,
           rimR: r,
           rimG: g,
           rimB: b,
@@ -1158,6 +1614,7 @@ export class Portrait3dRenderer {
         workBlend: 1,
         waitBlend: 0,
         typingWeight: 0,
+        typingScene: 0,
         leanZ: 0.042,
         liftY: -0.006,
         rimIntensity: 0.44,
@@ -1173,6 +1630,7 @@ export class Portrait3dRenderer {
       workBlend: 0,
       waitBlend: 0,
       typingWeight: 0,
+      typingScene: 0,
       leanZ: 0,
       liftY: 0,
       rimIntensity: 0.22,
@@ -1193,6 +1651,11 @@ export class Portrait3dRenderer {
 
     const target = this.getTargetSmoothForSlot(slot);
     slot.smooth = { ...target };
+    const kbdBounds = getModelKeyboardRange(modelId);
+    const activeDepthTex =
+      target.typingScene >= 0.5 ? asset.typingDepthNormalTex : asset.depthNormalTex;
+    const activeExprTex =
+      target.waitBlend >= target.workBlend ? asset.waitingTex : asset.workingTex;
 
     const material = new THREE.ShaderMaterial({
       vertexShader: VERTEX_SHADER,
@@ -1202,10 +1665,13 @@ export class Portrait3dRenderer {
       transparent: false,
       uniforms: {
         uIdleTex: { value: asset.idleTex },
+        uExprTex: { value: activeExprTex },
         uBlinkTex: { value: asset.blinkTex },
-        uWorkingTex: { value: asset.workingTex },
-        uWaitingTex: { value: asset.waitingTex },
-        uDepthNormal: { value: asset.depthNormalTex },
+        uTypingATex: { value: asset.typingATex },
+        uTypingBTex: { value: asset.typingBTex },
+        uActiveDepthNormal: { value: activeDepthTex },
+        uExprBlend: { value: Math.max(target.workBlend, target.waitBlend) },
+        uTypingScene: { value: target.typingScene },
         uBreath: { value: 0 },
         uHeadYaw: { value: 0 },
         uHeadPitch: { value: 0 },
@@ -1213,9 +1679,15 @@ export class Portrait3dRenderer {
         uLeanZ: { value: target.leanZ },
         uLiftY: { value: target.liftY },
         uTypingWeight: { value: target.typingWeight },
-        uTypingPhase: { value: 0 },
-        uWorkBlend: { value: target.workBlend },
-        uWaitBlend: { value: target.waitBlend },
+        uLeftPress: { value: 0.5 },
+        uRightPress: { value: 0.5 },
+        uLeftKeyX: { value: getKeyboardColX(kbdBounds, 'left', 2) },
+        uRightKeyX: { value: getKeyboardColX(kbdBounds, 'right', 1) },
+        uLeftTrail: { value: 0 },
+        uRightTrail: { value: 0 },
+        uLeftTrailX: { value: getKeyboardColX(kbdBounds, 'left', 1) },
+        uRightTrailX: { value: getKeyboardColX(kbdBounds, 'right', 2) },
+        uKbdBounds: { value: new THREE.Vector2(kbdBounds[0], kbdBounds[1]) },
         uBlinkWeight: { value: 0 },
         uRimColor: { value: new THREE.Color(target.rimR, target.rimG, target.rimB) },
         uRimIntensity: { value: target.rimIntensity },
@@ -1258,12 +1730,17 @@ export class Portrait3dRenderer {
     const yaw = clamp(slot.orbitYaw, -MAX_ORBIT_YAW, MAX_ORBIT_YAW);
     const pitch = clamp(slot.orbitPitch, -MAX_ORBIT_PITCH, MAX_ORBIT_PITCH);
     const cosP = Math.cos(pitch);
+    const tScene = clamp(slot.smooth.typingScene, 0, 1);
+    // Pull back to radius 2.57 & center vertically so all 12 workstation models show full headroom + full keyboard
+    const radius = CAMERA_RADIUS + tScene * 0.55;
+    const targetY = CAMERA_TARGET.y * (1 - tScene);
+    const targetZ = CAMERA_TARGET.z - tScene * 0.04;
     slot.camera.position.set(
-      CAMERA_TARGET.x + CAMERA_RADIUS * cosP * Math.sin(yaw),
-      CAMERA_TARGET.y + CAMERA_RADIUS * Math.sin(pitch),
-      CAMERA_TARGET.z + CAMERA_RADIUS * cosP * Math.cos(yaw),
+      CAMERA_TARGET.x + radius * cosP * Math.sin(yaw),
+      targetY + radius * Math.sin(pitch),
+      targetZ + radius * cosP * Math.cos(yaw),
     );
-    slot.camera.lookAt(CAMERA_TARGET);
+    slot.camera.lookAt(CAMERA_TARGET.x, targetY, targetZ);
     const aspect = width / Math.max(1, height);
     if (Math.abs(slot.camera.aspect - aspect) > 1e-4) {
       slot.camera.aspect = aspect;
@@ -1317,17 +1794,22 @@ export class Portrait3dRenderer {
     if (isFrozen) {
       slot.smooth = { ...target };
     } else {
-      const k = 1 - Math.exp(-dt * 8.5);
-      slot.smooth.workBlend += (target.workBlend - slot.smooth.workBlend) * k;
-      slot.smooth.waitBlend += (target.waitBlend - slot.smooth.waitBlend) * k;
-      slot.smooth.typingWeight += (target.typingWeight - slot.smooth.typingWeight) * k;
-      slot.smooth.leanZ += (target.leanZ - slot.smooth.leanZ) * k;
-      slot.smooth.liftY += (target.liftY - slot.smooth.liftY) * k;
-      slot.smooth.rimIntensity += (target.rimIntensity - slot.smooth.rimIntensity) * k;
-      slot.smooth.screenBounce += (target.screenBounce - slot.smooth.screenBounce) * k;
-      slot.smooth.rimR += (target.rimR - slot.smooth.rimR) * k;
-      slot.smooth.rimG += (target.rimG - slot.smooth.rimG) * k;
-      slot.smooth.rimB += (target.rimB - slot.smooth.rimB) * k;
+      const k = 1 - Math.exp(-dt * 12.0);
+      const snap = (cur: number, dst: number, eps = 0.005): number => {
+        const next = cur + (dst - cur) * k;
+        return Math.abs(dst - next) < eps ? dst : next;
+      };
+      slot.smooth.workBlend = snap(slot.smooth.workBlend, target.workBlend);
+      slot.smooth.waitBlend = snap(slot.smooth.waitBlend, target.waitBlend);
+      slot.smooth.typingWeight = snap(slot.smooth.typingWeight, target.typingWeight);
+      slot.smooth.typingScene = snap(slot.smooth.typingScene, target.typingScene);
+      slot.smooth.leanZ = snap(slot.smooth.leanZ, target.leanZ, 0.001);
+      slot.smooth.liftY = snap(slot.smooth.liftY, target.liftY, 0.001);
+      slot.smooth.rimIntensity = snap(slot.smooth.rimIntensity, target.rimIntensity);
+      slot.smooth.screenBounce = snap(slot.smooth.screenBounce, target.screenBounce);
+      slot.smooth.rimR = snap(slot.smooth.rimR, target.rimR);
+      slot.smooth.rimG = snap(slot.smooth.rimG, target.rimG);
+      slot.smooth.rimB = snap(slot.smooth.rimB, target.rimB);
     }
 
     const typing = isSlotTyping(slot);
@@ -1338,14 +1820,14 @@ export class Portrait3dRenderer {
     const idleYaw = isFrozen
       ? 0
       : clamp(
-          (Math.sin(t * 0.85) * 0.007 + Math.sin(t * 1.9) * 0.003) * motionScale,
-          -0.01,
-          0.01,
+          (Math.sin(t * 0.85) * 0.0038 + Math.sin(t * 1.9) * 0.0016) * motionScale,
+          -0.0055,
+          0.0055,
         );
     const idlePitch = isFrozen
       ? 0
-      : clamp(Math.sin(t * 1.15) * 0.0055 * motionScale, -0.006, 0.006);
-    const idleRoll = isFrozen ? 0 : Math.sin(t * 0.7) * 0.004 * motionScale;
+      : clamp(Math.sin(t * 1.15) * 0.0030 * motionScale, -0.0034, 0.0034);
+    const idleRoll = isFrozen ? 0 : Math.sin(t * 0.7) * 0.0022 * motionScale;
 
     // Waiting approval pose
     const waitPitch =
@@ -1356,17 +1838,27 @@ export class Portrait3dRenderer {
       ? 0.02
       : Math.sin(t * 1.75) * 0.052 * motionScale;
 
-    // Active typing pose: forward console-focus tilt, keystroke micro-nod, screen-reading scan
-    const burstEnv = 0.55 + 0.45 * Math.sin(t * 2.1);
-    const microNod = Math.sin(t * 11.5) * 0.014 * burstEnv * motionScale;
-    const typingPitch =
-      -0.078 + (isFrozen ? 0 : microNod + Math.sin(t * 2.8) * 0.006 * motionScale);
-    const typingYaw = isFrozen
-      ? -0.03
-      : (Math.sin(t * 2.4) * 0.072 + Math.sin(t * 5.2) * 0.022) * motionScale;
-    const typingRoll = isFrozen
-      ? -0.012
-      : Math.sin(t * 1.45) * 0.018 * motionScale;
+    // Active workstation typing kinematics: natural hand/finger strikes, line-reading gaze, subtle focus nod
+    const kbdBounds = getModelKeyboardRange(slot.modelId);
+    const kin = isFrozen
+      ? {
+          leftPress: 1,
+          rightPress: 0,
+          leftKeyX: getKeyboardColX(kbdBounds, 'left', 2),
+          rightKeyX: getKeyboardColX(kbdBounds, 'right', 1),
+          leftTrail: 0,
+          rightTrail: 0,
+          leftTrailX: getKeyboardColX(kbdBounds, 'left', 1),
+          rightTrailX: getKeyboardColX(kbdBounds, 'right', 2),
+          scanYaw: 0,
+          nodPitch: -0.014,
+          roll: 0,
+        }
+      : evalTypingKinematics(t, motionScale, kbdBounds);
+
+    const typingPitch = kin.nodPitch;
+    const typingYaw = kin.scanYaw;
+    const typingRoll = kin.roll;
 
     // Non-typing working pose (when typing=false is explicitly passed)
     const calmWorkPitch =
@@ -1379,6 +1871,7 @@ export class Portrait3dRenderer {
       : Math.sin(t * 1.1) * 0.01 * motionScale;
 
     const tMix = clamp(slot.smooth.typingWeight, 0, 1);
+    const tScene = clamp(slot.smooth.typingScene, 0, 1);
     const workYaw = calmWorkYaw + (typingYaw - calmWorkYaw) * tMix;
     const workPitch = calmWorkPitch + (typingPitch - calmWorkPitch) * tMix;
     const workRoll = calmWorkRoll + (typingRoll - calmWorkRoll) * tMix;
@@ -1403,17 +1896,16 @@ export class Portrait3dRenderer {
     const headRoll =
       (idleRoll * idleW + workRoll * workW + waitRoll * waitW) * (1 - offlineW);
 
+    const strikeEnergy = (kin.leftPress + kin.rightPress) * 0.5;
     const rimPulse = isFrozen
-      ? typing
-        ? 0.08
-        : slot.state === 'waiting_approval' && !slot.offline
-          ? 0.14
-          : 0
-      : Math.sin(t * 5.2) * 0.24 * motionScale * tMix +
+      ? slot.state === 'waiting_approval' && !slot.offline
+        ? 0.14
+        : 0
+      : strikeEnergy * 0.10 * motionScale * tMix +
         (0.5 + 0.5 * Math.sin(t * 4.8)) * 0.34 * motionScale * waitW;
     const bouncePulse = isFrozen
       ? 0
-      : (0.5 + 0.5 * Math.sin(t * 8.4)) * 0.09 * motionScale * tMix;
+      : (0.4 + 0.6 * strikeEnergy) * 0.06 * motionScale * tMix;
 
     let rimDirX = -0.62;
     let rimDirY = 0.52;
@@ -1434,13 +1926,24 @@ export class Portrait3dRenderer {
       rimDirY = 0.48;
       rimDirZ = 0.64;
       exposure = 1.01;
-      (u.uKeyTint.value as THREE.Color).setRGB(0.97, 1.0, 1.02);
+      (u.uKeyTint.value as THREE.Color).setRGB(0.99, 1.0, 1.01);
     } else {
       exposure = 1.0;
       (u.uKeyTint.value as THREE.Color).setRGB(1.0, 1.0, 1.0);
     }
 
     const blinkWeight = this.updateSlotBlink(slot, elapsedSec, isFrozen);
+    const loadedAsset = slot.loadedModelId
+      ? this.assetCache.get(slot.loadedModelId)
+      : undefined;
+    if (loadedAsset) {
+      u.uActiveDepthNormal.value =
+        tScene >= 0.5
+          ? loadedAsset.typingDepthNormalTex
+          : loadedAsset.depthNormalTex;
+      u.uExprTex.value =
+        waitW >= workW ? loadedAsset.waitingTex : loadedAsset.workingTex;
+    }
 
     u.uBreath.value = breath;
     u.uHeadYaw.value = headYaw;
@@ -1448,19 +1951,32 @@ export class Portrait3dRenderer {
     u.uHeadRoll.value = headRoll;
     u.uLeanZ.value = clamp(slot.smooth.leanZ, -0.068, 0.068);
     u.uLiftY.value = clamp(slot.smooth.liftY, -0.018, 0.018);
+    u.uTypingScene.value = tScene;
     u.uTypingWeight.value = isFrozen ? 0 : clamp(tMix * motionScale, 0, 1);
-    u.uTypingPhase.value = isFrozen ? 0 : t * 9.5;
-    u.uWorkBlend.value = slot.smooth.workBlend;
-    u.uWaitBlend.value = slot.smooth.waitBlend;
+    u.uLeftPress.value = kin.leftPress;
+    u.uRightPress.value = kin.rightPress;
+    u.uLeftKeyX.value = kin.leftKeyX;
+    u.uRightKeyX.value = kin.rightKeyX;
+    u.uLeftTrail.value = kin.leftTrail;
+    u.uRightTrail.value = kin.rightTrail;
+    u.uLeftTrailX.value = kin.leftTrailX;
+    u.uRightTrailX.value = kin.rightTrailX;
+    (u.uKbdBounds.value as THREE.Vector2).set(kbdBounds[0], kbdBounds[1]);
+    u.uExprBlend.value = Math.max(workW, waitW);
     u.uBlinkWeight.value = blinkWeight;
     (u.uRimColor.value as THREE.Color).setRGB(
       slot.smooth.rimR,
       slot.smooth.rimG,
       slot.smooth.rimB,
     );
-    u.uRimIntensity.value = Math.max(0, slot.smooth.rimIntensity + rimPulse);
+    u.uRimIntensity.value = Math.max(
+      0,
+      (isFrozen && typing ? 0.22 : slot.smooth.rimIntensity) + rimPulse,
+    );
     (u.uRimDir.value as THREE.Vector3).set(rimDirX, rimDirY, rimDirZ);
-    u.uScreenBounce.value = Math.max(0, slot.smooth.screenBounce + bouncePulse);
+    u.uScreenBounce.value = isFrozen
+      ? 0
+      : Math.max(0, slot.smooth.screenBounce + bouncePulse);
     u.uExposure.value = exposure;
     u.uDesat.value = slot.offline ? 0.65 : 0.0;
   }
@@ -1509,10 +2025,6 @@ export class Portrait3dRenderer {
       ctx2d = null;
     }
 
-    const nowSec =
-      this.startTimeMs > 0 && typeof performance !== 'undefined'
-        ? (performance.now() - this.startTimeMs) / 1000
-        : 0;
     const initialBlinkDelay =
       1.2 + ((hashString(`${slotId}_b`) % 1000) / 1000) * 3.2;
 
@@ -1544,6 +2056,13 @@ export class Portrait3dRenderer {
           (options.typing ?? true)
             ? 1
             : 0,
+        typingScene:
+          !options.freeze &&
+          !options.offline &&
+          options.state === 'working' &&
+          (options.typing ?? true)
+            ? 1
+            : 0,
         leanZ: 0,
         liftY: 0,
         rimIntensity: 0.22,
@@ -1553,11 +2072,12 @@ export class Portrait3dRenderer {
         rimB: 0.97,
       },
       blink: {
-        nextBlinkAt: nowSec + initialBlinkDelay,
+        nextBlinkAt: this.simTimeSec + initialBlinkDelay,
         blinkStart: 0,
         isDouble: false,
         active: false,
       },
+      lastRenderMs: 0,
       snapshotCanvas: null,
       snapshotKey: null,
       ready: false,
@@ -1718,12 +2238,19 @@ export class Portrait3dRenderer {
       this.sharedGeometry.dispose();
       this.sharedGeometry = null;
     }
+    if (this.sharedSmallGeometry) {
+      this.sharedSmallGeometry.dispose();
+      this.sharedSmallGeometry = null;
+    }
     for (const asset of this.assetCache.values()) {
       asset.idleTex.dispose();
       asset.blinkTex.dispose();
       asset.workingTex.dispose();
       asset.waitingTex.dispose();
       asset.depthNormalTex.dispose();
+      asset.typingATex.dispose();
+      asset.typingBTex.dispose();
+      asset.typingDepthNormalTex.dispose();
     }
     this.assetCache.clear();
     this.assetPromises.clear();
@@ -1761,6 +2288,16 @@ export class Portrait3dRenderer {
       slot.canvas.height = height;
     }
 
+    if (slot.mesh && this.sharedGeometry) {
+      const targetGeom =
+        Math.max(width, height) <= SMALL_LOD_MAX_DIM && this.sharedSmallGeometry
+          ? this.sharedSmallGeometry
+          : this.sharedGeometry;
+      if (slot.mesh.geometry !== targetGeom) {
+        slot.mesh.geometry = targetGeom;
+      }
+    }
+
     this.updateCameraFromOrbit(slot, width, height);
 
     const vpY = this.glSize - height;
@@ -1792,16 +2329,18 @@ export class Portrait3dRenderer {
 
     const rawDt =
       this.lastTickMs > 0
-        ? Math.min(MAX_DELTA_SECONDS, (nowMs - this.lastTickMs) / 1000)
+        ? Math.min(MAX_DELTA_SECONDS, Math.max(0, (nowMs - this.lastTickMs) / 1000))
         : 0.016;
     this.lastTickMs = nowMs;
+    this.simTimeSec += rawDt;
 
     const subtleThrottled =
       effectiveMotion === 'subtle' &&
       nowMs - this.lastSubtleRenderMs < SUBTLE_MIN_FRAME_MS;
 
-    const elapsedSec = (nowMs - this.startTimeMs) / 1000;
+    const elapsedSec = this.simTimeSec;
     const motionScale = effectiveMotion === 'subtle' ? 0.55 : 1.0;
+    const paceIdleThumbs = this.slots.size > 4;
     let needsContinuousLoop = false;
 
     if (!subtleThrottled && effectiveMotion === 'subtle') {
@@ -1850,6 +2389,7 @@ export class Portrait3dRenderer {
             }
           }
           slot.dirty = false;
+          slot.lastRenderMs = nowMs;
         }
         continue;
       }
@@ -1862,9 +2402,34 @@ export class Portrait3dRenderer {
         continue;
       }
 
-      this.updateSlotAnimation(slot, elapsedSec, rawDt, false, motionScale);
+      if (
+        paceIdleThumbs &&
+        !slot.dirty &&
+        slot.ready &&
+        Math.max(width, height) <= 64 &&
+        slot.state === 'idle' &&
+        !slot.offline &&
+        !slot.blink.active &&
+        slot.smooth.workBlend === 0 &&
+        slot.smooth.waitBlend === 0 &&
+        slot.smooth.typingWeight === 0 &&
+        slot.smooth.typingScene === 0 &&
+        slot.smooth.leanZ === 0 &&
+        slot.smooth.liftY === 0 &&
+        slot.smooth.screenBounce === 0 &&
+        nowMs - slot.lastRenderMs < IDLE_THUMB_MIN_FRAME_MS
+      ) {
+        continue;
+      }
+
+      const slotDt =
+        slot.lastRenderMs > 0
+          ? Math.min(MAX_DELTA_SECONDS, Math.max(0, (nowMs - slot.lastRenderMs) / 1000))
+          : rawDt;
+      this.updateSlotAnimation(slot, elapsedSec, slotDt, false, motionScale);
       if (this.renderSlotToCanvas(slot, width, height, false)) {
         slot.dirty = false;
+        slot.lastRenderMs = nowMs;
       }
     }
 

@@ -35,6 +35,9 @@ const REQUIRED_PORTRAIT_FILES = [
   'working.webp',
   'waiting.webp',
   'depth_normal.webp',
+  'typing_a.webp',
+  'typing_b.webp',
+  'typing_depth_normal.webp',
 ] as const;
 
 const MAX_SINGLE_ASSET_BYTES = 512 * 1024;

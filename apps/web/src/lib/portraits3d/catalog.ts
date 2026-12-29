@@ -3,72 +3,108 @@ import vanguardBlinkUrl from '../../assets/portraits3d/vanguard-architect/blink.
 import vanguardWorkingUrl from '../../assets/portraits3d/vanguard-architect/working.webp';
 import vanguardWaitingUrl from '../../assets/portraits3d/vanguard-architect/waiting.webp';
 import vanguardDepthNormalUrl from '../../assets/portraits3d/vanguard-architect/depth_normal.webp';
+import vanguardTypingAUrl from '../../assets/portraits3d/vanguard-architect/typing_a.webp';
+import vanguardTypingBUrl from '../../assets/portraits3d/vanguard-architect/typing_b.webp';
+import vanguardTypingDepthNormalUrl from '../../assets/portraits3d/vanguard-architect/typing_depth_normal.webp';
 
 import atelierIdleUrl from '../../assets/portraits3d/atelier-strategist/idle.webp';
 import atelierBlinkUrl from '../../assets/portraits3d/atelier-strategist/blink.webp';
 import atelierWorkingUrl from '../../assets/portraits3d/atelier-strategist/working.webp';
 import atelierWaitingUrl from '../../assets/portraits3d/atelier-strategist/waiting.webp';
 import atelierDepthNormalUrl from '../../assets/portraits3d/atelier-strategist/depth_normal.webp';
+import atelierTypingAUrl from '../../assets/portraits3d/atelier-strategist/typing_a.webp';
+import atelierTypingBUrl from '../../assets/portraits3d/atelier-strategist/typing_b.webp';
+import atelierTypingDepthNormalUrl from '../../assets/portraits3d/atelier-strategist/typing_depth_normal.webp';
 
 import biolabIdleUrl from '../../assets/portraits3d/biolab-analyst/idle.webp';
 import biolabBlinkUrl from '../../assets/portraits3d/biolab-analyst/blink.webp';
 import biolabWorkingUrl from '../../assets/portraits3d/biolab-analyst/working.webp';
 import biolabWaitingUrl from '../../assets/portraits3d/biolab-analyst/waiting.webp';
 import biolabDepthNormalUrl from '../../assets/portraits3d/biolab-analyst/depth_normal.webp';
+import biolabTypingAUrl from '../../assets/portraits3d/biolab-analyst/typing_a.webp';
+import biolabTypingBUrl from '../../assets/portraits3d/biolab-analyst/typing_b.webp';
+import biolabTypingDepthNormalUrl from '../../assets/portraits3d/biolab-analyst/typing_depth_normal.webp';
 
 import cyberIdleUrl from '../../assets/portraits3d/cyber-sentinel/idle.webp';
 import cyberBlinkUrl from '../../assets/portraits3d/cyber-sentinel/blink.webp';
 import cyberWorkingUrl from '../../assets/portraits3d/cyber-sentinel/working.webp';
 import cyberWaitingUrl from '../../assets/portraits3d/cyber-sentinel/waiting.webp';
 import cyberDepthNormalUrl from '../../assets/portraits3d/cyber-sentinel/depth_normal.webp';
+import cyberTypingAUrl from '../../assets/portraits3d/cyber-sentinel/typing_a.webp';
+import cyberTypingBUrl from '../../assets/portraits3d/cyber-sentinel/typing_b.webp';
+import cyberTypingDepthNormalUrl from '../../assets/portraits3d/cyber-sentinel/typing_depth_normal.webp';
 
 import novaIdleUrl from '../../assets/portraits3d/nova-engineer/idle.webp';
 import novaBlinkUrl from '../../assets/portraits3d/nova-engineer/blink.webp';
 import novaWorkingUrl from '../../assets/portraits3d/nova-engineer/working.webp';
 import novaWaitingUrl from '../../assets/portraits3d/nova-engineer/waiting.webp';
 import novaDepthNormalUrl from '../../assets/portraits3d/nova-engineer/depth_normal.webp';
+import novaTypingAUrl from '../../assets/portraits3d/nova-engineer/typing_a.webp';
+import novaTypingBUrl from '../../assets/portraits3d/nova-engineer/typing_b.webp';
+import novaTypingDepthNormalUrl from '../../assets/portraits3d/nova-engineer/typing_depth_normal.webp';
 
 import aegisIdleUrl from '../../assets/portraits3d/aegis-synth/idle.webp';
 import aegisBlinkUrl from '../../assets/portraits3d/aegis-synth/blink.webp';
 import aegisWorkingUrl from '../../assets/portraits3d/aegis-synth/working.webp';
 import aegisWaitingUrl from '../../assets/portraits3d/aegis-synth/waiting.webp';
 import aegisDepthNormalUrl from '../../assets/portraits3d/aegis-synth/depth_normal.webp';
+import aegisTypingAUrl from '../../assets/portraits3d/aegis-synth/typing_a.webp';
+import aegisTypingBUrl from '../../assets/portraits3d/aegis-synth/typing_b.webp';
+import aegisTypingDepthNormalUrl from '../../assets/portraits3d/aegis-synth/typing_depth_normal.webp';
 
 import museOracleIdleUrl from '../../assets/portraits3d/muse-oracle/idle.webp';
 import museOracleBlinkUrl from '../../assets/portraits3d/muse-oracle/blink.webp';
 import museOracleWorkingUrl from '../../assets/portraits3d/muse-oracle/working.webp';
 import museOracleWaitingUrl from '../../assets/portraits3d/muse-oracle/waiting.webp';
 import museOracleDepthNormalUrl from '../../assets/portraits3d/muse-oracle/depth_normal.webp';
+import museOracleTypingAUrl from '../../assets/portraits3d/muse-oracle/typing_a.webp';
+import museOracleTypingBUrl from '../../assets/portraits3d/muse-oracle/typing_b.webp';
+import museOracleTypingDepthNormalUrl from '../../assets/portraits3d/muse-oracle/typing_depth_normal.webp';
 
 import solarisMuseIdleUrl from '../../assets/portraits3d/solaris-muse/idle.webp';
 import solarisMuseBlinkUrl from '../../assets/portraits3d/solaris-muse/blink.webp';
 import solarisMuseWorkingUrl from '../../assets/portraits3d/solaris-muse/working.webp';
 import solarisMuseWaitingUrl from '../../assets/portraits3d/solaris-muse/waiting.webp';
 import solarisMuseDepthNormalUrl from '../../assets/portraits3d/solaris-muse/depth_normal.webp';
+import solarisMuseTypingAUrl from '../../assets/portraits3d/solaris-muse/typing_a.webp';
+import solarisMuseTypingBUrl from '../../assets/portraits3d/solaris-muse/typing_b.webp';
+import solarisMuseTypingDepthNormalUrl from '../../assets/portraits3d/solaris-muse/typing_depth_normal.webp';
 
 import kestrelSynthIdleUrl from '../../assets/portraits3d/kestrel-synth/idle.webp';
 import kestrelSynthBlinkUrl from '../../assets/portraits3d/kestrel-synth/blink.webp';
 import kestrelSynthWorkingUrl from '../../assets/portraits3d/kestrel-synth/working.webp';
 import kestrelSynthWaitingUrl from '../../assets/portraits3d/kestrel-synth/waiting.webp';
 import kestrelSynthDepthNormalUrl from '../../assets/portraits3d/kestrel-synth/depth_normal.webp';
+import kestrelSynthTypingAUrl from '../../assets/portraits3d/kestrel-synth/typing_a.webp';
+import kestrelSynthTypingBUrl from '../../assets/portraits3d/kestrel-synth/typing_b.webp';
+import kestrelSynthTypingDepthNormalUrl from '../../assets/portraits3d/kestrel-synth/typing_depth_normal.webp';
 
 import vesperAutomatonIdleUrl from '../../assets/portraits3d/vesper-automaton/idle.webp';
 import vesperAutomatonBlinkUrl from '../../assets/portraits3d/vesper-automaton/blink.webp';
 import vesperAutomatonWorkingUrl from '../../assets/portraits3d/vesper-automaton/working.webp';
 import vesperAutomatonWaitingUrl from '../../assets/portraits3d/vesper-automaton/waiting.webp';
 import vesperAutomatonDepthNormalUrl from '../../assets/portraits3d/vesper-automaton/depth_normal.webp';
+import vesperAutomatonTypingAUrl from '../../assets/portraits3d/vesper-automaton/typing_a.webp';
+import vesperAutomatonTypingBUrl from '../../assets/portraits3d/vesper-automaton/typing_b.webp';
+import vesperAutomatonTypingDepthNormalUrl from '../../assets/portraits3d/vesper-automaton/typing_depth_normal.webp';
 
 import heliosCuratorIdleUrl from '../../assets/portraits3d/helios-curator/idle.webp';
 import heliosCuratorBlinkUrl from '../../assets/portraits3d/helios-curator/blink.webp';
 import heliosCuratorWorkingUrl from '../../assets/portraits3d/helios-curator/working.webp';
 import heliosCuratorWaitingUrl from '../../assets/portraits3d/helios-curator/waiting.webp';
 import heliosCuratorDepthNormalUrl from '../../assets/portraits3d/helios-curator/depth_normal.webp';
+import heliosCuratorTypingAUrl from '../../assets/portraits3d/helios-curator/typing_a.webp';
+import heliosCuratorTypingBUrl from '../../assets/portraits3d/helios-curator/typing_b.webp';
+import heliosCuratorTypingDepthNormalUrl from '../../assets/portraits3d/helios-curator/typing_depth_normal.webp';
 
 import lyraNexusIdleUrl from '../../assets/portraits3d/lyra-nexus/idle.webp';
 import lyraNexusBlinkUrl from '../../assets/portraits3d/lyra-nexus/blink.webp';
 import lyraNexusWorkingUrl from '../../assets/portraits3d/lyra-nexus/working.webp';
 import lyraNexusWaitingUrl from '../../assets/portraits3d/lyra-nexus/waiting.webp';
 import lyraNexusDepthNormalUrl from '../../assets/portraits3d/lyra-nexus/depth_normal.webp';
+import lyraNexusTypingAUrl from '../../assets/portraits3d/lyra-nexus/typing_a.webp';
+import lyraNexusTypingBUrl from '../../assets/portraits3d/lyra-nexus/typing_b.webp';
+import lyraNexusTypingDepthNormalUrl from '../../assets/portraits3d/lyra-nexus/typing_depth_normal.webp';
 
 import {
   getSavedAgentPortrait3d,
@@ -95,6 +131,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: vanguardWorkingUrl,
       waitingUrl: vanguardWaitingUrl,
       depthNormalUrl: vanguardDepthNormalUrl,
+      typingAUrl: vanguardTypingAUrl,
+      typingBUrl: vanguardTypingBUrl,
+      typingDepthNormalUrl: vanguardTypingDepthNormalUrl,
     },
     defaultForSlugs: ['engineer', 'builder', 'architect'],
   },
@@ -111,6 +150,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: atelierWorkingUrl,
       waitingUrl: atelierWaitingUrl,
       depthNormalUrl: atelierDepthNormalUrl,
+      typingAUrl: atelierTypingAUrl,
+      typingBUrl: atelierTypingBUrl,
+      typingDepthNormalUrl: atelierTypingDepthNormalUrl,
     },
     defaultForSlugs: ['coordinator', 'commander'],
   },
@@ -127,6 +169,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: biolabWorkingUrl,
       waitingUrl: biolabWaitingUrl,
       depthNormalUrl: biolabDepthNormalUrl,
+      typingAUrl: biolabTypingAUrl,
+      typingBUrl: biolabTypingBUrl,
+      typingDepthNormalUrl: biolabTypingDepthNormalUrl,
     },
     defaultForSlugs: ['researcher', 'analyst'],
   },
@@ -143,6 +188,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: cyberWorkingUrl,
       waitingUrl: cyberWaitingUrl,
       depthNormalUrl: cyberDepthNormalUrl,
+      typingAUrl: cyberTypingAUrl,
+      typingBUrl: cyberTypingBUrl,
+      typingDepthNormalUrl: cyberTypingDepthNormalUrl,
     },
     defaultForSlugs: ['security', 'sentinel'],
   },
@@ -159,6 +207,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: novaWorkingUrl,
       waitingUrl: novaWaitingUrl,
       depthNormalUrl: novaDepthNormalUrl,
+      typingAUrl: novaTypingAUrl,
+      typingBUrl: novaTypingBUrl,
+      typingDepthNormalUrl: novaTypingDepthNormalUrl,
     },
     defaultForSlugs: ['robotics', 'nova', 'devops'],
   },
@@ -175,6 +226,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: aegisWorkingUrl,
       waitingUrl: aegisWaitingUrl,
       depthNormalUrl: aegisDepthNormalUrl,
+      typingAUrl: aegisTypingAUrl,
+      typingBUrl: aegisTypingBUrl,
+      typingDepthNormalUrl: aegisTypingDepthNormalUrl,
     },
     defaultForSlugs: ['synth', 'aegis'],
   },
@@ -191,6 +245,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: museOracleWorkingUrl,
       waitingUrl: museOracleWaitingUrl,
       depthNormalUrl: museOracleDepthNormalUrl,
+      typingAUrl: museOracleTypingAUrl,
+      typingBUrl: museOracleTypingBUrl,
+      typingDepthNormalUrl: museOracleTypingDepthNormalUrl,
     },
     defaultForSlugs: ['oracle', 'strategist', 'muse'],
   },
@@ -207,6 +264,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: solarisMuseWorkingUrl,
       waitingUrl: solarisMuseWaitingUrl,
       depthNormalUrl: solarisMuseDepthNormalUrl,
+      typingAUrl: solarisMuseTypingAUrl,
+      typingBUrl: solarisMuseTypingBUrl,
+      typingDepthNormalUrl: solarisMuseTypingDepthNormalUrl,
     },
     defaultForSlugs: ['creative', 'design', 'solaris'],
   },
@@ -223,6 +283,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: kestrelSynthWorkingUrl,
       waitingUrl: kestrelSynthWaitingUrl,
       depthNormalUrl: kestrelSynthDepthNormalUrl,
+      typingAUrl: kestrelSynthTypingAUrl,
+      typingBUrl: kestrelSynthTypingBUrl,
+      typingDepthNormalUrl: kestrelSynthTypingDepthNormalUrl,
     },
     defaultForSlugs: ['recon', 'telemetry', 'kestrel'],
   },
@@ -239,7 +302,11 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: vesperAutomatonWorkingUrl,
       waitingUrl: vesperAutomatonWaitingUrl,
       depthNormalUrl: vesperAutomatonDepthNormalUrl,
+      typingAUrl: vesperAutomatonTypingAUrl,
+      typingBUrl: vesperAutomatonTypingBUrl,
+      typingDepthNormalUrl: vesperAutomatonTypingDepthNormalUrl,
     },
+    typingKeyboardRange: [0.05, 0.74],
     defaultForSlugs: ['vesper', 'night', 'automaton'],
   },
   {
@@ -255,6 +322,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: heliosCuratorWorkingUrl,
       waitingUrl: heliosCuratorWaitingUrl,
       depthNormalUrl: heliosCuratorDepthNormalUrl,
+      typingAUrl: heliosCuratorTypingAUrl,
+      typingBUrl: heliosCuratorTypingBUrl,
+      typingDepthNormalUrl: heliosCuratorTypingDepthNormalUrl,
     },
     defaultForSlugs: ['curator', 'knowledge', 'helios'],
   },
@@ -271,6 +341,9 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       workingUrl: lyraNexusWorkingUrl,
       waitingUrl: lyraNexusWaitingUrl,
       depthNormalUrl: lyraNexusDepthNormalUrl,
+      typingAUrl: lyraNexusTypingAUrl,
+      typingBUrl: lyraNexusTypingBUrl,
+      typingDepthNormalUrl: lyraNexusTypingDepthNormalUrl,
     },
     defaultForSlugs: ['liaison', 'nexus', 'lyra'],
   },

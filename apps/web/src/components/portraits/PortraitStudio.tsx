@@ -35,7 +35,7 @@ const STATE_META: Record<
   },
   working: {
     label: 'WORKING / TYPING',
-    hint: 'Focused forward lean, typing cadence & live console glow',
+    hint: 'Workstation typing pose, animated hands & backlit keys',
     accentVar: 'var(--status-success)',
   },
   waiting_approval: {

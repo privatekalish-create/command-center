@@ -46,6 +46,9 @@ export interface Portrait3dModelAssets {
   workingUrl: string;
   waitingUrl: string;
   depthNormalUrl: string;
+  typingAUrl: string;
+  typingBUrl: string;
+  typingDepthNormalUrl: string;
 }
 
 export interface Portrait3dModelMeta {
@@ -55,6 +58,8 @@ export interface Portrait3dModelMeta {
   accentHex: string;
   description: string;
   assets: Portrait3dModelAssets;
+  /** Optional normalized [minX, maxX] horizontal bounds of the keyboard keybed in typing frames (default [0.12, 0.88]). */
+  typingKeyboardRange?: readonly [number, number];
   defaultForSlugs: readonly string[];
 }
 

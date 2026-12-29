@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   formatReasoningEffortLabel,
+  PERSONA_PRESETS,
   type AgentApprovalMode,
   type AgentIconId,
   type AgentPortrait3dConfig,
@@ -207,6 +208,7 @@ function AgentModalInner({
     return Array.isArray(comp?.allowedToolkits) ? comp.allowedToolkits : [];
   });
   const [soulMd, setSoulMd] = useState('');
+  const [selectedPersonaPresetId, setSelectedPersonaPresetId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshedCatalogByProvider, setRefreshedCatalogByProvider] = useState<Record<string, ModelCatalogEntry[]>>({});
@@ -1009,8 +1011,23 @@ function AgentModalInner({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="block space-y-1">
                     <span className="flex items-center justify-between gap-2 font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                      <span>
-                        MODEL{query && showModelFilter ? ` (${shownModels}/${totalModels})` : ''}
+                      <span className="inline-flex items-center gap-1.5">
+                        {selectedCatalogEntry &&
+                          (selectedCatalogEntry.isFree === true || selectedCatalogEntry.pricingTier === 'free') && (
+                            <span
+                              className="px-1 py-0.5 border rounded font-mono-tech text-[8.5px] font-semibold"
+                              style={{
+                                borderColor: 'var(--status-success-muted)',
+                                backgroundColor: 'var(--status-success-bg)',
+                                color: 'var(--status-success)',
+                              }}
+                            >
+                              FREE
+                            </span>
+                          )}
+                        <span>
+                          MODEL{query && showModelFilter ? ` (${shownModels}/${totalModels})` : ''}
+                        </span>
                       </span>
                       {primaryProviderId && (
                         <button
@@ -1083,6 +1100,7 @@ function AgentModalInner({
                       <option value="">{defaultModelLabel}</option>
                       {filteredCatalog.map((m) => {
                         const isAccountModel = !m.isCustom && /^accounts\/(?!fireworks\/)[^/]+\/models\//i.test(m.id);
+                        const isFree = m.isFree === true || m.pricingTier === 'free';
                         const tags = [
                           m.isCustom ? 'Custom' : isAccountModel ? 'Account' : null,
                           m.contextWindow ? formatContextWindow(m.contextWindow) : null,
@@ -1091,6 +1109,7 @@ function AgentModalInner({
                         ].filter(Boolean);
                         return (
                           <option key={m.id} value={m.id}>
+                            {isFree ? 'FREE · ' : ''}
                             {m.label || m.id}
                             {tags.length > 0 ? ` (${tags.join(' · ')})` : ''}
                           </option>
@@ -1602,7 +1621,7 @@ function AgentModalInner({
                 Allow Direct Host Desktop Control (Mouse &amp; Keyboard)
               </div>
               <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                Default OFF. Grants access to host mouse/keyboard tools (<code>host_desktop_*</code>). Individual host mouse clicks, moves, typing, and hotkeys still require explicit per-action approval even if this agent uses Unrestricted mode.
+                Default OFF. Grants access to host mouse/keyboard tools (<code>host_desktop_*</code>). Individual host mouse clicks, moves, typing, and hotkeys still require explicit per-action approval even if this agent uses Full Auto mode.
               </div>
             </div>
           </label>
@@ -1676,23 +1695,56 @@ function AgentModalInner({
           )}
 
           {!editingAgent && (
-            <label className="block space-y-1">
-              <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                INITIAL SOUL.MD (OPTIONAL)
-              </span>
-              <textarea
-                value={soulMd}
-                onChange={(e) => setSoulMd(e.target.value)}
-                rows={3}
-                className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
-                style={{
-                  backgroundColor: 'var(--bg-input)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
-                placeholder="Voice, temperament, core principles (editable anytime in the Soul tab)"
-              />
-            </label>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-mono-tech text-[9.5px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                  PERSONA PRESETS:
+                </span>
+                {PERSONA_PRESETS.map((preset) => {
+                  const active = selectedPersonaPresetId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`agent-persona-preset-${preset.id}`}
+                      title={preset.tagline}
+                      onClick={() => {
+                        setSelectedPersonaPresetId(preset.id);
+                        setSoulMd(preset.content);
+                      }}
+                      className="px-2 py-0.5 border control-radius font-mono-tech text-[9.5px] cursor-pointer hover:brightness-125"
+                      style={{
+                        borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                        backgroundColor: active ? 'var(--accent-bg)' : 'var(--bg-input)',
+                        color: active ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <label className="block space-y-1">
+                <span className="font-mono-tech text-[10px] tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                  INITIAL PERSONA (OPTIONAL)
+                </span>
+                <textarea
+                  value={soulMd}
+                  onChange={(e) => {
+                    setSoulMd(e.target.value);
+                    setSelectedPersonaPresetId(null);
+                  }}
+                  rows={4}
+                  className="w-full px-2.5 py-1.5 border outline-none font-mono-tech text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--bg-input)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                  placeholder="Pick a preset above or define voice, temperament, and core principles (editable anytime in the Persona tab)"
+                />
+              </label>
+            </div>
           )}
 
           <div className="pt-2 flex items-center justify-between gap-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>

@@ -98,6 +98,12 @@ const ALWAYS_SAFE_READ_ONLY_TOOLS = new Set<string>([
   'attachment_read',
   'app_get_changelog',
   'web_search',
+  'web_fetch',
+  'feedback_get_report',
+  'webhook_get_logs',
+  'routine_get_runs',
+  'browser_get_downloads',
+  'agent_export',
 ]);
 
 const HOST_DESKTOP_TOOLS = HOST_DESKTOP_TOOL_SET;
@@ -702,6 +708,8 @@ export function classifyToolSafety(input: ClassifyToolSafetyInput): SafetyClassi
       rawToolName === 'desktop_focus_window' ||
       rawToolName === 'desktop_start_engine' ||
       rawToolName === 'agent_archive_inbox' ||
+      rawToolName === 'desktop_copy_to_workspace' ||
+      rawToolName === 'agent_compact_context' ||
       rawToolName === 'ui_update_appearance')
   ) {
     return {

@@ -604,6 +604,7 @@ export function getProviderFamily(kind: ProviderKind): ProviderFamily {
       return 'fireworks';
     case 'openrouter_api':
       return 'openrouter';
+    case 'opencode':
     case 'openai_compat':
       return 'local';
   }
@@ -635,7 +636,8 @@ export function isApiProviderKind(kind: ProviderKind): boolean {
     kind === 'openai_api' ||
     kind === 'xai_api' ||
     kind === 'fireworks_api' ||
-    kind === 'openrouter_api'
+    kind === 'openrouter_api' ||
+    kind === 'opencode'
   );
 }
 

@@ -237,7 +237,7 @@ export function ChannelModal({
                 Channel Actions (Agents are NOT deleted)
               </div>
               <p className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                Clearing messages or deleting <strong style={{ color: 'var(--text-primary)' }}>#{editingChannel.name}</strong> only affects this channel. Member agents, their SOUL/MEMORY, and their workspaces remain untouched.
+                Clearing messages or deleting <strong style={{ color: 'var(--text-primary)' }}>#{editingChannel.name}</strong> only affects this channel. Member agents, their Persona/MEMORY, and their workspaces remain untouched.
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 {!confirmClear ? (

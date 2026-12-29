@@ -33,6 +33,6 @@ npm.cmd run verify:wave5-features; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE
 Plus any subsystem-specific suites touched (`verify:mobile-pairing`, `verify:settings`, `verify:sandbox-tier1`, `verify:sandbox-tier2`, `verify:updater`, `mobile:sync`).
 
 ## 4. Ship & Close Issues (Only After User Approves Push)
-- Commit explicit paths (never `troodon-valley/`), push `main`, and verify CI is green.
+- Commit explicit paths, push `main`, and verify CI is green.
 - Comment root cause + fix commit SHA on each resolved issue and close via `gh.cmd issue close <num> -R privatekalish-create/command-center --comment "..."`.
 - Use single-quoted PowerShell strings for `--comment` so embedded quotes/ampersands don't break parsing.

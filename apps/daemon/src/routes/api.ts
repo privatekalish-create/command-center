@@ -106,6 +106,7 @@ import type { AuthFlowManager } from '../providers/authFlowManager.js';
 import type { CliInstallManager } from '../providers/cliInstallManager.js';
 import type { CliUpdateChecker } from '../providers/cliUpdateChecker.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
+import { OPENCODE_FREE_MODELS } from '../providers/openCodeApiAdapter.js';
 import { getFamilyMeta, getProviderFamily, providerVaultHandle } from '../providers/providerCatalog.js';
 import { probeCliRuntime } from '../providers/processUtils.js';
 import { AgentImportError, importExternalAgent } from '../runtime/agentImporter.js';
@@ -671,12 +672,35 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   app.get('/api/providers/catalog', async () => ({
     families: router.getFamilyCatalogStatus(),
     providers: router.listProvidersWithTelemetry(),
+    opencodeModels: OPENCODE_FREE_MODELS,
+  }));
+
+  app.get('/api/providers/presets', async () => ({
+    opencode: {
+      name: 'OpenCode (Free Tier)',
+      kind: 'opencode',
+      config: {
+        model: 'opencode/big-pickle',
+        apiKeyEnv: 'OPENCODE_API_KEY',
+        baseUrl: 'https://opencode.ai/zen/v1',
+      },
+      models: OPENCODE_FREE_MODELS,
+    },
   }));
 
   app.post('/api/providers', async (req, reply) => {
     const input = CreateProviderInputSchema.parse(req.body);
     const id = input.id ?? `prov-${crypto.randomUUID().slice(0, 10)}`;
-    const sanitizedConfig = sanitizeProviderConfigWithVault(id, input.name, input.kind, input.config);
+    const normalizedConfig =
+      input.kind === 'opencode'
+        ? {
+            model: 'opencode/big-pickle',
+            apiKeyEnv: 'OPENCODE_API_KEY',
+            baseUrl: 'https://opencode.ai/zen/v1',
+            ...input.config,
+          }
+        : input.config;
+    const sanitizedConfig = sanitizeProviderConfigWithVault(id, input.name, input.kind, normalizedConfig);
     const created = store.createProvider({ ...input, id, config: sanitizedConfig });
     router.rebuildProvider(created.id);
     const health = created.enabled ? await router.checkProviderHealth(created.id) : null;
@@ -1464,6 +1488,8 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       category: input.category,
       content: input.content,
       pinned: input.pinned,
+      source: input.source,
+      autoCapturedAt: input.autoCapturedAt,
     });
     if (!res.saved) {
       eventBus.emitEvent({
@@ -1508,6 +1534,39 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     if (!agent) return reply.code(404).send({ error: 'Agent not found' });
     const q = String((req.query as Record<string, unknown>)?.q ?? '');
     return { items: store.searchMemory(agent.id, q) };
+  });
+
+  app.get('/api/agents/:id/memories', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const q = (req.query as Record<string, unknown>)?.includeUndone;
+    const includeUndone = q === 'true' || q === '1' || q === true;
+    const items = store.listMemoryItems(agent.id, { includeUndone }).map((item) => ({
+      ...item,
+      source: item.source ?? 'manual',
+      autoCapturedAt: item.autoCapturedAt ?? null,
+      undoneAt: item.undoneAt ?? null,
+    }));
+    return { items, memories: items };
+  });
+
+  app.post('/api/agents/:id/memories/:itemId/undo', async (req, reply) => {
+    const { id, itemId } = req.params as { id: string; itemId: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const item = store.undoMemoryItem(agent.id, itemId);
+    if (!item) return reply.code(404).send({ error: 'Memory item not found' });
+    return { ok: true, item };
+  });
+
+  app.post('/api/agents/:id/memories/:itemId/promote', async (req, reply) => {
+    const { id, itemId } = req.params as { id: string; itemId: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const item = store.promoteMemoryItem(agent.id, itemId);
+    if (!item) return reply.code(404).send({ error: 'Memory item not found' });
+    return { ok: true, item };
   });
 
   app.put('/api/agents/:id/skills/:filename', async (req, reply) => {

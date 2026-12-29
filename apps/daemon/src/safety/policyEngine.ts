@@ -133,6 +133,27 @@ export const DEFAULT_BUILTIN_TOOLS = [
   'app_get_changelog',
   'web_search',
   'taught_skill_replay',
+  // Wave 9 tool parity (#128)
+  'web_fetch',
+  'feedback_get_report',
+  'webhook_create',
+  'webhook_update',
+  'webhook_delete',
+  'webhook_get_logs',
+  'desktop_copy_to_workspace',
+  'desktop_copy_from_workspace',
+  'routine_get_runs',
+  'channel_create_room',
+  'channel_update_members',
+  'channel_delete',
+  'agent_compact_context',
+  'browser_upload_file',
+  'browser_get_downloads',
+  'browser_evaluate',
+  'env_delete_shared_file',
+  'agent_delete',
+  'agent_import',
+  'agent_export',
 ];
 
 export const HOST_DESKTOP_TOOLS: ReadonlySet<string> = HOST_DESKTOP_TOOL_SET;

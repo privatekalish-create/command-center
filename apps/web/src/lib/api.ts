@@ -559,6 +559,16 @@ export const api = {
       `/api/agents/${encodeURIComponent(agentId)}/memory/items/${encodeURIComponent(itemId)}`,
       { method: 'DELETE' },
     ),
+  undoAgentMemory: (agentId: string, itemId: string) =>
+    apiFetch<{ ok?: boolean; item?: MemoryItem; pruned?: boolean }>(
+      `/api/agents/${encodeURIComponent(agentId)}/memories/${encodeURIComponent(itemId)}/undo`,
+      { method: 'POST' },
+    ),
+  promoteAgentMemory: (agentId: string, itemId: string) =>
+    apiFetch<{ ok?: boolean; item?: MemoryItem }>(
+      `/api/agents/${encodeURIComponent(agentId)}/memories/${encodeURIComponent(itemId)}/promote`,
+      { method: 'POST' },
+    ),
   searchMemory: (agentId: string, q: string) =>
     apiFetch<{ items: MemoryItem[] }>(
       `/api/agents/${encodeURIComponent(agentId)}/memory/search?q=${encodeURIComponent(q)}`,

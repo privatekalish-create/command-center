@@ -476,6 +476,8 @@ export class AcpToolBridge {
             onDelegateTask: turn.onDelegateTask,
             onInboxMessageSent: turn.onInboxMessageSent,
             activityCallbacks: turn.activityCallbacks,
+            channelKind: effectiveChannelKind,
+            quietExitEnabled: effectiveQuietExit,
           });
         } finally {
           callSettled = true;

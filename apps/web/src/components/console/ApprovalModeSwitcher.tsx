@@ -104,7 +104,7 @@ export function ApprovalModeSwitcher({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`Approval mode for ${agentName}: ${buttonLabel} (${resolved.sourceBadge})`}
-        title={`${tierMeta.label} (${resolved.sourceBadge}) for ${agentName} — ${tierMeta.summary}`}
+        title={`${tierMeta.label} (${resolved.sourceBadge}) for ${agentName} — ${tierMeta.summary}${isUnrestricted ? ' · Payment cards stay gated; Kill Switch & audit log stay active.' : ''}`}
         onClick={() => setOpen((v) => !v)}
         disabled={saving}
         className="inline-flex items-center gap-1.5 px-2 py-1 border rounded-md text-[11px] font-medium cursor-pointer cc-hover-surface disabled:opacity-50"

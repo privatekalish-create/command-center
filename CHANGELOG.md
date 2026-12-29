@@ -4,6 +4,25 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.24.0] - 2026-12-29 — Wave 9: CodeQL Zero, Core Bug Fixes & Feature Upgrades (#119–#128, #133)
+### Security
+- **CodeQL #105 & #106 Resolved (`apps/daemon/src/tools/builtinTools.ts`):** Replaced variable-duration `setTimeout` in `waitForInboxReply` with fixed 200ms `setInterval` deadline checking, and hardened `hasDangerousUriScheme` to reject all `data:` URIs (not only `data:text/html`).
+
+### Added
+- **Full Auto Approval Label (`#120`, `packages/shared/src/approvalPolicy.ts`, `ApprovalModeSwitcher.tsx`, `ApprovalPolicyMatrixPanel.tsx`, `GlobalSettingsModal.tsx`, `AgentModal.tsx`):** Renamed user-facing `"Unrestricted"` display labels to `"Full Auto"` while preserving the `'unrestricted'` enum value and hard-floor qualifier (`Payment cards stay gated; Kill Switch & audit log stay active`).
+- **SOUL → Persona Rename & 9 Curated Starter Presets (`#121`, `packages/shared/src/personaPresets.ts`, `IntelDrawer.tsx`, `AgentModal.tsx`, `OperationsConsole.tsx`, `ChannelModal.tsx`):** Renamed user-facing `"SOUL"` copy to `"Persona"` (keeping `SOUL.md` compatibility) and added a 9-preset starter picker (`tactical`, `analytical`, `concise`, `engineer`, `analyst`, `writer`, `reviewer`, `ops-qa`, `researcher`).
+- **Auto-Capture Durable Memories with Review/Undo (`#123`, `apps/daemon/src/runtime/memoryAutoCapture.ts`, `database.ts`, `api.ts`, `IntelDrawer.tsx`, `GlobalSettingsModal.tsx`):** Added deterministic post-turn memory extraction with secret filtering and deduplication, `source`/`autoCapturedAt`/`undoneAt` persistence, undo and pin-to-core routes/UI (`AUTO` badge with Undo/Pin actions), and an **Auto-Capture Memories** toggle in Settings.
+- **20 New Built-In Agent Tools — 135 Total (`#128`, `apps/daemon/src/tools/builtinTools.ts`, `toolRegistry.ts`, `safety/*`, `browserManager.ts`, `webhookRouter.ts`, `routineScheduler.ts`):** Added `web_fetch` (SSRF-protected, Privacy Strict-aware, `tainted: true`), `feedback_get_report`, webhook CRUD/logs, `desktop_copy_to_workspace`/`desktop_copy_from_workspace`, `routine_get_runs`, channel room CRUD, `table_query` filter/sort/offset/limit, `agent_compact_context`, browser upload/downloads/evaluate, `env_delete_shared_file`, and `agent_delete`/`import`/`export`, plus `npm run verify:wave9` (10/10).
+- **OpenCode Free-Tier Provider (`#133`, `apps/daemon/src/providers/openCodeApiAdapter.ts`, `modelRouter.ts`, `providerCatalog.ts`, `pricingCatalog.ts`, `ProvidersModal.tsx`):** Added OpenCode Zen provider support (zero-key free tier + optional API key) with free models tagged `isFree: true` and `FREE` badges across model pickers.
+
+### Fixed
+- **Provider-Exact Context Telemetry (`#119`, `apps/daemon/src/runtime/sessionCompactor.ts`):** Restored `source: "provider"` exact reporting and `providerOverheadTokens` while keeping Hamilton largest-remainder bucket summation intact.
+- **Persona Directive Precedence (`#122`, `apps/daemon/src/runtime/contextBuilder.ts`):** Added `<directive_precedence>` framing so Persona directives outrank standing orders and default conversational behavior while preserving hard security/approval floors.
+- **`desktop_list_windows` Ghost Windows & `wmClass` (`#124`):** Filtered internal nameless X11 windows by default (`includeInternal` opt-in) and unescaped raw escaped quotes in `wmClass`.
+- **`tool_search` Category Boundaries & DM Tool Leak (`#125`):** Matched categories by exact prefix boundaries and filtered uncallable session/channel tools from results.
+- **`dashboard_upsert_widget` Duplicate Titles (`#126`):** Falls back to case-insensitive title matching when a new `id` is supplied.
+- **`env_list_shared_files` & `agent_read_inbox` (`#127`):** Returned explicit `mountMode: "none"` / `mounted: false` when unmounted and returned updated `status: "read"` + `readAt` on newly marked inbox messages.
+
 ## [0.23.1] - 2026-12-29 — Workstation Typing Portrait Animations & 3D Renderer Polish
 ### Changed
 - **Seated-at-Keyboard Typing Poses Across All 12 Models (`apps/web/src/assets/portraits3d/`, `catalog.ts`, `types.ts`, `buildPortraitAssets.py`, `renderer.ts`):** Replaced bust-only typing head-bob with identity-locked seated workstation typing frames (`typing_a.webp`, `typing_b.webp`, and calibrated `typing_depth_normal.webp` for all 12 characters — 96 offline WebP assets / `3.10 MB` total), scale-matched camera dolly pullback and bust crossfade, motion-compensated alternating left/right hand and fingertip strikes, tightened backlit mechanical keycap LED flares, per-model keyboard bounds (`vesper-automaton`), overscan orbit backdrop skirt geometry (`PLANE_OUTER_SIZE = 2.24`), and alternating 2D fallback typing animation.

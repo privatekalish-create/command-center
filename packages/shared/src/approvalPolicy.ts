@@ -137,6 +137,8 @@ export const BROWSER_ACTION_TOOL_NAMES = [
   'browser_fill_fields',
   'browser_select',
   'browser_press_key',
+  'browser_upload_file',
+  'browser_evaluate',
   'desktop_click',
   'desktop_double_click',
   'desktop_right_click',
@@ -156,8 +158,44 @@ export const WORKSPACE_DELETE_TOOL_NAMES = [
   'table_delete_row',
   'table_sweep_scratch',
   'delete_chat',
+  'webhook_delete',
+  'channel_delete',
+  'env_delete_shared_file',
+  'agent_delete',
 ] as const;
 export const WORKSPACE_DELETE_TOOL_SET: ReadonlySet<string> = new Set(WORKSPACE_DELETE_TOOL_NAMES);
+
+export const READ_ONLY_TOOL_NAMES = [
+  'web_fetch',
+  'feedback_get_report',
+  'webhook_get_logs',
+  'routine_get_runs',
+  'browser_get_downloads',
+  'agent_export',
+] as const;
+export const READ_ONLY_TOOL_SET: ReadonlySet<string> = new Set(READ_ONLY_TOOL_NAMES);
+
+export const WORKSPACE_WRITE_TOOL_NAMES = [
+  'desktop_copy_to_workspace',
+  'agent_compact_context',
+] as const;
+export const WORKSPACE_WRITE_TOOL_SET: ReadonlySet<string> = new Set(WORKSPACE_WRITE_TOOL_NAMES);
+
+export const EXTERNAL_NETWORK_TOOL_NAMES = [
+  'webhook_create',
+  'webhook_update',
+  'desktop_copy_from_workspace',
+] as const;
+export const EXTERNAL_NETWORK_TOOL_SET: ReadonlySet<string> = new Set(EXTERNAL_NETWORK_TOOL_NAMES);
+
+export const CONFIG_SETTINGS_TOOL_NAMES = [
+  'agent_create',
+  'agent_update',
+  'agent_import',
+  'channel_create_room',
+  'channel_update_members',
+] as const;
+export const CONFIG_SETTINGS_TOOL_SET: ReadonlySet<string> = new Set(CONFIG_SETTINGS_TOOL_NAMES);
 
 export const APPROVAL_TIER_METADATA: Record<EffectiveApprovalMode, ApprovalTierMeta> = {
   manual: {
@@ -185,14 +223,14 @@ export const APPROVAL_TIER_METADATA: Record<EffectiveApprovalMode, ApprovalTierM
   },
   unrestricted: {
     mode: 'unrestricted',
-    label: 'Unrestricted',
-    shortLabel: 'Unrestricted',
+    label: 'Full Auto',
+    shortLabel: 'Full Auto',
     summary:
       'Auto-run allowed files, deletes, shell, browser, external & config; payment cards, dashboard/table deletes & host desktop stay gated',
     description:
-      'Auto-runs allowed workspace writes/deletes, shell commands, browser interactions, external/MCP calls, non-card Vault fills, and config changes without prompting. Hard security floors — payment cards (vault_fill_card / FINANCIAL), dashboard_delete, table_delete, and direct host_desktop_* input — always require explicit approval; Kill Switch and audit log stay active.',
+      'Auto-runs allowed workspace writes/deletes, shell commands, browser interactions, external/MCP calls, non-card Vault fills, and config changes without prompting. Payment cards stay gated; Kill Switch & audit log stay active. Hard security floors — payment cards (vault_fill_card / FINANCIAL), dashboard_delete, table_delete, and direct host_desktop_* input — always require explicit approval.',
     hardFloorsNote:
-      'Hard floors ALWAYS gated even in Unrestricted: vault_fill_card (payment), dashboard_delete, table_delete, and host_desktop_* direct OS input.',
+      'Payment cards stay gated; Kill Switch & audit log stay active. Hard floors ALWAYS gated even in Full Auto: vault_fill_card (payment), dashboard_delete, table_delete, and host_desktop_* direct OS input.',
     badgeTone: 'danger',
   },
 };
@@ -301,7 +339,7 @@ export const APPROVAL_POLICY_MATRIX: readonly ApprovalActionClassMeta[] = [
       unrestricted: {
         disposition: 'auto',
         shortLabel: 'Auto-run',
-        detail: 'Runs automatically in Unrestricted mode (logged in audit trail).',
+        detail: 'Runs automatically in Full Auto mode (logged in audit trail).',
         neverPermanentBypass: false,
       },
     },
@@ -422,7 +460,7 @@ export const APPROVAL_POLICY_MATRIX: readonly ApprovalActionClassMeta[] = [
       unrestricted: {
         disposition: 'auto',
         shortLabel: 'Auto-run',
-        detail: 'Runs allowed config and agent updates automatically in Unrestricted mode.',
+        detail: 'Runs allowed config and agent updates automatically in Full Auto mode.',
         neverPermanentBypass: false,
       },
     },
@@ -478,7 +516,7 @@ export const APPROVAL_POLICY_MATRIX: readonly ApprovalActionClassMeta[] = [
       unrestricted: {
         disposition: 'hard_prompt',
         shortLabel: 'Hard gate (always)',
-        detail: 'Remains explicitly gated even in Unrestricted mode; no standing bypass.',
+        detail: 'Remains explicitly gated even in Full Auto mode; no standing bypass.',
         neverPermanentBypass: true,
       },
     },
@@ -507,7 +545,7 @@ export const APPROVAL_POLICY_MATRIX: readonly ApprovalActionClassMeta[] = [
         disposition: 'hard_prompt',
         shortLabel: 'Hard gate (always)',
         detail:
-          'Hard floor enforced even in Unrestricted: vault_fill_card, dashboard_delete, and table_delete ALWAYS pause for explicit operator approval.',
+          'Hard floor enforced even in Full Auto: vault_fill_card, dashboard_delete, and table_delete ALWAYS pause for explicit operator approval.',
         neverPermanentBypass: true,
       },
     },
@@ -619,7 +657,7 @@ export function classifyActionClassForTool(params: {
   if (
     riskTier === 'SETTINGS_CHANGE' ||
     isConfigFileWrite === true ||
-    (source === 'builtin' && (rawToolName === 'agent_create' || rawToolName === 'agent_update'))
+    (source === 'builtin' && CONFIG_SETTINGS_TOOL_SET.has(rawToolName))
   ) {
     return 'config_settings';
   }
@@ -642,13 +680,19 @@ export function classifyActionClassForTool(params: {
     return 'browser_action';
   }
 
-  // 8. Pure read-only tools (including web_search, app_get_changelog, MCP read-only)
-  if (riskTier === 'READ_ONLY') {
+  // 8. Pure read-only tools (including web_search, web_fetch, app_get_changelog, MCP read-only)
+  if (
+    riskTier === 'READ_ONLY' ||
+    (source === 'builtin' && READ_ONLY_TOOL_SET.has(rawToolName))
+  ) {
     return 'read_only';
   }
 
   // 9. Reversible workspace/local writes
-  if (source === 'builtin' && riskTier === 'WORKSPACE_WRITE') {
+  if (
+    (source === 'builtin' && riskTier === 'WORKSPACE_WRITE') ||
+    (source === 'builtin' && WORKSPACE_WRITE_TOOL_SET.has(rawToolName))
+  ) {
     return 'workspace_write';
   }
 

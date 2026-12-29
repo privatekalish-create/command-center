@@ -490,7 +490,7 @@ export function AgentApprovalPolicyControl({
           Smart Auto-Approve — {APPROVAL_TIER_METADATA.smart_auto.summary}
         </option>
         <option value="unrestricted">
-          Unrestricted — {APPROVAL_TIER_METADATA.unrestricted.summary}
+          {APPROVAL_TIER_METADATA.unrestricted.label} — {APPROVAL_TIER_METADATA.unrestricted.summary}
         </option>
       </select>
 

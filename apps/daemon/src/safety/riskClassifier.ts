@@ -129,6 +129,27 @@ export const BUILTIN_RISK_MAP: Record<string, RiskTier> = {
   app_get_changelog: 'READ_ONLY',
   web_search: 'READ_ONLY',
   taught_skill_replay: 'EXTERNAL_SIDE_EFFECT',
+  // Wave 9 tool parity (#128)
+  web_fetch: 'READ_ONLY',
+  feedback_get_report: 'READ_ONLY',
+  webhook_create: 'EXTERNAL_SIDE_EFFECT',
+  webhook_update: 'EXTERNAL_SIDE_EFFECT',
+  webhook_delete: 'DESTRUCTIVE',
+  webhook_get_logs: 'READ_ONLY',
+  desktop_copy_to_workspace: 'WORKSPACE_WRITE',
+  desktop_copy_from_workspace: 'EXTERNAL_SIDE_EFFECT',
+  routine_get_runs: 'READ_ONLY',
+  channel_create_room: 'SETTINGS_CHANGE',
+  channel_update_members: 'SETTINGS_CHANGE',
+  channel_delete: 'DESTRUCTIVE',
+  agent_compact_context: 'WORKSPACE_WRITE',
+  browser_upload_file: 'EXTERNAL_SIDE_EFFECT',
+  browser_get_downloads: 'READ_ONLY',
+  browser_evaluate: 'EXTERNAL_SIDE_EFFECT',
+  env_delete_shared_file: 'DESTRUCTIVE',
+  agent_delete: 'DESTRUCTIVE',
+  agent_import: 'SETTINGS_CHANGE',
+  agent_export: 'READ_ONLY',
 };
 
 const FINANCIAL_RE = /\b(pay|payment|charge|transfer|wire|refund|checkout|purchase|buy|invoice_pay|funds|bank|card|billing|stripe|wallet|crypto|withdraw)\b/i;

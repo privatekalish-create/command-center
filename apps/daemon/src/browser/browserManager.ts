@@ -78,6 +78,17 @@ interface ActiveBrowserSession {
   pageMap: WeakMap<Page, string>;
 }
 
+export interface BrowserDownloadEntry {
+  id: string;
+  filename: string;
+  url: string;
+  state: 'downloading' | 'completed' | 'failed';
+  startedAt: string;
+  finishedAt: string | null;
+  savedPath?: string;
+  failure: string | null;
+}
+
 export function detectBrowserExecutable(): string | undefined {
   if (process.env.CC_BROWSER_EXECUTABLE && fs.existsSync(process.env.CC_BROWSER_EXECUTABLE)) {
     return process.env.CC_BROWSER_EXECUTABLE;
@@ -157,6 +168,37 @@ export class BrowserManager {
   private takeoverWaiters = new Map<string, PendingTakeoverWaiter>();
   private controlWaiters = new Map<string, Set<ControlWaiter>>();
   private desktopRuntime?: ContainerDesktopRuntime;
+  private downloadsByProfile = new Map<string, BrowserDownloadEntry[]>();
+  private trackedDownloadPages = new WeakSet<Page>();
+
+  private trackDownloadsForPage(profileId: string, page: Page): void {
+    if (this.trackedDownloadPages.has(page)) return;
+    this.trackedDownloadPages.add(page);
+    page.on('download', (dl) => {
+      const entry: BrowserDownloadEntry = {
+        id: `dl-${crypto.randomBytes(6).toString('hex')}`,
+        filename: dl.suggestedFilename() || 'download.bin',
+        url: dl.url(),
+        state: 'downloading',
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        failure: null,
+      };
+      const list = this.downloadsByProfile.get(profileId) ?? [];
+      this.downloadsByProfile.set(profileId, [entry, ...list].slice(0, 50));
+      void Promise.resolve(dl.path())
+        .then((savedPath) => {
+          entry.savedPath = savedPath;
+          entry.state = 'completed';
+          entry.finishedAt = new Date().toISOString();
+        })
+        .catch((err) => {
+          entry.state = 'failed';
+          entry.finishedAt = new Date().toISOString();
+          entry.failure = err instanceof Error ? err.message : String(err);
+        });
+    });
+  }
 
   public setDesktopRuntime(runtime: ContainerDesktopRuntime): void {
     this.desktopRuntime = runtime;
@@ -535,6 +577,7 @@ export class BrowserManager {
       const initialPages = context.pages();
       const firstPage = initialPages[0] ?? (await context.newPage());
       for (const p of initialPages.length > 0 ? initialPages : [firstPage]) {
+        this.trackDownloadsForPage(profileId, p);
         this.registerTab(profileId, session, p, { makeActive: p === firstPage });
       }
       session.currentUrl = firstPage.url() && firstPage.url() !== 'about:blank' ? firstPage.url() : prevMeta?.currentUrl ?? null;
@@ -542,6 +585,7 @@ export class BrowserManager {
       context.on('page', (newPage) => {
         const cur = this.sessions.get(profileId);
         if (!cur || cur.context !== context) return;
+        this.trackDownloadsForPage(profileId, newPage);
         this.registerTab(profileId, cur, newPage, { makeActive: true, temporary: true });
         void this.cdpBridge.switchPage(profileId, newPage);
         this.emitState(profileId);
@@ -1393,6 +1437,52 @@ export class BrowserManager {
         const selected = await resolved.locator.selectOption(params.value, { timeout: 8_000 });
         await this.syncPageMeta(profileId, session);
         return { ok: true, selected };
+      },
+    );
+  }
+
+  async uploadFile(
+    profileId: string,
+    params: { ref?: string; selector?: string; filePath: string },
+    opts?: { agentId?: string; signal?: AbortSignal },
+  ): Promise<{ ok: true; files: string[] }> {
+    const session = await this.ensureSession(profileId, true);
+    await this.waitUntilAgentControl(profileId, opts?.agentId, opts?.signal);
+    const active = this.getActiveTab(session)!;
+    const resolved = await resolveElementTarget(
+      active.page,
+      { ref: params.ref, selector: params.selector },
+      session.refMap,
+    );
+    return await this.runWithActionHighlight(
+      profileId,
+      { actionType: 'click', label: `Uploading ${path.basename(params.filePath)}`, ref: resolved.ref, box: resolved.box },
+      async () => {
+        await resolved.locator.setInputFiles(params.filePath, { timeout: 10_000 });
+        return { ok: true as const, files: [params.filePath] };
+      },
+    );
+  }
+
+  getDownloads(profileId: string, limit = 25): BrowserDownloadEntry[] {
+    const capped = Math.max(1, Math.min(100, Math.round(limit)));
+    return (this.downloadsByProfile.get(profileId) ?? []).slice(0, capped);
+  }
+
+  async evaluateScript(
+    profileId: string,
+    expression: string,
+    opts?: { agentId?: string; signal?: AbortSignal },
+  ): Promise<{ ok: true; result: unknown }> {
+    const session = await this.ensureSession(profileId, true);
+    await this.waitUntilAgentControl(profileId, opts?.agentId, opts?.signal);
+    const active = this.getActiveTab(session)!;
+    return await this.runWithActionHighlight(
+      profileId,
+      { actionType: 'click', label: 'Evaluating page script' },
+      async () => {
+        const result = await active.page.evaluate(expression);
+        return { ok: true as const, result };
       },
     );
   }

@@ -259,7 +259,11 @@ async function run(): Promise<void> {
       const roAgent = { ...agent, environment: { ...agent.environment!, mountSharedFolder: 'read-only' as const } };
       await assert.rejects(() => executeBuiltInTool('env_write_shared_file', { path: 'handoff.txt', content: 'nope' }, { agent: roAgent, store: daemon.store, workspaces: daemon.workspaces, environmentRuntime: daemon.environmentRuntime }));
       const noneAgent = { ...agent, environment: { ...agent.environment!, mountSharedFolder: 'none' as const } };
-      await assert.rejects(() => executeBuiltInTool('env_list_shared_files', {}, { agent: noneAgent, store: daemon.store, workspaces: daemon.workspaces, environmentRuntime: daemon.environmentRuntime }));
+      const sharedNone = JSON.parse((await executeBuiltInTool('env_list_shared_files', {}, { agent: noneAgent, store: daemon.store, workspaces: daemon.workspaces, environmentRuntime: daemon.environmentRuntime })).output);
+      assert.equal(sharedNone.mountMode, 'none');
+      assert.equal(sharedNone.mounted, false);
+      assert.equal(sharedNone.count, 0);
+      assert.deepEqual(sharedNone.files, []);
 
       // Attachment list/read & REST GET /api/attachments
       const savedAtt = daemon.workspaces.saveAttachmentFile(agent.workspacePath, 'att-w5', 'spec.txt', Buffer.from('line1\nline2\nline3\n'));

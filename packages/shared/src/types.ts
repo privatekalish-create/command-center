@@ -57,6 +57,7 @@ export const ProviderKindSchema = z.enum([
   'xai_api',
   'fireworks_api',
   'openrouter_api',
+  'opencode',
   'openai_compat',
 ]);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
@@ -113,6 +114,9 @@ export function formatReasoningEffortLabel(effort: ReasoningEffort): string {
   }
 }
 
+export const ModelPricingTierSchema = z.enum(['free', 'paid']);
+export type ModelPricingTier = z.infer<typeof ModelPricingTierSchema>;
+
 export interface ModelCatalogEntry {
   id: string;
   label: string;
@@ -122,6 +126,8 @@ export interface ModelCatalogEntry {
   supportsReasoningEffort: boolean;
   reasoningLevels?: ReasoningEffort[];
   isCustom?: boolean;
+  isFree?: boolean;
+  pricingTier?: ModelPricingTier;
 }
 
 export const CustomModelEntrySchema = z.object({
@@ -132,6 +138,8 @@ export const CustomModelEntrySchema = z.object({
   supportsTools: z.boolean().default(true),
   supportsReasoningEffort: z.boolean().default(false),
   reasoningLevels: z.array(ReasoningEffortSchema).optional(),
+  isFree: z.boolean().optional(),
+  pricingTier: ModelPricingTierSchema.optional(),
 });
 export type CustomModelEntry = z.infer<typeof CustomModelEntrySchema>;
 
@@ -288,6 +296,15 @@ export const OpenRouterApiConfigSchema = z.object({
 });
 export type OpenRouterApiConfig = z.infer<typeof OpenRouterApiConfigSchema>;
 
+export const OpenCodeApiConfigSchema = z.object({
+  model: z.string().min(1).default('opencode/big-pickle'),
+  apiKeyEnv: z.string().default('OPENCODE_API_KEY'),
+  apiKey: z.string().default(''),
+  vaultKeyHandle: z.string().default(''),
+  baseUrl: z.string().default('https://opencode.ai/zen/v1'),
+});
+export type OpenCodeApiConfig = z.infer<typeof OpenCodeApiConfigSchema>;
+
 export const ProviderConfigSchema = z.union([
   GoogleAcpConfigSchema,
   OpenAICompatConfigSchema,
@@ -300,6 +317,7 @@ export const ProviderConfigSchema = z.union([
   XaiApiConfigSchema,
   FireworksApiConfigSchema,
   OpenRouterApiConfigSchema,
+  OpenCodeApiConfigSchema,
 ]);
 export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
 
@@ -898,6 +916,9 @@ export interface ImportAgentReport {
 export const MemoryTierSchema = z.enum(['core', 'archive']);
 export type MemoryTier = z.infer<typeof MemoryTierSchema>;
 
+export const MemoryEntrySourceSchema = z.enum(['manual', 'auto']);
+export type MemoryEntrySource = z.infer<typeof MemoryEntrySourceSchema>;
+
 export interface MemoryItem {
   id: string;
   agentId: string;
@@ -905,15 +926,35 @@ export interface MemoryItem {
   category: string;
   content: string;
   pinned: boolean;
+  source?: MemoryEntrySource;
+  autoCapturedAt?: string | null;
+  undoneAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
+
+export const MemoryEntrySchema = z.object({
+  id: z.string(),
+  agentId: z.string(),
+  tier: MemoryTierSchema,
+  category: z.string().min(1).max(60),
+  content: z.string().min(1).max(4000),
+  pinned: z.boolean(),
+  source: MemoryEntrySourceSchema.optional(),
+  autoCapturedAt: z.string().nullable().optional(),
+  undoneAt: z.string().nullable().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type MemoryEntry = z.infer<typeof MemoryEntrySchema>;
 
 export const CreateMemoryItemInputSchema = z.object({
   tier: MemoryTierSchema.default('core'),
   category: z.string().min(1).max(60).default('fact'),
   content: z.string().min(1).max(4000),
   pinned: z.boolean().default(false),
+  source: MemoryEntrySourceSchema.optional(),
+  autoCapturedAt: z.string().nullable().optional(),
 });
 export type CreateMemoryItemInput = z.infer<typeof CreateMemoryItemInputSchema>;
 
@@ -922,6 +963,9 @@ export const UpdateMemoryItemInputSchema = z.object({
   category: z.string().min(1).max(60).optional(),
   content: z.string().min(1).max(4000).optional(),
   pinned: z.boolean().optional(),
+  source: MemoryEntrySourceSchema.optional(),
+  autoCapturedAt: z.string().nullable().optional(),
+  undoneAt: z.string().nullable().optional(),
 });
 export type UpdateMemoryItemInput = z.infer<typeof UpdateMemoryItemInputSchema>;
 
@@ -1491,6 +1535,31 @@ export const UpdateWebhookInputSchema = z.object({
   enabled: z.boolean().optional(),
 });
 export type UpdateWebhookInput = z.infer<typeof UpdateWebhookInputSchema>;
+
+export const WebhookLogEntrySchema = z.object({
+  id: z.string(),
+  webhookId: z.string(),
+  statusCode: z.number().int().min(100).max(599),
+  success: z.boolean(),
+  jobId: z.string().nullable().optional(),
+  payloadPreview: z.string().max(2000).optional(),
+  error: z.string().max(1000).nullable().optional(),
+  createdAt: z.string(),
+});
+export type WebhookLogEntry = z.infer<typeof WebhookLogEntrySchema>;
+
+export const RoutineRunSummarySchema = z.object({
+  id: z.string(),
+  routineId: z.string(),
+  jobId: z.string().nullable().optional(),
+  status: z.string(),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable().optional(),
+  durationMs: z.number().int().min(0).nullable().optional(),
+  error: z.string().max(1000).nullable().optional(),
+  summary: z.string().max(2000).nullable().optional(),
+});
+export type RoutineRunSummary = z.infer<typeof RoutineRunSummarySchema>;
 
 export const VaultKindSchema = z.enum(['login', 'api_key', 'totp', 'secret', 'card', 'contact']);
 export type VaultKind = z.infer<typeof VaultKindSchema>;
@@ -2105,6 +2174,52 @@ export const SweepTablesInputSchema = z.object({
   dryRun: z.boolean().optional(),
 });
 export type SweepTablesInput = z.infer<typeof SweepTablesInputSchema>;
+
+export const TableQueryFilterOperatorSchema = z.enum([
+  'eq',
+  'neq',
+  'contains',
+  'gt',
+  'gte',
+  'lt',
+  'lte',
+  'in',
+  'is_empty',
+  'is_not_empty',
+]);
+export type TableQueryFilterOperator = z.infer<typeof TableQueryFilterOperatorSchema>;
+
+export const TableQueryFilterSchema = z.object({
+  column: z.string().min(1).max(60),
+  operator: TableQueryFilterOperatorSchema.default('eq'),
+  value: z.unknown().optional(),
+});
+export type TableQueryFilter = z.infer<typeof TableQueryFilterSchema>;
+
+export const TableQuerySortSchema = z.object({
+  column: z.string().min(1).max(60),
+  direction: z.enum(['asc', 'desc']).default('asc'),
+});
+export type TableQuerySort = z.infer<typeof TableQuerySortSchema>;
+
+export const TableQueryInputSchema = z.object({
+  tableId: z.string().min(1).optional(),
+  slug: z.string().min(1).optional(),
+  filters: z.array(TableQueryFilterSchema).max(50).optional(),
+  sort: TableQuerySortSchema.optional(),
+  offset: z.number().int().min(0).optional(),
+  limit: z.number().int().min(1).max(1000).optional(),
+});
+export type TableQueryInput = z.infer<typeof TableQueryInputSchema>;
+
+export const TableQueryResultSchema = z.object({
+  tableId: z.string(),
+  rows: z.array(z.custom<SharedRowRecord>()),
+  total: z.number().int().min(0),
+  offset: z.number().int().min(0),
+  limit: z.number().int().min(1).max(1000),
+});
+export type TableQueryResult = z.infer<typeof TableQueryResultSchema>;
 
 export const SweepTablesResultSchema = z.object({
   dryRun: z.boolean(),
@@ -2911,6 +3026,7 @@ export const ContextMemorySettingsSchema = z.object({
   essentialMemoryBudgetBytes: z.number().int().min(512).max(65536).default(8192),
   memoryCapBehavior: MemoryCapBehaviorSchema.default('prune_oldest'),
   autoExtractMemory: z.boolean().default(false),
+  autoCaptureMemories: z.boolean().default(true),
   memoryExtractorModel: z.string().max(120).default('agent_own'),
 });
 export type ContextMemorySettings = z.infer<typeof ContextMemorySettingsSchema>;
@@ -3162,6 +3278,7 @@ export const GlobalSettingsPatchSchema = z.object({
       essentialMemoryBudgetBytes: z.number().int().min(512).max(65536).optional(),
       memoryCapBehavior: MemoryCapBehaviorSchema.optional(),
       autoExtractMemory: z.boolean().optional(),
+      autoCaptureMemories: z.boolean().optional(),
       memoryExtractorModel: z.string().max(120).optional(),
     })
     .optional(),

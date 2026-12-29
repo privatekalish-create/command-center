@@ -554,6 +554,9 @@ export const OperationsConsole = memo(function OperationsConsole({
     composerRef.current?.triggerFiles(e.dataTransfer.files);
   };
 
+  const isMatchedFree = Boolean(
+    matchedCatalogEntry?.isFree === true || matchedCatalogEntry?.pricingTier === 'free',
+  );
   const providerOnline = provider?.healthStatus === 'healthy';
   const modelLabel =
     matchedCatalogEntry?.label ||
@@ -792,6 +795,19 @@ export const OperationsConsole = memo(function OperationsConsole({
                   style={{ color: providerOnline ? 'var(--text-secondary)' : 'var(--text-muted)' }}
                 >
                   <span className="truncate">{providerSubtitle}</span>
+                  {isMatchedFree && (
+                    <span
+                      data-testid="header-model-free-badge"
+                      className="px-1 py-0.5 border rounded font-mono-tech text-[8.5px] font-semibold leading-none shrink-0"
+                      style={{
+                        borderColor: 'var(--status-success-muted)',
+                        backgroundColor: 'var(--status-success-bg)',
+                        color: 'var(--status-success)',
+                      }}
+                    >
+                      FREE
+                    </span>
+                  )}
                   <ChevronDown className="w-3 h-3 shrink-0 opacity-75" />
                 </button>
 
@@ -903,6 +919,7 @@ export const OperationsConsole = memo(function OperationsConsole({
 
                         {filteredCatalog.map((m) => {
                           const isSelected = agent.modelOverride === m.id;
+                          const isFree = m.isFree === true || m.pricingTier === 'free';
                           const isAccountModel = !m.isCustom && /^accounts\/(?!fireworks\/)[^/]+\/models\//i.test(m.id);
                           const tags = [
                             m.isCustom ? 'Custom' : isAccountModel ? 'Account' : null,
@@ -924,7 +941,21 @@ export const OperationsConsole = memo(function OperationsConsole({
                               title={m.id}
                             >
                               <div className="min-w-0">
-                                <div className="text-[11px] font-medium truncate">{m.label || m.id}</div>
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="text-[11px] font-medium truncate">{m.label || m.id}</span>
+                                  {isFree && (
+                                    <span
+                                      className="px-1 py-0.5 border rounded font-mono-tech text-[8px] font-semibold leading-none shrink-0"
+                                      style={{
+                                        borderColor: 'var(--status-success-muted)',
+                                        backgroundColor: 'var(--status-success-bg)',
+                                        color: 'var(--status-success)',
+                                      }}
+                                    >
+                                      FREE
+                                    </span>
+                                  )}
+                                </div>
                                 {tags.length > 0 && (
                                   <div className="font-mono-tech text-[9px]" style={{ color: 'var(--text-muted)' }}>
                                     {tags.join(' · ')}
@@ -1281,6 +1312,7 @@ export const OperationsConsole = memo(function OperationsConsole({
               <button
                 type="button"
                 onClick={() => onJumpToTab('soul')}
+                title="Edit agent Persona"
                 className="flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
                 style={{
                   borderColor: 'var(--border-subtle)',
@@ -1289,7 +1321,7 @@ export const OperationsConsole = memo(function OperationsConsole({
                 }}
               >
                 <SoulIcon className="w-3.5 h-3.5" />
-                SOUL
+                PERSONA
               </button>
               <button
                 type="button"
@@ -1528,6 +1560,18 @@ export const OperationsConsole = memo(function OperationsConsole({
                   >
                     <span className={`w-1.5 h-1.5 rounded-full ${providerOnline ? 'pip-online' : 'pip-offline'}`} />
                     {modelLabel}
+                    {isMatchedFree && (
+                      <span
+                        className="px-1 py-0.5 border rounded font-mono-tech text-[8.5px] font-semibold leading-none"
+                        style={{
+                          borderColor: 'var(--status-success-muted)',
+                          backgroundColor: 'var(--status-success-bg)',
+                          color: 'var(--status-success)',
+                        }}
+                      >
+                        FREE
+                      </span>
+                    )}
                   </span>
                 </div>
               )}
@@ -1538,7 +1582,7 @@ export const OperationsConsole = memo(function OperationsConsole({
                 { label: 'Summarize current workspace', prompt: 'Inspect my workspace files and summarize what is here and any next steps.' },
                 { label: 'Plan a multi-step task', prompt: 'Help me break down a project goal into a clear, actionable plan with verification steps.' },
                 { label: 'Check connected tools', prompt: 'Which tools, browser profiles, and shared tables do you currently have access to?' },
-                { label: 'Review SOUL & memory', prompt: 'Briefly review your active SOUL.md, AGENTS.md, and pinned memory facts.' },
+                { label: 'Review Persona & memory', prompt: 'Briefly review your active Persona, AGENTS.md, and pinned memory facts.' },
               ].map((s) => (
                 <button
                   key={s.label}

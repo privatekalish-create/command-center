@@ -49,7 +49,7 @@ When running `/swarm` or multi-agent waves, assign each worker **one exclusive l
 
 - **Shell (Windows PowerShell 5.1):** Always invoke `npm.cmd` and `npx.cmd`. Chain dependent steps with `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }` (never `&&` or `||`).
 - **Git & GitHub CLI:** Use the GitHub plugin's `gh.cmd` launcher and **never** chain `git` and `gh.cmd` in the same shell command.
-- **Untracked Folder:** **NEVER** touch, delete, or stage `troodon-valley/`. Always `git add` explicit paths (never `git add -A`).
+- **Explicit Staging:** Always `git add` explicit paths (never `git add -A`).
 - **Isolated Testing:** Always run verification scripts and Playwright captures against a disposable temp `CC_DATA_DIR` (`os.tmpdir()`), never against the repo's `data/` folder.
 - **Push Policy:** Do not push to `origin` unless the user asks for it.
 

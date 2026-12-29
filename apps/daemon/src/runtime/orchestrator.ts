@@ -63,6 +63,7 @@ import {
   selectMessagesToKeep,
   sliceUncompactedMessages,
 } from './sessionCompactor.js';
+import { runMemoryAutoCapture } from './memoryAutoCapture.js';
 
 /**
  * Micro-compaction / observation masking (#66): replaces aged bulky tool outputs
@@ -2973,6 +2974,22 @@ export class AgentOrchestrator {
       });
       this.store.saveMessageSteps(assistantMsg.id, channelId, jobId, activitySteps);
       assistantMsg.metadata = { ...assistantMsg.metadata, activitySteps };
+      if (!isAutomated && !turnTainted && !opts.initialTainted) {
+        try {
+          const freshSettings = this.store.getGlobalSettings();
+          if (freshSettings.contextMemory?.autoCaptureMemories !== false) {
+            runMemoryAutoCapture({
+              store: this.store,
+              agent,
+              userText: opts.promptMd,
+              assistantText: finalContent,
+              tainted: false,
+            });
+          }
+        } catch {
+          // Post-turn memory auto-capture must never fail a completed turn
+        }
+      }
       if (activeDmSessionId && hasContextWindowUsage && lastStepContextTokens > 0) {
         this.store.recordSessionUsage(activeDmSessionId, {
           inputTokens: lastStepContextTokens,

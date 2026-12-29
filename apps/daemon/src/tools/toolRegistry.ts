@@ -80,7 +80,7 @@ export const CORE_LAZY_TOOLS: ReadonlySet<string> = new Set<string>([
 ]);
 
 const LAZY_INTENT_GROUPS: ReadonlyArray<{ match: RegExp; prefixes: string[] }> = [
-  { match: /\b(browser|web|url|http|website|page|tab|click|login|form|navigate|screenshot)\b/i, prefixes: ['browser_'] },
+  { match: /\b(browser|web|url|http|website|page|tab|click|login|form|navigate|screenshot)\b/i, prefixes: ['browser_', 'web_fetch'] },
   { match: /\b(desktop|vnc|gui|window|windows|clipboard|screen|launch|libreoffice|drag|hotkey|double.?click|right.?click)\b/i, prefixes: ['desktop_'] },
   { match: /\b(host|host.?desktop|mouse|keyboard)\b/i, prefixes: ['host_desktop_'] },
   { match: /\b(vault|password|secret|credential|totp|2fa|card|payment|contact)\b/i, prefixes: ['vault_', 'browser_vault_'] },
@@ -271,6 +271,8 @@ export class ToolRegistry {
       'desktop_clipboard_set',
       'desktop_launch_app',
       'desktop_get_screen_info',
+      'desktop_copy_to_workspace',
+      'desktop_copy_from_workspace',
     ]);
     const allowHostDesktop = agent.toolPolicy?.allowHostDesktopControl === true;
     const VAULT_FILL_TOOLS = new Set([
@@ -947,6 +949,8 @@ export class ToolRegistry {
           }),
           onActivateTools,
           onInboxMessageSent: onInboxMessageSent ?? this.defaultInboxWakeHandler,
+          channelKind,
+          quietExitEnabled: turnQuietExitEnabled,
         };
         const res = await executeBuiltInTool(rawToolName, executedArgs, execCtx);
         rawOutput = res.output;

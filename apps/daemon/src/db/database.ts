@@ -82,7 +82,10 @@ import {
   type TokenUsageWindowStats,
   VaultHandleRecord,
   VaultKind,
+  WebhookLogEntry,
   WebhookRecord,
+  RoutineRunSummary,
+  type MemoryEntrySource,
 } from '@command-center/shared';
 import {
   classifyBillingMode,
@@ -231,6 +234,9 @@ interface RawMemoryRow {
   category: string;
   content: string;
   pinned: number;
+  source?: string | null;
+  auto_captured_at?: string | null;
+  undone_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -523,6 +529,9 @@ export class CommandCenterStore {
         category TEXT NOT NULL DEFAULT 'fact',
         content TEXT NOT NULL,
         pinned INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'manual',
+        auto_captured_at TEXT,
+        undone_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -691,6 +700,33 @@ export class CommandCenterStore {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS webhook_logs (
+        id TEXT PRIMARY KEY,
+        webhook_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'accepted',
+        status_code INTEGER NOT NULL DEFAULT 202,
+        success INTEGER NOT NULL DEFAULT 1,
+        job_id TEXT,
+        payload_preview TEXT,
+        summary TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_webhook_logs_webhook_created ON webhook_logs(webhook_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS routine_runs (
+        id TEXT PRIMARY KEY,
+        routine_id TEXT NOT NULL,
+        job_id TEXT,
+        status TEXT NOT NULL DEFAULT 'started',
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        duration_ms INTEGER,
+        error TEXT,
+        summary TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_routine_runs_routine_started ON routine_runs(routine_id, started_at DESC);
 
       CREATE TABLE IF NOT EXISTS vault_handles (
         id TEXT PRIMARY KEY,
@@ -1050,6 +1086,22 @@ export class CommandCenterStore {
     }
     if (!sessionCols.has('usage_source')) {
       this.db.exec('ALTER TABLE agent_sessions ADD COLUMN usage_source TEXT;');
+    }
+
+    // Idempotent Wave 9 migrations for memory_items auto-capture fields
+    const memoryCols = new Set(
+      (this.db.prepare('PRAGMA table_info(memory_items)').all() as unknown as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+    if (!memoryCols.has('source')) {
+      this.db.exec("ALTER TABLE memory_items ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';");
+    }
+    if (!memoryCols.has('auto_captured_at')) {
+      this.db.exec('ALTER TABLE memory_items ADD COLUMN auto_captured_at TEXT;');
+    }
+    if (!memoryCols.has('undone_at')) {
+      this.db.exec('ALTER TABLE memory_items ADD COLUMN undone_at TEXT;');
     }
 
     const tokenCols = new Set(
@@ -1938,6 +1990,60 @@ export class CommandCenterStore {
       this.db
         .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
         .run('migration_wave8_tools_v1', now);
+    }
+
+    // One-time migration backfilling Wave 9 tools (non-destructive) on existing agents
+    const wave9ToolsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_wave9_tools_v1') as unknown as { value: string } | undefined;
+    if (!wave9ToolsMig) {
+      const wave9Tools = [
+        'web_fetch',
+        'feedback_get_report',
+        'webhook_create',
+        'webhook_update',
+        'webhook_delete',
+        'webhook_get_logs',
+        'desktop_copy_to_workspace',
+        'desktop_copy_from_workspace',
+        'routine_get_runs',
+        'channel_create_room',
+        'channel_update_members',
+        'channel_delete',
+        'agent_compact_context',
+        'browser_upload_file',
+        'browser_get_downloads',
+        'browser_evaluate',
+        'env_delete_shared_file',
+        'agent_delete',
+        'agent_import',
+        'agent_export',
+      ];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of wave9Tools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_wave9_tools_v1', now);
     }
   }
 
@@ -3079,6 +3185,8 @@ export class CommandCenterStore {
   // -------------------------------------------------------------------------
 
   private mapMemory(row: RawMemoryRow): MemoryItem {
+    const source: MemoryEntrySource =
+      row.source === 'auto' ? 'auto' : 'manual';
     return {
       id: row.id,
       agentId: row.agent_id,
@@ -3086,16 +3194,20 @@ export class CommandCenterStore {
       category: row.category,
       content: row.content,
       pinned: Boolean(row.pinned),
+      source,
+      autoCapturedAt: row.auto_captured_at ? String(row.auto_captured_at) : null,
+      undoneAt: row.undone_at ? String(row.undone_at) : null,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
   }
 
-  listMemoryItems(agentId: string): MemoryItem[] {
+  listMemoryItems(agentId: string, opts?: { includeUndone?: boolean }): MemoryItem[] {
+    const includeUndone = opts?.includeUndone === true;
     const rows = this.db
       .prepare(
         `SELECT * FROM memory_items
-         WHERE agent_id = ?
+         WHERE agent_id = ?${includeUndone ? '' : ' AND undone_at IS NULL'}
          ORDER BY pinned DESC, CASE WHEN tier = 'core' THEN 0 ELSE 1 END ASC, updated_at DESC`,
       )
       .all(agentId) as unknown as RawMemoryRow[];
@@ -3115,15 +3227,30 @@ export class CommandCenterStore {
     category: string;
     content: string;
     pinned: boolean;
+    source?: MemoryEntrySource;
+    autoCapturedAt?: string | null;
   }): MemoryItem {
     const id = genId('mem');
     const now = nowIso();
+    const source: MemoryEntrySource = input.source === 'auto' ? 'auto' : 'manual';
+    const autoCapturedAt = input.autoCapturedAt !== undefined ? input.autoCapturedAt : source === 'auto' ? now : null;
     this.db
       .prepare(
-        `INSERT INTO memory_items (id, agent_id, tier, category, content, pinned, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO memory_items (id, agent_id, tier, category, content, pinned, source, auto_captured_at, undone_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       )
-      .run(id, input.agentId, input.tier, input.category, input.content, input.pinned ? 1 : 0, now, now);
+      .run(
+        id,
+        input.agentId,
+        input.tier,
+        input.category,
+        input.content,
+        input.pinned ? 1 : 0,
+        source,
+        autoCapturedAt,
+        now,
+        now,
+      );
     return this.getMemoryItem(id)!;
   }
 
@@ -3179,6 +3306,8 @@ export class CommandCenterStore {
     category: string;
     content: string;
     pinned: boolean;
+    source?: MemoryEntrySource;
+    autoCapturedAt?: string | null;
   }): {
     saved: boolean;
     item?: MemoryItem;
@@ -3223,7 +3352,7 @@ export class CommandCenterStore {
   updateMemoryItem(
     agentId: string,
     itemId: string,
-    patch: Partial<{ tier: MemoryTier; category: string; content: string; pinned: boolean }>,
+    patch: Partial<{ tier: MemoryTier; category: string; content: string; pinned: boolean; source: MemoryEntrySource; autoCapturedAt?: string | null; undoneAt?: string | null }>,
   ): MemoryItem | null {
     const existing = this.getMemoryItem(itemId);
     if (!existing || existing.agentId !== agentId) return null;
@@ -3231,7 +3360,7 @@ export class CommandCenterStore {
     this.db
       .prepare(
         `UPDATE memory_items
-         SET tier = ?, category = ?, content = ?, pinned = ?, updated_at = ?
+         SET tier = ?, category = ?, content = ?, pinned = ?, source = ?, auto_captured_at = ?, undone_at = ?, updated_at = ?
          WHERE id = ? AND agent_id = ?`,
       )
       .run(
@@ -3239,6 +3368,9 @@ export class CommandCenterStore {
         patch.category ?? existing.category,
         patch.content ?? existing.content,
         patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing.pinned ? 1 : 0,
+        patch.source ?? existing.source ?? 'manual',
+        patch.autoCapturedAt !== undefined ? patch.autoCapturedAt : (existing.autoCapturedAt ?? null),
+        patch.undoneAt !== undefined ? patch.undoneAt : (existing.undoneAt ?? null),
         now,
         itemId,
         agentId,
@@ -3251,6 +3383,34 @@ export class CommandCenterStore {
       .prepare('DELETE FROM memory_items WHERE id = ? AND agent_id = ?')
       .run(itemId, agentId);
     return info.changes > 0;
+  }
+
+  undoMemoryItem(agentId: string, itemId: string): MemoryItem | null {
+    const existing = this.getMemoryItem(itemId);
+    if (!existing || existing.agentId !== agentId) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE memory_items
+         SET undone_at = ?, updated_at = ?
+         WHERE id = ? AND agent_id = ?`,
+      )
+      .run(now, now, itemId, agentId);
+    return this.getMemoryItem(itemId);
+  }
+
+  promoteMemoryItem(agentId: string, itemId: string): MemoryItem | null {
+    const existing = this.getMemoryItem(itemId);
+    if (!existing || existing.agentId !== agentId) return null;
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE memory_items
+         SET tier = 'core', pinned = 1, undone_at = NULL, source = 'manual', updated_at = ?
+         WHERE id = ? AND agent_id = ?`,
+      )
+      .run(now, itemId, agentId);
+    return this.getMemoryItem(itemId);
   }
 
   searchMemory(agentId: string, rawQuery: string, limit = 30): MemoryItem[] {
@@ -4471,6 +4631,84 @@ export class CommandCenterStore {
     return info.changes > 0;
   }
 
+  recordRoutineRun(input: {
+    routineId: string;
+    jobId?: string | null;
+    status?: string;
+    startedAt?: string;
+    finishedAt?: string | null;
+    durationMs?: number | null;
+    error?: string | null;
+    summary?: string | null;
+  }): RoutineRunSummary {
+    const id = genId('rrun');
+    const startedAt = input.startedAt ?? nowIso();
+    const durationMs =
+      typeof input.durationMs === 'number' && Number.isFinite(input.durationMs)
+        ? Math.max(0, Math.round(input.durationMs))
+        : null;
+    this.db
+      .prepare(
+        `INSERT INTO routine_runs (id, routine_id, job_id, status, started_at, finished_at, duration_ms, error, summary)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.routineId,
+        input.jobId ?? null,
+        input.status ?? 'started',
+        startedAt,
+        input.finishedAt ?? null,
+        durationMs,
+        input.error ?? null,
+        input.summary ?? null,
+      );
+    return {
+      id,
+      routineId: input.routineId,
+      jobId: input.jobId ?? null,
+      status: input.status ?? 'started',
+      startedAt,
+      finishedAt: input.finishedAt ?? null,
+      durationMs,
+      error: input.error ?? null,
+      summary: input.summary ?? null,
+    };
+  }
+
+  listRoutineRuns(routineId: string, limit = 20): RoutineRunSummary[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM routine_runs
+         WHERE routine_id = ?
+         ORDER BY started_at DESC
+         LIMIT ?`,
+      )
+      .all(routineId, safeLimit) as unknown as Array<{
+        id: string;
+        routine_id: string;
+        job_id: string | null;
+        status: string;
+        started_at: string;
+        finished_at: string | null;
+        duration_ms: number | null;
+        error: string | null;
+        summary: string | null;
+      }>;
+    return rows.map((r) => ({
+      id: r.id,
+      routineId: r.routine_id,
+      jobId: r.job_id ?? null,
+      status: r.status,
+      startedAt: r.started_at,
+      finishedAt: r.finished_at ?? null,
+      durationMs: r.duration_ms !== null && r.duration_ms !== undefined ? Number(r.duration_ms) : null,
+      error: r.error ?? null,
+      summary: r.summary ?? null,
+    }));
+  }
+
   // -------------------------------------------------------------------------
   // Local Webhooks
   // -------------------------------------------------------------------------
@@ -4583,6 +4821,116 @@ export class CommandCenterStore {
   deleteWebhook(id: string): boolean {
     const info = this.db.prepare('DELETE FROM webhooks WHERE id = ?').run(id);
     return info.changes > 0;
+  }
+
+  recordWebhookLog(input: {
+    webhookId: string;
+    status?: 'accepted' | 'rejected' | 'error';
+    httpStatus?: number;
+    statusCode?: number;
+    success?: boolean;
+    summary?: string;
+    payloadPreview?: string;
+    runId?: string | null;
+    jobId?: string | null;
+    error?: string | null;
+  }): WebhookLogEntry {
+    const id = genId('whlog');
+    const now = nowIso();
+    const status: 'accepted' | 'rejected' | 'error' =
+      input.status ??
+      (input.success === false
+        ? (input.statusCode && input.statusCode >= 400 && input.statusCode < 500 ? 'rejected' : 'error')
+        : 'accepted');
+    const statusCode =
+      typeof input.httpStatus === 'number' && Number.isFinite(input.httpStatus)
+        ? Math.max(100, Math.min(599, Math.round(input.httpStatus)))
+        : typeof input.statusCode === 'number' && Number.isFinite(input.statusCode)
+          ? Math.max(100, Math.min(599, Math.round(input.statusCode)))
+          : status === 'accepted'
+            ? 202
+            : status === 'rejected'
+              ? 401
+              : 500;
+    const success = input.success !== undefined ? input.success : status === 'accepted';
+    const jobId = input.runId ?? input.jobId ?? null;
+    const payloadPreview = input.payloadPreview ? input.payloadPreview.slice(0, 2000) : undefined;
+    const error = input.error !== undefined ? (input.error ? input.error.slice(0, 1000) : null) : input.summary ? input.summary.slice(0, 1000) : null;
+    this.db
+      .prepare(
+        `INSERT INTO webhook_logs (id, webhook_id, status, status_code, success, job_id, payload_preview, summary, error, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.webhookId,
+        status,
+        statusCode,
+        success ? 1 : 0,
+        jobId,
+        payloadPreview ?? null,
+        input.summary ?? null,
+        error,
+        now,
+      );
+    return {
+      id,
+      webhookId: input.webhookId,
+      statusCode,
+      success,
+      jobId,
+      payloadPreview,
+      error,
+      createdAt: now,
+    };
+  }
+
+  listWebhookLogs(webhookId?: string, limit = 20): WebhookLogEntry[] {
+    const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+    const rows = webhookId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM webhook_logs
+             WHERE webhook_id = ?
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(webhookId, safeLimit) as unknown as Array<{
+            id: string;
+            webhook_id: string;
+            status_code: number;
+            success: number;
+            job_id: string | null;
+            payload_preview: string | null;
+            error: string | null;
+            created_at: string;
+          }>)
+      : (this.db
+          .prepare(
+            `SELECT * FROM webhook_logs
+             ORDER BY created_at DESC
+             LIMIT ?`,
+          )
+          .all(safeLimit) as unknown as Array<{
+            id: string;
+            webhook_id: string;
+            status_code: number;
+            success: number;
+            job_id: string | null;
+            payload_preview: string | null;
+            error: string | null;
+            created_at: string;
+          }>);
+    return rows.map((r) => ({
+      id: r.id,
+      webhookId: r.webhook_id,
+      statusCode: Number(r.status_code),
+      success: Boolean(r.success),
+      jobId: r.job_id ?? null,
+      payloadPreview: r.payload_preview ?? undefined,
+      error: r.error ?? null,
+      createdAt: r.created_at,
+    }));
   }
 
   // -------------------------------------------------------------------------

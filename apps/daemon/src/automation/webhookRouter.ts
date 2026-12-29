@@ -50,6 +50,30 @@ export function registerWebhookRoutes(
         outputSummary: 'Invalid or missing webhook secret',
         decision: 'denied',
       });
+      const storeExt = store as CommandCenterStore & {
+        recordWebhookLog?: (entry: {
+          webhookId: string;
+          statusCode: number;
+          success: boolean;
+          jobId?: string | null;
+          payloadPreview?: string;
+          error?: string | null;
+        }) => unknown;
+      };
+      if (typeof storeExt.recordWebhookLog === 'function') {
+        try {
+          storeExt.recordWebhookLog({
+            webhookId: hook.id,
+            statusCode: 401,
+            success: false,
+            jobId: null,
+            payloadPreview: typeof req.body === 'string' ? req.body.slice(0, 300) : JSON.stringify(req.body ?? {}).slice(0, 300),
+            error: 'Unauthorized: invalid webhook secret',
+          });
+        } catch {
+          // ignore audit log persistence failure
+        }
+      }
       return reply.code(401).send({ error: 'Unauthorized: invalid webhook secret' });
     }
 
@@ -67,17 +91,69 @@ export function registerWebhookRoutes(
       ? hook.promptTemplate.replace(/\{\{payload\}\}/g, wrappedPayload)
       : `${hook.promptTemplate}\n\n${wrappedPayload}`;
 
-    const job = orchestrator.startAutomatedTurn({
-      channelId: hook.channelId,
-      agentId: hook.agentId,
-      promptMd,
-      triggerType: 'webhook',
-      quietExitEnabled: hook.quietExitEnabled,
-      // Security invariant: ALL external webhook payloads start tainted!
-      initialTainted: true,
-      routineName: `Webhook: ${hook.name}`,
-    });
-
-    return reply.code(202).send({ ok: true, jobId: job.id, webhookId: hook.id });
+    try {
+      const job = orchestrator.startAutomatedTurn({
+        channelId: hook.channelId,
+        agentId: hook.agentId,
+        promptMd,
+        triggerType: 'webhook',
+        quietExitEnabled: hook.quietExitEnabled,
+        // Security invariant: ALL external webhook payloads start tainted!
+        initialTainted: true,
+        routineName: `Webhook: ${hook.name}`,
+      });
+      const storeExt = store as CommandCenterStore & {
+        recordWebhookLog?: (entry: {
+          webhookId: string;
+          statusCode: number;
+          success: boolean;
+          jobId?: string | null;
+          payloadPreview?: string;
+          error?: string | null;
+        }) => unknown;
+      };
+      if (typeof storeExt.recordWebhookLog === 'function') {
+        try {
+          storeExt.recordWebhookLog({
+            webhookId: hook.id,
+            statusCode: 202,
+            success: true,
+            jobId: job.id,
+            payloadPreview: payloadRaw.slice(0, 500),
+            error: null,
+          });
+        } catch {
+          // ignore audit log persistence failure
+        }
+      }
+      return reply.code(202).send({ ok: true, jobId: job.id, webhookId: hook.id });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const storeExt = store as CommandCenterStore & {
+        recordWebhookLog?: (entry: {
+          webhookId: string;
+          statusCode: number;
+          success: boolean;
+          jobId?: string | null;
+          payloadPreview?: string;
+          error?: string | null;
+        }) => unknown;
+      };
+      if (typeof storeExt.recordWebhookLog === 'function') {
+        try {
+          storeExt.recordWebhookLog({
+            webhookId: hook.id,
+            statusCode: 500,
+            success: false,
+            jobId: null,
+            payloadPreview: payloadRaw.slice(0, 500),
+            error: msg.slice(0, 500),
+          });
+        } catch {
+          // ignore audit log persistence failure
+        }
+      }
+      return reply.code(500).send({ error: `Webhook dispatch failed: ${msg}` });
+    }
   });
 }

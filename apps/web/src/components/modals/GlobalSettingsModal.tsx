@@ -1518,6 +1518,18 @@ export function GlobalSettingsModal({
                     <label className="flex items-center gap-2 cursor-pointer">
                       <input
                         type="checkbox"
+                        data-testid="settings-auto-capture-memories-toggle"
+                        checked={draft.contextMemory.autoCaptureMemories !== false}
+                        onChange={(e) => updateSection('contextMemory', { autoCaptureMemories: e.target.checked })}
+                      />
+                      <span style={{ color: 'var(--text-primary)' }}>Auto-Capture Memories</span>
+                    </label>
+                    <span className="text-[10.5px] self-center" style={{ color: 'var(--text-muted)' }}>
+                      Captures durable facts from turns as pending auto memories you can review, prune, or pin in the Memory tab.
+                    </span>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
                         checked={draft.contextMemory.autoExtractMemory}
                         onChange={(e) => updateSection('contextMemory', { autoExtractMemory: e.target.checked })}
                       />
@@ -1635,7 +1647,7 @@ export function GlobalSettingsModal({
                   className="px-3.5 py-2 border control-radius font-mono-tech text-[10.5px] font-semibold cursor-pointer"
                   style={{ backgroundColor: 'var(--accent-bg)', borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
                 >
-                  OPEN FULL PROVIDER SETUP (GOOGLE / CLAUDE / CHATGPT / GROK / FIREWORKS / OPENROUTER / LOCAL)
+                  OPEN FULL PROVIDER SETUP (GOOGLE / CLAUDE / CHATGPT / GROK / OPENCODE FREE / FIREWORKS / OPENROUTER / LOCAL)
                 </button>
 
                 <div
@@ -1774,7 +1786,7 @@ export function GlobalSettingsModal({
                         >
                           <option value="manual">Manual — {APPROVAL_TIER_METADATA.manual.summary}</option>
                           <option value="smart_auto">Smart Auto-Approve — {APPROVAL_TIER_METADATA.smart_auto.summary}</option>
-                          <option value="unrestricted">Unrestricted — {APPROVAL_TIER_METADATA.unrestricted.summary}</option>
+                          <option value="unrestricted">{APPROVAL_TIER_METADATA.unrestricted.label} — {APPROVAL_TIER_METADATA.unrestricted.summary}</option>
                         </select>
                       </label>
 

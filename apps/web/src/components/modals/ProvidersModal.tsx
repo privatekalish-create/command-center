@@ -77,7 +77,9 @@ function getProviderModelOptions(
 
 function formatModelOptionLabel(m: ModelCatalogEntry): string {
   const isAccountModel = !m.isCustom && /^accounts\/(?!fireworks\/)[^/]+\/models\//i.test(m.id);
+  const isFree = m.isFree === true || m.pricingTier === 'free';
   const tags = [
+    isFree ? 'FREE' : null,
     m.isCustom ? 'Custom' : isAccountModel ? 'Account' : null,
     m.contextWindow ? formatContextShort(m.contextWindow) : null,
     m.supportsVision ? 'Vision' : null,
@@ -181,6 +183,8 @@ export function ProvidersModal({
     Record<string, SubscriptionUsageSummary[]>
   >({});
   const [busyFamily, setBusyFamily] = useState<string | null>(null);
+  const [opencodeBusy, setOpencodeBusy] = useState(false);
+  const [opencodeApiKeyDraft, setOpencodeApiKeyDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -496,6 +500,74 @@ export function ProvidersModal({
     }
   };
 
+  const handleEnableOpenCode = async () => {
+    if (opencodeBusy) return;
+    setOpencodeBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const existing = providers.find((p) => p.kind === 'opencode');
+      if (!existing) {
+        await api.createProvider({
+          name: 'OpenCode (Free Tier)',
+          kind: 'opencode',
+          config: {
+            model: 'opencode/big-pickle',
+            apiKeyEnv: 'OPENCODE_API_KEY',
+            baseUrl: 'https://opencode.ai/zen/v1',
+          },
+          maxSlots: 4,
+          enabled: true,
+        });
+      }
+      setNotice('OpenCode (Free Tier) enabled with zero-key default models.');
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpencodeBusy(false);
+    }
+  };
+
+  const handleSaveOpenCodeKey = async () => {
+    const key = opencodeApiKeyDraft.trim();
+    if (!key) {
+      setError('Enter an optional OpenCode API key first.');
+      return;
+    }
+    if (opencodeBusy) return;
+    setOpencodeBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      let existing = providers.find((p) => p.kind === 'opencode');
+      if (!existing) {
+        const created = await api.createProvider({
+          name: 'OpenCode (Free Tier)',
+          kind: 'opencode',
+          config: {
+            model: 'opencode/big-pickle',
+            apiKeyEnv: 'OPENCODE_API_KEY',
+            baseUrl: 'https://opencode.ai/zen/v1',
+          },
+          maxSlots: 4,
+          enabled: true,
+        });
+        existing = created.provider;
+      }
+      await api.saveProviderApiKey(existing.id, key);
+      setOpencodeApiKeyDraft('');
+      setNotice('OpenCode API key saved securely to encrypted Vault.');
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpencodeBusy(false);
+    }
+  };
+
   const handleTest = async (id: string) => {
     setTestingId(id);
     setError(null);
@@ -672,7 +744,8 @@ export function ProvidersModal({
       kind === 'openai_api' ||
       kind === 'xai_api' ||
       kind === 'fireworks_api' ||
-      kind === 'openrouter_api';
+      kind === 'openrouter_api' ||
+      kind === 'opencode';
     const existingProv = editingId ? providers.find((p) => p.id === editingId) : undefined;
     const config: Record<string, unknown> =
       kind === 'openai_compat'
@@ -916,6 +989,134 @@ export function ProvidersModal({
 
           {!showForm && (
             <>
+              {(() => {
+                const openCodeProv = providers.find((p) => p.kind === 'opencode') ?? null;
+                const openCodeIsConnected = openCodeProv?.healthStatus === 'healthy';
+                const openCodeBadge = statusBadgeMeta(openCodeProv?.healthStatus ?? 'not_configured');
+                return (
+                  <div
+                    data-testid="opencode-free-tier-card"
+                    className="p-3.5 border control-radius space-y-2.5"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: openCodeProv ? 'var(--status-success-muted)' : 'var(--border-subtle)',
+                    }}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            OpenCode (Free Tier)
+                          </span>
+                          <span
+                            className="px-1.5 py-0.5 border rounded font-mono-tech text-[8.5px] font-semibold"
+                            style={{
+                              borderColor: 'var(--status-success-muted)',
+                              backgroundColor: 'var(--status-success-bg)',
+                              color: 'var(--status-success)',
+                            }}
+                          >
+                            FREE
+                          </span>
+                        </div>
+                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          Zero-key setup by default — free-tier coding &amp; reasoning models with optional API key override.
+                        </div>
+                      </div>
+                      <span
+                        className="shrink-0 px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold"
+                        style={{
+                          color: openCodeBadge.color,
+                          backgroundColor: openCodeBadge.bg,
+                          borderColor: openCodeBadge.border,
+                        }}
+                      >
+                        {openCodeIsConnected ? openCodeBadge.label : openCodeProv ? openCodeBadge.label : 'FREE'}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="opencode-enable-free-btn"
+                        disabled={opencodeBusy}
+                        onClick={() => void handleEnableOpenCode()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                        style={{
+                          backgroundColor: 'var(--status-success-bg)',
+                          borderColor: 'var(--status-success-muted)',
+                          color: 'var(--status-success)',
+                        }}
+                      >
+                        <Plus className="w-3 h-3" />
+                        {openCodeProv ? 'RECHECK FREE TIER' : 'ENABLE ZERO-KEY FREE TIER'}
+                      </button>
+                      {openCodeProv && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleTest(openCodeProv.id)}
+                            disabled={testingId === openCodeProv.id}
+                            className="px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
+                            style={{ borderColor: 'var(--border-subtle)', color: 'var(--status-success)' }}
+                          >
+                            {testingId === openCodeProv.id ? 'TESTING...' : 'TEST'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startEdit(openCodeProv)}
+                            className="px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer"
+                            style={{ borderColor: 'var(--border-subtle)', color: 'var(--accent-primary)' }}
+                          >
+                            EDIT
+                          </button>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                      <div className="flex items-center justify-between font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                        <span className="inline-flex items-center gap-1">
+                          <KeyRound className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
+                          OPTIONAL API KEY (AES-256-GCM VAULT)
+                        </span>
+                        {openCodeProv?.runtimeProbe?.hasVaultApiKey && (
+                          <span style={{ color: 'var(--status-success)' }}>STORED IN VAULT</span>
+                        )}
+                      </div>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="password"
+                          aria-label="Optional OpenCode API key"
+                          value={opencodeApiKeyDraft}
+                          onChange={(e) => setOpencodeApiKeyDraft(e.target.value)}
+                          placeholder="Optional API key (leave blank for free tier)..."
+                          className="flex-1 min-w-0 px-2 py-1 border outline-none font-mono-tech text-[10.5px]"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-primary)',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={opencodeBusy || !opencodeApiKeyDraft.trim()}
+                          onClick={() => void handleSaveOpenCodeKey()}
+                          className="px-2.5 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-default)',
+                            color: 'var(--accent-primary)',
+                          }}
+                        >
+                          SAVE KEY
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                 {families.map((fam) => {
                   const isFocused = Boolean(
@@ -1586,6 +1787,27 @@ export function ProvidersModal({
                                           )}
                                         </select>
                                       </label>
+                                      {(() => {
+                                        const activeOpt = modelOptions.find((m) => m.id.toLowerCase() === (currentModel || modelOptions[0]?.id || '').toLowerCase());
+                                        if (!activeOpt || !(activeOpt.isFree === true || activeOpt.pricingTier === 'free')) return null;
+                                        return (
+                                          <div className="flex items-center gap-1.5">
+                                            <span
+                                              className="px-1.5 py-0.5 border rounded font-mono-tech text-[8.5px] font-semibold"
+                                              style={{
+                                                borderColor: 'var(--status-success-muted)',
+                                                backgroundColor: 'var(--status-success-bg)',
+                                                color: 'var(--status-success)',
+                                              }}
+                                            >
+                                              FREE
+                                            </span>
+                                            <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                                              Free tier model — zero API key required
+                                            </span>
+                                          </div>
+                                        );
+                                      })()}
 
                                       {isFireworks && (
                                         <div className="space-y-1.5">
@@ -1970,6 +2192,7 @@ export function ProvidersModal({
                     <option value="xai_api">xAI API</option>
                     <option value="fireworks_api">Fireworks AI API</option>
                     <option value="openrouter_api">OpenRouter API</option>
+                    <option value="opencode">OpenCode (Free Tier)</option>
                   </select>
                 </label>
               </div>
@@ -2043,13 +2266,17 @@ export function ProvidersModal({
                 kind === 'openai_api' ||
                 kind === 'xai_api' ||
                 kind === 'fireworks_api' ||
-                kind === 'openrouter_api') &&
+                kind === 'openrouter_api' ||
+                kind === 'opencode') &&
                 (() => {
                   const editingProv = editingId ? providers.find((p) => p.id === editingId) : null;
-                  const matchingFam = families.find((f) => f.apiKind === kind);
+                  const matchingFam = families.find((f) => f.apiKind === kind) ?? (kind === 'opencode' ? families.find((f) => f.family === 'local') : undefined);
                   const formModelOptions = getProviderModelOptions(
                     editingProv?.kind === kind ? editingProv : null,
-                    matchingFam?.defaultModels ?? [],
+                    matchingFam?.defaultModels ?? (kind === 'opencode' ? [
+                      { id: 'opencode/big-pickle', label: 'OpenCode Big Pickle (Free)', contextWindow: 200_000, supportsVision: false, supportsTools: true, supportsReasoningEffort: false, isFree: true, pricingTier: 'free' },
+                      { id: 'opencode/grok-code', label: 'OpenCode Grok Code (Free)', contextWindow: 200_000, supportsVision: false, supportsTools: true, supportsReasoningEffort: false, isFree: true, pricingTier: 'free' },
+                    ] : []),
                   );
                   const isCustomSelected =
                     useCustomEditModel ||

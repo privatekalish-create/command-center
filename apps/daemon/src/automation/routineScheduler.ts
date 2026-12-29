@@ -71,17 +71,64 @@ export class RoutineScheduler {
     });
     if (updated) this.eventBus.emitEvent({ type: 'routine_updated', data: updated });
 
-    const job = this.orchestrator.startAutomatedTurn({
-      channelId: routine.channelId,
-      agentId: routine.agentId,
-      promptMd: routine.promptMd,
-      triggerType: 'cron',
-      quietExitEnabled: routine.quietExitEnabled,
-      initialTainted: false,
-      routineId: routine.id,
-      routineName: routine.name,
-    });
-    return job;
+    const startedAt = now.toISOString();
+    const storeExt = this.store as CommandCenterStore & {
+      recordRoutineRun?: (entry: {
+        routineId: string;
+        jobId?: string | null;
+        status: string;
+        startedAt: string;
+        finishedAt?: string | null;
+        durationMs?: number | null;
+        error?: string | null;
+        summary?: string | null;
+      }) => unknown;
+    };
+
+    try {
+      const job = this.orchestrator.startAutomatedTurn({
+        channelId: routine.channelId,
+        agentId: routine.agentId,
+        promptMd: routine.promptMd,
+        triggerType: 'cron',
+        quietExitEnabled: routine.quietExitEnabled,
+        initialTainted: false,
+        routineId: routine.id,
+        routineName: routine.name,
+      });
+      if (typeof storeExt.recordRoutineRun === 'function') {
+        try {
+          storeExt.recordRoutineRun({
+            routineId: routine.id,
+            jobId: job.id,
+            status: 'started',
+            startedAt,
+            summary: `Started routine "${routine.name}"`,
+          });
+        } catch {
+          // ignore run history persistence failure
+        }
+      }
+      return job;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (typeof storeExt.recordRoutineRun === 'function') {
+        try {
+          storeExt.recordRoutineRun({
+            routineId: routine.id,
+            jobId: null,
+            status: 'error',
+            startedAt,
+            finishedAt: new Date().toISOString(),
+            durationMs: Math.max(0, Date.now() - now.getTime()),
+            error: msg.slice(0, 500),
+          });
+        } catch {
+          // ignore run history persistence failure
+        }
+      }
+      throw err;
+    }
   }
 
   runRoutineNow(routineId: string) {

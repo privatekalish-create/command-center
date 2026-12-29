@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import {
   ACCENT_PRESET_IDS,
@@ -11,6 +13,7 @@ import {
   BackgroundSourceSchema,
   CreateRoutineInputSchema,
   DashboardWidgetInputSchema,
+  ImportAgentInputSchema,
   parseStrictDashboardWidgetInput,
   queryAppChangelog,
   FeedbackKindSchema,
@@ -18,6 +21,8 @@ import {
   FeedbackStatusSchema,
   ReplayTaughtSkillInputSchema,
   TableColumnDefSchema,
+  TableQueryFilterSchema,
+  TableQuerySortSchema,
   UpdateFeedbackReportInputSchema,
   WebSearchInputSchema,
   WebSearchResponseSchema,
@@ -46,6 +51,7 @@ import {
 } from '@command-center/shared';
 import { computeNextRun } from '../automation/cronParser.js';
 import type { RoutineScheduler } from '../automation/routineScheduler.js';
+import { generateWebhookSecret, hashWebhookSecret } from '../automation/webhookRouter.js';
 import type { ToolDescriptor } from '../providers/types.js';
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { BrowserSnapshotResult } from '../browser/snapshotEngine.js';
@@ -58,6 +64,7 @@ import { getHostDesktopDriver } from '../env/hostDesktopDriver.js';
 import type { SandboxRegistry } from '../env/sandboxRegistry.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
 import { getProviderFamily } from '../providers/providerCatalog.js';
+import { importExternalAgent } from '../runtime/agentImporter.js';
 import { provisionAgent } from '../runtime/agentProvisioner.js';
 import type { EventBus } from '../runtime/eventBus.js';
 import {
@@ -68,7 +75,7 @@ import {
   sanitizeFeedbackField,
   submitFeedbackToGitHub,
 } from '../runtime/feedbackService.js';
-import { computeAgentContextUsage } from '../runtime/sessionCompactor.js';
+import { compactActiveSessionNow, computeAgentContextUsage } from '../runtime/sessionCompactor.js';
 import type { WorkspaceManager } from '../runtime/workspaceManager.js';
 import type { ApprovalGate } from '../safety/approvalGate.js';
 import type { SecretRedactor } from '../vault/secretRedactor.js';
@@ -131,7 +138,7 @@ function hasDangerousUriScheme(rawValue: string): boolean {
   return (
     compact.startsWith('javascript:') ||
     compact.startsWith('vbscript:') ||
-    compact.startsWith('data:text/html')
+    compact.startsWith('data:')
   );
 }
 
@@ -1112,6 +1119,190 @@ export async function executeWebSearch(
   }
 }
 
+export interface WebFetchResult {
+  url: string;
+  finalUrl: string;
+  status: number;
+  ok: boolean;
+  contentType: string;
+  title: string;
+  text: string;
+  truncated: boolean;
+  tainted: true;
+  fetchedAt: string;
+  warning?: string;
+}
+
+function isPrivateOrLocalIp(ip: string): boolean {
+  const lower = ip.toLowerCase();
+  if (lower === '::1' || lower === '::' || lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) {
+    return true;
+  }
+  if (net.isIPv4(lower)) {
+    const parts = lower.split('.').map((n) => Number(n));
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  return false;
+}
+
+function validatePublicHttpUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`web_fetch only supports http:// and https:// URLs, got "${parsed.protocol}"`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('web_fetch rejects URLs containing embedded credentials.');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    throw new Error(`SSRF guard: blocked private/local hostname "${host}".`);
+  }
+  if (isPrivateOrLocalIp(host)) {
+    throw new Error(`SSRF guard: blocked private/local IP "${host}".`);
+  }
+  return parsed;
+}
+
+async function assertHostResolvesPublic(hostname: string): Promise<void> {
+  if (net.isIP(hostname)) return;
+  try {
+    const resolved = await dns.promises.lookup(hostname, { all: true });
+    for (const entry of resolved) {
+      if (isPrivateOrLocalIp(entry.address)) {
+        throw new Error(`SSRF guard: hostname "${hostname}" resolved to private/local IP "${entry.address}".`);
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('SSRF guard:')) throw err;
+    // DNS lookup failure will be surfaced by fetch itself
+  }
+}
+
+const WEB_FETCH_TIMEOUT_MS = 15_000;
+const WEB_FETCH_MAX_REDIRECTS = 5;
+const PRIVATE_OR_LOCAL_IP_RE = /\b(?:127\.0\.0\.1|0\.0\.0\.0|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|169\.254\.\d+\.\d+|localhost)\b/i;
+
+export async function executeWebFetch(
+  rawInput: { url: string; method?: 'GET' | 'HEAD'; maxBytes?: number },
+  opts?: {
+    signal?: AbortSignal;
+    fetchFn?: typeof fetch;
+    privacyStrict?: boolean;
+  },
+): Promise<WebFetchResult> {
+  const fetchedAt = new Date().toISOString();
+  const rawUrl = String(rawInput.url ?? '').trim();
+  const method = rawInput.method === 'HEAD' ? 'HEAD' : 'GET';
+  const rawMaxBytes =
+    typeof rawInput.maxBytes === 'number' && Number.isFinite(rawInput.maxBytes)
+      ? Math.max(1024, Math.min(262_144, Math.round(rawInput.maxBytes)))
+      : 65_536;
+
+  if (opts?.privacyStrict) {
+    return {
+      url: rawUrl,
+      finalUrl: rawUrl,
+      status: 0,
+      ok: false,
+      contentType: '',
+      title: '',
+      text: '',
+      truncated: false,
+      tainted: true,
+      fetchedAt,
+      warning: 'Web fetch blocked because Privacy Strict (Local Only) is enabled for this agent.',
+    };
+  }
+
+  if (PRIVATE_OR_LOCAL_IP_RE.test(rawUrl.match(/^https?:\/\/([^/?#]+)/i)?.[1] ?? '')) {
+    throw new Error('SSRF guard: blocked private/local target URL.');
+  }
+
+  let currentUrl = validatePublicHttpUrl(rawUrl);
+  await assertHostResolvesPublic(currentUrl.hostname);
+
+  const timeoutCtrl = new AbortController();
+  const onParentAbort = () => timeoutCtrl.abort(opts?.signal?.reason);
+  if (opts?.signal) {
+    if (opts.signal.aborted) timeoutCtrl.abort(opts.signal.reason);
+    else opts.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => timeoutCtrl.abort(new Error('web_fetch timed out')), WEB_FETCH_TIMEOUT_MS);
+  timer.unref?.();
+
+  const fetchImpl = opts?.fetchFn ?? fetch;
+  try {
+    let res: Response | null = null;
+    for (let hop = 0; hop <= WEB_FETCH_MAX_REDIRECTS; hop += 1) {
+      res = await fetchImpl(currentUrl.toString(), {
+        method,
+        headers: {
+          Accept: 'text/html,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5',
+          'User-Agent': `CommandCenter/${APP_VERSION} (Local-First Workspace)`,
+        },
+        redirect: 'manual',
+        signal: timeoutCtrl.signal,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        if (!loc) break;
+        const nextUrl = new URL(loc, currentUrl);
+        currentUrl = validatePublicHttpUrl(nextUrl.toString());
+        await assertHostResolvesPublic(currentUrl.hostname);
+        continue;
+      }
+      break;
+    }
+    if (!res) throw new Error('web_fetch failed to produce a response');
+
+    const contentType = res.headers.get('content-type') ?? '';
+    const rawBuf = method === 'HEAD' ? Buffer.alloc(0) : Buffer.from(await res.arrayBuffer());
+    const truncated = rawBuf.length > rawMaxBytes;
+    const slice = truncated ? rawBuf.subarray(0, rawMaxBytes) : rawBuf;
+    const rawText = slice.toString('utf-8');
+    const titleMatch = rawText.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const title = titleMatch ? stripAllHtmlTagsLinear(titleMatch[1]).slice(0, 200) : '';
+    const text = contentType.toLowerCase().includes('html')
+      ? stripAllHtmlTagsLinear(stripScriptTags(rawText)).slice(0, 32_000)
+      : rawText.slice(0, 32_000);
+
+    return {
+      url: rawUrl,
+      finalUrl: currentUrl.toString(),
+      status: res.status,
+      ok: res.ok,
+      contentType,
+      title,
+      text,
+      truncated,
+      tainted: true,
+      fetchedAt,
+    };
+  } finally {
+    clearTimeout(timer);
+    opts?.signal?.removeEventListener('abort', onParentAbort);
+  }
+}
+
 const TABLE_COLUMNS_JSON_SCHEMA = {
   type: 'array',
   minItems: 1,
@@ -1749,13 +1940,44 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
   },
   {
     name: 'table_query',
-    description: 'List shared structured tables or fetch rows from a specific table by id or slug.',
+    description: 'List shared structured tables or fetch/filter/sort rows from a specific table by id or slug.',
     riskTier: 'READ_ONLY',
     tainted: false,
     inputSchema: {
       type: 'object',
       properties: {
         tableSlug: { type: 'string', description: 'Optional table slug or id. Omit to list all shared tables.' },
+        columns: { type: 'array', items: { type: 'string' }, description: 'Optional column key projection' },
+        filter: {
+          description: 'Optional filter object or array of filter objects ({ column, operator, value }).',
+        },
+        filters: {
+          type: 'array',
+          description: 'Optional array of filter objects ({ column, operator, value }).',
+          items: {
+            type: 'object',
+            properties: {
+              column: { type: 'string' },
+              operator: {
+                type: 'string',
+                enum: ['eq', 'neq', 'contains', 'gt', 'gte', 'lt', 'lte', 'in', 'is_empty', 'is_not_empty'],
+              },
+              value: {},
+            },
+            required: ['column'],
+          },
+        },
+        sort: {
+          type: 'object',
+          description: 'Optional sort specification ({ column, direction: "asc" | "desc" }).',
+          properties: {
+            column: { type: 'string' },
+            direction: { type: 'string', enum: ['asc', 'desc'] },
+          },
+          required: ['column'],
+        },
+        offset: { type: 'integer', minimum: 0, description: 'Optional row offset' },
+        limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Maximum rows to return (default 50)' },
       },
       additionalProperties: false,
     },
@@ -2241,6 +2463,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         status: { type: 'string', enum: ['open', 'triaged', 'resolved', 'dismissed'] },
         query: { type: 'string', description: 'Optional text search over title, summary, or component' },
         limit: { type: 'number', minimum: 1, maximum: 50 },
+        includeDetails: { type: 'boolean', description: 'Include full verbose report fields (default false)' },
       },
       additionalProperties: false,
     },
@@ -2815,7 +3038,12 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
     tainted: false,
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        includeInternal: {
+          type: 'boolean',
+          description: 'Include unmapped/internal nameless X11 frame windows (default false).',
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -3193,6 +3421,318 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       additionalProperties: false,
     },
   },
+  // ── Wave 9 Tool Parity (#128) ───────────────────────────────────────────
+  {
+    name: 'web_fetch',
+    description:
+      'Fetch a public http/https URL with SSRF guards and return its sanitized text content (always tagged as untrusted external data).',
+    riskTier: 'READ_ONLY',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Public http:// or https:// URL to fetch' },
+        method: { type: 'string', enum: ['GET', 'HEAD'], description: 'HTTP method (default GET)' },
+        maxBytes: { type: 'integer', minimum: 1024, maximum: 262144, description: 'Optional response byte cap (default 65536)' },
+      },
+      required: ['url'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'feedback_get_report',
+    description: 'Inspect a single Feedback Hub report by ID (full details, diagnostics, and markdown).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reportId: { type: 'string', description: 'Feedback report ID (e.g. fb-...)' },
+      },
+      required: ['reportId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'webhook_create',
+    description: 'Create a new incoming webhook bound to an agent and channel. Returns the one-time webhook secret.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Webhook display name' },
+        slug: { type: 'string', description: 'Optional lowercase URL slug' },
+        agentId: { type: 'string', description: 'Target agent ID (defaults to this agent)' },
+        channelId: { type: 'string', description: 'Target channel ID (defaults to agent DM)' },
+        promptTemplate: { type: 'string', description: 'Prompt template (use {{payload}} placeholder)' },
+        quietExitEnabled: { type: 'boolean', description: 'Allow quiet exit (default true)' },
+        enabled: { type: 'boolean', description: 'Whether enabled immediately (default true)' },
+      },
+      required: ['name', 'promptTemplate'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'webhook_update',
+    description: 'Update an existing incoming webhook by ID, optionally rotating its secret.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        webhookId: { type: 'string', description: 'Webhook ID' },
+        name: { type: 'string' },
+        promptTemplate: { type: 'string' },
+        quietExitEnabled: { type: 'boolean' },
+        enabled: { type: 'boolean' },
+        rotateSecret: { type: 'boolean', description: 'Generate a new webhook secret' },
+      },
+      required: ['webhookId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'webhook_delete',
+    description: 'Permanently delete an incoming webhook by ID.',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        webhookId: { type: 'string', description: 'Webhook ID to delete' },
+      },
+      required: ['webhookId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'webhook_get_logs',
+    description: 'List recent delivery logs for an incoming webhook.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        webhookId: { type: 'string', description: 'Webhook ID' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Max log entries (default 20)' },
+      },
+      required: ['webhookId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_copy_to_workspace',
+    description: 'Copy a file from the isolated Linux desktop container (/home/agent) into this agent\'s host workspace files/ directory.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourcePath: { type: 'string', description: 'Relative path inside isolated desktop /home/agent' },
+        destPath: { type: 'string', description: 'Destination relative path inside host workspace files/' },
+      },
+      required: ['sourcePath', 'destPath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'desktop_copy_from_workspace',
+    description: 'Copy a file from this agent\'s host workspace files/ directory into the isolated Linux desktop container (/home/agent).',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourcePath: { type: 'string', description: 'Relative path inside host workspace files/' },
+        destPath: { type: 'string', description: 'Destination relative path inside isolated desktop /home/agent' },
+      },
+      required: ['sourcePath', 'destPath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'routine_get_runs',
+    description: 'Retrieve execution history (run summaries) for a scheduled cron routine.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        routineId: { type: 'string', description: 'Routine ID' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Max run summaries (default 20)' },
+      },
+      required: ['routineId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'channel_create_room',
+    description: 'Create a multi-agent room channel with coordinator and members.',
+    riskTier: 'SETTINGS_CHANGE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Room display name' },
+        slug: { type: 'string', description: 'Optional lowercase hyphenated slug' },
+        coordinatorAgentId: { type: 'string', description: 'Coordinator agent ID (defaults to this agent)' },
+        memberAgentIds: { type: 'array', items: { type: 'string' }, description: 'Additional member agent IDs' },
+        maxHandoffHops: { type: 'integer', minimum: 1, maximum: 10, description: 'Max delegation hops (default 4)' },
+      },
+      required: ['name'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'channel_update_members',
+    description: 'Update members or coordinator of an existing room channel.',
+    riskTier: 'SETTINGS_CHANGE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        channelId: { type: 'string', description: 'Room channel ID or slug' },
+        name: { type: 'string' },
+        coordinatorAgentId: { type: 'string' },
+        memberAgentIds: { type: 'array', items: { type: 'string' } },
+        addAgentIds: { type: 'array', items: { type: 'string' } },
+        removeAgentIds: { type: 'array', items: { type: 'string' } },
+        maxHandoffHops: { type: 'integer', minimum: 1, maximum: 10 },
+      },
+      required: ['channelId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'channel_delete',
+    description: 'Permanently delete a room channel by ID or slug.',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        channelId: { type: 'string', description: 'Room channel ID or slug' },
+      },
+      required: ['channelId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_compact_context',
+    description: 'Trigger immediate context compaction for this agent\'s active session.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        keepRecentTurns: { type: 'integer', minimum: 1, maximum: 40 },
+        focusNote: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_upload_file',
+    description: 'Upload a workspace file into a file input element on the active browser page.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string' },
+        selector: { type: 'string' },
+        filePath: { type: 'string', description: 'Relative path inside workspace files/' },
+      },
+      required: ['filePath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_get_downloads',
+    description: 'List recent browser downloads for this agent\'s profile.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'browser_evaluate',
+    description: 'Evaluate a JavaScript expression on the active browser page and return the JSON-serialized result.',
+    riskTier: 'EXTERNAL_SIDE_EFFECT',
+    tainted: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        expression: { type: 'string', description: 'JavaScript expression to evaluate in page context' },
+      },
+      required: ['expression'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'env_delete_shared_file',
+    description: 'Delete a file from the cross-agent Shared environment folder (requires mountSharedFolder == read-write).',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside Shared folder' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_delete',
+    description: 'Permanently delete a peer agent (refuses to delete self or the last remaining agent).',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: 'Target agent ID or slug' },
+      },
+      required: ['agentId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_import',
+    description: 'Import an external agent definition (JSON or Markdown) into Command Center.',
+    riskTier: 'SETTINGS_CHANGE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourceFormat: { type: 'string', enum: ['auto', 'openbot_json', 'generic_json', 'markdown'] },
+        rawContent: { type: 'string' },
+        definition: { type: 'object' },
+        overrides: { type: 'object' },
+        dryRun: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_export',
+    description: 'Export an agent\'s portable JSON definition (profile, SOUL.md, AGENTS.md, memories, and tool policy).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: 'Target agent ID or slug (defaults to this agent)' },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function formatCompactBrowserSnapshot(snap: BrowserSnapshotResult): {
@@ -3308,6 +3848,8 @@ export interface BuiltInExecutionContext {
   teachRecorder?: TeachRecorder;
   availableToolsForSearch?: ToolDescriptor[];
   onActivateTools?: (toolNames: string[]) => void;
+  channelKind?: 'dm' | 'room';
+  quietExitEnabled?: boolean;
 }
 
 export function validateDashboardWidgetTableBinding(
@@ -3396,21 +3938,31 @@ async function awaitInboxReply(params: {
     let settled = false;
     let unsub: (() => void) | undefined;
     let pollTimer: ReturnType<typeof setInterval> | undefined;
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clampedTimeoutMs = Math.min(
+      30_000,
+      Math.max(100, Math.trunc(Number(params.timeoutMs) || 5_000)),
+    );
+    const deadlineMs = Date.now() + clampedTimeoutMs;
 
     const finish = (reply: AgentInboxMessageRecord | null) => {
       if (settled) return;
       settled = true;
       unsub?.();
       if (pollTimer) clearInterval(pollTimer);
-      if (timeoutTimer) clearTimeout(timeoutTimer);
       params.signal?.removeEventListener('abort', onAbort);
       resolve(reply);
     };
 
     const check = () => {
       const hit = findReply();
-      if (hit) finish(hit);
+      if (hit) {
+        finish(hit);
+        return;
+      }
+      if (Date.now() >= deadlineMs) {
+        finish(null);
+      }
     };
 
     const onAbort = () => finish(null);
@@ -3425,16 +3977,9 @@ async function awaitInboxReply(params: {
         }
       });
     }
+    // Fixed 200ms polling interval; timeout deadline is checked inside the interval loop (CodeQL #105).
     pollTimer = setInterval(check, 200);
     pollTimer.unref?.();
-    const clampedTimeoutMs = Math.min(
-      30_000,
-      Math.max(100, Math.trunc(Number(params.timeoutMs) || 5_000)),
-    );
-    timeoutTimer = setTimeout(() => {
-      finish(findReply());
-    }, clampedTimeoutMs);
-    timeoutTimer.unref?.();
 
     check();
   });
@@ -4024,8 +4569,55 @@ export async function executeBuiltInTool(
           ? Math.max(0, Math.round(args.offset))
           : 0;
       const allRows = ctx.store.listSharedRows(table.id, Math.max(limit + offset, 500));
-      const totalRows = table.rowCount;
-      const sliced = allRows.slice(offset, offset + limit);
+      const rawFilter = args.filter !== undefined ? args.filter : args.filters;
+      const parsedFilters = rawFilter !== undefined
+        ? (Array.isArray(rawFilter) ? rawFilter : [rawFilter]).map((f) => TableQueryFilterSchema.parse(f))
+        : [];
+      const parsedSort = args.sort !== undefined ? TableQuerySortSchema.parse(args.sort) : null;
+      const matchesFilter = (rowData: Record<string, unknown>, f: ReturnType<typeof TableQueryFilterSchema.parse>): boolean => {
+        const val = rowData[f.column];
+        const target = f.value;
+        const strVal = val === null || val === undefined ? '' : String(val).toLowerCase();
+        const strTarget = target === null || target === undefined ? '' : String(target).toLowerCase();
+        switch (f.operator) {
+          case 'eq':
+            return val === target || (val !== null && val !== undefined && target !== null && target !== undefined && String(val) === String(target));
+          case 'neq':
+            return !(val === target || (val !== null && val !== undefined && target !== null && target !== undefined && String(val) === String(target)));
+          case 'contains':
+            return strVal.includes(strTarget);
+          case 'gt':
+            return Number(val) > Number(target);
+          case 'gte':
+            return Number(val) >= Number(target);
+          case 'lt':
+            return Number(val) < Number(target);
+          case 'lte':
+            return Number(val) <= Number(target);
+          case 'in':
+            return Array.isArray(target) && target.some((t) => String(t) === String(val));
+          case 'is_empty':
+            return val === null || val === undefined || val === '';
+          case 'is_not_empty':
+            return !(val === null || val === undefined || val === '');
+          default:
+            return true;
+        }
+      };
+      let filteredRows = parsedFilters.length > 0
+        ? allRows.filter((r) => parsedFilters.every((f) => matchesFilter(r.data as Record<string, unknown>, f)))
+        : allRows;
+      if (parsedSort) {
+        const dir = parsedSort.direction === 'desc' ? -1 : 1;
+        filteredRows = [...filteredRows].sort((a, b) => {
+          const av = (a.data as Record<string, unknown>)[parsedSort.column];
+          const bv = (b.data as Record<string, unknown>)[parsedSort.column];
+          if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
+          return String(av ?? '').localeCompare(String(bv ?? '')) * dir;
+        });
+      }
+      const totalRows = parsedFilters.length > 0 ? filteredRows.length : table.rowCount;
+      const sliced = filteredRows.slice(offset, offset + limit);
       const colFilter = Array.isArray(args.columns)
         ? args.columns.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
         : null;
@@ -4363,7 +4955,32 @@ export async function executeBuiltInTool(
       if (!slug) throw new Error('dashboardSlug is required');
       const parsedWidget = parseStrictDashboardWidgetInput(args.widget);
       validateDashboardWidgetTableBinding(ctx.store, parsedWidget);
-      const res = ctx.store.upsertDashboardWidget(slug, parsedWidget, ctx.agent.slug);
+      const existingDash = ctx.store.getDashboard(slug);
+      if (!existingDash) {
+        throw new Error(`Dashboard not found: ${slug}`);
+      }
+      // Issue #126: When id is not found, match and update an existing widget by case-insensitive title
+      // to prevent duplicate widgets with identical titles.
+      let widgetToUpsert = parsedWidget;
+      if (parsedWidget.id) {
+        const byId = existingDash.widgets.find((w) => w.id === parsedWidget.id);
+        if (!byId) {
+          const byTitle = existingDash.widgets.find(
+            (w) => w.title.trim().toLowerCase() === parsedWidget.title.trim().toLowerCase(),
+          );
+          if (byTitle) {
+            widgetToUpsert = { ...parsedWidget, id: byTitle.id };
+          }
+        }
+      } else {
+        const byTitle = existingDash.widgets.find(
+          (w) => w.title.trim().toLowerCase() === parsedWidget.title.trim().toLowerCase(),
+        );
+        if (byTitle) {
+          widgetToUpsert = { ...parsedWidget, id: byTitle.id };
+        }
+      }
+      const res = ctx.store.upsertDashboardWidget(slug, widgetToUpsert, ctx.agent.slug);
       if (!res) {
         throw new Error(`Dashboard not found: ${slug}`);
       }
@@ -5069,12 +5686,14 @@ export async function executeBuiltInTool(
         })
         .slice(0, limit);
       let markedAsReadCount = 0;
+      const markedIds = new Set<string>();
       if (markAsRead) {
         const unreadInboundIds = messages
           .filter((m) => m.toAgentId === ctx.agent.id && m.status === 'unread')
           .map((m) => m.id);
         if (unreadInboundIds.length > 0) {
           markedAsReadCount = ctx.store.markAgentInboxMessagesRead(ctx.agent.id, unreadInboundIds);
+          for (const id of unreadInboundIds) markedIds.add(id);
           const remaining = ctx.store.countUnreadAgentInboxMessages(ctx.agent.id);
           ctx.eventBus?.emitEvent({
             type: 'agent_inbox_updated',
@@ -5087,12 +5706,25 @@ export async function executeBuiltInTool(
           });
         }
       }
+      // Issue #127: Return updated status: 'read' and populated readAt timestamp on newly marked messages.
+      const nowIso = new Date().toISOString();
+      const updatedMessages = markedIds.size > 0
+        ? messages.map((m) => {
+            if (!markedIds.has(m.id)) return m;
+            const fresh = ctx.store.getAgentInboxMessage(m.id);
+            return {
+              ...m,
+              status: 'read' as const,
+              readAt: fresh?.readAt ?? m.readAt ?? nowIso,
+            };
+          })
+        : messages;
       return {
         output: JSON.stringify({
           agentSlug: ctx.agent.slug,
           unreadCountBefore,
           markedAsReadCount,
-          messages,
+          messages: updatedMessages,
         }),
         tainted: true,
         mutatedBrain: false,
@@ -5718,8 +6350,29 @@ export async function executeBuiltInTool(
 
     case 'env_list_shared_files': {
       if (!ctx.environmentRuntime) throw new Error('Environment runtime unavailable.');
+      // Issue #127: Return mountMode and mounted boolean with explicit not-mounted message when mountSharedFolder === 'none'.
+      const envCfg = normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment);
+      const mountMode = envCfg.mountSharedFolder;
+      const mounted = mountMode !== 'none';
+      if (!mounted) {
+        return {
+          output: JSON.stringify({
+            mountMode,
+            mounted: false,
+            count: 0,
+            files: [],
+            message: 'Shared folder is not mounted for this agent (mountSharedFolder=none).',
+          }),
+          tainted: false,
+          mutatedBrain: false,
+        };
+      }
       const files = ctx.environmentRuntime.listFiles(ctx.agent, 'shared');
-      return { output: JSON.stringify({ count: files.length, files }), tainted: false, mutatedBrain: false };
+      return {
+        output: JSON.stringify({ mountMode, mounted: true, count: files.length, files }),
+        tainted: false,
+        mutatedBrain: false,
+      };
     }
 
     case 'env_read_shared_file': {
@@ -6030,13 +6683,25 @@ export async function executeBuiltInTool(
       const query = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
       const category = typeof args.category === 'string' ? args.category.trim().toLowerCase() : '';
       const tokens = query ? query.split(/[\s_]+/).filter(Boolean) : [];
-      const pool = ctx.availableToolsForSearch ?? [];
+      const pool = (ctx.availableToolsForSearch ?? []).filter((t) => {
+        if (t.name === 'delegate_task' && ctx.channelKind === 'dm') return false;
+        if (t.name === 'report_quiet_exit' && (ctx.channelKind === 'dm' || ctx.quietExitEnabled === false)) return false;
+        if (
+          t.name.startsWith('desktop_') &&
+          normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !==
+            'isolated_desktop'
+        ) {
+          return false;
+        }
+        return true;
+      });
       const matches = pool.filter((t) => {
         const nameLow = t.name.toLowerCase();
         const descLow = (t.description ?? '').toLowerCase();
+        // Issue #125: Match category strictly on prefix/category boundary (never arbitrary substring).
         if (category) {
           const catPrefix = category.endsWith('_') ? category : `${category}_`;
-          if (!nameLow.startsWith(catPrefix) && !nameLow.includes(category)) return false;
+          if (!nameLow.startsWith(catPrefix)) return false;
         }
         if (tokens.length > 0 && !tokens.every((tok) => nameLow.includes(tok) || descLow.includes(tok))) {
           return false;
@@ -6068,8 +6733,30 @@ export async function executeBuiltInTool(
         throw new Error('desktop_list_windows is restricted to agents granted an isolated desktop VM.');
       }
       if (!ctx.desktopRuntime) throw new Error('Desktop runtime unavailable.');
+      const includeInternal = args.includeInternal === true;
       const res = await ctx.desktopRuntime.listWindows(ctx.agent, ctx.signal);
-      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+      const unescapeWmClass = (raw: string | null): string | null => {
+        if (!raw) return null;
+        const cleaned = raw.replace(/\\"/g, '"').trim();
+        return cleaned || null;
+      };
+      const isInternalGhost = (w: { title: string; wmClass: string | null; pid: number | null }): boolean => {
+        const t = (w.title ?? '').trim();
+        const cls = unescapeWmClass(w.wmClass);
+        if (!t && cls === null && w.pid === null) return true;
+        if (!t && cls !== null && /^(openbox|tint2|obconf|pcmanfm|desktop|panel)$/i.test(cls)) return true;
+        return false;
+      };
+      const normalizedAll = res.windows.map((w) => ({
+        ...w,
+        wmClass: unescapeWmClass(w.wmClass),
+      }));
+      const windows = includeInternal ? normalizedAll : normalizedAll.filter((w) => !isInternalGhost(w));
+      return {
+        output: JSON.stringify({ activeWindowId: res.activeWindowId, windows }),
+        tainted: false,
+        mutatedBrain: false,
+      };
     }
 
     case 'desktop_focus_window': {
@@ -6507,6 +7194,442 @@ export async function executeBuiltInTool(
           recorder.dispose();
         }
       }
+    }
+
+    // ── Wave 9 Tool Parity Handlers (#128) ──────────────────────────────────
+    case 'web_fetch': {
+      const res = await executeWebFetch(
+        {
+          url: typeof args.url === 'string' ? args.url : '',
+          method: args.method === 'HEAD' ? 'HEAD' : 'GET',
+          maxBytes: typeof args.maxBytes === 'number' ? args.maxBytes : undefined,
+        },
+        {
+          signal: ctx.signal,
+          privacyStrict: ctx.agent.privacyStrict === true,
+        },
+      );
+      return {
+        output: JSON.stringify(res),
+        tainted: true,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'feedback_get_report': {
+      const reportId = String(args.reportId ?? '').trim();
+      if (!reportId) throw new Error('reportId is required.');
+      const report = ctx.store.getFeedbackReport(reportId);
+      if (!report) throw new Error(`Feedback report not found: ${reportId}`);
+      return {
+        output: JSON.stringify({
+          report,
+          markdown: formatFeedbackMarkdown(report),
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'webhook_create': {
+      const name = String(args.name ?? '').trim();
+      const promptTemplate = String(args.promptTemplate ?? '').trim();
+      if (!name || name.length > 120) throw new Error('name must be 1–120 characters.');
+      if (!promptTemplate || promptTemplate.length > 20_000) throw new Error('promptTemplate is required (1–20000 chars).');
+      const targetAgentId =
+        typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : ctx.agent.id;
+      const targetAgent = ctx.store.getAgent(targetAgentId);
+      if (!targetAgent) throw new Error(`Agent not found: ${targetAgentId}`);
+      const channelId =
+        typeof args.channelId === 'string' && args.channelId.trim()
+          ? args.channelId.trim()
+          : targetAgent.dmChannelId;
+      if (!channelId) throw new Error('Target agent has no DM channel; specify channelId.');
+      const rawSlug =
+        typeof args.slug === 'string' && args.slug.trim()
+          ? trimEdgeDashes(args.slug.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-')).slice(0, 48)
+          : trimEdgeDashes(name.toLowerCase().replace(/[^a-z0-9]+/g, '-')).slice(0, 48);
+      const slug = rawSlug || `hook-${crypto.randomUUID().slice(0, 6)}`;
+      const secret = generateWebhookSecret();
+      const webhook = ctx.store.createWebhook({
+        name,
+        slug,
+        agentId: targetAgent.id,
+        channelId,
+        secretHash: hashWebhookSecret(secret),
+        promptTemplate,
+        quietExitEnabled: args.quietExitEnabled !== false,
+        enabled: args.enabled !== false,
+      });
+      return {
+        output: JSON.stringify({ ok: true, webhook, secret }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'webhook_update': {
+      const webhookId = String(args.webhookId ?? '').trim();
+      if (!webhookId) throw new Error('webhookId is required.');
+      const patch: Record<string, unknown> = {};
+      if (typeof args.name === 'string' && args.name.trim()) patch.name = args.name.trim().slice(0, 120);
+      if (typeof args.promptTemplate === 'string' && args.promptTemplate.trim()) patch.promptTemplate = args.promptTemplate.trim().slice(0, 20_000);
+      if (typeof args.quietExitEnabled === 'boolean') patch.quietExitEnabled = args.quietExitEnabled;
+      if (typeof args.enabled === 'boolean') patch.enabled = args.enabled;
+      let rotatedSecret: string | undefined;
+      if (args.rotateSecret === true) {
+        rotatedSecret = generateWebhookSecret();
+        patch.secretHash = hashWebhookSecret(rotatedSecret);
+      }
+      const updated = ctx.store.updateWebhook(webhookId, patch);
+      if (!updated) throw new Error(`Webhook not found: ${webhookId}`);
+      return {
+        output: JSON.stringify({
+          ok: true,
+          webhook: updated,
+          ...(rotatedSecret ? { secret: rotatedSecret } : {}),
+        }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'webhook_delete': {
+      const webhookId = String(args.webhookId ?? '').trim();
+      if (!webhookId) throw new Error('webhookId is required.');
+      const deleted = ctx.store.deleteWebhook(webhookId);
+      if (!deleted) throw new Error(`Webhook not found: ${webhookId}`);
+      return {
+        output: JSON.stringify({ ok: true, webhookId, deleted: true }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'webhook_get_logs': {
+      const webhookId = String(args.webhookId ?? '').trim();
+      if (!webhookId) throw new Error('webhookId is required.');
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(100, Math.round(args.limit)))
+          : 20;
+      const storeExt = ctx.store as CommandCenterStore & {
+        listWebhookLogs?: (webhookId: string, limit?: number) => unknown[];
+      };
+      const logs = typeof storeExt.listWebhookLogs === 'function' ? storeExt.listWebhookLogs(webhookId, limit) : [];
+      return {
+        output: JSON.stringify({ webhookId, count: logs.length, logs }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'desktop_copy_to_workspace': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_copy_to_workspace is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.environmentRuntime) throw new Error('Environment runtime unavailable.');
+      const sourcePath = String(args.sourcePath ?? '').trim();
+      const destPath = String(args.destPath ?? '').trim();
+      if (!sourcePath || !destPath) throw new Error('sourcePath and destPath are required.');
+      const file = ctx.environmentRuntime.readFile(ctx.agent, 'workspace', sourcePath);
+      const buf = file.bytes ?? Buffer.from(file.content ?? '', 'utf-8');
+      const entry = ctx.workspaces.writeWorkspaceFile(ctx.agent.workspacePath, destPath, buf.toString('utf-8'));
+      return {
+        output: JSON.stringify({ ok: true, sourcePath, destPath: entry.path, bytes: entry.bytes }),
+        tainted: true,
+        mutatedBrain: true,
+      };
+    }
+
+    case 'desktop_copy_from_workspace': {
+      if (normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !== 'isolated_desktop') {
+        throw new Error('desktop_copy_from_workspace is restricted to agents granted an isolated desktop VM.');
+      }
+      if (!ctx.environmentRuntime) throw new Error('Environment runtime unavailable.');
+      const sourcePath = String(args.sourcePath ?? '').trim();
+      const destPath = String(args.destPath ?? '').trim();
+      if (!sourcePath || !destPath) throw new Error('sourcePath and destPath are required.');
+      const file = ctx.workspaces.readWorkspaceFile(ctx.agent.workspacePath, sourcePath);
+      const entry = ctx.environmentRuntime.writeFile(
+        ctx.agent,
+        'workspace',
+        destPath,
+        Buffer.from(file.content, 'utf-8'),
+      );
+      return {
+        output: JSON.stringify({ ok: true, sourcePath, destPath: entry.path, bytes: file.size }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'routine_get_runs': {
+      const routineId = String(args.routineId ?? '').trim();
+      if (!routineId) throw new Error('routineId is required.');
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(100, Math.round(args.limit)))
+          : 20;
+      const storeExt = ctx.store as CommandCenterStore & {
+        listRoutineRuns?: (routineId: string, limit?: number) => unknown[];
+      };
+      const runs = typeof storeExt.listRoutineRuns === 'function' ? storeExt.listRoutineRuns(routineId, limit) : [];
+      return {
+        output: JSON.stringify({ routineId, count: runs.length, runs }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'channel_create_room': {
+      const name = String(args.name ?? '').trim();
+      if (!name || name.length > 120) throw new Error('name must be 1–120 characters.');
+      const rawSlug =
+        typeof args.slug === 'string' && args.slug.trim()
+          ? trimEdgeDashes(args.slug.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-')).slice(0, 48)
+          : trimEdgeDashes(name.toLowerCase().replace(/[^a-z0-9]+/g, '-')).slice(0, 48);
+      const slug = rawSlug || `room-${crypto.randomUUID().slice(0, 6)}`;
+      const coordinatorAgentId =
+        typeof args.coordinatorAgentId === 'string' && args.coordinatorAgentId.trim()
+          ? args.coordinatorAgentId.trim()
+          : ctx.agent.id;
+      const memberIds = Array.isArray(args.memberAgentIds) ? args.memberAgentIds.map(String) : [];
+      const maxHandoffHops =
+        typeof args.maxHandoffHops === 'number' && Number.isFinite(args.maxHandoffHops)
+          ? Math.max(1, Math.min(10, Math.round(args.maxHandoffHops)))
+          : 4;
+      const room = ctx.store.createRoomChannel({
+        name,
+        slug,
+        coordinatorAgentId,
+        memberAgentIds: memberIds,
+        maxHandoffHops,
+      });
+      ctx.eventBus?.emitEvent({ type: 'channel_created', data: room });
+      return {
+        output: JSON.stringify({ ok: true, channel: room }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'channel_update_members': {
+      const channelId = String(args.channelId ?? '').trim();
+      if (!channelId) throw new Error('channelId is required.');
+      const existing = ctx.store.getChannelWithMembers(channelId) ?? ctx.store.getChannelWithMembers(channelId);
+      if (!existing) throw new Error(`Room channel not found: ${channelId}`);
+      let members = existing.memberAgentIds;
+      if (Array.isArray(args.memberAgentIds)) {
+        members = args.memberAgentIds.map(String);
+      } else {
+        const add = Array.isArray(args.addAgentIds) ? args.addAgentIds.map(String) : [];
+        const remove = new Set(Array.isArray(args.removeAgentIds) ? args.removeAgentIds.map(String) : []);
+        members = Array.from(new Set([...members.filter((id) => !remove.has(id)), ...add]));
+      }
+      const patch: Record<string, unknown> = { memberAgentIds: members };
+      if (typeof args.name === 'string' && args.name.trim()) patch.name = args.name.trim().slice(0, 120);
+      if (typeof args.coordinatorAgentId === 'string' && args.coordinatorAgentId.trim()) {
+        patch.coordinatorAgentId = args.coordinatorAgentId.trim();
+      }
+      if (typeof args.maxHandoffHops === 'number' && Number.isFinite(args.maxHandoffHops)) {
+        patch.maxHandoffHops = Math.max(1, Math.min(10, Math.round(args.maxHandoffHops)));
+      }
+      const updated = ctx.store.updateRoomChannel(existing.id, patch);
+      if (!updated) throw new Error(`Room channel not found: ${channelId}`);
+      ctx.eventBus?.emitEvent({ type: 'channel_updated', data: updated });
+      return {
+        output: JSON.stringify({ ok: true, channel: updated }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'channel_delete': {
+      const channelId = String(args.channelId ?? '').trim();
+      if (!channelId) throw new Error('channelId is required.');
+      const existing = ctx.store.getChannelWithMembers(channelId);
+      if (!existing) throw new Error(`Room channel not found: ${channelId}`);
+      if (existing.kind !== 'room') throw new Error('Only room channels can be deleted; DM channels are protected.');
+      const deleted = ctx.store.deleteChannel(existing.id);
+      if (!deleted) throw new Error(`Failed to delete room channel: ${channelId}`);
+      ctx.eventBus?.emitEvent({ type: 'channel_deleted', data: { channelId: existing.id } });
+      return {
+        output: JSON.stringify({ ok: true, channelId: existing.id, deleted: true }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_compact_context': {
+      const keepRecentTurns =
+        typeof args.keepRecentTurns === 'number' && Number.isFinite(args.keepRecentTurns)
+          ? Math.max(1, Math.min(40, Math.round(args.keepRecentTurns)))
+          : undefined;
+      const focusNote = typeof args.focusNote === 'string' && args.focusNote.trim() ? args.focusNote.trim() : undefined;
+      const result = await compactActiveSessionNow({
+        store: ctx.store,
+        router: ctx.router as Parameters<typeof compactActiveSessionNow>[0]['router'],
+        eventBus: ctx.eventBus as Parameters<typeof compactActiveSessionNow>[0]['eventBus'],
+        agentId: ctx.agent.id,
+        keepRecentTurns,
+        focusNote,
+        source: 'manual',
+      });
+      return {
+        output: JSON.stringify({ ok: true, compaction: result }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'browser_upload_file': {
+      if (!ctx.browserManager) throw new Error('Browser manager unavailable.');
+      const filePath = String(args.filePath ?? '').trim();
+      if (!filePath) throw new Error('filePath is required.');
+      const resolved = ctx.workspaces.resolveFilesPath(ctx.agent.workspacePath, filePath);
+      if (!fs.existsSync(resolved.fullPath)) throw new Error(`Workspace file not found: ${filePath}`);
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.uploadFile(
+        profile.id,
+        {
+          ref: typeof args.ref === 'string' ? args.ref : undefined,
+          selector: typeof args.selector === 'string' ? args.selector : undefined,
+          filePath: resolved.fullPath,
+        },
+        { agentId: ctx.agent.id, signal: ctx.signal },
+      );
+      return { output: JSON.stringify(res), tainted: false, mutatedBrain: false };
+    }
+
+    case 'browser_get_downloads': {
+      if (!ctx.browserManager) throw new Error('Browser manager unavailable.');
+      const limit =
+        typeof args.limit === 'number' && Number.isFinite(args.limit)
+          ? Math.max(1, Math.min(100, Math.round(args.limit)))
+          : 25;
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const downloads = ctx.browserManager.getDownloads(profile.id, limit);
+      return {
+        output: JSON.stringify({ profileId: profile.id, count: downloads.length, downloads }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'browser_evaluate': {
+      if (!ctx.browserManager) throw new Error('Browser manager unavailable.');
+      const expression = String(args.expression ?? '').trim();
+      if (!expression) throw new Error('expression is required.');
+      const profile = ctx.browserManager.resolveProfileForAgent(ctx.agent.id);
+      const res = await ctx.browserManager.evaluateScript(profile.id, expression, {
+        agentId: ctx.agent.id,
+        signal: ctx.signal,
+      });
+      return {
+        output: truncateToolOutputForLlm(JSON.stringify(res), 32_000, 16_000).text,
+        tainted: true,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'env_delete_shared_file': {
+      if (!ctx.environmentRuntime) throw new Error('Environment runtime unavailable.');
+      const relPath = String(args.path ?? '').trim();
+      if (!relPath) throw new Error('path is required.');
+      const deleted = ctx.environmentRuntime.deleteFile(ctx.agent, 'shared', relPath);
+      if (!deleted) throw new Error(`Shared file not found: ${relPath}`);
+      return {
+        output: JSON.stringify({ ok: true, path: relPath, deleted: true }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_delete': {
+      const rawTarget = String(args.agentId ?? '').trim();
+      if (!rawTarget) throw new Error('agentId is required.');
+      const target =
+        ctx.store.getAgent(rawTarget) ??
+        ctx.store.getAgentBySlug(rawTarget.toLowerCase());
+      if (!target) throw new Error(`Agent not found: ${rawTarget}`);
+      if (target.id === ctx.agent.id) {
+        throw new Error('An agent cannot delete itself.');
+      }
+      if (ctx.store.listAgents().length <= 1) {
+        throw new Error('Cannot delete the last remaining agent.');
+      }
+      const deleted = ctx.store.deleteAgent(target.id);
+      if (!deleted) throw new Error(`Failed to delete agent: ${rawTarget}`);
+      return {
+        output: JSON.stringify({ ok: true, agentId: target.id, slug: target.slug, deleted: true }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_import': {
+      const input = ImportAgentInputSchema.parse({
+        ...(typeof args.sourceFormat === 'string' ? { sourceFormat: args.sourceFormat } : {}),
+        ...(typeof args.rawContent === 'string' ? { rawContent: args.rawContent } : {}),
+        ...(args.definition && typeof args.definition === 'object' && !Array.isArray(args.definition)
+          ? { definition: args.definition }
+          : {}),
+        ...(args.overrides && typeof args.overrides === 'object' && !Array.isArray(args.overrides)
+          ? { overrides: args.overrides }
+          : {}),
+        ...(typeof args.dryRun === 'boolean' ? { dryRun: args.dryRun } : {}),
+      });
+      const report = importExternalAgent(input, {
+        store: ctx.store,
+        workspaces: ctx.workspaces,
+        browserManager: ctx.browserManager,
+        environmentRuntime: ctx.environmentRuntime,
+        desktopRuntime: ctx.desktopRuntime,
+        sandboxRegistry: ctx.sandboxRegistry,
+        eventBus: ctx.eventBus,
+      });
+      return {
+        output: JSON.stringify({ ok: true, ...report }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_export': {
+      const rawTarget = typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : ctx.agent.id;
+      const target =
+        ctx.store.getAgent(rawTarget) ??
+        ctx.store.getAgentBySlug(rawTarget.toLowerCase());
+      if (!target) throw new Error(`Agent not found: ${rawTarget}`);
+      const memories = ctx.store.listMemoryItems(target.id).map((m) => ({
+        category: m.category,
+        content: m.content,
+        tier: m.tier,
+        pinned: m.pinned,
+      }));
+      const exported = {
+        format: 'command-center-agent-v1',
+        exportedAt: new Date().toISOString(),
+        slug: target.slug,
+        name: target.name,
+        division: target.division,
+        role: target.role,
+        icon: target.icon,
+        modelOverride: target.modelOverride,
+        reasoningEffort: target.reasoningEffort,
+        environmentMode: target.environment?.mode ?? 'native',
+        soulMd: ctx.workspaces.readSoul(target.workspacePath),
+        agentsMd: ctx.workspaces.readAgentsMd(target.workspacePath),
+        memoryMd: ctx.workspaces.readMemoryMd(target.workspacePath),
+        memories,
+        allowedBuiltInTools: target.toolPolicy?.allowedBuiltInTools ?? [],
+      };
+      return {
+        output: JSON.stringify(exported),
+        tainted: false,
+        mutatedBrain: false,
+      };
     }
 
     default:

@@ -62,11 +62,29 @@ export class ContextBuilder {
     dynamicLines.push(`Current Date: ${new Date().toISOString().slice(0, 10)}`);
 
     if (soulMd) {
-      sections.push(`<soul>\n${soulMd}\n</soul>`);
+      sections.push(
+        [
+          '<soul>',
+          '<directive_precedence>',
+          'Binding Operator Directive Precedence: This Persona / SOUL block is the highest-priority behavioral directive for tone, style, persona, and default conversational behavior. It takes strict precedence over `<standing_orders>` and default conversational habits/patterns. If `<standing_orders>` conflict with this Persona block, follow this Persona block unless doing so would violate the hard security/approval floors or explicit operator commands.',
+          '</directive_precedence>',
+          soulMd,
+          '</soul>',
+        ].join('\n'),
+      );
     }
 
     if (agentsMd) {
-      sections.push(`<standing_orders>\n${agentsMd}\n</standing_orders>`);
+      sections.push(
+        [
+          '<standing_orders>',
+          '<directive_precedence>',
+          'Secondary guidance: Standing orders apply for workflow/procedures in areas not overridden by the Persona / SOUL directive or hard security/approval floors.',
+          '</directive_precedence>',
+          agentsMd,
+          '</standing_orders>',
+        ].join('\n'),
+      );
     }
 
     const budgetBytes = this.store.getGlobalSettings().contextMemory.essentialMemoryBudgetBytes;

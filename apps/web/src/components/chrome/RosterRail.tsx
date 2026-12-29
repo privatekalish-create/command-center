@@ -70,6 +70,8 @@ function getProviderFamilyShort(kind: ProviderKind): string {
       return 'Fireworks';
     case 'openrouter_api':
       return 'OpenRouter';
+    case 'opencode':
+      return 'OpenCode';
     case 'openai_compat':
     default:
       return 'Local';

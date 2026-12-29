@@ -41,9 +41,29 @@ export const AppChangelogResponseSchema = z.object({
 });
 export type AppChangelogResponse = z.infer<typeof AppChangelogResponseSchema>;
 
-export const APP_VERSION = '0.23.1';
+export const APP_VERSION = '0.24.0';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.24.0',
+    date: '2026-12-29',
+    title: 'Wave 9: CodeQL Zero, Core Bug Fixes & Feature Upgrades (#119–#128, #133)',
+    changes: {
+      added: [
+        '**Full Auto Approval Label (`#120`):** Renamed user-facing `"Unrestricted"` labels to `"Full Auto"` while keeping `unrestricted` enum compatibility and hard-floor qualifier.',
+        '**SOUL → Persona Rename & 9 Starter Presets (`#121`):** Renamed user-facing `"SOUL"` copy to `"Persona"` and added 9 curated `PERSONA_PRESETS` in `@command-center/shared` wired into the Persona picker.',
+        '**Auto-Capture Durable Memories (`#123`):** Added post-turn deterministic memory extraction with dedupe, undo/pin-to-core routes and UI actions, and an Auto-Capture Memories toggle.',
+        '**20 New Built-In Agent Tools — 135 Total (`#128`):** Added `web_fetch`, `feedback_get_report`, webhook CRUD/logs, `desktop_copy_*`, `routine_get_runs`, channel room CRUD, `table_query` filter/sort/pagination, `agent_compact_context`, browser upload/downloads/evaluate, `env_delete_shared_file`, and `agent_delete`/`import`/`export` with 1:1 safety parity and `verify:wave9` (10/10).',
+        '**OpenCode Free-Tier Provider (`#133`):** Added OpenCode Zen adapter (zero-key free tier + optional key) with `isFree` model metadata and `FREE` badges in UI model pickers.',
+      ],
+      fixed: [
+        '**CodeQL #105 & #106:** Replaced variable-duration timeout in `waitForInboxReply` with fixed-interval deadline polling and blocked all `data:` URIs in `hasDangerousUriScheme`.',
+        '**Context Telemetry (`#119`):** Restored provider-exact `source: "provider"` telemetry and `providerOverheadTokens`.',
+        '**Persona Directive Precedence (`#122`):** Framed Persona directives with binding `<directive_precedence>` over standing orders.',
+        '**Desktop, Tool Search, Dashboard & Inbox Bugs (`#124`–`#127`):** Filtered X11 ghost windows and unescaped `wmClass`; fixed `tool_search` category boundaries & DM filtering; prevented duplicate widget titles; returned explicit `mountMode: "none"` and refreshed read status/timestamp.',
+      ],
+    },
+  },
   {
     version: '0.23.1',
     date: '2026-12-29',

@@ -36,7 +36,7 @@ Confirm:
 
 ## 4. Public GitHub Release (SignPath Foundation)
 Only when the user asks to push/publish:
-1. Commit explicit paths (never `troodon-valley/`), create annotated tag `v<X.Y.Z>`, and push `main` + tag.
+1. Commit explicit paths, create annotated tag `v<X.Y.Z>`, and push `main` + tag.
 2. Monitor `.github/workflows/release-win.yml` via `gh.cmd run list` / `gh.cmd run watch`.
 3. When SignPath secrets are configured, approve the two SignPath prompts (Stage 1b `Command Center.exe`, Stage 2b Setup + Portable `.exe`). See `docs/SIGNPATH-SETUP.md`.
 4. Confirm published release includes `Command Center-Setup-<X.Y.Z>.exe`, `Command Center-<X.Y.Z>-portable.exe`, `SHA256SUMS.txt`, `latest-build.json`, and build provenance attestations.

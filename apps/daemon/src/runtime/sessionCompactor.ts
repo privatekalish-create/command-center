@@ -12,7 +12,7 @@ import type { CommandCenterStore } from '../db/database.js';
 import type { ModelRouter } from '../providers/modelRouter.js';
 import { findCatalogModel, getProviderFamily } from '../providers/providerCatalog.js';
 import { normalizeAgentToolPolicy } from '../safety/policyEngine.js';
-import type { EventBus } from './eventBus.js';
+import { EventBus } from './eventBus.js';
 
 const MAX_SUMMARY_CHARS = 3_500;
 const PATH_EXTRACT_RE = /(?<![a-zA-Z0-9:/])((?:\.{1,2}[\\/]|[a-zA-Z]:[\\/]|\/)?[a-zA-Z0-9_.-]+(?:[\\/][a-zA-Z0-9_.-]+)+)/g;
@@ -514,7 +514,8 @@ export function computeAgentContextUsage(
   let currentTokens = estimatedTotalTokens;
   let usageSource: 'provider' | 'estimated' = 'estimated';
   const hasProviderUsage =
-    session.usageSource === 'provider' &&
+    (session.usageSource === 'provider' ||
+      (typeof session.lastProviderInputTokens === 'number' && session.lastProviderInputTokens > 0)) &&
     typeof session.lastProviderInputTokens === 'number' &&
     session.lastProviderInputTokens > 0;
   if (hasProviderUsage && hasContext) {
@@ -546,23 +547,32 @@ export function computeAgentContextUsage(
     if (currentTokens >= reconciledEstimated) {
       providerOverheadTokens = currentTokens - reconciledEstimated;
     } else if (reconciledEstimated > 0) {
+      // Preserve exact provider total using Hamilton largest-remainder allocation across buckets
+      const rawBuckets = [bdSystem, bdSummary, bdMessages, 0];
       const ratio = currentTokens / reconciledEstimated;
-      bdSystem = Math.max(0, Math.floor(bdSystem * ratio));
-      bdSummary = Math.max(0, Math.floor(bdSummary * ratio));
-      bdMessages = Math.max(0, Math.floor(bdMessages * ratio));
-      const remainder = currentTokens - (bdSystem + bdSummary + bdMessages);
-      if (remainder !== 0) {
-        if (messagesAndMediaTokens > 0 && bdMessages + remainder >= 0) {
-          bdMessages += remainder;
-        } else if (systemBaselineTokens > 0 && bdSystem + remainder >= 0) {
-          bdSystem += remainder;
-        } else if (compactedSummaryTokens > 0 && bdSummary + remainder >= 0) {
-          bdSummary += remainder;
-        } else {
-          bdMessages = Math.max(0, bdMessages + remainder);
+      const scaled = rawBuckets.map((v) => v * ratio);
+      const floors = scaled.map((v) => Math.max(0, Math.floor(v)));
+      const remainders = scaled.map((v, idx) => ({ idx, rem: v - floors[idx], raw: rawBuckets[idx] }));
+      let remaining = currentTokens - floors.reduce((acc, v) => acc + v, 0);
+      if (remaining > 0) {
+        const order = [...remainders].sort((a, b) => b.rem - a.rem || b.raw - a.raw);
+        for (let i = 0; i < order.length && remaining > 0; i += 1) {
+          floors[order[i].idx] += 1;
+          remaining -= 1;
+        }
+      } else if (remaining < 0) {
+        const order = [...remainders].sort((a, b) => a.rem - b.rem || b.raw - a.raw);
+        for (let i = 0; i < order.length && remaining < 0; i += 1) {
+          if (floors[order[i].idx] > 0) {
+            floors[order[i].idx] -= 1;
+            remaining += 1;
+          }
         }
       }
-      providerOverheadTokens = 0;
+      bdSystem = floors[0];
+      bdSummary = floors[1];
+      bdMessages = floors[2];
+      providerOverheadTokens = Math.max(0, floors[3]);
     }
   }
 
@@ -796,5 +806,57 @@ export async function compactActiveSession(params: {
     compactionMethod: compactOut.method,
     distilledFactsCount,
     contextUsage: computeAgentContextUsage(store, agent, updatedSession, router),
+  };
+}
+
+/**
+ * Compact active session immediately and return a compact summary result.
+ * Accepts both `{ store, agent, channelId, router?, reason? }` and
+ * `{ store, agentId, router?, eventBus?, keepRecentTurns?, focusNote?, source? }`
+ * for tool parity with `agent_compact_context`.
+ */
+export async function compactActiveSessionNow(params: {
+  store: CommandCenterStore;
+  agent?: AgentRecord;
+  agentId?: string;
+  channelId?: string;
+  router?: CompactorRouterLike;
+  eventBus?: EventBus;
+  reason?: string;
+  keepRecentTurns?: number;
+  focusNote?: string | null;
+  source?: 'manual' | 'auto';
+}): Promise<{ compacted: boolean; beforeTokens: number; afterTokens: number; summary?: string }> {
+  const { store, router } = params;
+  const agent = params.agent ?? (params.agentId ? store.getAgent(params.agentId) ?? undefined : undefined);
+  if (!agent) {
+    throw new Error(`Agent not found: ${params.agentId ?? 'unknown'}`);
+  }
+  const agentId = agent.id;
+  const session = store.ensureActiveSessionForAgent(agentId);
+  const eventBus = params.eventBus ?? new EventBus();
+  const beforeSnap = computeAgentContextUsage(store, agent, session, router);
+  const res = await compactActiveSession({
+    store,
+    router,
+    eventBus,
+    agentId,
+    keepRecentTurns: params.keepRecentTurns,
+    focusNote: params.focusNote ?? params.reason ?? null,
+    source: params.source ?? 'manual',
+  });
+  if (!res.compacted) {
+    return {
+      compacted: false,
+      beforeTokens: beforeSnap.currentTokens,
+      afterTokens: res.afterTokens,
+      summary: res.summary ?? undefined,
+    };
+  }
+  return {
+    compacted: true,
+    beforeTokens: res.beforeTokens,
+    afterTokens: res.afterTokens,
+    summary: res.summary ?? undefined,
   };
 }

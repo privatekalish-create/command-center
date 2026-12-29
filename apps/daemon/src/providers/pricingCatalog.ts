@@ -72,6 +72,7 @@ export function classifyBillingMode(kind: ProviderKind | string | null | undefin
     case 'xai_api':
     case 'fireworks_api':
     case 'openrouter_api':
+    case 'opencode':
       return 'api';
     case 'openai_compat':
       return 'local';
@@ -87,6 +88,9 @@ export function resolveModelPricing(
   if (billingMode === 'local') return ZERO_RATE;
   const normalized = (modelId ?? '').trim();
   if (!normalized) return DEFAULT_API_RATE;
+  if (/(?:opencode\/(?:big-pickle|grok-code|minimax.*free|glm.*free)|-free$|:free$)/i.test(normalized)) {
+    return ZERO_RATE;
+  }
   for (const rule of MODEL_PRICING_RULES) {
     if (rule.match.test(normalized)) {
       return rule.rate;

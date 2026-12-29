@@ -34,6 +34,42 @@ import aegisWorkingUrl from '../../assets/portraits3d/aegis-synth/working.webp';
 import aegisWaitingUrl from '../../assets/portraits3d/aegis-synth/waiting.webp';
 import aegisDepthNormalUrl from '../../assets/portraits3d/aegis-synth/depth_normal.webp';
 
+import museOracleIdleUrl from '../../assets/portraits3d/muse-oracle/idle.webp';
+import museOracleBlinkUrl from '../../assets/portraits3d/muse-oracle/blink.webp';
+import museOracleWorkingUrl from '../../assets/portraits3d/muse-oracle/working.webp';
+import museOracleWaitingUrl from '../../assets/portraits3d/muse-oracle/waiting.webp';
+import museOracleDepthNormalUrl from '../../assets/portraits3d/muse-oracle/depth_normal.webp';
+
+import solarisMuseIdleUrl from '../../assets/portraits3d/solaris-muse/idle.webp';
+import solarisMuseBlinkUrl from '../../assets/portraits3d/solaris-muse/blink.webp';
+import solarisMuseWorkingUrl from '../../assets/portraits3d/solaris-muse/working.webp';
+import solarisMuseWaitingUrl from '../../assets/portraits3d/solaris-muse/waiting.webp';
+import solarisMuseDepthNormalUrl from '../../assets/portraits3d/solaris-muse/depth_normal.webp';
+
+import kestrelSynthIdleUrl from '../../assets/portraits3d/kestrel-synth/idle.webp';
+import kestrelSynthBlinkUrl from '../../assets/portraits3d/kestrel-synth/blink.webp';
+import kestrelSynthWorkingUrl from '../../assets/portraits3d/kestrel-synth/working.webp';
+import kestrelSynthWaitingUrl from '../../assets/portraits3d/kestrel-synth/waiting.webp';
+import kestrelSynthDepthNormalUrl from '../../assets/portraits3d/kestrel-synth/depth_normal.webp';
+
+import vesperAutomatonIdleUrl from '../../assets/portraits3d/vesper-automaton/idle.webp';
+import vesperAutomatonBlinkUrl from '../../assets/portraits3d/vesper-automaton/blink.webp';
+import vesperAutomatonWorkingUrl from '../../assets/portraits3d/vesper-automaton/working.webp';
+import vesperAutomatonWaitingUrl from '../../assets/portraits3d/vesper-automaton/waiting.webp';
+import vesperAutomatonDepthNormalUrl from '../../assets/portraits3d/vesper-automaton/depth_normal.webp';
+
+import heliosCuratorIdleUrl from '../../assets/portraits3d/helios-curator/idle.webp';
+import heliosCuratorBlinkUrl from '../../assets/portraits3d/helios-curator/blink.webp';
+import heliosCuratorWorkingUrl from '../../assets/portraits3d/helios-curator/working.webp';
+import heliosCuratorWaitingUrl from '../../assets/portraits3d/helios-curator/waiting.webp';
+import heliosCuratorDepthNormalUrl from '../../assets/portraits3d/helios-curator/depth_normal.webp';
+
+import lyraNexusIdleUrl from '../../assets/portraits3d/lyra-nexus/idle.webp';
+import lyraNexusBlinkUrl from '../../assets/portraits3d/lyra-nexus/blink.webp';
+import lyraNexusWorkingUrl from '../../assets/portraits3d/lyra-nexus/working.webp';
+import lyraNexusWaitingUrl from '../../assets/portraits3d/lyra-nexus/waiting.webp';
+import lyraNexusDepthNormalUrl from '../../assets/portraits3d/lyra-nexus/depth_normal.webp';
+
 import {
   getSavedAgentPortrait3d,
   hydrateMirroredPortrait3d,
@@ -141,6 +177,102 @@ export const PORTRAIT_3D_CATALOG: readonly Portrait3dModelMeta[] = [
       depthNormalUrl: aegisDepthNormalUrl,
     },
     defaultForSlugs: ['synth', 'aegis'],
+  },
+  {
+    id: 'muse-oracle',
+    label: 'Muse Oracle',
+    archetype: 'Predictive Strategist',
+    accentHex: '#c084fc',
+    description:
+      'Porcelain-ivory synthetic muse with sleek silver-lavender bob, subtle temple neural seams, luminous violet-amber eyes, and obsidian-violet collar.',
+    assets: {
+      idleUrl: museOracleIdleUrl,
+      blinkUrl: museOracleBlinkUrl,
+      workingUrl: museOracleWorkingUrl,
+      waitingUrl: museOracleWaitingUrl,
+      depthNormalUrl: museOracleDepthNormalUrl,
+    },
+    defaultForSlugs: ['oracle', 'strategist', 'muse'],
+  },
+  {
+    id: 'solaris-muse',
+    label: 'Solaris Muse',
+    archetype: 'Creative Director',
+    accentHex: '#f472b6',
+    description:
+      'Warm bronze-lit synthetic bust with braided platinum-copper hair, fine gold-titanium cheekbone inlays, and charcoal rose-gold carapace.',
+    assets: {
+      idleUrl: solarisMuseIdleUrl,
+      blinkUrl: solarisMuseBlinkUrl,
+      workingUrl: solarisMuseWorkingUrl,
+      waitingUrl: solarisMuseWaitingUrl,
+      depthNormalUrl: solarisMuseDepthNormalUrl,
+    },
+    defaultForSlugs: ['creative', 'design', 'solaris'],
+  },
+  {
+    id: 'kestrel-synth',
+    label: 'Kestrel Synth',
+    archetype: 'Recon & Telemetry',
+    accentHex: '#22d3ee',
+    description:
+      'Cool slate-porcelain synth with sharp obsidian undercut, ice-cyan optical iris ring, matte graphite jaw-hinge seams, and carbon turtleneck.',
+    assets: {
+      idleUrl: kestrelSynthIdleUrl,
+      blinkUrl: kestrelSynthBlinkUrl,
+      workingUrl: kestrelSynthWorkingUrl,
+      waitingUrl: kestrelSynthWaitingUrl,
+      depthNormalUrl: kestrelSynthDepthNormalUrl,
+    },
+    defaultForSlugs: ['recon', 'telemetry', 'kestrel'],
+  },
+  {
+    id: 'vesper-automaton',
+    label: 'Vesper Automaton',
+    archetype: 'Night Ops & Security',
+    accentHex: '#a78bfa',
+    description:
+      'Pearl-matte synthetic visage with swept dark-silver hair, subtle carbon-fiber neck articulation, indigo-silver gaze, and asymmetric slate-black collar.',
+    assets: {
+      idleUrl: vesperAutomatonIdleUrl,
+      blinkUrl: vesperAutomatonBlinkUrl,
+      workingUrl: vesperAutomatonWorkingUrl,
+      waitingUrl: vesperAutomatonWaitingUrl,
+      depthNormalUrl: vesperAutomatonDepthNormalUrl,
+    },
+    defaultForSlugs: ['vesper', 'night', 'automaton'],
+  },
+  {
+    id: 'helios-curator',
+    label: 'Helios Curator',
+    archetype: 'Knowledge & Synthesis',
+    accentHex: '#fb923c',
+    description:
+      'Warm obsidian-and-amber studio bust with close-cropped platinum hair, delicate gold-anodized brow sensor bridge, and dark-charcoal studio coat.',
+    assets: {
+      idleUrl: heliosCuratorIdleUrl,
+      blinkUrl: heliosCuratorBlinkUrl,
+      workingUrl: heliosCuratorWorkingUrl,
+      waitingUrl: heliosCuratorWaitingUrl,
+      depthNormalUrl: heliosCuratorDepthNormalUrl,
+    },
+    defaultForSlugs: ['curator', 'knowledge', 'helios'],
+  },
+  {
+    id: 'lyra-nexus',
+    label: 'Lyra Nexus',
+    archetype: 'Multi-Agent Liaison',
+    accentHex: '#2dd4bf',
+    description:
+      'Softly lit porcelain-olive synthetic muse with dark obsidian waves, subtle teal micro-luminescent collar nodes, and tailored midnight-slate armor.',
+    assets: {
+      idleUrl: lyraNexusIdleUrl,
+      blinkUrl: lyraNexusBlinkUrl,
+      workingUrl: lyraNexusWorkingUrl,
+      waitingUrl: lyraNexusWaitingUrl,
+      depthNormalUrl: lyraNexusDepthNormalUrl,
+    },
+    defaultForSlugs: ['liaison', 'nexus', 'lyra'],
   },
 ] as const;
 

@@ -106,7 +106,9 @@ export function saveAgentPortrait3d(
     typeof modelIdOrConfig === 'string'
       ? {
           version: 1,
-          modelId: modelIdOrConfig,
+          modelId: isPortrait3dModelId(modelIdOrConfig)
+            ? modelIdOrConfig
+            : PORTRAIT_3D_MODEL_IDS[0],
           updatedAt: new Date().toISOString(),
         }
       : sanitizePortrait3dConfig({

@@ -475,6 +475,12 @@ export const PORTRAIT_3D_MODEL_IDS = [
   'cyber-sentinel',
   'nova-engineer',
   'aegis-synth',
+  'muse-oracle',
+  'solaris-muse',
+  'kestrel-synth',
+  'vesper-automaton',
+  'helios-curator',
+  'lyra-nexus',
 ] as const;
 
 export const Portrait3dModelIdSchema = z.enum(PORTRAIT_3D_MODEL_IDS);
@@ -1006,6 +1012,12 @@ export type AgentActivityPhase =
   | 'limit_reached'
   | 'stopped'
   | 'error';
+
+export function isAgentActivityTypingPhase(
+  phase: AgentActivityPhase | null | undefined,
+): boolean {
+  return phase === 'thinking' || phase === 'working' || phase === 'writing';
+}
 
 export type ActivityStepKind = 'reasoning' | 'tool' | 'status';
 

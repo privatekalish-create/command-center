@@ -1,4 +1,5 @@
 import type {
+  AgentActivityPhase,
   AgentPortrait3dConfig,
   AgentRecord,
   AgentStatus,
@@ -11,6 +12,7 @@ import {
   PORTRAIT_3D_STATES,
   Portrait3dModelIdSchema,
   Portrait3dStateSchema,
+  isAgentActivityTypingPhase,
   resolveAgentPortraitState,
 } from '@command-center/shared';
 
@@ -20,10 +22,12 @@ export {
   PORTRAIT_3D_STATES,
   Portrait3dModelIdSchema,
   Portrait3dStateSchema,
+  isAgentActivityTypingPhase,
   resolveAgentPortraitState,
 };
 
 export type {
+  AgentActivityPhase,
   AgentPortrait3dConfig,
   AgentStatus,
   Portrait3dModelId,
@@ -58,6 +62,7 @@ export interface Portrait3dSlotOptions {
   canvas: HTMLCanvasElement;
   modelId: Portrait3dModelId;
   state: Portrait3dState;
+  typing?: boolean;
   offline?: boolean;
   freeze?: boolean;
   orbitYaw?: number;

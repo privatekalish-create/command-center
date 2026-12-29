@@ -34,8 +34,8 @@ const STATE_META: Record<
     accentVar: 'var(--accent-primary)',
   },
   working: {
-    label: 'WORKING',
-    hint: 'Focused forward lean & active gaze scan',
+    label: 'WORKING / TYPING',
+    hint: 'Focused forward lean, typing cadence & live console glow',
     accentVar: 'var(--status-success)',
   },
   waiting_approval: {
@@ -183,7 +183,7 @@ export function PortraitStudio({
         </div>
       )}
 
-      {/* Main Split: Interactive 3D Stage + 4-Model Example Gallery */}
+      {/* Main Split: Interactive 3D Stage + Character Model Gallery */}
       <div className="cc-portrait-studio-layout grid grid-cols-1 md:grid-cols-[216px_1fr] gap-3.5 items-start">
         {/* Left: Live Interactive 3D Preview + State Preview Switcher */}
         <div
@@ -284,7 +284,7 @@ export function PortraitStudio({
           </div>
         </div>
 
-        {/* Right: 4-Model Selectable Example Gallery */}
+        {/* Right: Selectable Character Model Gallery */}
         <div className="space-y-2 min-w-0">
           <div className="flex items-center justify-between gap-2">
             <span
@@ -298,86 +298,88 @@ export function PortraitStudio({
             </span>
           </div>
 
-          <div
-            className="cc-portrait-gallery grid grid-cols-1 sm:grid-cols-2 gap-2.5"
-            role="radiogroup"
-            aria-label="Select 3D portrait model"
-          >
-            {PORTRAIT_3D_CATALOG.map((model) => {
-              const isSelected = model.id === selectedModelId;
-              return (
-                <button
-                  key={model.id}
-                  type="button"
-                  data-testid={`portrait-model-card-${model.id}`}
-                  aria-pressed={isSelected}
-                  onClick={() => onSelectModel(model.id)}
-                  className="cc-portrait-model-card text-left p-2.5 border control-radius flex items-start gap-2.5 cursor-pointer transition-colors min-w-0"
-                  style={{
-                    backgroundColor: isSelected ? 'var(--accent-bg)' : 'var(--bg-surface)',
-                    borderColor: isSelected ? 'var(--border-focus)' : 'var(--border-subtle)',
-                    boxShadow: isSelected
-                      ? '0 0 0 1px color-mix(in srgb, var(--accent-primary) 35%, transparent)'
-                      : undefined,
-                  }}
-                >
-                  <div className="shrink-0 pt-0.5">
-                    <AgentAvatarIcon
-                      modelId={model.id}
-                      portraitState={isSelected ? previewState : 'idle'}
-                      status={
-                        isSelected && previewState === 'waiting_approval'
-                          ? 'awaiting_auth'
-                          : isSelected && previewState === 'working'
-                            ? 'executing'
-                            : 'idle'
-                      }
-                      size={64}
-                    />
-                  </div>
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-start justify-between gap-1.5">
-                      <div className="min-w-0">
-                        <div
-                          className="text-[12px] font-semibold leading-snug truncate"
-                          style={{ color: isSelected ? 'var(--accent-primary)' : 'var(--text-primary)' }}
-                        >
-                          {model.label}
-                        </div>
-                        <span
-                          className="inline-block mt-0.5 px-1.5 py-0.5 border rounded font-mono-tech text-[9px] uppercase tracking-wider"
-                          style={{
-                            borderColor: 'var(--border-subtle)',
-                            backgroundColor: 'var(--bg-panel)',
-                            color: model.accentHex,
-                          }}
-                        >
-                          {model.archetype}
-                        </span>
-                      </div>
-                      {isSelected && (
-                        <span
-                          className="inline-flex items-center justify-center w-4 h-4 rounded-full shrink-0"
-                          style={{
-                            backgroundColor: 'var(--accent-primary)',
-                            color: '#090a0d',
-                          }}
-                          aria-label="Selected model"
-                        >
-                          <Check className="w-2.5 h-2.5 stroke-[3]" />
-                        </span>
-                      )}
+          <div className="md:max-h-[420px] md:overflow-y-auto md:pr-1">
+            <div
+              className="cc-portrait-gallery grid grid-cols-1 sm:grid-cols-2 gap-2.5"
+              role="radiogroup"
+              aria-label="Select 3D portrait model"
+            >
+              {PORTRAIT_3D_CATALOG.map((model) => {
+                const isSelected = model.id === selectedModelId;
+                return (
+                  <button
+                    key={model.id}
+                    type="button"
+                    data-testid={`portrait-model-card-${model.id}`}
+                    aria-pressed={isSelected}
+                    onClick={() => onSelectModel(model.id)}
+                    className="cc-portrait-model-card text-left p-2.5 border control-radius flex items-start gap-2.5 cursor-pointer transition-colors min-w-0"
+                    style={{
+                      backgroundColor: isSelected ? 'var(--accent-bg)' : 'var(--bg-surface)',
+                      borderColor: isSelected ? 'var(--border-focus)' : 'var(--border-subtle)',
+                      boxShadow: isSelected
+                        ? '0 0 0 1px color-mix(in srgb, var(--accent-primary) 35%, transparent)'
+                        : undefined,
+                    }}
+                  >
+                    <div className="shrink-0 pt-0.5">
+                      <AgentAvatarIcon
+                        modelId={model.id}
+                        portraitState={isSelected ? previewState : 'idle'}
+                        status={
+                          isSelected && previewState === 'waiting_approval'
+                            ? 'awaiting_auth'
+                            : isSelected && previewState === 'working'
+                              ? 'executing'
+                              : 'idle'
+                        }
+                        size={64}
+                      />
                     </div>
-                    <p
-                      className="text-[10.5px] leading-snug line-clamp-3"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      {model.description}
-                    </p>
-                  </div>
-                </button>
-              );
-            })}
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-start justify-between gap-1.5">
+                        <div className="min-w-0">
+                          <div
+                            className="text-[12px] font-semibold leading-snug truncate"
+                            style={{ color: isSelected ? 'var(--accent-primary)' : 'var(--text-primary)' }}
+                          >
+                            {model.label}
+                          </div>
+                          <span
+                            className="inline-block mt-0.5 px-1.5 py-0.5 border rounded font-mono-tech text-[9px] uppercase tracking-wider"
+                            style={{
+                              borderColor: 'var(--border-subtle)',
+                              backgroundColor: 'var(--bg-panel)',
+                              color: model.accentHex,
+                            }}
+                          >
+                            {model.archetype}
+                          </span>
+                        </div>
+                        {isSelected && (
+                          <span
+                            className="inline-flex items-center justify-center w-4 h-4 rounded-full shrink-0"
+                            style={{
+                              backgroundColor: 'var(--accent-primary)',
+                              color: '#090a0d',
+                            }}
+                            aria-label="Selected model"
+                          >
+                            <Check className="w-2.5 h-2.5 stroke-[3]" />
+                          </span>
+                        )}
+                      </div>
+                      <p
+                        className="text-[10.5px] leading-snug line-clamp-3"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {model.description}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       </div>

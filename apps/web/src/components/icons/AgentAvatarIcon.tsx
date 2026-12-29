@@ -1,4 +1,9 @@
-import type { AgentIconId, AgentStatus } from '@command-center/shared';
+import {
+  isAgentActivityTypingPhase,
+  type AgentActivityPhase,
+  type AgentIconId,
+  type AgentStatus,
+} from '@command-center/shared';
 import {
   useEffect,
   useMemo,
@@ -13,7 +18,6 @@ import {
   getPortrait3dModelMeta,
   portrait3dRenderer,
   resolveAgentPortrait3dModelId,
-  resolveAgentPortraitState,
   type Portrait3dAgentLike,
   type Portrait3dModelId,
   type Portrait3dState,
@@ -28,6 +32,10 @@ export interface AgentAvatarIconProps {
   icon?: AgentIconId | string | null;
   /** Agent status mapped to idle | working | waiting_approval | offline. */
   status?: AgentStatus;
+  /** Optional live turn activity phase (e.g. thinking | working | writing | waiting_approval). */
+  activityPhase?: AgentActivityPhase | null;
+  /** Optional explicit typing override; suppressed automatically on waiting_approval, offline, freeze, or terminal phases. */
+  typing?: boolean;
   /** Optional explicit 3D animation state override (e.g. Studio state preview). */
   portraitState?: Portrait3dState;
   /** Per-agent pending approvals count; >0 triggers waiting_approval animation state. */
@@ -65,6 +73,8 @@ export function AgentAvatarIcon({
   agent,
   modelId,
   status,
+  activityPhase,
+  typing,
   portraitState,
   pendingApprovalsCount = 0,
   size = 30,
@@ -79,9 +89,32 @@ export function AgentAvatarIcon({
   className = '',
 }: AgentAvatarIconProps) {
   const effectiveStatus: AgentStatus = status ?? agent?.status ?? 'idle';
-  const effectiveState: Portrait3dState =
-    portraitState ?? resolveAgentPortraitState(effectiveStatus, pendingApprovalsCount);
   const isOffline = effectiveStatus === 'offline';
+  const isTerminalPhase =
+    activityPhase === 'completed' ||
+    activityPhase === 'limit_reached' ||
+    activityPhase === 'stopped' ||
+    activityPhase === 'error';
+  const isWaitingApproval =
+    pendingApprovalsCount > 0 ||
+    effectiveStatus === 'awaiting_auth' ||
+    activityPhase === 'waiting_approval';
+  const effectiveState: Portrait3dState =
+    portraitState ??
+    (isWaitingApproval
+      ? 'waiting_approval'
+      : !isOffline &&
+          !isTerminalPhase &&
+          (isAgentActivityTypingPhase(activityPhase) || effectiveStatus === 'executing')
+        ? 'working'
+        : 'idle');
+  const isTyping =
+    !freeze &&
+    !isOffline &&
+    !isTerminalPhase &&
+    !isWaitingApproval &&
+    effectiveState === 'working' &&
+    (typing ?? true);
 
   const [portraitRevision, setPortraitRevision] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -149,7 +182,9 @@ export function AgentAvatarIcon({
     [effectiveModelId],
   );
 
-  // Register and clean up WebGL renderer slot
+  const isClickable = Boolean(onClick);
+
+  // Register and clean up WebGL renderer slot (re-register if root element swaps between <button> and <span>)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -157,6 +192,7 @@ export function AgentAvatarIcon({
       canvas,
       modelId: effectiveModelId,
       state: effectiveState,
+      typing: isTyping,
       offline: isOffline,
       freeze,
       orbitYaw: orbitRef.current.yaw,
@@ -167,9 +203,9 @@ export function AgentAvatarIcon({
       slotIdRef.current = null;
       portrait3dRenderer.unregisterSlot(slotId);
     };
-    // Re-register only on mount/unmount; prop updates go through updateSlot below
+    // Re-register on mount/unmount or root tag switch (<button> <-> <span>); prop updates go through updateSlot below
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isClickable]);
 
   // Push live prop updates into the registered slot without tearing down WebGL state
   useEffect(() => {
@@ -177,10 +213,11 @@ export function AgentAvatarIcon({
     portrait3dRenderer.updateSlot(slotIdRef.current, {
       modelId: effectiveModelId,
       state: effectiveState,
+      typing: isTyping,
       offline: isOffline,
       freeze,
     });
-  }, [effectiveModelId, effectiveState, isOffline, freeze]);
+  }, [effectiveModelId, effectiveState, isTyping, isOffline, freeze]);
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     if (!interactiveOrbit) return;
@@ -235,7 +272,7 @@ export function AgentAvatarIcon({
       : effectiveState === 'waiting_approval'
         ? 'cc-avatar--awaiting_auth cc-avatar--waiting_approval'
         : effectiveState === 'working'
-          ? 'cc-avatar--executing cc-avatar--working'
+          ? `cc-avatar--executing cc-avatar--working${isTyping ? ' cc-avatar--typing' : ''}`
           : 'cc-avatar--idle';
 
   const stateHint =
@@ -243,38 +280,45 @@ export function AgentAvatarIcon({
       ? 'Offline'
       : effectiveState === 'waiting_approval'
         ? 'Waiting for approval'
-        : effectiveState === 'working'
-          ? 'Working'
-          : 'Idle';
+        : isTyping
+          ? 'Working / Typing'
+          : effectiveState === 'working'
+            ? 'Working'
+            : 'Idle';
 
   const resolvedTitle =
     title ??
     `${agent?.name ? `${agent.name} — ` : ''}${modelMeta.label} (${stateHint})`;
 
   const baseClassName = `cc-avatar cc-portrait-3d-frame ${frameStatusClass}${
-    onClick ? ' cc-avatar--interactive' : ''
+    isClickable ? ' cc-avatar--interactive' : ''
   } ${radiusClass} shrink-0 ${className}`;
 
   const canvasPixelHint = Math.min(512, Math.max(48, Math.round(size * 2)));
 
   const innerContent = (
     <>
-      <canvas
-        ref={canvasRef}
-        width={canvasPixelHint}
-        height={canvasPixelHint}
-        className={`cc-portrait-3d ${radiusClass}${interactiveOrbit ? (dragging ? ' cursor-grabbing' : ' cursor-grab') : ''}`}
-        style={{
-          width: '100%',
-          height: '100%',
-          touchAction: interactiveOrbit ? 'none' : undefined,
-        }}
-        aria-hidden="true"
-        onPointerDown={interactiveOrbit ? handlePointerDown : undefined}
-        onPointerMove={interactiveOrbit ? handlePointerMove : undefined}
-        onPointerUp={interactiveOrbit ? handlePointerEnd : undefined}
-        onPointerCancel={interactiveOrbit ? handlePointerEnd : undefined}
-      />
+      <span className={`cc-portrait-3d-clip ${radiusClass}`}>
+        <canvas
+          ref={canvasRef}
+          width={canvasPixelHint}
+          height={canvasPixelHint}
+          className={`cc-portrait-3d ${radiusClass}${interactiveOrbit ? (dragging ? ' cursor-grabbing' : ' cursor-grab') : ''}`}
+          style={{
+            width: '100%',
+            height: '100%',
+            touchAction: interactiveOrbit ? 'none' : undefined,
+          }}
+          aria-hidden="true"
+          onPointerDown={interactiveOrbit ? handlePointerDown : undefined}
+          onPointerMove={interactiveOrbit ? handlePointerMove : undefined}
+          onPointerUp={interactiveOrbit ? handlePointerEnd : undefined}
+          onPointerCancel={interactiveOrbit ? handlePointerEnd : undefined}
+        />
+        {isTyping && !freeze && (
+          <span className="cc-portrait-typing-bar" aria-hidden="true" />
+        )}
+      </span>
       {showBadge && (
         <span
           className={`rounded-full ${pipClass(effectiveStatus, effectiveState)}`}
@@ -303,6 +347,7 @@ export function AgentAvatarIcon({
         data-model-id={effectiveModelId}
         data-status={effectiveStatus}
         data-portrait-state={effectiveState}
+        data-portrait-typing={isTyping ? 'true' : 'false'}
       >
         {innerContent}
       </button>
@@ -317,6 +362,7 @@ export function AgentAvatarIcon({
       data-model-id={effectiveModelId}
       data-status={effectiveStatus}
       data-portrait-state={effectiveState}
+      data-portrait-typing={isTyping ? 'true' : 'false'}
     >
       {innerContent}
     </span>

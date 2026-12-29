@@ -4,6 +4,7 @@ import {
   CHANGELOG,
   GlobalSettingsSchema,
   countUnseenCompletedFeedbackReports,
+  isAgentActivityTypingPhase,
   shouldNotifyOnAgentTaskCompletion,
   type AgentActivityPhase,
   type AgentBrainSnapshot,
@@ -124,6 +125,7 @@ const THEME_ORDER: ThemeMode[] = ['dark', 'light', 'high-contrast'];
 
 export interface LiveTurnActivity {
   channelId: string;
+  agentId?: string | null;
   messageId: string;
   jobId: string;
   phase: AgentActivityPhase;
@@ -969,6 +971,7 @@ export function App() {
             if (prev && prev.channelId === ev.data.channelId && prev.messageId.startsWith('optimistic-')) {
               return {
                 ...prev,
+                agentId: ev.data.agentId ?? prev.agentId ?? null,
                 messageId: ev.data.messageId,
                 jobId: ev.data.jobId,
                 phase: ev.data.phase,
@@ -979,6 +982,7 @@ export function App() {
             if (!prev || prev.messageId !== ev.data.messageId) {
               return {
                 channelId: ev.data.channelId,
+                agentId: ev.data.agentId ?? null,
                 messageId: ev.data.messageId,
                 jobId: ev.data.jobId,
                 phase: ev.data.phase,
@@ -992,6 +996,7 @@ export function App() {
             }
             return {
               ...prev,
+              agentId: ev.data.agentId ?? prev.agentId ?? null,
               phase: ev.data.phase,
               phaseLabel: ev.data.label,
               modelUsed: ev.data.modelUsed ?? prev.modelUsed,
@@ -1504,6 +1509,9 @@ export function App() {
         ? prev
         : {
             channelId: activeChannelId,
+            agentId: selectedRoomId
+              ? (activeRoom?.coordinatorAgentId ?? selectedAgent?.id ?? null)
+              : (selectedAgent?.id ?? null),
             messageId: optimisticId,
             jobId: optimisticId,
             phase: 'thinking',
@@ -2123,6 +2131,11 @@ export function App() {
       unreadByAgent={unreadByAgent}
       completedUnreadByAgent={completedUnreadByAgent}
       pendingApprovalsByAgent={pendingApprovalsByAgent}
+      streamingAgentId={
+        activeStream && isAgentActivityTypingPhase(activeStream.phase)
+          ? (activeStream.agentId ?? activeJob?.agentId ?? null)
+          : null
+      }
       scheduledRoutines={scheduledRoutines}
       openFeedbackCount={openFeedbackCount}
       unseenCompletedFeedbackCount={unseenCompletedFeedbackCount}

@@ -14,10 +14,11 @@ Processes the 6 approved 1024x1024 hyper-realistic studio CGI portrait sets
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
@@ -75,7 +76,65 @@ MODEL_SOURCES: Dict[str, Dict[str, str]] = {
         "working": "aegis_synth_working_1798477780064.jpg",
         "waiting": "aegis_synth_waiting_1798477730116.jpg",
     },
+    "muse-oracle": {
+        "idle": "muse-oracle/idle.png",
+        "blink": "muse-oracle/blink.png",
+        "working": "muse-oracle/working.png",
+        "waiting": "muse-oracle/waiting.png",
+    },
+    "solaris-muse": {
+        "idle": "solaris-muse/idle.png",
+        "blink": "solaris-muse/blink.png",
+        "working": "solaris-muse/working.png",
+        "waiting": "solaris-muse/waiting.png",
+    },
+    "kestrel-synth": {
+        "idle": "kestrel-synth/idle.png",
+        "blink": "kestrel-synth/blink.png",
+        "working": "kestrel-synth/working.png",
+        "waiting": "kestrel-synth/waiting.png",
+    },
+    "vesper-automaton": {
+        "idle": "vesper-automaton/idle.png",
+        "blink": "vesper-automaton/blink.png",
+        "working": "vesper-automaton/working.png",
+        "waiting": "vesper-automaton/waiting.png",
+    },
+    "helios-curator": {
+        "idle": "helios-curator/idle.png",
+        "blink": "helios-curator/blink.png",
+        "working": "helios-curator/working.png",
+        "waiting": "helios-curator/waiting.png",
+    },
+    "lyra-nexus": {
+        "idle": "lyra-nexus/idle.png",
+        "blink": "lyra-nexus/blink.png",
+        "working": "lyra-nexus/working.png",
+        "waiting": "lyra-nexus/waiting.png",
+    },
 }
+
+SUPPORTED_SOURCE_EXTS = (".png", ".webp", ".jpg", ".jpeg")
+
+
+def resolve_source_path(source_dir: Path, rel_spec: str) -> Path:
+    candidate = source_dir / rel_spec
+    if candidate.exists():
+        return candidate
+    stem = candidate.with_suffix("")
+    for ext in SUPPORTED_SOURCE_EXTS:
+        alt = Path(f"{stem}{ext}")
+        if alt.exists():
+            return alt
+    # Also support flat <modelId>_<state>.<ext> naming
+    model_part = Path(rel_spec).parent.name
+    state_part = Path(rel_spec).stem
+    if model_part:
+        for ext in SUPPORTED_SOURCE_EXTS:
+            flat = source_dir / f"{model_part}_{state_part}{ext}"
+            if flat.exists():
+                return flat
+    raise FileNotFoundError(f"Missing source image: {candidate}")
 
 
 def load_rgb_float(path: Path) -> np.ndarray:
@@ -145,8 +204,13 @@ def estimate_phase_shift(ref: np.ndarray, mov: np.ndarray) -> Tuple[float, float
 
 def align_and_match_exposure(
     idle: np.ndarray, expr: np.ndarray
-) -> Tuple[np.ndarray, Tuple[float, float]]:
+) -> Tuple[np.ndarray, Tuple[float, float], np.ndarray]:
     dy, dx = estimate_phase_shift(idle, expr)
+    if abs(dy) >= 6.0 or abs(dx) >= 6.0:
+        raise ValueError(
+            f"Expression alignment shift out of bounds (dy={dy:+.2f}, dx={dx:+.2f}); "
+            "expected abs(dy) < 6.0 and abs(dx) < 6.0"
+        )
     if abs(dx) > 0.15 or abs(dy) > 0.15:
         aligned = np.empty_like(expr)
         for ch in range(3):
@@ -161,9 +225,19 @@ def align_and_match_exposure(
     x0, x1 = int(w * 0.34), int(w * 0.66)
     ref_mean = np.mean(idle[y0:y1, x0:x1], axis=(0, 1))
     mov_mean = np.maximum(np.mean(aligned[y0:y1, x0:x1], axis=(0, 1)), 1e-4)
-    gain = np.clip(ref_mean / mov_mean, 0.96, 1.04)
+    raw_gain = ref_mean / mov_mean
+    if np.any(raw_gain < 0.85) or np.any(raw_gain > 1.18):
+        raise ValueError(
+            f"Gross central-face exposure drift detected: raw_gain={raw_gain.round(3).tolist()}"
+        )
+    if np.any(raw_gain < 0.96) or np.any(raw_gain > 1.04):
+        print(
+            f"  WARN: exposure raw_gain={raw_gain.round(3).tolist()} clamped to [0.96, 1.04]",
+            file=sys.stderr,
+        )
+    gain = np.clip(raw_gain, 0.96, 1.04)
     matched = np.clip(aligned * gain[None, None, :], 0.0, 1.0)
-    return matched, (dy, dx)
+    return matched, (dy, dx), gain
 
 
 def make_blend_mask(kind: str, h: int, w: int) -> np.ndarray:
@@ -358,29 +432,59 @@ def save_webp_rgba_lossless(rgba: np.ndarray, out_path: Path) -> int:
     return out_path.stat().st_size
 
 
-def main() -> None:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Compile Command Center 3D depth-displaced portrait WebP assets."
+    )
+    parser.add_argument(
+        "--only",
+        type=str,
+        default="",
+        help="Comma-separated list of model IDs to compile (skips all others).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    args = parse_args(argv)
+    if args.only.strip():
+        selected_ids = [m.strip() for m in args.only.split(",") if m.strip()]
+        unknown = [m for m in selected_ids if m not in MODEL_SOURCES]
+        if unknown:
+            raise ValueError(f"Unknown model IDs in --only: {unknown}")
+        selected_items = [(m, MODEL_SOURCES[m]) for m in selected_ids]
+    else:
+        selected_items = list(MODEL_SOURCES.items())
+
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     blink_mask = make_blend_mask("blink", OUT_SIZE, OUT_SIZE)[..., None]
     expr_mask = make_blend_mask("expression", OUT_SIZE, OUT_SIZE)[..., None]
 
     total_bytes = 0
-    for model_id, mapping in MODEL_SOURCES.items():
+    for model_id, mapping in selected_items:
         model_dir = OUT_ROOT / model_id
         model_dir.mkdir(parents=True, exist_ok=True)
 
-        idle = load_rgb_float(SOURCE_DIR / mapping["idle"])
+        idle = load_rgb_float(resolve_source_path(SOURCE_DIR, mapping["idle"]))
         idle_bytes = save_webp_rgb(idle, model_dir / "idle.webp", quality=90)
 
         expr_sizes = {"idle": idle_bytes}
         shift_logs = []
 
         for key in ("blink", "working", "waiting"):
-            raw_expr = load_rgb_float(SOURCE_DIR / mapping[key])
-            matched, (dy, dx) = align_and_match_exposure(idle, raw_expr)
+            raw_expr = load_rgb_float(resolve_source_path(SOURCE_DIR, mapping[key]))
+            matched, (dy, dx), gain = align_and_match_exposure(idle, raw_expr)
+            assert abs(dy) < 6.0 and abs(dx) < 6.0, (
+                f"{model_id}/{key}: alignment shift out of bounds (dy={dy:+.2f}, dx={dx:+.2f})"
+            )
+            assert np.all((gain >= 0.96) & (gain <= 1.04)), (
+                f"{model_id}/{key}: gain out of [0.96, 1.04]: {gain}"
+            )
             blend = blink_mask if key == "blink" else expr_mask
             composited = np.clip(idle * (1.0 - blend) + matched * blend, 0.0, 1.0)
             expr_sizes[key] = save_webp_rgb(composited, model_dir / f"{key}.webp", quality=90)
-            shift_logs.append(f"{key}(dy={dy:+.2f},dx={dx:+.2f})")
+            g_mean = float(np.mean(gain))
+            shift_logs.append(f"{key}(dy={dy:+.2f},dx={dx:+.2f},g={g_mean:.3f})")
 
         dn_rgba, mask_cov, d_min, d_max = build_depth_normal_map(idle)
         dn_bytes = save_webp_rgba_lossless(dn_rgba, model_dir / "depth_normal.webp")
@@ -401,7 +505,10 @@ def main() -> None:
             + " ".join(shift_logs)
         )
 
-    print(f"\nALL {len(MODEL_SOURCES)} MODELS COMPILED — TOTAL: {total_bytes/1024:.1f}KB ({total_bytes/(1024*1024):.2f} MB)")
+    print(
+        f"\nCOMPILED {len(selected_items)}/{len(MODEL_SOURCES)} MODELS — "
+        f"TOTAL: {total_bytes/1024:.1f}KB ({total_bytes/(1024*1024):.2f} MB)"
+    )
 
 
 if __name__ == "__main__":

@@ -117,6 +117,7 @@ interface RosterRailProps {
   unreadByAgent?: Record<string, number>;
   completedUnreadByAgent?: Record<string, AgentCompletionIndicator>;
   pendingApprovalsByAgent?: Record<string, number>;
+  streamingAgentId?: string | null;
   scheduledRoutines?: number;
   openFeedbackCount?: number;
   unseenCompletedFeedbackCount?: number;
@@ -161,6 +162,7 @@ export const RosterRail = memo(function RosterRail({
   unreadByAgent = {},
   completedUnreadByAgent = {},
   pendingApprovalsByAgent = {},
+  streamingAgentId = null,
   scheduledRoutines = 0,
   openFeedbackCount = 0,
   unseenCompletedFeedbackCount = 0,
@@ -531,6 +533,8 @@ export const RosterRail = memo(function RosterRail({
               <AgentAvatarIcon
                 agent={agent}
                 status={agent.status}
+                activityPhase={streamingAgentId === agent.id ? 'working' : undefined}
+                typing={streamingAgentId === agent.id || agent.status === 'executing'}
                 pendingApprovalsCount={pendingApprovalsByAgent[agent.id] ?? 0}
                 size={28}
                 showBadge
@@ -828,6 +832,8 @@ export const RosterRail = memo(function RosterRail({
                         <AgentAvatarIcon
                           agent={agent}
                           status={agent.status}
+                          activityPhase={streamingAgentId === agent.id ? 'working' : undefined}
+                          typing={streamingAgentId === agent.id || agent.status === 'executing'}
                           pendingApprovalsCount={pendingApprovalsByAgent[agent.id] ?? 0}
                           size={30}
                           showBadge

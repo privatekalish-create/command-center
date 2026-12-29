@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   formatReasoningEffortLabel,
+  isAgentActivityTypingPhase,
   type AgentActivityPhase,
   type AgentApprovalMode,
   type AgentRecord,
@@ -188,6 +189,7 @@ function toSafeAssetUrl(rawUrl: string): string | undefined {
 }
 
 interface StreamingState {
+  agentId?: string | null;
   messageId: string;
   jobId: string;
   phase: AgentActivityPhase;
@@ -502,6 +504,19 @@ export const OperationsConsole = memo(function OperationsConsole({
   }
 
   const setAttachError = (msg: string | null) => composerRef.current?.setError(msg);
+  const activeStreamAgentId = streaming?.agentId ?? activeJob?.agentId ?? null;
+  const streamPhase = streaming?.phase;
+  const isTerminalStream = streaming
+    ? streaming.phase === 'completed' ||
+      streaming.phase === 'limit_reached' ||
+      streaming.phase === 'stopped' ||
+      streaming.phase === 'error'
+    : false;
+  const streamIsTyping = streaming ? isAgentActivityTypingPhase(streaming.phase) : undefined;
+  const streamingSpeaker = streaming
+    ? (agentsById.get(activeStreamAgentId ?? '') ?? agent)
+    : null;
+  const heroFollowsStream = !activeRoom || activeStreamAgentId === agent.id;
   const defaultProviderModelId =
     typeof provider?.config?.model === 'string' && provider.config.model.trim()
       ? provider.config.model.trim()
@@ -704,6 +719,14 @@ export const OperationsConsole = memo(function OperationsConsole({
                 <AgentAvatarIcon
                   agent={agent}
                   status={agent.status}
+                  activityPhase={streaming?.phase}
+                  typing={
+                    isTerminalStream
+                      ? false
+                      : streaming
+                        ? isAgentActivityTypingPhase(streaming.phase)
+                        : undefined
+                  }
                   pendingApprovalsCount={pendingApprovalsByAgent[agent.id] ?? 0}
                   size={32}
                   showBadge
@@ -1467,6 +1490,14 @@ export const OperationsConsole = memo(function OperationsConsole({
             <AgentAvatarIcon
               agent={agent}
               status={agent.status}
+              activityPhase={heroFollowsStream ? streamPhase : undefined}
+              typing={
+                heroFollowsStream
+                  ? isTerminalStream
+                    ? false
+                    : streamIsTyping
+                  : false
+              }
               pendingApprovalsCount={pendingApprovalsByAgent[agent.id] ?? 0}
               size={104}
               showBadge
@@ -1972,27 +2003,31 @@ export const OperationsConsole = memo(function OperationsConsole({
           />
         ))}
 
-        {streaming && (
+        {streaming && streamingSpeaker && (
           <div className="px-1 py-1">
             <div className="flex items-center justify-between gap-2 mb-2 text-[11px]">
               <span className="flex items-center gap-2 font-medium" style={{ color: 'var(--text-primary)' }}>
                 <AgentAvatarIcon
-                  agent={agent}
+                  agent={streamingSpeaker}
                   status={
                     streaming.phase === 'waiting_approval'
                       ? 'awaiting_auth'
                       : streaming.phase === 'error'
                         ? 'offline'
-                        : 'executing'
+                        : isTerminalStream
+                          ? 'idle'
+                          : 'executing'
                   }
+                  activityPhase={streaming.phase}
+                  typing={isTerminalStream ? false : isAgentActivityTypingPhase(streaming.phase)}
                   pendingApprovalsCount={
                     streaming.phase === 'waiting_approval'
-                      ? Math.max(1, pendingApprovalsByAgent[agent.id] ?? 0)
-                      : pendingApprovalsByAgent[agent.id] ?? 0
+                      ? Math.max(1, pendingApprovalsByAgent[streamingSpeaker.id] ?? 0)
+                      : pendingApprovalsByAgent[streamingSpeaker.id] ?? 0
                   }
                   size={22}
                 />
-                <span>{agent.name}</span>
+                <span>{streamingSpeaker.name}</span>
                 {streaming.modelUsed && (
                   <span className="font-mono-tech text-[10px] font-normal" style={{ color: 'var(--text-muted)' }}>
                     {streaming.modelUsed.replace(/^accounts\/[^/]+\/models\//, '')}

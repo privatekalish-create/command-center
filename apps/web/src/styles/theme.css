@@ -336,6 +336,13 @@ select:focus-visible {
   animation: none !important;
 }
 
+[data-avatar-motion="static"] .cc-portrait-typing-bar,
+[data-theme="high-contrast"] .cc-portrait-typing-bar,
+[data-portrait-frozen="true"] .cc-portrait-typing-bar,
+canvas[data-portrait-frozen="true"] ~ .cc-portrait-typing-bar {
+  display: none !important;
+}
+
 [data-avatar-motion="subtle"] .cc-avatar * {
   animation-duration: 3.4s !important;
 }
@@ -484,8 +491,16 @@ select:focus-visible {
   .cc-skeleton,
   .pip-executing,
   .pip-awaiting,
-  .cc-activity-dot {
+  .cc-activity-dot,
+  .cc-avatar,
+  .cc-avatar--typing,
+  .cc-avatar--awaiting_auth,
+  .cc-avatar--waiting_approval,
+  .cc-portrait-typing-bar {
     animation: none !important;
+  }
+  .cc-portrait-typing-bar {
+    display: none !important;
   }
   .cc-hover-surface,
   .cc-interactive-card {
@@ -738,6 +753,14 @@ select:focus-visible {
   background: radial-gradient(circle at 50% 34%, rgba(56, 189, 248, 0.12), rgba(9, 10, 13, 0.9) 76%);
 }
 
+.cc-portrait-3d-clip {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
 .cc-portrait-3d {
   display: block;
   width: 100%;
@@ -746,6 +769,25 @@ select:focus-visible {
   overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
+}
+
+.cc-portrait-typing-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(52, 211, 153, 0.92) 35%,
+    rgba(34, 211, 238, 0.96) 50%,
+    rgba(52, 211, 153, 0.92) 65%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: cc-typing-bar-scan 1.15s linear infinite;
 }
 
 .cc-avatar--idle {
@@ -759,6 +801,11 @@ select:focus-visible {
   color: var(--status-success);
   background: var(--avatar-bg-working);
   box-shadow: var(--ring-success);
+}
+
+.cc-avatar--typing {
+  border-color: var(--status-success);
+  animation: cc-frame-typing 1.4s ease-in-out infinite;
 }
 
 .cc-avatar--awaiting_auth,
@@ -793,6 +840,29 @@ select:focus-visible {
   outline: none;
   border-color: var(--accent-primary);
   box-shadow: var(--focus-ring);
+}
+
+@keyframes cc-frame-typing {
+  0%, 100% {
+    box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.42), 0 0 6px 1px rgba(16, 185, 129, 0.24);
+  }
+  50% {
+    box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.75), 0 0 8px 2px rgba(52, 211, 153, 0.36);
+  }
+}
+
+@keyframes cc-typing-bar-scan {
+  0% {
+    background-position: 100% 0;
+    opacity: 0.75;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    background-position: -100% 0;
+    opacity: 0.75;
+  }
 }
 
 @keyframes cc-frame-alert {

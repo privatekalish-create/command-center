@@ -12,6 +12,7 @@ const MAX_RENDER_SIZE = 512;
 const MIN_RENDER_SIZE = 48;
 const INITIAL_GL_SIZE = 256;
 const SUBTLE_MIN_FRAME_MS = 50; // <= 20fps in 'subtle' mode
+const FALLBACK_MIN_FRAME_MS = 42; // ~24fps in 2D fallback mode
 const MAX_DELTA_SECONDS = 0.08;
 
 const PLANE_SIZE = 1.26;
@@ -40,6 +41,7 @@ interface LoadedPortraitAsset {
 interface SmoothState {
   workBlend: number;
   waitBlend: number;
+  typingWeight: number;
   leanZ: number;
   liftY: number;
   rimIntensity: number;
@@ -64,6 +66,7 @@ interface PortraitSlot {
   modelId: Portrait3dModelId;
   loadedModelId: Portrait3dModelId | null;
   state: Portrait3dState;
+  typing: boolean | undefined;
   offline: boolean;
   freeze: boolean;
   orbitYaw: number;
@@ -92,6 +95,8 @@ uniform float uHeadPitch;
 uniform float uHeadRoll;
 uniform float uLeanZ;
 uniform float uLiftY;
+uniform float uTypingWeight;
+uniform float uTypingPhase;
 
 varying vec2 vUv;
 varying vec3 vWorldPos;
@@ -148,6 +153,16 @@ void main() {
   // Gentle organic breathing expansion on chest/shoulders
   pos.y += uBreath * 0.0085 * torsoWeight;
   pos.z += uBreath * 0.0120 * torsoWeight;
+
+  // Alternating L/R shoulder/clavicle typing cadence during active generation
+  float shoulderSide = clamp((uv.x - 0.5) * 3.0, -1.0, 1.0);
+  float leftShoulder = max(-shoulderSide, 0.0);
+  float rightShoulder = max(shoulderSide, 0.0);
+  float leftLift = sin(uTypingPhase) * 0.011 * leftShoulder;
+  float rightLift = sin(uTypingPhase + 2.35) * 0.011 * rightShoulder;
+  float chestPulse = sin(uTypingPhase * 2.0 + 0.6) * 0.006;
+  pos.y += (leftLift + rightLift + chestPulse) * torsoWeight * uTypingWeight;
+  pos.z += (abs(leftLift) + abs(rightLift)) * 0.65 * torsoWeight * uTypingWeight;
 
   // Head & neck 3D rotation around cervical pivot (positive pitch tilts nose UP)
   float rotW = 0.22 * torsoWeight + 1.0 * headWeight;
@@ -265,16 +280,18 @@ void main() {
   // Directional state rim light along bust silhouette
   vec3 Lrim = normalize(uRimDir);
   float rimMask = max(dot(N, Lrim), 0.0) * 0.65 + 0.35;
-  col += uRimColor * uRimIntensity * fresnel * rimMask;
+  float broadFresnel = pow(1.0 - ndotv, 1.85) * mask;
+  col += uRimColor * uRimIntensity * max(fresnel, broadFresnel * 0.72) * rimMask;
 
-  // Soft console screen reflection bounce from lower-front during working state
-  vec3 Lscreen = normalize(vec3(0.0, -0.58, 0.82));
-  float screenFace = max(dot(N, Lscreen), 0.0) * mask * smoothstep(0.20, 0.55, vUv.y);
-  col += vec3(0.16, 0.92, 0.78) * uScreenBounce * screenFace;
+  // Modulated cyan-emerald console screen reflection bounce across lower-front face & collar
+  vec3 Lscreen = normalize(vec3(0.0, -0.52, 0.85));
+  float collarFaceBand = smoothstep(0.05, 0.24, vUv.y) * (1.0 - 0.35 * smoothstep(0.56, 0.82, vUv.y));
+  float screenFace = (0.32 + 0.68 * max(dot(N, Lscreen), 0.0)) * mask * collarFaceBand;
+  col += vec3(0.18, 0.92, 0.82) * uScreenBounce * screenFace;
 
   // Subtle atmospheric studio rim wash behind foreground silhouette for waiting/working clarity
-  float halo = (1.0 - mask) * smoothstep(0.0, 0.85, uRimIntensity) * 0.06;
-  col += uRimColor * halo * smoothstep(0.15, 0.65, 1.0 - length(vUv - vec2(0.5, 0.45)) * 1.45);
+  float halo = (1.0 - mask) * smoothstep(0.0, 0.85, uRimIntensity) * 0.09;
+  col += uRimColor * halo * smoothstep(0.12, 0.68, 1.0 - length(vUv - vec2(0.5, 0.45)) * 1.45);
 
   // Offline desaturation
   if (uDesat > 0.001) {
@@ -326,11 +343,22 @@ export function getEffectivePortrait3dMotionMode(): Portrait3dMotionMode {
   return readAvatarMotionMode();
 }
 
+function isSlotTyping(slot: PortraitSlot): boolean {
+  return (
+    !slot.freeze &&
+    !slot.offline &&
+    slot.state === 'working' &&
+    (slot.typing ?? true)
+  );
+}
+
 function syncSlotAttributes(slot: PortraitSlot, isFrozen: boolean, fallback2d: boolean): void {
   const { canvas } = slot;
   canvas.setAttribute('data-portrait-3d', 'true');
   canvas.setAttribute('data-portrait-model', slot.modelId);
   canvas.setAttribute('data-portrait-state', slot.state);
+  canvas.dataset.portraitTyping =
+    !isFrozen && isSlotTyping(slot) ? 'true' : 'false';
   canvas.setAttribute('data-portrait-offline', slot.offline ? 'true' : 'false');
   canvas.setAttribute('data-portrait-frozen', isFrozen ? 'true' : 'false');
   if (fallback2d) {
@@ -443,8 +471,10 @@ export class Portrait3dRenderer {
   private fallbackImgPromises = new Map<string, Promise<HTMLImageElement>>();
 
   private rafId: number | null = null;
+  private fallbackRafId: number | null = null;
   private lastTickMs = 0;
   private lastSubtleRenderMs = 0;
+  private lastFallbackRenderMs = 0;
   private startTimeMs = 0;
 
   private docHidden = readDocumentHidden();
@@ -458,15 +488,74 @@ export class Portrait3dRenderer {
 
   private constructor() {}
 
+  private slotUses2dFallback(slot: PortraitSlot): boolean {
+    return this.webglUnavailable || this.contextLost || slot.loadFailed;
+  }
+
+  private slotNeedsFallbackLoop(slot: PortraitSlot): boolean {
+    return (
+      this.slotUses2dFallback(slot) &&
+      !this.isSlotFrozen(slot) &&
+      !slot.offline &&
+      slot.isVisible &&
+      !this.docHidden &&
+      (slot.state === 'working' ||
+        slot.state === 'waiting_approval' ||
+        isSlotTyping(slot))
+    );
+  }
+
+  private stopFallbackTick(): void {
+    if (this.fallbackRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.fallbackRafId);
+      this.fallbackRafId = null;
+    }
+  }
+
+  private scheduleFallbackTick(): void {
+    if (this.fallbackRafId !== null || this.docHidden) return;
+    if (typeof requestAnimationFrame !== 'function') return;
+    for (const slot of this.slots.values()) {
+      if (this.slotNeedsFallbackLoop(slot)) {
+        this.fallbackRafId = requestAnimationFrame(this.onFallbackFrame);
+        return;
+      }
+    }
+  }
+
+  private syncFallbackSlots(redrawAll = false): void {
+    let anyNeedsLoop = false;
+    for (const slot of this.slots.values()) {
+      if (!this.slotUses2dFallback(slot)) continue;
+      if (redrawAll || slot.dirty) {
+        slot.dirty = false;
+        const dims = computeTargetDimensions(slot.canvas);
+        this.draw2dBustFallback(slot, dims.width, dims.height);
+      }
+      if (this.slotNeedsFallbackLoop(slot)) {
+        anyNeedsLoop = true;
+      }
+    }
+    if (anyNeedsLoop) {
+      this.scheduleFallbackTick();
+    } else {
+      this.stopFallbackTick();
+    }
+  }
+
   private onVisibilityChange = (): void => {
     this.docHidden = readDocumentHidden();
     if (!this.docHidden) {
       this.lastTickMs = performance.now();
       this.markAllSlotsDirty();
       this.scheduleTick();
-    } else if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+      this.syncFallbackSlots(true);
+    } else {
+      if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      this.stopFallbackTick();
     }
   };
 
@@ -474,6 +563,7 @@ export class Portrait3dRenderer {
     this.reducedMotion = ev.matches;
     this.markAllSlotsDirty();
     this.scheduleTick();
+    this.syncFallbackSlots(true);
   };
 
   private attachGlobalListeners(): void {
@@ -499,6 +589,7 @@ export class Portrait3dRenderer {
           this.motionMode = nextMode;
           this.markAllSlotsDirty();
           this.scheduleTick();
+          this.syncFallbackSlots(true);
         }
       });
       this.attrObserver.observe(document.documentElement, {
@@ -525,7 +616,10 @@ export class Portrait3dRenderer {
               }
             }
           }
-          if (wokeAny) this.scheduleTick();
+          if (wokeAny) {
+            this.scheduleTick();
+          }
+          this.syncFallbackSlots(false);
         },
         { threshold: 0.01 },
       );
@@ -573,11 +667,31 @@ export class Portrait3dRenderer {
     };
   }
 
+  private getFallbackImageSync(slot: PortraitSlot): HTMLImageElement | null {
+    const meta = getPortrait3dModelMeta(slot.modelId);
+    const cachedAsset = this.assetCache.get(slot.modelId);
+    if (cachedAsset) {
+      return slot.state === 'working'
+        ? cachedAsset.images.working
+        : slot.state === 'waiting_approval'
+          ? cachedAsset.images.waiting
+          : cachedAsset.images.idle;
+    }
+    const url =
+      slot.state === 'working'
+        ? meta.assets.workingUrl
+        : slot.state === 'waiting_approval'
+          ? meta.assets.waitingUrl
+          : meta.assets.idleUrl;
+    return this.fallbackImgCache.get(url) ?? null;
+  }
+
   private paint2dFallbackCanvas(
     slot: PortraitSlot,
     width: number,
     height: number,
     img: HTMLImageElement | null,
+    elapsedSec = 0,
   ): void {
     const ctx = slot.ctx2d;
     if (!ctx) return;
@@ -585,6 +699,52 @@ export class Portrait3dRenderer {
     if (slot.canvas.width !== width || slot.canvas.height !== height) {
       slot.canvas.width = width;
       slot.canvas.height = height;
+    }
+
+    const isFrozen = this.isSlotFrozen(slot);
+    const typing = isSlotTyping(slot);
+    const effectiveMotion: Portrait3dMotionMode = this.reducedMotion
+      ? 'static'
+      : this.motionMode;
+    const motionScale = effectiveMotion === 'subtle' ? 0.55 : 1.0;
+    const animating =
+      !isFrozen &&
+      !slot.offline &&
+      (slot.state === 'working' ||
+        slot.state === 'waiting_approval' ||
+        typing);
+
+    const t = elapsedSec + slot.phaseOffset;
+    let bobX = 0;
+    let bobY = 0;
+    let tiltRad = 0;
+
+    if (animating) {
+      const maxBobPx = Math.min(1.2, width * 0.008) * motionScale;
+      if (typing) {
+        const burstEnv = 0.55 + 0.45 * Math.sin(t * 2.1);
+        bobX = Math.sin(t * 2.4) * maxBobPx * 0.85;
+        bobY = Math.sin(t * 11.5) * maxBobPx * burstEnv;
+        tiltRad =
+          clamp(
+            (Math.sin(t * 5.2) * 0.85 + Math.sin(t * 2.4) * 0.45) * motionScale,
+            -1.4,
+            1.4,
+          ) *
+          (Math.PI / 180);
+      } else if (slot.state === 'working') {
+        bobX = Math.sin(t * 1.8) * maxBobPx * 0.5;
+        bobY = Math.sin(t * 2.6) * maxBobPx * 0.5;
+        tiltRad =
+          clamp(Math.sin(t * 1.5) * 0.6 * motionScale, -1.4, 1.4) *
+          (Math.PI / 180);
+      } else if (slot.state === 'waiting_approval') {
+        bobX = Math.sin(t * 1.7) * maxBobPx * 0.45;
+        bobY = -Math.abs(Math.sin(t * 2.2)) * maxBobPx * 0.55;
+        tiltRad =
+          clamp((0.7 + Math.sin(t * 1.55) * 0.4) * motionScale, -1.4, 1.4) *
+          (Math.PI / 180);
+      }
     }
 
     const meta = getPortrait3dModelMeta(slot.modelId);
@@ -600,11 +760,23 @@ export class Portrait3dRenderer {
 
     if (img && img.complete && img.naturalWidth > 0) {
       ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, width, height);
+      ctx.clip();
       if (slot.offline) {
         ctx.filter = 'grayscale(0.75) brightness(0.84)';
       }
       ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(img, 0, 0, width, height);
+      if (animating) {
+        const overscan = 1.04;
+        const drawW = width * overscan;
+        const drawH = height * overscan;
+        ctx.translate(width * 0.5 + bobX, height * 0.5 + bobY);
+        ctx.rotate(tiltRad);
+        ctx.drawImage(img, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
+      } else {
+        ctx.drawImage(img, 0, 0, width, height);
+      }
       ctx.restore();
     } else {
       const bg = ctx.createRadialGradient(
@@ -621,9 +793,27 @@ export class Portrait3dRenderer {
       ctx.fillRect(0, 0, width, height);
     }
 
+    // Pulsing cyan-emerald console screen-bounce overlay during typing
+    if (typing && !isFrozen) {
+      const pulse = 0.5 + 0.5 * Math.sin(t * 8.4);
+      const bounceAlpha = (0.14 + 0.14 * pulse) * motionScale;
+      const bounceGrad = ctx.createLinearGradient(0, height, 0, height * 0.32);
+      bounceGrad.addColorStop(0, `rgba(46, 235, 209, ${bounceAlpha.toFixed(3)})`);
+      bounceGrad.addColorStop(1, 'rgba(46, 235, 209, 0)');
+      ctx.fillStyle = bounceGrad;
+      ctx.fillRect(0, height * 0.32, width, height * 0.68);
+    }
+
     // Subtle state-reactive edge rim gradient matching 3D shader feel
+    const rimPulse =
+      animating && typing
+        ? Math.round((48 + 32 * (0.5 + 0.5 * Math.sin(t * 5.2))) * motionScale + 16)
+        : animating && slot.state === 'waiting_approval'
+          ? Math.round((48 + 36 * (0.5 + 0.5 * Math.sin(t * 4.8))) * motionScale + 16)
+          : 64;
+    const rimAlphaHex = clamp(rimPulse, 24, 128).toString(16).padStart(2, '0');
     const rimGrad = ctx.createLinearGradient(0, 0, width, height);
-    rimGrad.addColorStop(0, `${rimHex}40`);
+    rimGrad.addColorStop(0, `${rimHex}${rimAlphaHex}`);
     rimGrad.addColorStop(0.5, 'rgba(0,0,0,0)');
     rimGrad.addColorStop(1, `${rimHex}28`);
     ctx.strokeStyle = rimGrad;
@@ -631,11 +821,16 @@ export class Portrait3dRenderer {
     ctx.strokeRect(0, 0, width, height);
 
     slot.ready = true;
-    syncSlotAttributes(slot, this.isSlotFrozen(slot), true);
+    syncSlotAttributes(slot, isFrozen, true);
   }
 
   private draw2dBustFallback(slot: PortraitSlot, width: number, height: number): void {
     const meta = getPortrait3dModelMeta(slot.modelId);
+    const elapsedSec =
+      this.startTimeMs > 0 && typeof performance !== 'undefined'
+        ? (performance.now() - this.startTimeMs) / 1000
+        : 0;
+
     const cachedAsset = this.assetCache.get(slot.modelId);
     if (cachedAsset) {
       const img =
@@ -644,7 +839,10 @@ export class Portrait3dRenderer {
           : slot.state === 'waiting_approval'
             ? cachedAsset.images.waiting
             : cachedAsset.images.idle;
-      this.paint2dFallbackCanvas(slot, width, height, img);
+      this.paint2dFallbackCanvas(slot, width, height, img, elapsedSec);
+      if (this.slotNeedsFallbackLoop(slot)) {
+        this.scheduleFallbackTick();
+      }
       return;
     }
 
@@ -657,12 +855,18 @@ export class Portrait3dRenderer {
 
     const cachedImg = this.fallbackImgCache.get(url);
     if (cachedImg) {
-      this.paint2dFallbackCanvas(slot, width, height, cachedImg);
+      this.paint2dFallbackCanvas(slot, width, height, cachedImg, elapsedSec);
+      if (this.slotNeedsFallbackLoop(slot)) {
+        this.scheduleFallbackTick();
+      }
       return;
     }
 
     // Paint obsidian backdrop immediately so ready/fallback attributes are valid right away
-    this.paint2dFallbackCanvas(slot, width, height, null);
+    this.paint2dFallbackCanvas(slot, width, height, null, elapsedSec);
+    if (this.slotNeedsFallbackLoop(slot)) {
+      this.scheduleFallbackTick();
+    }
 
     let promise = this.fallbackImgPromises.get(url);
     if (!promise) {
@@ -684,12 +888,55 @@ export class Portrait3dRenderer {
         const current = this.slots.get(slot.slotId);
         if (!current || current.loadToken !== token) return;
         const dims = computeTargetDimensions(current.canvas);
-        this.paint2dFallbackCanvas(current, dims.width, dims.height, img);
+        const nowSec =
+          this.startTimeMs > 0 && typeof performance !== 'undefined'
+            ? (performance.now() - this.startTimeMs) / 1000
+            : 0;
+        this.paint2dFallbackCanvas(current, dims.width, dims.height, img, nowSec);
+        if (this.slotNeedsFallbackLoop(current)) {
+          this.scheduleFallbackTick();
+        }
       })
       .catch(() => {
         // Obsidian backdrop already drawn safely
       });
   }
+
+  private onFallbackFrame = (nowMs: number): void => {
+    this.fallbackRafId = null;
+    if (this.slots.size === 0 || this.docHidden) {
+      return;
+    }
+
+    const effectiveMotion: Portrait3dMotionMode = this.reducedMotion
+      ? 'static'
+      : this.motionMode;
+    const minFrameMs =
+      effectiveMotion === 'subtle' ? SUBTLE_MIN_FRAME_MS : FALLBACK_MIN_FRAME_MS;
+
+    if (nowMs - this.lastFallbackRenderMs < minFrameMs) {
+      this.scheduleFallbackTick();
+      return;
+    }
+    this.lastFallbackRenderMs = nowMs;
+    if (this.startTimeMs <= 0) {
+      this.startTimeMs = nowMs;
+    }
+    const elapsedSec = (nowMs - this.startTimeMs) / 1000;
+
+    let anyNeedsLoop = false;
+    for (const slot of this.slots.values()) {
+      if (!this.slotNeedsFallbackLoop(slot)) continue;
+      anyNeedsLoop = true;
+      const dims = computeTargetDimensions(slot.canvas);
+      const img = this.getFallbackImageSync(slot);
+      this.paint2dFallbackCanvas(slot, dims.width, dims.height, img, elapsedSec);
+    }
+
+    if (anyNeedsLoop) {
+      this.scheduleFallbackTick();
+    }
+  };
 
   private onWebGlContextLost = (ev: Event): void => {
     ev.preventDefault();
@@ -706,6 +953,7 @@ export class Portrait3dRenderer {
 
   private onWebGlContextRestored = (): void => {
     this.contextLost = false;
+    this.stopFallbackTick();
     if (this.glRenderer) {
       for (const slot of this.slots.values()) {
         slot.snapshotCanvas = null;
@@ -863,6 +1111,7 @@ export class Portrait3dRenderer {
       return {
         workBlend: 0,
         waitBlend: 0,
+        typingWeight: 0,
         leanZ: -0.015,
         liftY: -0.008,
         rimIntensity: 0.14,
@@ -878,6 +1127,7 @@ export class Portrait3dRenderer {
       return {
         workBlend: 0,
         waitBlend: 1,
+        typingWeight: 0,
         leanZ: 0.032,
         liftY: 0.014,
         rimIntensity: 0.78,
@@ -890,13 +1140,28 @@ export class Portrait3dRenderer {
 
     if (slot.state === 'working') {
       const [r, g, b] = hexToRgbLinear('#10b981');
+      if (isSlotTyping(slot)) {
+        return {
+          workBlend: 1,
+          waitBlend: 0,
+          typingWeight: 1,
+          leanZ: 0.064,
+          liftY: -0.012,
+          rimIntensity: 0.68,
+          screenBounce: 0.14,
+          rimR: r,
+          rimG: g,
+          rimB: b,
+        };
+      }
       return {
         workBlend: 1,
         waitBlend: 0,
-        leanZ: 0.055,
-        liftY: -0.01,
-        rimIntensity: 0.62,
-        screenBounce: 0.11,
+        typingWeight: 0,
+        leanZ: 0.042,
+        liftY: -0.006,
+        rimIntensity: 0.44,
+        screenBounce: 0.05,
         rimR: r,
         rimG: g,
         rimB: b,
@@ -907,6 +1172,7 @@ export class Portrait3dRenderer {
     return {
       workBlend: 0,
       waitBlend: 0,
+      typingWeight: 0,
       leanZ: 0,
       liftY: 0,
       rimIntensity: 0.22,
@@ -946,6 +1212,8 @@ export class Portrait3dRenderer {
         uHeadRoll: { value: 0 },
         uLeanZ: { value: target.leanZ },
         uLiftY: { value: target.liftY },
+        uTypingWeight: { value: target.typingWeight },
+        uTypingPhase: { value: 0 },
         uWorkBlend: { value: target.workBlend },
         uWaitBlend: { value: target.waitBlend },
         uBlinkWeight: { value: 0 },
@@ -1049,9 +1317,10 @@ export class Portrait3dRenderer {
     if (isFrozen) {
       slot.smooth = { ...target };
     } else {
-      const k = 1 - Math.exp(-dt * 7.5);
+      const k = 1 - Math.exp(-dt * 8.5);
       slot.smooth.workBlend += (target.workBlend - slot.smooth.workBlend) * k;
       slot.smooth.waitBlend += (target.waitBlend - slot.smooth.waitBlend) * k;
+      slot.smooth.typingWeight += (target.typingWeight - slot.smooth.typingWeight) * k;
       slot.smooth.leanZ += (target.leanZ - slot.smooth.leanZ) * k;
       slot.smooth.liftY += (target.liftY - slot.smooth.liftY) * k;
       slot.smooth.rimIntensity += (target.rimIntensity - slot.smooth.rimIntensity) * k;
@@ -1061,52 +1330,112 @@ export class Portrait3dRenderer {
       slot.smooth.rimB += (target.rimB - slot.smooth.rimB) * k;
     }
 
+    const typing = isSlotTyping(slot);
     const t = isFrozen ? 0.65 : elapsedSec + slot.phaseOffset;
-    const breath = isFrozen ? 0 : Math.sin(t * 1.55) * motionScale;
+    const breath = isFrozen ? 0 : Math.sin(t * 1.35) * 0.55 * motionScale;
 
-    let headYaw = 0;
-    let headPitch = 0;
-    let headRoll = 0;
-    let rimPulse = 0;
-    let bouncePulse = 0;
+    // Calm idle pose: gentle breathing + tight head drift
+    const idleYaw = isFrozen
+      ? 0
+      : clamp(
+          (Math.sin(t * 0.85) * 0.007 + Math.sin(t * 1.9) * 0.003) * motionScale,
+          -0.01,
+          0.01,
+        );
+    const idlePitch = isFrozen
+      ? 0
+      : clamp(Math.sin(t * 1.15) * 0.0055 * motionScale, -0.006, 0.006);
+    const idleRoll = isFrozen ? 0 : Math.sin(t * 0.7) * 0.004 * motionScale;
+
+    // Waiting approval pose
+    const waitPitch =
+      0.062 + (isFrozen ? 0 : Math.sin(t * 2.2) * 0.016 * motionScale);
+    const waitRoll =
+      0.044 + (isFrozen ? 0 : Math.sin(t * 1.55) * 0.02 * motionScale);
+    const waitYaw = isFrozen
+      ? 0.02
+      : Math.sin(t * 1.75) * 0.052 * motionScale;
+
+    // Active typing pose: forward console-focus tilt, keystroke micro-nod, screen-reading scan
+    const burstEnv = 0.55 + 0.45 * Math.sin(t * 2.1);
+    const microNod = Math.sin(t * 11.5) * 0.014 * burstEnv * motionScale;
+    const typingPitch =
+      -0.078 + (isFrozen ? 0 : microNod + Math.sin(t * 2.8) * 0.006 * motionScale);
+    const typingYaw = isFrozen
+      ? -0.03
+      : (Math.sin(t * 2.4) * 0.072 + Math.sin(t * 5.2) * 0.022) * motionScale;
+    const typingRoll = isFrozen
+      ? -0.012
+      : Math.sin(t * 1.45) * 0.018 * motionScale;
+
+    // Non-typing working pose (when typing=false is explicitly passed)
+    const calmWorkPitch =
+      -0.048 + (isFrozen ? 0 : Math.sin(t * 2.1) * 0.008 * motionScale);
+    const calmWorkYaw = isFrozen
+      ? -0.02
+      : Math.sin(t * 1.6) * 0.032 * motionScale;
+    const calmWorkRoll = isFrozen
+      ? -0.008
+      : Math.sin(t * 1.1) * 0.01 * motionScale;
+
+    const tMix = clamp(slot.smooth.typingWeight, 0, 1);
+    const workYaw = calmWorkYaw + (typingYaw - calmWorkYaw) * tMix;
+    const workPitch = calmWorkPitch + (typingPitch - calmWorkPitch) * tMix;
+    const workRoll = calmWorkRoll + (typingRoll - calmWorkRoll) * tMix;
+
+    const workW = clamp(slot.smooth.workBlend, 0, 1);
+    const waitW = clamp(slot.smooth.waitBlend, 0, 1);
+    const idleW = clamp(1 - workW - waitW, 0, 1);
+    const offlineW = slot.offline ? 1 : 0;
+
+    const headYaw = clamp(
+      (idleYaw * idleW + workYaw * workW + waitYaw * waitW) * (1 - offlineW),
+      -0.11,
+      0.11,
+    );
+    const headPitch = clamp(
+      (idlePitch * idleW + workPitch * workW + waitPitch * waitW) *
+        (1 - offlineW) +
+        -0.025 * offlineW,
+      -0.1,
+      0.1,
+    );
+    const headRoll =
+      (idleRoll * idleW + workRoll * workW + waitRoll * waitW) * (1 - offlineW);
+
+    const rimPulse = isFrozen
+      ? typing
+        ? 0.08
+        : slot.state === 'waiting_approval' && !slot.offline
+          ? 0.14
+          : 0
+      : Math.sin(t * 5.2) * 0.24 * motionScale * tMix +
+        (0.5 + 0.5 * Math.sin(t * 4.8)) * 0.34 * motionScale * waitW;
+    const bouncePulse = isFrozen
+      ? 0
+      : (0.5 + 0.5 * Math.sin(t * 8.4)) * 0.09 * motionScale * tMix;
+
     let rimDirX = -0.62;
     let rimDirY = 0.52;
     let rimDirZ = 0.58;
     let exposure = 1.0;
 
     if (slot.offline) {
-      headPitch = -0.025;
       exposure = 0.88;
+      (u.uKeyTint.value as THREE.Color).setRGB(1.0, 1.0, 1.0);
     } else if (slot.state === 'waiting_approval') {
-      headPitch = 0.062 + (isFrozen ? 0 : Math.sin(t * 2.2) * 0.016 * motionScale);
-      headRoll = 0.044 + (isFrozen ? 0 : Math.sin(t * 1.55) * 0.02 * motionScale);
-      headYaw = isFrozen ? 0.02 : Math.sin(t * 1.75) * 0.052 * motionScale;
-      rimPulse = isFrozen ? 0.14 : (0.5 + 0.5 * Math.sin(t * 4.8)) * 0.34;
       rimDirX = 0.55;
       rimDirY = 0.58;
       rimDirZ = 0.6;
       exposure = 1.03;
       (u.uKeyTint.value as THREE.Color).setRGB(1.02, 0.99, 0.94);
     } else if (slot.state === 'working') {
-      headPitch = -0.068 + (isFrozen ? 0 : Math.sin(t * 3.1) * 0.018 * motionScale);
-      headYaw = isFrozen
-        ? -0.03
-        : (Math.sin(t * 2.15) * 0.068 + Math.sin(t * 4.6) * 0.024) * motionScale;
-      headRoll = isFrozen ? -0.012 : Math.sin(t * 1.45) * 0.015 * motionScale;
-      rimPulse = isFrozen ? 0.08 : Math.sin(t * 4.4) * 0.2;
-      bouncePulse = isFrozen ? 0 : Math.sin(t * 6.3) * 0.05;
       rimDirX = -0.6;
       rimDirY = 0.48;
       rimDirZ = 0.64;
       exposure = 1.01;
       (u.uKeyTint.value as THREE.Color).setRGB(0.97, 1.0, 1.02);
     } else {
-      // idle
-      headYaw = isFrozen
-        ? 0
-        : (Math.sin(t * 0.85) * 0.042 + Math.sin(t * 1.9) * 0.014) * motionScale;
-      headPitch = isFrozen ? 0 : Math.sin(t * 1.15) * 0.022 * motionScale;
-      headRoll = isFrozen ? 0 : Math.sin(t * 0.7) * 0.012 * motionScale;
       exposure = 1.0;
       (u.uKeyTint.value as THREE.Color).setRGB(1.0, 1.0, 1.0);
     }
@@ -1117,8 +1446,10 @@ export class Portrait3dRenderer {
     u.uHeadYaw.value = headYaw;
     u.uHeadPitch.value = headPitch;
     u.uHeadRoll.value = headRoll;
-    u.uLeanZ.value = slot.smooth.leanZ;
-    u.uLiftY.value = slot.smooth.liftY;
+    u.uLeanZ.value = clamp(slot.smooth.leanZ, -0.068, 0.068);
+    u.uLiftY.value = clamp(slot.smooth.liftY, -0.018, 0.018);
+    u.uTypingWeight.value = isFrozen ? 0 : clamp(tMix * motionScale, 0, 1);
+    u.uTypingPhase.value = isFrozen ? 0 : t * 9.5;
     u.uWorkBlend.value = slot.smooth.workBlend;
     u.uWaitBlend.value = slot.smooth.waitBlend;
     u.uBlinkWeight.value = blinkWeight;
@@ -1193,6 +1524,7 @@ export class Portrait3dRenderer {
       modelId: options.modelId,
       loadedModelId: null,
       state: options.state,
+      typing: options.typing,
       offline: Boolean(options.offline),
       freeze: Boolean(options.freeze),
       orbitYaw: options.orbitYaw ?? DEFAULT_ORBIT_YAW,
@@ -1205,6 +1537,13 @@ export class Portrait3dRenderer {
       smooth: {
         workBlend: options.state === 'working' ? 1 : 0,
         waitBlend: options.state === 'waiting_approval' ? 1 : 0,
+        typingWeight:
+          !options.freeze &&
+          !options.offline &&
+          options.state === 'working' &&
+          (options.typing ?? true)
+            ? 1
+            : 0,
         leanZ: 0,
         liftY: 0,
         rimIntensity: 0.22,
@@ -1263,6 +1602,10 @@ export class Portrait3dRenderer {
       slot.state = patch.state;
       changed = true;
     }
+    if ('typing' in patch && patch.typing !== slot.typing) {
+      slot.typing = patch.typing;
+      changed = true;
+    }
     if (patch.offline !== undefined && Boolean(patch.offline) !== slot.offline) {
       slot.offline = Boolean(patch.offline);
       changed = true;
@@ -1304,6 +1647,9 @@ export class Portrait3dRenderer {
     if (this.webglUnavailable || this.contextLost || slot.loadFailed) {
       const dims = computeTargetDimensions(slot.canvas);
       this.draw2dBustFallback(slot, dims.width, dims.height);
+      if (!this.slotNeedsFallbackLoop(slot)) {
+        this.syncFallbackSlots(false);
+      }
       return;
     }
 
@@ -1350,10 +1696,21 @@ export class Portrait3dRenderer {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    let anyNeedsFallback = false;
+    for (const remaining of this.slots.values()) {
+      if (this.slotNeedsFallbackLoop(remaining)) {
+        anyNeedsFallback = true;
+        break;
+      }
+    }
+    if (!anyNeedsFallback) {
+      this.stopFallbackTick();
+    }
     this.detachGlobalListenersIfIdle();
   }
 
   public disposeAll(): void {
+    this.stopFallbackTick();
     for (const slotId of Array.from(this.slots.keys())) {
       this.unregisterSlot(slotId);
     }
@@ -1461,7 +1818,7 @@ export class Portrait3dRenderer {
       const { width, height } = computeTargetDimensions(slot.canvas);
 
       if (frozen) {
-        const snapKey = `${slot.modelId}|${slot.state}|${slot.offline ? 1 : 0}|${slot.orbitYaw.toFixed(3)}|${slot.orbitPitch.toFixed(3)}|${width}x${height}`;
+        const snapKey = `${slot.modelId}|${slot.state}|${isSlotTyping(slot) ? 1 : 0}|${slot.offline ? 1 : 0}|${slot.orbitYaw.toFixed(3)}|${slot.orbitPitch.toFixed(3)}|${width}x${height}`;
         if (slot.snapshotCanvas && slot.snapshotKey === snapKey && !slot.dirty) {
           continue;
         }

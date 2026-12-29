@@ -647,7 +647,7 @@ export const OperationsConsole = memo(function OperationsConsole({
 
   return (
     <main
-      className="relative flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col"
+      className="cc-console-shell relative flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col"
       style={{ backgroundColor: hasBackground ? 'transparent' : 'var(--bg-base)' }}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -1085,7 +1085,7 @@ export const OperationsConsole = memo(function OperationsConsole({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 flex-wrap">
+        <div className="flex items-center gap-1 flex-wrap">
           {!activeRoom && sessionSnapshot && (() => {
             const u = sessionSnapshot.contextUsage;
             const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k` : String(n));
@@ -1103,7 +1103,7 @@ export const OperationsConsole = memo(function OperationsConsole({
                   data-testid="context-usage-meter"
                   onClick={() => onOpenSessionHistory?.()}
                   title={`Context: ${u.usageSource === 'provider' ? '' : '~'}${u.currentTokens.toLocaleString()} / ${u.thresholdTokens.toLocaleString()} threshold / ${u.maxContextTokens.toLocaleString()} max (${u.usageSource === 'provider' ? 'Exact Provider Telemetry' : 'Estimated'} · ${u.policySource}). Click for Session History.`}
-                  className="inline-flex items-center gap-1.5 px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer hover:brightness-115"
+                  className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[9.5px] whitespace-nowrap cursor-pointer hover:brightness-115"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     backgroundColor: 'var(--bg-elevated)',
@@ -1135,7 +1135,7 @@ export const OperationsConsole = memo(function OperationsConsole({
                         .catch((err) => setAttachError(err instanceof Error ? err.message : String(err)))
                         .finally(() => setSessionBusy(null));
                     }}
-                    className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115 disabled:opacity-40"
+                    className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider whitespace-nowrap cursor-pointer hover:brightness-115 disabled:opacity-40"
                     style={{
                       borderColor: 'var(--border-subtle)',
                       backgroundColor: 'var(--bg-elevated)',
@@ -1161,7 +1161,7 @@ export const OperationsConsole = memo(function OperationsConsole({
                         setFreshMenuOpen((v) => !v);
                         setConfirmDeleteActive(false);
                       }}
-                      className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115 disabled:opacity-40"
+                      className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider whitespace-nowrap cursor-pointer hover:brightness-115 disabled:opacity-40"
                       style={{
                         borderColor: freshMenuOpen ? 'var(--accent-primary)' : 'var(--border-subtle)',
                         backgroundColor: 'var(--bg-elevated)',
@@ -1313,7 +1313,7 @@ export const OperationsConsole = memo(function OperationsConsole({
                 type="button"
                 onClick={() => onJumpToTab('soul')}
                 title="Edit agent Persona"
-                className="flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
+                className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider whitespace-nowrap cursor-pointer hover:brightness-115"
                 style={{
                   borderColor: 'var(--border-subtle)',
                   backgroundColor: 'var(--bg-elevated)',
@@ -1326,7 +1326,7 @@ export const OperationsConsole = memo(function OperationsConsole({
               <button
                 type="button"
                 onClick={() => onJumpToTab('memory')}
-                className="flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[10px] tracking-wider cursor-pointer hover:brightness-115"
+                className="flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] tracking-wider whitespace-nowrap cursor-pointer hover:brightness-115"
                 style={{
                   borderColor: 'var(--border-subtle)',
                   backgroundColor: 'var(--bg-elevated)',
@@ -1577,7 +1577,7 @@ export const OperationsConsole = memo(function OperationsConsole({
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full pt-2">
+            <div className="cc-empty-prompts-grid grid gap-2 w-full pt-2">
               {[
                 { label: 'Summarize current workspace', prompt: 'Inspect my workspace files and summarize what is here and any next steps.' },
                 { label: 'Plan a multi-step task', prompt: 'Help me break down a project goal into a clear, actionable plan with verification steps.' },

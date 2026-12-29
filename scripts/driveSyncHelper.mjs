@@ -162,6 +162,24 @@ function findLatestReleaseExe(regex) {
   return candidates[0] ?? null;
 }
 
+function findLatestReleaseApk() {
+  const fromRelease = findLatestReleaseExe(/^Command Center-.*-android.*\.apk$/i);
+  if (fromRelease) return fromRelease;
+  const fallbackCandidates = [
+    path.join(releaseDir, 'app-debug.apk'),
+    path.join(repoRoot, 'apps', 'mobile', 'android', 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk'),
+  ];
+  for (const fullPath of fallbackCandidates) {
+    if (fs.existsSync(fullPath)) {
+      const stat = fs.statSync(fullPath);
+      if (stat.isFile()) {
+        return { name: path.basename(fullPath), fullPath, mtimeMs: stat.mtimeMs, sizeBytes: stat.size };
+      }
+    }
+  }
+  return null;
+}
+
 function readExistingManifest() {
   if (!fs.existsSync(manifestPath)) {
     return {
@@ -209,6 +227,7 @@ This folder mirrors the **Command Center** source archive and Windows desktop bu
 - \`Command-Center-source.zip\` — Clean monorepo source archive (excludes \`node_modules/\`, \`dist/\`, \`data/\`, \`release/\`, \`web-dist/\`, \`.git/\`, \`.env\`, and logs).
 - \`Command Center-${version}-portable.exe\` — Standalone single-file Windows portable executable.
 - \`Command Center-Setup-${version}.exe\` — Windows NSIS installer executable.
+- \`Command Center-${version}-android-debug.apk\` — Android companion debug APK (latest version only).
 - \`SYNC_MANIFEST.json\` — File IDs and SHA-256 checksums used for incremental in-place updates.
 - \`README-DRIVE-BACKUP.md\` — This guide.
 
@@ -323,6 +342,19 @@ async function runStage() {
       mimeType: 'application/vnd.microsoft.portable-executable',
       sha256: await sha256FileStream(installerExe.fullPath),
       sizeBytes: installerExe.sizeBytes,
+    });
+  }
+
+  // 5. Android Companion Debug APK (single latest version, replaced in-place on Drive)
+  const apkFile = findLatestReleaseApk();
+  if (apkFile) {
+    targets.push({
+      key: 'androidApk',
+      driveName: `Command Center-${version}-android-debug.apk`,
+      localPath: apkFile.fullPath,
+      mimeType: 'application/vnd.android.package-archive',
+      sha256: await sha256FileStream(apkFile.fullPath),
+      sizeBytes: apkFile.sizeBytes,
     });
   }
 

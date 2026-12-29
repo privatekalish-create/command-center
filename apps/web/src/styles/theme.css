@@ -979,3 +979,55 @@ canvas[data-portrait-frozen="true"] ~ .cc-portrait-typing-bar {
 [data-mobile-app="true"] .cc-modal-in {
   max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px);
 }
+
+/* Container-aware composer, empty-state cards, and single-row foldable tab strip */
+.cc-composer-shell {
+  container-type: inline-size;
+}
+
+.cc-console-shell {
+  container-type: inline-size;
+}
+
+.cc-no-scrollbar {
+  scrollbar-width: none;
+}
+
+.cc-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.cc-empty-prompts-grid {
+  grid-template-columns: 1fr;
+}
+
+@container (min-width: 460px) {
+  .cc-empty-prompts-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 460px) {
+  .cc-composer-row {
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 0.375rem;
+  }
+
+  .cc-composer-input {
+    order: -1;
+    flex: 1 0 100%;
+    width: 100%;
+    min-height: 44px;
+  }
+
+  .cc-composer-actions-left {
+    margin-right: auto;
+  }
+}
+
+@container (max-width: 440px) {
+  .cc-composer-shortcut-hint {
+    display: none;
+  }
+}

@@ -41,9 +41,20 @@ export const AppChangelogResponseSchema = z.object({
 });
 export type AppChangelogResponse = z.infer<typeof AppChangelogResponseSchema>;
 
-export const APP_VERSION = '0.24.0';
+export const APP_VERSION = '0.24.1';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.24.1',
+    date: '2026-12-29',
+    title: 'Unfolded Foldable UI Overhaul & Single-Latest-APK Drive Sync',
+    changes: {
+      changed: [
+        '**Unfolded Foldable Dual-Pane UX Overhaul (`FoldableWorkspaceShell.tsx`, `ChatComposer.tsx`, `OperationsConsole.tsx`, `IntelDrawer.tsx`, `RosterRail.tsx`, `theme.css`):** Eliminated 3-column crush on unfolded foldables (600-1039px) by routing the roster toggle to the slide-over drawer below 1040px, added a toggleable right pane for full-width chat, widened flat dual-pane splits to 54% Chat / 46% Right Pane, added CSS container queries for a full-width 2-row chat composer below 460px, made empty-state prompt cards container-responsive, kept docked inspector tabs on a single scrollable row, and cleaned up touch-drawer footer badges and shortcuts.',
+        '**Single-Latest-APK Google Drive Sync (`scripts/driveSyncHelper.mjs`, release skills):** Added `androidApk` tracking to `SYNC_MANIFEST.json` so each release replaces and renames the existing Command Center APK in place on Google Drive, keeping only the latest APK present.',
+      ],
+    },
+  },
   {
     version: '0.24.0',
     date: '2026-12-29',

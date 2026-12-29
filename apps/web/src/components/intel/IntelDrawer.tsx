@@ -743,7 +743,9 @@ export const IntelDrawer = memo(function IntelDrawer({
           ref={tabStripRef}
           aria-label="Inspector sections"
           data-testid="inspector-section-nav"
-          className="w-full min-w-0 flex flex-wrap items-center gap-1 px-2.5 py-2 overflow-x-hidden"
+          className={`w-full min-w-0 flex items-center gap-1 px-2 py-1.5 ${
+            docked ? 'flex-nowrap overflow-x-auto cc-no-scrollbar' : 'flex-wrap px-2.5 py-2 overflow-x-hidden'
+          }`}
         >
           {tabs.map((tab) => {
             const active = activeTab === tab.id;
@@ -753,7 +755,9 @@ export const IntelDrawer = memo(function IntelDrawer({
                 type="button"
                 title={tab.title}
                 onClick={() => onTabChange(tab.id)}
-                className="relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border font-mono-tech text-[10px] font-medium tracking-[0.06em] cursor-pointer transition-colors"
+                className={`relative flex items-center gap-1 ${
+                  docked ? 'px-2 py-1 shrink-0 whitespace-nowrap' : 'px-2.5 py-1.5 gap-1.5'
+                } rounded-md border font-mono-tech text-[10px] font-medium tracking-[0.06em] cursor-pointer transition-colors`}
                 style={{
                   borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
                   backgroundColor: active ? 'var(--accent-bg)' : 'var(--bg-elevated)',
@@ -792,7 +796,7 @@ export const IntelDrawer = memo(function IntelDrawer({
       {/* Drawer Content — Top-to-Bottom Vertical Column */}
       <div
         data-testid="inspector-scroll-column"
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-3.5 flex flex-col gap-3"
+        className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden ${docked ? 'p-2.5' : 'p-3.5'} flex flex-col gap-3`}
       >
         {!agent ? (
           <div className="text-xs font-mono-tech" style={{ color: 'var(--text-muted)' }}>

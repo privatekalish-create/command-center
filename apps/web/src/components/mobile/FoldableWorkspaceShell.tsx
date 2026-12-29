@@ -75,9 +75,29 @@ export function FoldableWorkspaceShell({
   tabletopChatCompanionNode,
 }: FoldableWorkspaceShellProps) {
   const [rightPaneView, setRightPaneView] = useState<'intel' | 'approvals' | 'hub'>('intel');
+  const [rightPaneOpen, setRightPaneOpen] = useState(true);
   const [desktopRosterInline, setDesktopRosterInline] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1024,
+  );
   const swipeStartRef = useRef<{ x: number; y: number; mode: 'open' | 'close' } | null>(null);
   const tabletopHostRef = useRef<HTMLDivElement | null>(null);
+
+  const allowInlineRoster = sizeClass === 'expanded' && viewportWidth >= 1040;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!allowInlineRoster && desktopRosterInline) {
+      setDesktopRosterInline(false);
+    }
+  }, [allowInlineRoster, desktopRosterInline]);
 
   const setHostEl = useCallback(
     (el: HTMLDivElement | null) => {
@@ -90,9 +110,16 @@ export function FoldableWorkspaceShell({
   // Sync external tab selection into right pane when in dual-pane book/flat mode
   useEffect(() => {
     if (sizeClass === 'compact' || posture === 'tabletop') return;
-    if (activeTab === 'approvals') setRightPaneView('approvals');
-    else if (activeTab === 'hub') setRightPaneView('hub');
-    else if (activeTab === 'live') setRightPaneView('intel');
+    if (activeTab === 'approvals') {
+      setRightPaneView('approvals');
+      setRightPaneOpen(true);
+    } else if (activeTab === 'hub') {
+      setRightPaneView('hub');
+      setRightPaneOpen(true);
+    } else if (activeTab === 'live') {
+      setRightPaneView('intel');
+      setRightPaneOpen(true);
+    }
   }, [activeTab, sizeClass, posture]);
 
   // Clear portal host when leaving tabletop live view
@@ -237,13 +264,13 @@ export function FoldableWorkspaceShell({
             aria-label="Toggle agents roster"
             onClick={() => {
               void triggerHaptic('light');
-              if (isDualPane) setDesktopRosterInline((v) => !v);
+              if (isDualPane && allowInlineRoster) setDesktopRosterInline((v) => !v);
               else onSetRosterDrawerOpen(!rosterDrawerOpen);
             }}
             className="w-10 h-10 rounded-lg flex items-center justify-center shrink-0 cursor-pointer cc-hover-surface"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {isDualPane ? <PanelLeft className="w-[19px] h-[19px]" /> : <Menu className="w-5 h-5" />}
+            {isDualPane && allowInlineRoster ? <PanelLeft className="w-[19px] h-[19px]" /> : <Menu className="w-5 h-5" />}
           </button>
           {renderTopTitle()}
         </div>
@@ -277,14 +304,21 @@ export function FoldableWorkspaceShell({
                   { id: 'hub', label: 'Hub', Icon: Grid2X2 },
                 ] as const
               ).map(({ id, label, Icon }) => {
-                const active = rightPaneView === id;
+                const active = rightPaneOpen && rightPaneView === id;
                 return (
                   <button
                     key={id}
                     type="button"
+                    aria-pressed={active}
+                    title={active ? `Hide ${label} pane for full-width chat` : `Show ${label} pane`}
                     onClick={() => {
                       void triggerHaptic('light');
+                      if (rightPaneOpen && rightPaneView === id) {
+                        setRightPaneOpen(false);
+                        return;
+                      }
                       setRightPaneView(id);
+                      setRightPaneOpen(true);
                       if (id === 'approvals') onSelectTab('approvals');
                       else if (id === 'hub') onSelectTab('hub');
                       else onSelectTab('live');
@@ -466,18 +500,25 @@ export function FoldableWorkspaceShell({
   // Posture 2: Unfolded Flat / Book Dual-Pane Mode (Vertical Crease)
   // ---------------------------------------------------------------------------
   if (sizeClass === 'medium' || sizeClass === 'expanded') {
-    const hasVerticalHinge = posture === 'book' && hingeRect.x > 0;
-    const leftPaneStyle = hasVerticalHinge
-      ? { width: `${hingeRect.x}px`, flexShrink: 0 }
-      : { width: '48%', flexShrink: 0 };
+    const showInlineRoster = allowInlineRoster && desktopRosterInline;
+    const hasVerticalHinge = rightPaneOpen && posture === 'book' && hingeRect.x > 0;
+    const leftPaneStyle = !rightPaneOpen
+      ? { flex: 1, minWidth: 0 }
+      : hasVerticalHinge
+        ? { width: `${hingeRect.x}px`, flexShrink: 0 }
+        : { width: '54%', minWidth: '320px', flexShrink: 0 };
     const creaseWidth = hasVerticalHinge ? Math.max(0, hingeRect.width) : 0;
 
     return (
-      <div className="app-shell">
+      <div
+        className="app-shell"
+        onTouchStart={!allowInlineRoster ? handleTouchStart : undefined}
+        onTouchEnd={!allowInlineRoster ? handleTouchEnd : undefined}
+      >
         {compactTopBar(true)}
         <div className="flex-1 min-h-0 flex overflow-hidden cc-safe-x cc-safe-bottom">
-          {/* Optional collapsible inline roster on left edge */}
-          {desktopRosterInline && (
+          {/* Optional collapsible inline roster on wide expanded displays only */}
+          {showInlineRoster && (
             <div
               className="w-[248px] shrink-0 border-r flex flex-col min-h-0 overflow-hidden"
               style={{
@@ -493,43 +534,48 @@ export function FoldableWorkspaceShell({
           <div
             className="min-h-0 min-w-0 flex flex-col overflow-hidden"
             style={
-              desktopRosterInline && hasVerticalHinge
-                ? { width: `${Math.max(260, hingeRect.x - 248)}px`, flexShrink: 0 }
-                : desktopRosterInline
-                  ? { flex: 1, minWidth: '280px' }
+              showInlineRoster && hasVerticalHinge
+                ? { width: `${Math.max(280, hingeRect.x - 248)}px`, flexShrink: 0 }
+                : showInlineRoster && rightPaneOpen
+                  ? { flex: 1, minWidth: '300px' }
                   : leftPaneStyle
             }
           >
             {dashboardNode ?? chatNode}
           </div>
 
-          {/* Physical vertical hinge gap */}
-          {creaseWidth > 0 ? (
-            <div
-              aria-hidden="true"
-              className="shrink-0 cc-fold-crease-v"
-              style={{ width: `${creaseWidth}px` }}
-            />
-          ) : (
-            <div
-              aria-hidden="true"
-              className="w-[1px] shrink-0"
-              style={{ backgroundColor: 'var(--border-subtle)' }}
-            />
-          )}
+          {rightPaneOpen && (
+            <>
+              {/* Physical vertical hinge gap */}
+              {creaseWidth > 0 ? (
+                <div
+                  aria-hidden="true"
+                  className="shrink-0 cc-fold-crease-v"
+                  style={{ width: `${creaseWidth}px` }}
+                />
+              ) : (
+                <div
+                  aria-hidden="true"
+                  className="w-[1px] shrink-0"
+                  style={{ backgroundColor: 'var(--border-subtle)' }}
+                />
+              )}
 
-          {/* Right Pane: Live View / Intel / Approvals / Hub */}
-          <div
-            className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden"
-            style={{ backgroundColor: 'var(--bg-base)' }}
-          >
-            {rightPaneView === 'approvals'
-              ? approvalsNode
-              : rightPaneView === 'hub'
-                ? hubNode
-                : intelPaneNode}
-          </div>
+              {/* Right Pane: Live View / Intel / Approvals / Hub */}
+              <div
+                className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden"
+                style={{ backgroundColor: 'var(--bg-base)' }}
+              >
+                {rightPaneView === 'approvals'
+                  ? approvalsNode
+                  : rightPaneView === 'hub'
+                    ? hubNode
+                    : intelPaneNode}
+              </div>
+            </>
+          )}
         </div>
+        {!allowInlineRoster && rosterOverlayDrawer}
       </div>
     );
   }

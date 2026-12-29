@@ -1138,7 +1138,7 @@ export const RosterRail = memo(function RosterRail({
                     closeDrawer();
                   }}
                   title={'badgeTitle' in item ? item.badgeTitle : undefined}
-                  className={`flex items-center justify-between gap-1 px-2 ${touchSizing ? 'py-2 min-h-[40px]' : 'py-1.5'} rounded-md text-[11.5px] font-medium cursor-pointer cc-hover-surface`}
+                  className={`flex items-center justify-between gap-1 ${inDrawer ? 'px-1.5' : 'px-2'} ${touchSizing ? 'py-2 min-h-[40px]' : 'py-1.5'} rounded-md text-[11.5px] font-medium cursor-pointer cc-hover-surface`}
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
@@ -1152,7 +1152,7 @@ export const RosterRail = memo(function RosterRail({
                           ? 'roster-feedback-completed-badge'
                           : undefined
                       }
-                      className="text-[9.5px] font-mono-tech font-semibold tabular-nums px-1.5 rounded-full shrink-0"
+                      className="text-[9.5px] font-mono-tech font-semibold tabular-nums px-1 rounded-full shrink-0"
                       style={{
                         backgroundColor: item.successBadge
                           ? 'var(--status-success-bg)'
@@ -1166,7 +1166,7 @@ export const RosterRail = memo(function RosterRail({
                             : 'var(--text-muted)',
                       }}
                     >
-                      {item.successBadge ? `✓ ${item.badge}` : item.badge}
+                      {item.successBadge ? `✓${item.badge}` : item.badge}
                     </span>
                   )}
                 </button>
@@ -1206,12 +1206,14 @@ export const RosterRail = memo(function RosterRail({
                 <Settings className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
                 <span>Settings</span>
               </span>
-              <kbd
-                className="text-[9.5px] font-mono-tech px-1 py-0.5 border rounded leading-none"
-                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
-              >
-                Ctrl+,
-              </kbd>
+              {!inDrawer && !touchSizing && (
+                <kbd
+                  className="text-[9.5px] font-mono-tech px-1 py-0.5 border rounded leading-none"
+                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                >
+                  Ctrl+,
+                </kbd>
+              )}
             </button>
           )}
         </div>

@@ -4,6 +4,11 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.24.1] - 2026-12-29 — Unfolded Foldable UI Overhaul & Single-Latest-APK Drive Sync
+### Changed
+- **Unfolded Foldable Dual-Pane UX Overhaul (`FoldableWorkspaceShell.tsx`, `ChatComposer.tsx`, `OperationsConsole.tsx`, `IntelDrawer.tsx`, `RosterRail.tsx`, `theme.css`):** Eliminated 3-column crush on unfolded foldables (`600–1039px`) by routing the roster toggle to the slide-over drawer below `1040px`, added a toggleable right pane for full-width chat, widened flat dual-pane splits to 54% Chat / 46% Right Pane, applied CSS container queries so the chat composer gives the textarea full width on narrow panes (`<= 460px`), made empty-state prompt cards and docked inspector tabs container-responsive (single scrollable row), and tightened touch-drawer footer badges/shortcuts.
+- **Single-Latest-APK Google Drive Sync (`scripts/driveSyncHelper.mjs`, `.agents/skills/release-mobile/SKILL.md`, `.agents/skills/release-desktop/SKILL.md`):** Added `androidApk` tracking to `SYNC_MANIFEST.json` so each release replaces and renames the existing Command Center APK in place on Google Drive, keeping only the latest APK present.
+
 ## [0.24.0] - 2026-12-29 — Wave 9: CodeQL Zero, Core Bug Fixes & Feature Upgrades (#119–#128, #133)
 ### Security
 - **CodeQL #105 & #106 Resolved (`apps/daemon/src/tools/builtinTools.ts`):** Replaced variable-duration `setTimeout` in `waitForInboxReply` with fixed 200ms `setInterval` deadline checking, and hardened `hasDangerousUriScheme` to reject all `data:` URIs (not only `data:text/html`).

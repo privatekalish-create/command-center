@@ -1483,6 +1483,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
         </div>
       )}
 
+      <div className="cc-composer-shell space-y-1.5">
       <div
         className="rounded-2xl border p-2.5 transition-all focus-within:border-[var(--border-focus)]"
         style={{
@@ -1491,7 +1492,8 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
           boxShadow: 'var(--shadow-composer)',
         }}
       >
-        <div className="flex items-end gap-1.5 sm:gap-2">
+        <div className="cc-composer-row flex items-end gap-1.5 sm:gap-2">
+          <div className="cc-composer-actions-left flex items-center gap-1.5 shrink-0">
           <ComposerActionMenu
             disabled={teachBusy}
             onTakePhoto={() => void handlePhotoCaptureOrPick('camera', 'attachment')}
@@ -1509,15 +1511,16 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
             onClick={() => void handlePhotoCaptureOrPick('camera', 'attachment')}
             aria-label="Take photo"
             title={keepOriginal ? 'Take photo (Keep Original)' : 'Take photo (auto-resize 2048px JPEG)'}
-            className="shrink-0 w-11 h-11 sm:w-8 sm:h-8 flex items-center justify-center border rounded-lg cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed cc-hover-surface transition-colors"
+            className="shrink-0 w-9 h-9 sm:w-8 sm:h-8 flex items-center justify-center border rounded-lg cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed cc-hover-surface transition-colors"
             style={{
               backgroundColor: 'var(--accent-bg)',
               borderColor: 'color-mix(in srgb, var(--accent-primary) 35%, transparent)',
               color: 'var(--accent-primary)',
             }}
           >
-            <Camera className="w-5 h-5 sm:w-4 sm:h-4" />
+            <Camera className="w-4 h-4" />
           </button>
+          </div>
           <textarea
             ref={composerInputRef}
             value={draft}
@@ -1539,9 +1542,10 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
                 ? `${agent.name} is working… Enter to queue, Ctrl+Enter to steer`
                 : `Message ${agent.name}…`
             }
-            className="flex-1 min-w-0 min-h-[44px] max-h-[200px] bg-transparent resize-none outline-none text-[14px] leading-relaxed px-1.5 py-2"
+            className="cc-composer-input flex-1 min-w-0 min-h-[44px] max-h-[200px] bg-transparent resize-none outline-none text-[14px] leading-relaxed px-1.5 py-2"
             style={{ color: 'var(--text-primary)', boxShadow: 'none' }}
           />
+          <div className="cc-composer-actions-right flex items-center gap-1.5 shrink-0">
           {turnActive && draft.trim().length === 0 && pendingItems.length === 0 && activeJob ? (
             <button
               type="button"
@@ -1621,25 +1625,26 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
               Send
             </button>
           )}
+          </div>
         </div>
       </div>
 
       {(onSetAgentApprovalMode || onToggleVerboseMode) && (
         <div
           data-testid="composer-footer-bar"
-          className="flex items-center justify-between gap-2 pt-0.5 px-1"
+          className="flex flex-wrap items-center justify-between gap-2 pt-0.5 px-1"
         >
-          <span className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+          <span className="cc-composer-shortcut-hint text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
             Enter to send · Shift+Enter for newline
           </span>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 ml-auto">
             {onToggleVerboseMode && (
               <button
                 type="button"
                 data-testid="verbose-mode-toggle"
                 aria-pressed={verboseMode}
                 onClick={onToggleVerboseMode}
-                className="inline-flex items-center gap-1 px-2 py-0.5 border rounded-md text-[11px] font-medium cursor-pointer cc-hover-surface"
+                className="inline-flex items-center gap-1 px-2 py-0.5 border rounded-md text-[11px] font-medium cursor-pointer cc-hover-surface whitespace-nowrap"
                 style={{
                   backgroundColor: verboseMode ? 'var(--accent-bg)' : 'transparent',
                   borderColor: verboseMode ? 'var(--border-focus)' : 'var(--border-subtle)',
@@ -1663,6 +1668,7 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
           </div>
         </div>
       )}
+      </div>
       <WebcamCaptureModal
         open={webcamModalOpen}
         onClose={() => setWebcamModalOpen(false)}

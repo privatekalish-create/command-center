@@ -25,6 +25,13 @@ npm.cmd run verify:mobile-pairing; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE
 - Pushing changes under `apps/mobile/**`, `apps/web/**`, or `packages/shared/**` to `main` triggers `.github/workflows/android-apk.yml`.
 - Download artifact **`command-center-android-debug-apk`** (`app-debug.apk`, retained 30 days) from the completed GitHub Actions run.
 
+### Google Drive APK Sync (Single Latest APK Policy)
+- Always keep **only the newest Command Center APK** in the `Command Center` Google Drive folder (`1tRrxqMlCKYZqKhOzZeG31pZFNPsE1Yt7`), updated in place so old APKs never accumulate:
+  1. Download `command-center-android-debug-apk` via `gh.cmd run download <run-id> ...`, remove older `release\Command Center-*-android*.apk`, and save to `release\Command Center-<X.Y.Z>-android-debug.apk`.
+  2. Run `node scripts/driveSyncHelper.mjs stage`. For `androidApk`: first run uses `gdrive mutate upload ... --parent 1tRrxqMlCKYZqKhOzZeG31pZFNPsE1Yt7 --mime-type application/vnd.android.package-archive`; every subsequent version uses `gdrive mutate update <fileId> <apk> --mime-type application/vnd.android.package-archive` + `gdrive mutate rename <fileId> "Command Center-<X.Y.Z>-android-debug.apk"`.
+  3. Trash any stray older Command Center `.apk` (`app-debug.apk` or older `Command Center-*-android*.apk`) on Drive (`gdrive mutate trash <id>`); never touch unrelated APKs and never run `empty-trash`.
+  4. Run `node scripts/driveSyncHelper.mjs commit ... --record androidApk=<fileId>`, update `SYNC_MANIFEST.json` (`1r5DWRD9NRSeZiLIz2GyRdwOc1jjlx2Cu`), then `node scripts/driveSyncHelper.mjs clean`.
+
 ## 4. Live Phone Pairing Checklist (Windows Host)
 1. **Daemon bind:** Confirm `Get-NetTCPConnection -LocalPort 4040 -State Listen` shows **`0.0.0.0`** (with `remoteAuthEnabled: true`). Check `%APPDATA%\@command-center\desktop\data\config.json` (never print `bearerToken`).
 2. **Tailscale HTTPS (works on 5G + Tailscale without firewall rules):**

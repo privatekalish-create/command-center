@@ -40,3 +40,4 @@ Only when the user asks to push/publish:
 2. Monitor `.github/workflows/release-win.yml` via `gh.cmd run list` / `gh.cmd run watch`.
 3. When SignPath secrets are configured, approve the two SignPath prompts (Stage 1b `Command Center.exe`, Stage 2b Setup + Portable `.exe`). See `docs/SIGNPATH-SETUP.md`.
 4. Confirm published release includes `Command Center-Setup-<X.Y.Z>.exe`, `Command Center-<X.Y.Z>-portable.exe`, `SHA256SUMS.txt`, `latest-build.json`, and build provenance attestations.
+5. Sync `v<X.Y.Z>` builds and the latest CI Android APK to the `Command Center` Google Drive folder (`1tRrxqMlCKYZqKhOzZeG31pZFNPsE1Yt7`) via `scripts/driveSyncHelper.mjs`, replacing the previous APK in place so only the latest APK stays on Drive.

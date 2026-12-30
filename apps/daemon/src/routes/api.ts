@@ -4160,7 +4160,16 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         // Fall through to SVG fallback
       }
     }
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="64" fill="#1a1b26"/><circle cx="256" cy="216" r="108" fill="#7aa2f7"/><text x="256" y="450" text-anchor="middle" fill="#c0caf5" font-family="sans-serif" font-size="36">${modelId} (${parsedState.data})</text></svg>`;
+    const AVATAR_FALLBACK_SVGS: Record<string, string> = {
+      idle: '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="64" fill="#1a1b26"/><circle cx="256" cy="216" r="108" fill="#7aa2f7"/><text x="256" y="450" text-anchor="middle" fill="#c0caf5" font-family="sans-serif" font-size="36">idle</text></svg>',
+      working: '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="64" fill="#1a1b26"/><circle cx="256" cy="216" r="108" fill="#7dcfff"/><text x="256" y="450" text-anchor="middle" fill="#c0caf5" font-family="sans-serif" font-size="36">working</text></svg>',
+      waiting: '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="64" fill="#1a1b26"/><circle cx="256" cy="216" r="108" fill="#e0af68"/><text x="256" y="450" text-anchor="middle" fill="#c0caf5" font-family="sans-serif" font-size="36">waiting</text></svg>',
+      typing_a: '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="64" fill="#1a1b26"/><circle cx="256" cy="216" r="108" fill="#9ece6a"/><text x="256" y="450" text-anchor="middle" fill="#c0caf5" font-family="sans-serif" font-size="36">typing_a</text></svg>',
+      typing_b: '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="64" fill="#1a1b26"/><circle cx="256" cy="216" r="108" fill="#9ece6a"/><text x="256" y="450" text-anchor="middle" fill="#c0caf5" font-family="sans-serif" font-size="36">typing_b</text></svg>',
+      blink: '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="64" fill="#1a1b26"/><circle cx="256" cy="216" r="108" fill="#a9b1d6"/><text x="256" y="450" text-anchor="middle" fill="#c0caf5" font-family="sans-serif" font-size="36">blink</text></svg>',
+    };
+    const svg = AVATAR_FALLBACK_SVGS[parsedState.data] ?? AVATAR_FALLBACK_SVGS.idle;
+    reply.header('Content-Security-Policy', 'sandbox');
     reply.header('Content-Type', 'image/svg+xml; charset=utf-8');
     return reply.send(svg);
   });

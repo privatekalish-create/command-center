@@ -42,9 +42,19 @@ export const AppChangelogResponseSchema = z.object({
 });
 export type AppChangelogResponse = z.infer<typeof AppChangelogResponseSchema>;
 
-export const APP_VERSION = '0.26.0';
+export const APP_VERSION = '0.26.1';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.26.1',
+    date: '2026-12-30',
+    title: 'Wave 10 CodeQL Security Hardening',
+    changes: {
+      fixed: [
+        '**CodeQL `#112`–`#126` Resolved (Zero Open Alerts):** Replaced backtracking regexes in `ChatBridgeManager.parseCommand` and `skillAutoReviser` with linear string parsing, switched `avatar-frames` SVG fallback to static constant SVGs with `Content-Security-Policy: sandbox`, and hardened `SitesManager` / `registerSiteRoutes` with inline `fs.realpathSync` + `startsWith(rootPrefix)` containment before every filesystem access.',
+      ],
+    },
+  },
   {
     version: '0.26.0',
     date: '2026-12-30',

@@ -4,6 +4,10 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.1] - 2026-12-30 — Wave 10 CodeQL Security Hardening
+### Security
+- **CodeQL `#112`–`#126` Resolved (Zero Open Alerts):** Replaced backtracking regexes in `ChatBridgeManager.parseCommand` (`#112`) and `skillAutoReviser` (`#113`–`#114`) with linear string scanning; eliminated dynamic interpolation in the `avatar-frames` SVG fallback (`#115`) using static constant SVGs with `Content-Security-Policy: sandbox`; and enforced inline `fs.realpathSync` + `.startsWith(rootPrefix)` containment before every filesystem operation in `SitesManager` and `registerSiteRoutes` (`#116`–`#126`).
+
 ## [0.26.0] - 2026-12-30 — Wave 10: CodeQL Zero, Bugs #134/#136, Wave 10 Features & Windows/Android Epics
 ### Security
 - **CodeQL Zero (#107–#111):** Resolved remaining CodeQL code scanning alerts across daemon and web with zero suppressions, preserving zero open alerts on `main`.

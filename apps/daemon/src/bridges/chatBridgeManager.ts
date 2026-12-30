@@ -160,17 +160,29 @@ export class ChatBridgeManager {
 
   parseCommand(text: string): ParsedBridgeCommand {
     const trimmed = text.trim();
-    const approveRe = /^\/?approve(?:\s+([a-zA-Z0-9_-]+))?$/i;
-    const denyRe = /^\/?deny(?:\s+([a-zA-Z0-9_-]+))?(?:\s+(.+))?$/i;
-    const ap = approveRe.exec(trimmed);
-    if (ap) {
-      return { action: 'approve', approvalId: ap[1], text: trimmed };
+    if (!trimmed) return { action: 'message', text: '' };
+    const body = trimmed.startsWith('/') ? trimmed.slice(1) : trimmed;
+    let i = 0;
+    while (i < body.length && body.charCodeAt(i) > 32) i += 1;
+    const cmd = body.slice(0, i).toLowerCase();
+    if (cmd !== 'approve' && cmd !== 'deny') {
+      return { action: 'message', text: trimmed };
     }
-    const dn = denyRe.exec(trimmed);
-    if (dn) {
-      return { action: 'deny', approvalId: dn[1], reason: dn[2]?.trim(), text: trimmed };
+    while (i < body.length && body.charCodeAt(i) <= 32) i += 1;
+    const idStart = i;
+    while (i < body.length && body.charCodeAt(i) > 32) i += 1;
+    const rawId = body.slice(idStart, i);
+    const approvalId = /^[a-zA-Z0-9_-]{1,120}$/.test(rawId) ? rawId : undefined;
+    if (cmd === 'approve') {
+      return approvalId
+        ? { action: 'approve', approvalId, text: trimmed }
+        : { action: 'message', text: trimmed };
     }
-    return { action: 'message', text: trimmed };
+    while (i < body.length && body.charCodeAt(i) <= 32) i += 1;
+    const reason = body.slice(i).trim() || undefined;
+    return approvalId || reason
+      ? { action: 'deny', approvalId, reason, text: trimmed }
+      : { action: 'message', text: trimmed };
   }
 
   handleInboundMessage(message: InboundBridgeMessage): {

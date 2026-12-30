@@ -14,13 +14,6 @@ const SITE_HEADERS: Record<string, string> = {
   'X-Frame-Options': 'SAMEORIGIN',
 };
 
-function isWithinDir(baseReal: string, target: string): boolean {
-  const rel = path.relative(baseReal, target);
-  if (rel === '') return true;
-  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return false;
-  return true;
-}
-
 function mimeForExt(filePath: string): string {
   const lower = filePath.toLowerCase();
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html; charset=utf-8';
@@ -32,6 +25,17 @@ function mimeForExt(filePath: string): string {
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
   if (lower.endsWith('.txt')) return 'text/plain; charset=utf-8';
   return 'application/octet-stream';
+}
+
+function normalizeRelAsset(relativeFile: string): string {
+  const cleanRel = relativeFile.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!cleanRel || cleanRel.includes('\0')) {
+    return 'index.html';
+  }
+  if (path.isAbsolute(relativeFile) || /^[a-zA-Z]:/.test(cleanRel) || cleanRel.split('/').includes('..')) {
+    throw new Error(`Path traversal rejected: ${relativeFile}`);
+  }
+  return cleanRel;
 }
 
 export class SitesManager {
@@ -46,6 +50,10 @@ export class SitesManager {
     fs.mkdirSync(this.sitesRoot, { recursive: true });
   }
 
+  getSitesRootReal(): string {
+    return fs.realpathSync(this.sitesRoot);
+  }
+
   validateSlug(slug: string): string {
     const trimmed = (slug ?? '').trim().toLowerCase();
     if (!SITE_SLUG_RE.test(trimmed)) {
@@ -54,36 +62,33 @@ export class SitesManager {
     return trimmed;
   }
 
-  private resolveContainedSiteFile(slug: string, relativeFile: string): string {
+  resolveContainedSiteFile(slug: string, relativeFile: string): string {
     const safeSlug = this.validateSlug(slug);
-    const sitesRootReal = fs.realpathSync(this.sitesRoot);
-    const siteDir = path.resolve(sitesRootReal, safeSlug);
-    if (!isWithinDir(sitesRootReal, siteDir) || siteDir === sitesRootReal) {
+    const rootReal = fs.realpathSync(this.sitesRoot);
+    const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+
+    const siteDir = path.resolve(rootReal, safeSlug);
+    if (!siteDir.startsWith(rootPrefix)) {
       throw new Error(`Site directory escape rejected: ${slug}`);
     }
-    fs.mkdirSync(siteDir, { recursive: true });
+    if (!fs.existsSync(siteDir)) {
+      fs.mkdirSync(siteDir, { recursive: true });
+    }
     const siteDirReal = fs.realpathSync(siteDir);
-    if (!isWithinDir(sitesRootReal, siteDirReal)) {
+    if (!siteDirReal.startsWith(rootPrefix)) {
       throw new Error('Site symlink escape rejected');
     }
 
-    const cleanRel = relativeFile.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!cleanRel || cleanRel.includes('\0')) {
-      return path.join(siteDirReal, 'index.html');
-    }
-    if (path.isAbsolute(relativeFile) || /^[a-zA-Z]:/.test(cleanRel) || cleanRel.split('/').includes('..')) {
-      throw new Error(`Path traversal rejected: ${relativeFile}`);
-    }
-
+    const cleanRel = normalizeRelAsset(relativeFile);
     const resolved = path.resolve(siteDirReal, cleanRel);
-    if (!isWithinDir(siteDirReal, resolved)) {
+    if (!resolved.startsWith(siteDirReal + path.sep)) {
       throw new Error(`Path traversal outside site rejected: ${relativeFile}`);
     }
     if (!fs.existsSync(resolved)) {
       return resolved;
     }
     const realTarget = fs.realpathSync(resolved);
-    if (!isWithinDir(siteDirReal, realTarget)) {
+    if (!realTarget.startsWith(siteDirReal + path.sep)) {
       throw new Error(`Symlink escape outside site rejected: ${relativeFile}`);
     }
     return realTarget;
@@ -92,17 +97,42 @@ export class SitesManager {
   publishSite(agentId: string, input: unknown): PublishedSiteRecord {
     const parsed = PublishSiteInputSchema.parse(input);
     const slug = this.validateSlug(parsed.slug);
-    const siteDir = this.resolveContainedSiteFile(slug, 'index.html');
-    const siteRoot = path.dirname(siteDir);
+    const rootReal = fs.realpathSync(this.sitesRoot);
+    const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+    const siteDir = path.resolve(rootReal, slug);
+    if (!siteDir.startsWith(rootPrefix)) {
+      throw new Error(`Site directory escape rejected: ${slug}`);
+    }
+    if (!fs.existsSync(siteDir)) {
+      fs.mkdirSync(siteDir, { recursive: true });
+    }
+    const siteDirReal = fs.realpathSync(siteDir);
+    if (!siteDirReal.startsWith(rootPrefix)) {
+      throw new Error('Site symlink escape rejected');
+    }
 
-    fs.mkdirSync(siteRoot, { recursive: true });
-    fs.writeFileSync(siteDir, parsed.html, 'utf-8');
+    const indexPath = path.resolve(siteDirReal, 'index.html');
+    if (!indexPath.startsWith(siteDirReal + path.sep)) {
+      throw new Error('Invalid site index path');
+    }
+    fs.writeFileSync(indexPath, parsed.html, 'utf-8');
     let totalBytes = Buffer.byteLength(parsed.html, 'utf-8');
 
     if (parsed.assetFiles) {
       for (const [relName, content] of Object.entries(parsed.assetFiles)) {
-        const target = this.resolveContainedSiteFile(slug, relName);
-        fs.mkdirSync(path.dirname(target), { recursive: true });
+        const cleanRel = normalizeRelAsset(relName);
+        const target = path.resolve(siteDirReal, cleanRel);
+        if (!target.startsWith(siteDirReal + path.sep)) {
+          throw new Error(`Path traversal outside site rejected: ${relName}`);
+        }
+        const parentDir = path.dirname(target);
+        if (!fs.existsSync(parentDir)) {
+          fs.mkdirSync(parentDir, { recursive: true });
+        }
+        const parentReal = fs.realpathSync(parentDir);
+        if (!parentReal.startsWith(siteDirReal + path.sep) && parentReal !== siteDirReal) {
+          throw new Error('Asset symlink escape rejected');
+        }
         fs.writeFileSync(target, content, 'utf-8');
         totalBytes += Buffer.byteLength(content, 'utf-8');
         if (totalBytes > MAX_SITE_BYTES) {
@@ -142,11 +172,14 @@ export class SitesManager {
   deleteSite(slug: string): boolean {
     const safeSlug = this.validateSlug(slug);
     this.records.delete(safeSlug);
-    const sitesRootReal = fs.realpathSync(this.sitesRoot);
-    const siteDir = path.resolve(sitesRootReal, safeSlug);
-    if (!isWithinDir(sitesRootReal, siteDir) || siteDir === sitesRootReal) return false;
+    const rootReal = fs.realpathSync(this.sitesRoot);
+    const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+    const siteDir = path.resolve(rootReal, safeSlug);
+    if (!siteDir.startsWith(rootPrefix)) return false;
     if (fs.existsSync(siteDir)) {
-      fs.rmSync(siteDir, { recursive: true, force: true });
+      const siteDirReal = fs.realpathSync(siteDir);
+      if (!siteDirReal.startsWith(rootPrefix)) return false;
+      fs.rmSync(siteDirReal, { recursive: true, force: true });
     }
     return true;
   }
@@ -159,17 +192,39 @@ export class SitesManager {
 }
 
 export function registerSiteRoutes(app: FastifyInstance, sites: SitesManager): void {
-  const sendFile = (reply: { code: (n: number) => unknown; header: (k: string, v: string) => unknown; send: (b: unknown) => unknown }, filePath: string, fallbackHtml: string) => {
+  const sendFile = (
+    reply: {
+      code: (n: number) => unknown;
+      header: (k: string, v: string) => unknown;
+      send: (b: unknown) => unknown;
+    },
+    filePath: string,
+    fallbackHtml: string,
+  ) => {
     for (const [k, v] of Object.entries(SITE_HEADERS)) {
       reply.header(k, v);
     }
-    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    const rootReal = sites.getSitesRootReal();
+    const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+    const resolved = path.resolve(filePath);
+    if (!resolved.startsWith(rootPrefix)) {
+      reply.code(403);
+      reply.header('Content-Type', 'text/plain; charset=utf-8');
+      return reply.send('Forbidden');
+    }
+    if (!fs.existsSync(resolved)) {
       reply.code(404);
       reply.header('Content-Type', 'text/html; charset=utf-8');
       return reply.send(fallbackHtml);
     }
-    reply.header('Content-Type', mimeForExt(filePath));
-    return reply.send(fs.readFileSync(filePath));
+    const realFile = fs.realpathSync(resolved);
+    if (!realFile.startsWith(rootPrefix) || !fs.statSync(realFile).isFile()) {
+      reply.code(404);
+      reply.header('Content-Type', 'text/html; charset=utf-8');
+      return reply.send(fallbackHtml);
+    }
+    reply.header('Content-Type', mimeForExt(realFile));
+    return reply.send(fs.readFileSync(realFile));
   };
 
   app.get<{ Params: { slug: string } }>('/sites/:slug', async (req, reply) => {
@@ -201,5 +256,4 @@ export function registerSiteRoutes(app: FastifyInstance, sites: SitesManager): v
       return reply.send('Site not found');
     }
   });
-
 }

@@ -19,6 +19,24 @@ export interface SkillCorrectionSignal {
   reason: string;
 }
 
+function isWordBoundary(text: string, index: number): boolean {
+  if (index <= 0) return true;
+  const prev = text.charCodeAt(index - 1);
+  const isAlnum = (prev >= 48 && prev <= 57) || (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122) || prev === 95;
+  return !isAlnum;
+}
+
+function skipSeparators(text: string, start: number): number {
+  let i = start;
+  while (i < text.length && text.charCodeAt(i) <= 32) i += 1;
+  if (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch === 58 || ch === 44 || ch === 45) i += 1; // : , -
+  }
+  while (i < text.length && text.charCodeAt(i) <= 32) i += 1;
+  return i;
+}
+
 export function detectSkillCorrectionSignal(
   message: string,
   failedStepIndex?: number,
@@ -28,38 +46,66 @@ export function detectSkillCorrectionSignal(
     return { detected: false, triggerType: 'tool_failure', reason: 'Empty message' };
   }
 
-  const fixStepMatch = /\bfix\s+step\s+(\d+)\s*[:,-]?\s*(.+)$/i.exec(text);
-  if (fixStepMatch) {
-    const stepNum = Number.parseInt(fixStepMatch[1], 10);
-    return {
-      detected: true,
-      triggerType: 'user_correction',
-      stepIndex: Math.max(0, stepNum - 1),
-      replacementText: fixStepMatch[2].trim(),
-      reason: text,
-    };
+  const lower = text.toLowerCase();
+  const fixStepIdx = lower.indexOf('fix step ');
+  if (fixStepIdx !== -1 && isWordBoundary(lower, fixStepIdx)) {
+    let pos = fixStepIdx + 'fix step '.length;
+    const digitStart = pos;
+    while (pos < text.length && text.charCodeAt(pos) >= 48 && text.charCodeAt(pos) <= 57) pos += 1;
+    if (pos > digitStart) {
+      const stepNum = Number.parseInt(text.slice(digitStart, pos), 10);
+      const replacement = text.slice(skipSeparators(text, pos)).trim();
+      if (replacement.length > 0) {
+        return {
+          detected: true,
+          triggerType: 'user_correction',
+          stepIndex: Math.max(0, stepNum - 1),
+          replacementText: replacement,
+          reason: text,
+        };
+      }
+    }
   }
 
-  const correctionMatch = /\b(?:correction|actually|no,?\s+instead)\s*[:,-]?\s*(.+)$/i.exec(text);
-  if (correctionMatch && correctionMatch[1].trim().length > 0) {
-    return {
-      detected: true,
-      triggerType: 'user_correction',
-      stepIndex: failedStepIndex,
-      replacementText: correctionMatch[1].trim(),
-      reason: text,
-    };
+  for (const marker of ['no, instead', 'no instead', 'correction', 'actually']) {
+    const idx = lower.indexOf(marker);
+    if (idx !== -1 && isWordBoundary(lower, idx)) {
+      const replacement = text.slice(skipSeparators(text, idx + marker.length)).trim();
+      if (replacement.length > 0) {
+        return {
+          detected: true,
+          triggerType: 'user_correction',
+          stepIndex: failedStepIndex,
+          replacementText: replacement,
+          reason: text,
+        };
+      }
+    }
   }
 
-  if (/\b(?:that step failed|step\s+\d+\s+failed|this step failed)\b/i.test(text)) {
-    const stepMention = /\bstep\s+(\d+)\s+failed\b/i.exec(text);
-    const parsedIdx = stepMention ? Math.max(0, Number.parseInt(stepMention[1], 10) - 1) : undefined;
+  if (lower.includes('that step failed') || lower.includes('this step failed')) {
     return {
       detected: true,
       triggerType: 'tool_failure',
-      stepIndex: parsedIdx ?? failedStepIndex,
+      stepIndex: failedStepIndex,
       reason: text,
     };
+  }
+
+  const stepFailIdx = lower.indexOf('step ');
+  if (stepFailIdx !== -1 && isWordBoundary(lower, stepFailIdx)) {
+    let pos = stepFailIdx + 5;
+    const digitStart = pos;
+    while (pos < text.length && text.charCodeAt(pos) >= 48 && text.charCodeAt(pos) <= 57) pos += 1;
+    if (pos > digitStart && lower.startsWith('failed', pos)) {
+      const stepNum = Number.parseInt(text.slice(digitStart, pos), 10);
+      return {
+        detected: true,
+        triggerType: 'tool_failure',
+        stepIndex: Math.max(0, stepNum - 1),
+        reason: text,
+      };
+    }
   }
 
   return { detected: false, triggerType: 'tool_failure', reason: 'No correction signal detected' };

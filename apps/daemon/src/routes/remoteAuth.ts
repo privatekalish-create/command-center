@@ -34,7 +34,6 @@ export function parseAllowedOriginsEnv(raw = process.env.CC_ALLOWED_ORIGINS ?? '
 export function isAllowedCorsOrigin(
   origin: string | undefined,
   extraAllowedOrigins?: Set<string>,
-  dynamicAllowedOrigin?: string | null,
 ): boolean {
   if (!origin) return true;
   if (
@@ -43,16 +42,6 @@ export function isAllowedCorsOrigin(
     CAPACITOR_ORIGIN_RE.test(origin)
   ) {
     return true;
-  }
-  if (dynamicAllowedOrigin) {
-    try {
-      const normalizedDynamic = new URL(dynamicAllowedOrigin).origin.toLowerCase();
-      if (origin.toLowerCase() === normalizedDynamic) {
-        return true;
-      }
-    } catch {
-      // ignore malformed dynamic origin
-    }
   }
   const extra = extraAllowedOrigins ?? parseAllowedOriginsEnv();
   return extra.has(origin.toLowerCase());

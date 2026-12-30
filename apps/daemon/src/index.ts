@@ -33,10 +33,6 @@ import { Tier1BuiltinProvider } from './env/tier1BuiltinProvider.js';
 import { Tier2OciSelector } from './env/tier2OciProvider.js';
 import { McpHub } from './mcp/mcpHub.js';
 import { AcpToolBridge } from './mcp/acpToolBridge.js';
-import {
-  CloudflareTunnelController,
-  type CloudflareTunnelControllerOptions,
-} from './network/cloudflareTunnelController.js';
 import { AuthFlowManager } from './providers/authFlowManager.js';
 import { CliInstallManager } from './providers/cliInstallManager.js';
 import { CliUpdateChecker } from './providers/cliUpdateChecker.js';
@@ -77,7 +73,6 @@ export interface DaemonAppHandle {
   sandboxRegistry: SandboxRegistry;
   teachRecorder: TeachRecorder;
   routineScheduler: RoutineScheduler;
-  cloudflareTunnel: CloudflareTunnelController;
   eventWaitRegistry: EventWaitRegistry;
   chatBridgeManager: ChatBridgeManager;
   workflowEngine: WorkflowEngine;
@@ -100,12 +95,6 @@ export interface CreateDaemonOptions {
   autoConnectMcp?: boolean;
   startScheduler?: boolean;
   ociTransports?: Partial<Record<OciEngineKind, OciEngineTransport>>;
-  cloudflareTunnel?: Partial<
-    Pick<
-      CloudflareTunnelControllerOptions,
-      'binaryPath' | 'argsPrefix' | 'quickStartTimeoutMs' | 'namedReadyFallbackMs'
-    >
-  >;
 }
 
 export async function createDaemonApp(options?: CreateDaemonOptions): Promise<DaemonAppHandle> {
@@ -250,26 +239,11 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
   toolRegistry.setSitesManager(sitesManager);
   toolRegistry.setEventWaitRegistry(eventWaitRegistry);
 
-  let boundPort = config.port;
-  const cloudflareTunnel = new CloudflareTunnelController({
-    config,
-    vaultService,
-    redactor,
-    getLocalPort: () => boundPort,
-    binaryPath: options?.cloudflareTunnel?.binaryPath,
-    argsPrefix: options?.cloudflareTunnel?.argsPrefix,
-    quickStartTimeoutMs: options?.cloudflareTunnel?.quickStartTimeoutMs,
-    namedReadyFallbackMs: options?.cloudflareTunnel?.namedReadyFallbackMs,
-  });
-
   const app = Fastify({ logger: options?.logger ?? false, bodyLimit: 32 * 1024 * 1024 });
   const extraAllowedOrigins = parseAllowedOriginsEnv();
   await app.register(cors, {
     origin: (origin, cb) => {
-      return cb(
-        null,
-        isAllowedCorsOrigin(origin, extraAllowedOrigins, cloudflareTunnel.getActivePublicUrl()),
-      );
+      return cb(null, isAllowedCorsOrigin(origin, extraAllowedOrigins));
     },
     credentials: true,
     allowedHeaders: ['Content-Type', 'Authorization'],
@@ -278,10 +252,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
   app.addHook('onSend', async (req, reply, payload) => {
     if (req.method === 'OPTIONS') {
       const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-      if (
-        origin &&
-        isAllowedCorsOrigin(origin, extraAllowedOrigins, cloudflareTunnel.getActivePublicUrl())
-      ) {
+      if (origin && isAllowedCorsOrigin(origin, extraAllowedOrigins)) {
         reply.header('Access-Control-Allow-Private-Network', 'true');
       }
     }
@@ -315,7 +286,6 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     sandboxRegistry,
     teachRecorder,
     routineScheduler,
-    cloudflareTunnel,
     eventWaitRegistry,
     chatBridgeManager,
     workflowEngine,
@@ -344,7 +314,7 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
 
   const address = await app.listen({ host: config.host, port: config.port });
   const addrInfo = app.server.address();
-  boundPort = typeof addrInfo === 'object' && addrInfo ? addrInfo.port : config.port;
+  const boundPort = typeof addrInfo === 'object' && addrInfo ? addrInfo.port : config.port;
   acpToolBridge.setLoopbackBaseUrl(`http://127.0.0.1:${boundPort}`);
   router.startHealthLoop();
   if (options?.startScheduler !== false) {
@@ -364,7 +334,6 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     if (closed) return;
     closed = true;
     routineScheduler.stop();
-    await cloudflareTunnel.dispose().catch(() => {});
     approvalGate.dispose();
     orchestrator.abortAll();
     teachRecorder.dispose();
@@ -424,7 +393,6 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     sandboxRegistry,
     teachRecorder,
     routineScheduler,
-    cloudflareTunnel,
     eventWaitRegistry,
     chatBridgeManager,
     workflowEngine,

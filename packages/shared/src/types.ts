@@ -2801,44 +2801,80 @@ export interface AuthStatusResponse {
 }
 
 // ============================================================================
-// Managed Cloudflare Tunnel (Off-LAN Mobile Pairing)
+// Tailscale-Only Mobile Server URL Helpers
 // ============================================================================
 
-export const TunnelModeSchema = z.enum(['quick', 'named']);
-export type TunnelMode = z.infer<typeof TunnelModeSchema>;
+const TAILSCALE_REJECT_REASON =
+  'Only Tailscale URLs (https://*.ts.net or http://100.64.x.x:4040) are allowed.';
 
-export const TunnelStateSchema = z.enum(['stopped', 'starting', 'running', 'error']);
-export type TunnelState = z.infer<typeof TunnelStateSchema>;
+const VALID_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const STRICT_IPV4_RE =
+  /^((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))\.((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))\.((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))\.((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))$/;
 
-export interface CloudflareTunnelStatus {
-  installed: boolean;
-  binaryPath: string | null;
-  version: string | null;
-  installHint: string;
-  state: TunnelState;
-  mode: TunnelMode | null;
-  publicUrl: string | null;
-  namedHostname: string | null;
-  hasStoredToken: boolean;
-  startedAt: string | null;
-  lastError: string | null;
-  remoteAuthEnabled: boolean;
+function parseStrictIpv4Octets(hostname: string): [number, number, number, number] | null {
+  const match = STRICT_IPV4_RE.exec(hostname);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])];
 }
 
-export const StartCloudflareTunnelInputSchema = z.object({
-  mode: TunnelModeSchema,
-  hostname: z.string().trim().max(255).optional(),
-  token: z.string().trim().max(4096).optional(),
-});
-export type StartCloudflareTunnelInput = z.infer<typeof StartCloudflareTunnelInputSchema>;
+function isTailscaleCgnatIpv4(hostname: string): boolean {
+  const octets = parseStrictIpv4Octets(hostname);
+  if (!octets) return false;
+  const [a, b] = octets;
+  return a === 100 && b >= 64 && b <= 127;
+}
 
-export const UpdateCloudflareTunnelConfigInputSchema = z.object({
-  hostname: z.string().trim().max(255).nullable().optional(),
-  token: z.string().trim().max(4096).nullable().optional(),
-});
-export type UpdateCloudflareTunnelConfigInput = z.infer<
-  typeof UpdateCloudflareTunnelConfigInputSchema
->;
+function isTailscaleDnsHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (lower.length === 0 || lower.length > 253) return false;
+  if (!lower.endsWith('.ts.net')) return false;
+  const labels = lower.split('.');
+  if (labels.length < 3) return false;
+  if (labels[labels.length - 2] !== 'ts' || labels[labels.length - 1] !== 'net') return false;
+  return labels.every((label) => VALID_DNS_LABEL_RE.test(label));
+}
+
+export function isTailscaleHostname(hostname: string): boolean {
+  if (typeof hostname !== 'string' || hostname.length === 0) return false;
+  const lower = hostname.toLowerCase();
+  return isTailscaleDnsHostname(lower) || isTailscaleCgnatIpv4(lower);
+}
+
+export function isAllowedTailscaleMobileUrl(rawUrl: string): {
+  ok: boolean;
+  kind?: 'tailscale_https' | 'tailscale_ip' | 'loopback';
+  reason?: string;
+} {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+    return { ok: false, reason: TAILSCALE_REJECT_REASON };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, reason: TAILSCALE_REJECT_REASON };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: TAILSCALE_REJECT_REASON };
+  }
+
+  const host = parsed.hostname;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1') {
+    return { ok: true, kind: 'loopback' };
+  }
+
+  if (isTailscaleCgnatIpv4(host)) {
+    return { ok: true, kind: 'tailscale_ip' };
+  }
+
+  if (parsed.protocol === 'https:' && isTailscaleDnsHostname(host)) {
+    return { ok: true, kind: 'tailscale_https' };
+  }
+
+  return { ok: false, reason: TAILSCALE_REJECT_REASON };
+}
 
 // ============================================================================
 // Telemetry & SSE Events

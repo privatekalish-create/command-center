@@ -1,26 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   Android's network_security_config.xml does NOT support IPv4 CIDR ranges
-  (such as 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, or 100.64.0.0/10) inside
-  <domain-config> elements.
+  (such as 100.64.0.0/10) inside <domain-config> elements.
 
-  Because Command Center connects to self-hosted daemons on private LANs and
-  Tailscale CGNAT addresses over HTTP, base-config enables cleartext traffic at
-  the OS transport layer AND pairs it with two strict runtime enforcement layers:
+  Because Command Center connects to Tailscale CGNAT hosts over HTTP
+  (http://100.64.x.x:4040) alongside https://*.ts.net, base-config enables
+  cleartext traffic at the OS transport layer AND pairs it with two strict
+  runtime enforcement layers:
 
     1. PrivateLanCleartextGuard.kt (installed inside MainActivity.kt) overrides
        BridgeWebViewClient.shouldInterceptRequest and returns HTTP 403 for ANY
        http:// request whose host is NOT in:
-         - 10.0.0.0/8       (RFC 1918 private LAN)
-         - 172.16.0.0/12    (RFC 1918 private LAN)
-         - 192.168.0.0/16   (RFC 1918 private LAN)
          - 100.64.0.0/10    (RFC 6598 Tailscale / CGNAT)
          - 127.0.0.0/8      (loopback)
          - ::1 / localhost
-         - *.local          (mDNS)
 
-    2. SecureHostStorePlugin.validateHostUrl rejects public http:// host URLs
-       before any profile is saved. Public domains MUST use https://.
+    2. SecureHostStorePlugin.validateHostUrl rejects any URL that is not
+       Tailscale-only (https://*.ts.net, 100.64.0.0/10, or loopback) before
+       any profile is saved.
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true">
@@ -32,7 +29,5 @@
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">localhost</domain>
         <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">10.0.2.2</domain>
-        <domain includeSubdomains="true">local</domain>
     </domain-config>
 </network-security-config>

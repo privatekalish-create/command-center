@@ -42,9 +42,19 @@ export const AppChangelogResponseSchema = z.object({
 });
 export type AppChangelogResponse = z.infer<typeof AppChangelogResponseSchema>;
 
-export const APP_VERSION = '0.26.1';
+export const APP_VERSION = '0.27.0';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.27.0',
+    date: '2026-12-30',
+    title: 'Tailscale-Only Mobile Server Connection',
+    changes: {
+      changed: [
+        '**Tailscale-Only Mobile Pairing (`types.ts`, `api.ts`, `remoteAuth.ts`, `main.ts`, `preload.ts`, `hostProfiles.ts`, `MobilePairingCard.tsx`, `MobileOnboarding.tsx`, `PrivateLanCleartextGuard.kt`):** Restricted mobile pairing to Tailscale only (`https://*.ts.net` preferred, `http://100.64.x.x:4040` fallback), removed Managed Cloudflare Tunnel and Windows Firewall LAN pairing controls, and tightened daemon, web, and Android guards to accept only Tailscale and loopback hosts.',
+      ],
+    },
+  },
   {
     version: '0.26.1',
     date: '2026-12-30',

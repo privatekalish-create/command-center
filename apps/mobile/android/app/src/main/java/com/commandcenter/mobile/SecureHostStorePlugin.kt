@@ -67,7 +67,7 @@ class SecureHostStorePlugin : Plugin() {
             return
         }
 
-        // Validate JSON array structure and reject any public http:// URLs before persisting.
+        // Validate JSON array structure and reject any non-Tailscale URLs before persisting.
         try {
             val arr = JSONArray(profilesJson)
             for (i in 0 until arr.length()) {

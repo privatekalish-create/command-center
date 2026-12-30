@@ -37,6 +37,7 @@ import {
   GlobalSettingsSchema,
   GlobalSettingsSectionSchema,
   ImportAgentInputSchema,
+  isAllowedTailscaleMobileUrl,
   MarkFeedbackCompletionSeenInputSchema,
   MarkdownContentInputSchema,
   PairDeviceInputSchema,
@@ -50,12 +51,10 @@ import {
   SaveTeachSkillInputSchema,
   SendMessageInputSchema,
   SetAgentApprovalModeInputSchema,
-  StartCloudflareTunnelInputSchema,
   StartTeachInputSchema,
   SweepTablesInputSchema,
   UpdateAgentInputSchema,
   UpdateChatBridgeInputSchema,
-  UpdateCloudflareTunnelConfigInputSchema,
   UpdateDashboardInputSchema,
   UpdateFeedbackReportInputSchema,
   UpdateMcpServerInputSchema,
@@ -114,7 +113,6 @@ import type { ContainerDesktopRuntime } from '../env/containerDesktopRuntime.js'
 import type { EnvironmentRuntime } from '../env/environmentRuntime.js';
 import { PolicyLockedError, type SandboxRegistry } from '../env/sandboxRegistry.js';
 import type { McpHub } from '../mcp/mcpHub.js';
-import type { CloudflareTunnelController } from '../network/cloudflareTunnelController.js';
 import type { AuthFlowManager } from '../providers/authFlowManager.js';
 import type { CliInstallManager } from '../providers/cliInstallManager.js';
 import type { CliUpdateChecker } from '../providers/cliUpdateChecker.js';
@@ -157,7 +155,6 @@ import type { VaultService } from '../vault/vaultService.js';
 
 const VIRTUAL_ADAPTER_PATTERN =
   /vethernet|wsl|hyper-v|default switch|docker|podman|loopback|vmware|virtualbox|vboxnet|virbr|br-|veth|bluetooth|local area connection\*|zerotier|wireguard|\bwg\d*\b|nordlynx|openvpn|\btap\d*\b|hamachi|radmin/i;
-const PRIMARY_LAN_ADAPTER_PATTERN = /^(wi-?fi|wireless|wlan\d*|ethernet|en\d+|eth\d+|enp\d)/i;
 export const MAX_PAIRING_CANDIDATE_URLS = 5;
 const MAX_PAIRING_QR_BYTES = 650;
 const SAFE_HOSTNAME_PATTERN = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i;
@@ -297,7 +294,6 @@ export interface ApiDependencies {
   sandboxRegistry?: SandboxRegistry;
   teachRecorder: TeachRecorder;
   routineScheduler: RoutineScheduler;
-  cloudflareTunnel?: CloudflareTunnelController;
   eventWaitRegistry?: EventWaitRegistry;
   chatBridgeManager?: ChatBridgeManager;
   workflowEngine?: WorkflowEngine;
@@ -331,7 +327,6 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     sandboxRegistry,
     teachRecorder,
     routineScheduler,
-    cloudflareTunnel,
     eventWaitRegistry,
     chatBridgeManager,
     workflowEngine,
@@ -372,16 +367,6 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return out;
   };
 
-  const isPrivateRfc1918Ipv4 = (ip: string): boolean => {
-    const parts = ip.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-    const [a, b] = parts;
-    if (a === 10) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    return false;
-  };
-
   const isTailscaleIpv4 = (ip: string): boolean => {
     const parts = ip.split('.').map(Number);
     if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
@@ -391,31 +376,34 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
   const isLinkLocalIpv4 = (ip: string): boolean => ip.startsWith('169.254.');
 
   const collectPairingCandidateUrls = async (customPublicUrlRaw?: string): Promise<string[]> => {
+    let customPublicUrl: string | null = null;
+    if (customPublicUrlRaw !== undefined && customPublicUrlRaw.trim().length > 0) {
+      const trimmedCustom = stripTrailingChar(customPublicUrlRaw.trim(), '/');
+      const validation = isAllowedTailscaleMobileUrl(trimmedCustom);
+      if (!validation.ok || validation.kind === 'loopback') {
+        const err = new Error(
+          'Only Tailscale URLs (https://*.ts.net or http://100.64.x.x:4040) are allowed for mobile pairing.',
+        ) as Error & { statusCode?: number };
+        err.statusCode = 400;
+        throw err;
+      }
+      customPublicUrl = trimmedCustom;
+    }
+
     const addrInfo = app.server.address();
     const effectivePort = (typeof addrInfo === 'object' && addrInfo ? addrInfo.port : config.port) || config.port;
-    const primaryLanUrls: string[] = [];
-    const secondaryLanUrls: string[] = [];
     const tailscaleUrls: string[] = [];
     const ifaces = os.networkInterfaces();
     for (const [name, list] of Object.entries(ifaces)) {
       if (!list || isVirtualAdapterName(name)) continue;
-      const isPrimaryLan = PRIMARY_LAN_ADAPTER_PATTERN.test(name.trim());
       for (const iface of list) {
         if (iface.internal || iface.family !== 'IPv4' || isLinkLocalIpv4(iface.address)) continue;
-        if (isPrivateRfc1918Ipv4(iface.address)) {
-          const url = `http://${iface.address}:${effectivePort}`;
-          if (isPrimaryLan) {
-            primaryLanUrls.push(url);
-          } else {
-            secondaryLanUrls.push(url);
-          }
-        } else if (isTailscaleIpv4(iface.address)) {
+        if (isTailscaleIpv4(iface.address)) {
           tailscaleUrls.push(`http://${iface.address}:${effectivePort}`);
         }
       }
     }
 
-    const activeTunnelUrl = cloudflareTunnel?.getActivePublicUrl() ?? null;
     const tailscaleHttpsUrl = await detectTailscaleHttpsUrl();
 
     const urls: string[] = [];
@@ -432,18 +420,17 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       if (!urls.includes(trimmed)) urls.push(trimmed);
     };
 
-    addUnique(customPublicUrlRaw);
-    addUnique(process.env.CC_PUBLIC_URL);
-    addUnique(activeTunnelUrl);
-    addUnique(tailscaleHttpsUrl);
-    for (const u of primaryLanUrls) addUnique(u);
-    for (const u of secondaryLanUrls) addUnique(u);
-    for (const u of tailscaleUrls) addUnique(u);
-
-    const hostname = os.hostname().trim();
-    if (hostname) {
-      addUnique(`http://${hostname.toLowerCase()}.local:${effectivePort}`);
+    addUnique(customPublicUrl);
+    const envPublicUrl = process.env.CC_PUBLIC_URL?.trim();
+    if (envPublicUrl) {
+      const trimmedEnv = stripTrailingChar(envPublicUrl, '/');
+      const envValidation = isAllowedTailscaleMobileUrl(trimmedEnv);
+      if (envValidation.ok && envValidation.kind !== 'loopback') {
+        addUnique(trimmedEnv);
+      }
     }
+    addUnique(tailscaleHttpsUrl);
+    for (const u of tailscaleUrls) addUnique(u);
 
     if (urls.length === 0) {
       addUnique(`http://127.0.0.1:${effectivePort}`);
@@ -749,7 +736,7 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
     };
-    if (origin && isAllowedCorsOrigin(origin, undefined, cloudflareTunnel?.getActivePublicUrl())) {
+    if (origin && isAllowedCorsOrigin(origin)) {
       sseHeaders['Access-Control-Allow-Origin'] = origin;
       sseHeaders['Vary'] = 'Origin';
     }
@@ -3066,11 +3053,6 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
       ...(nextHost !== undefined ? { host: nextHost } : {}),
     });
 
-    // Fail-closed security invariant: immediately stop any active Cloudflare Tunnel when Remote Auth is disabled
-    if (!config.remoteAccess.enabled && cloudflareTunnel) {
-      await cloudflareTunnel.stop().catch(() => {});
-    }
-
     if (config.remoteAccess.enabled && config.remoteAccess.bearerToken) {
       reply.header('Set-Cookie', buildSessionCookieHeader(config.remoteAccess.bearerToken, isSecureRequest(req)));
     } else {
@@ -3078,46 +3060,6 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     }
 
     return { settings: buildRemoteAccessSettings(), generatedToken: newToken };
-  });
-
-  // -------------------------------------------------------------------------
-  // Managed Cloudflare Tunnel (cloudflared) for Off-LAN / 5G Pairing
-  // -------------------------------------------------------------------------
-
-  app.get('/api/settings/cloudflare-tunnel', generalRateLimit, async (req, reply) => {
-    if (!cloudflareTunnel) {
-      return reply.code(503).send({ error: 'Cloudflare Tunnel controller is not available.' });
-    }
-    const q = (req.query ?? {}) as { refresh?: string };
-    const refresh = q.refresh === 'true' || q.refresh === '1';
-    const tunnel = await cloudflareTunnel.getStatus(refresh);
-    return { tunnel };
-  });
-
-  app.post('/api/settings/cloudflare-tunnel/start', authRateLimit, async (req, reply) => {
-    if (!cloudflareTunnel) {
-      return reply.code(503).send({ error: 'Cloudflare Tunnel controller is not available.' });
-    }
-    const input = StartCloudflareTunnelInputSchema.parse(req.body ?? {});
-    const tunnel = await cloudflareTunnel.start(input);
-    return { tunnel };
-  });
-
-  app.post('/api/settings/cloudflare-tunnel/stop', authRateLimit, async (_req, reply) => {
-    if (!cloudflareTunnel) {
-      return reply.code(503).send({ error: 'Cloudflare Tunnel controller is not available.' });
-    }
-    const tunnel = await cloudflareTunnel.stop();
-    return { tunnel };
-  });
-
-  app.post('/api/settings/cloudflare-tunnel/config', authRateLimit, async (req, reply) => {
-    if (!cloudflareTunnel) {
-      return reply.code(503).send({ error: 'Cloudflare Tunnel controller is not available.' });
-    }
-    const input = UpdateCloudflareTunnelConfigInputSchema.parse(req.body ?? {});
-    const tunnel = await cloudflareTunnel.updateConfig(input);
-    return { tunnel };
   });
 
   // -------------------------------------------------------------------------

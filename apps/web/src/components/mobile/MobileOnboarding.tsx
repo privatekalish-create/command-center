@@ -75,7 +75,7 @@ export function MobileOnboarding({ onPaired, onCancel, initialQrPayload }: Mobil
       const probe = await probeCandidateUrls(payload.urls, undefined, 2500);
       if (!probe.bestUrl || !probe.status) {
         throw new Error(
-          `Host "${payload.hostName}" is unreachable at ${payload.urls.join(', ')}. Make sure you are on the same Wi-Fi or Tailscale network.`,
+          `Host "${payload.hostName}" is unreachable at ${payload.urls.join(', ')}. Make sure Tailscale is running and connected on this device.`,
         );
       }
 
@@ -167,7 +167,7 @@ export function MobileOnboarding({ onPaired, onCancel, initialQrPayload }: Mobil
 
     const normalized = normalizeHostBaseUrl(hostUrl);
     if (!normalized) {
-      setError('Enter your host URL (for example http://192.168.1.42:4040 or https://my-pc.tailnet.ts.net).');
+      setError('Enter your Tailscale host URL (for example https://my-pc.tailnet.ts.net or http://100.64.x.x:4040).');
       return;
     }
 
@@ -187,7 +187,7 @@ export function MobileOnboarding({ onPaired, onCancel, initialQrPayload }: Mobil
         2500,
       );
       if (!initialProbe.ok || !initialProbe.status) {
-        throw new Error(`Could not reach ${normalized}. Check the address, port, and Wi-Fi / Tailscale connection.`);
+        throw new Error(`Could not reach ${normalized}. Make sure Tailscale is connected on both devices and tailscale serve is running.`);
       }
 
       if (authKind === 'pair_code') {
@@ -316,7 +316,7 @@ export function MobileOnboarding({ onPaired, onCancel, initialQrPayload }: Mobil
             {onCancel ? 'Add Host Connection' : 'Pair with your host'}
           </h1>
           <p className="text-[13.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-            Connect securely over LAN Wi-Fi or Tailscale. Credentials are stored in hardware-backed encrypted storage.
+            Connect securely over Tailscale. Credentials are stored in hardware-backed encrypted storage.
           </p>
         </div>
 
@@ -583,7 +583,7 @@ export function MobileOnboarding({ onPaired, onCancel, initialQrPayload }: Mobil
           >
             <div className="space-y-1.5">
               <label className="block text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                Host URL (LAN or Tailscale)
+                Tailscale Host URL
               </label>
               <div className="relative">
                 <Server
@@ -595,7 +595,7 @@ export function MobileOnboarding({ onPaired, onCancel, initialQrPayload }: Mobil
                   required
                   value={hostUrl}
                   onChange={(e) => setHostUrl(e.target.value)}
-                  placeholder="http://192.168.1.42:4040"
+                  placeholder="https://my-pc.tailnet.ts.net"
                   className="w-full min-h-[48px] pl-9 pr-3 rounded-xl border font-mono-tech text-[13px] outline-none"
                   style={{
                     backgroundColor: 'var(--bg-input)',
@@ -715,7 +715,7 @@ export function MobileOnboarding({ onPaired, onCancel, initialQrPayload }: Mobil
 
         <div className="flex items-center justify-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
           <ShieldCheck className="w-3.5 h-3.5" />
-          <span>Public HTTP blocked · LAN, Tailscale &amp; HTTPS only</span>
+          <span>Tailscale-only · https://*.ts.net or http://100.64.x.x</span>
         </div>
       </main>
     </div>

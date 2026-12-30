@@ -22,32 +22,6 @@ export interface DesktopUpdateState {
   message: string | null;
 }
 
-export interface FirewallNetworkProfile {
-  interfaceAlias: string;
-  name: string;
-  networkCategory: 'Private' | 'Public' | 'DomainAuthenticated' | 'Unknown';
-}
-
-export interface FirewallPortStatus {
-  supported: boolean;
-  port: number;
-  ruleExists: boolean;
-  ruleEnabled: boolean;
-  matchingRuleNames: string[];
-  networkProfiles: FirewallNetworkProfile[];
-  hasPublicProfile: boolean;
-  hasPrivateProfile: boolean;
-  error: string | null;
-}
-
-export interface AllowFirewallPortResult {
-  ok: boolean;
-  port: number;
-  cancelled?: boolean;
-  message: string;
-  status?: FirewallPortStatus;
-}
-
 export interface CommandCenterDesktopBridge {
   isDesktop: boolean;
   appVersion: string;
@@ -61,8 +35,6 @@ export interface CommandCenterDesktopBridge {
   setZoomFactor?: (factor: number) => Promise<number>;
   setSpellCheck?: (enabled: boolean, languages?: string[]) => Promise<{ enabled: boolean }>;
   getSpellCheckLanguages?: () => Promise<string[]>;
-  getFirewallPortStatus?: (port?: number) => Promise<FirewallPortStatus>;
-  allowFirewallPort?: (port?: number) => Promise<AllowFirewallPortResult>;
   onUpdateState?: (cb: (state: DesktopUpdateState) => void) => () => void;
 }
 

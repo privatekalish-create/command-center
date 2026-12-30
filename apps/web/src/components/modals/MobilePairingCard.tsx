@@ -1,33 +1,24 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import type {
-  CloudflareTunnelStatus,
-  PairedDeviceRecord,
-  PairingSessionResponse,
-  RemoteAccessSettings,
-  TunnelMode,
+import {
+  isAllowedTailscaleMobileUrl,
+  type PairedDeviceRecord,
+  type PairingSessionResponse,
+  type RemoteAccessSettings,
 } from '@command-center/shared';
 import {
   AlertTriangle,
   Check,
-  Cloud,
   Copy,
-  Globe,
-  KeyRound,
   Link2,
-  Play,
   RefreshCw,
   RotateCw,
-  Shield,
-  ShieldAlert,
   ShieldCheck,
   Smartphone,
-  Square,
   Trash2,
   Wifi,
 } from 'lucide-react';
-import { api, setAuthToken } from '../../lib/api.js';
+import { api, normalizeHostBaseUrl, setAuthToken } from '../../lib/api.js';
 import { renderQrSvg } from '../../lib/qrEncoder.js';
-import type { FirewallPortStatus } from '../../types/desktop.js';
 
 interface MobilePairingCardProps {
   remoteAccess?: RemoteAccessSettings | null;
@@ -65,6 +56,14 @@ function formatManualCodeDisplay(code: string): string {
   return clean;
 }
 
+function classifyTailscaleUrl(url: string): 'tailscale_https' | 'tailscale_ip' | 'loopback' | null {
+  const normalized = normalizeHostBaseUrl(url);
+  if (!normalized) return null;
+  const check = isAllowedTailscaleMobileUrl(normalized);
+  if (!check.ok || !check.kind) return null;
+  return check.kind;
+}
+
 export function MobilePairingCard({
   remoteAccess: remoteAccessProp,
   onRemoteAccessUpdated,
@@ -79,31 +78,16 @@ export function MobilePairingCard({
   const [customPublicUrl, setCustomPublicUrl] = useState('');
   const [loadingSession, setLoadingSession] = useState(false);
   const [loadingDevices, setLoadingDevices] = useState(false);
-  const [enablingLan, setEnablingLan] = useState(false);
+  const [togglingRemoteAuth, setTogglingRemoteAuth] = useState(false);
   const [restartingApp, setRestartingApp] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Windows Defender Firewall & NIC profile status (desktop app only)
-  const [firewallStatus, setFirewallStatus] = useState<FirewallPortStatus | null>(null);
-  const [loadingFirewall, setLoadingFirewall] = useState(false);
-  const [allowingFirewall, setAllowingFirewall] = useState(false);
-
-  // Managed Cloudflare Tunnel (cloudflared)
-  const [tunnel, setTunnel] = useState<CloudflareTunnelStatus | null>(null);
-  const [loadingTunnel, setLoadingTunnel] = useState(false);
-  const [tunnelBusy, setTunnelBusy] = useState(false);
-  const [tunnelMode, setTunnelMode] = useState<TunnelMode>('quick');
-  const [namedHostnameInput, setNamedHostnameInput] = useState('');
-  const [namedTokenInput, setNamedTokenInput] = useState('');
-
   const remoteAccess = remoteAccessProp !== undefined ? remoteAccessProp : localRemoteAccess;
   const activePort = remoteAccess?.port ?? 4040;
-  const canManageFirewall =
-    typeof window.commandCenterDesktop?.getFirewallPortStatus === 'function' &&
-    typeof window.commandCenterDesktop?.allowFirewallPort === 'function';
+  const serveTip = `tailscale serve --bg http://127.0.0.1:${activePort}`;
 
   useEffect(() => {
     if (remoteAccessProp !== undefined) {
@@ -139,12 +123,39 @@ export function MobilePairingCard({
     }
   }, [onError]);
 
+  const normalizedOverride = customPublicUrl.trim() ? normalizeHostBaseUrl(customPublicUrl) : '';
+  const overrideCheck = customPublicUrl.trim()
+    ? normalizedOverride
+      ? isAllowedTailscaleMobileUrl(normalizedOverride)
+      : { ok: false as const, reason: 'Invalid URL format.' }
+    : null;
+  const overrideValid =
+    overrideCheck === null || (overrideCheck.ok && overrideCheck.kind !== 'loopback');
+  const overrideError =
+    overrideCheck && !overrideValid
+      ? overrideCheck.reason ??
+        'Only Tailscale URLs (https://*.ts.net or http://100.64.x.x:4040) are allowed.'
+      : null;
+
   const generateSession = useCallback(
     async (publicUrlOverride?: string) => {
       setLoadingSession(true);
       setLocalError(null);
       try {
         const trimmed = (publicUrlOverride ?? customPublicUrl).trim();
+        if (trimmed) {
+          const normalized = normalizeHostBaseUrl(trimmed);
+          if (!normalized) {
+            throw new Error('Invalid Tailscale URL format.');
+          }
+          const check = isAllowedTailscaleMobileUrl(normalized);
+          if (!check.ok || check.kind === 'loopback') {
+            throw new Error(
+              check.reason ??
+                'Only Tailscale URLs (https://*.ts.net or http://100.64.x.x:4040) are allowed.',
+            );
+          }
+        }
         const next = await api.createPairingSession(trimmed || undefined);
         setSession(next);
         setNowMs(Date.now());
@@ -159,54 +170,11 @@ export function MobilePairingCard({
     [customPublicUrl, onError],
   );
 
-  const loadFirewallStatus = useCallback(async (portToCheck: number) => {
-    if (!window.commandCenterDesktop?.getFirewallPortStatus) return;
-    setLoadingFirewall(true);
-    try {
-      const status = await window.commandCenterDesktop.getFirewallPortStatus(portToCheck);
-      setFirewallStatus(status);
-    } catch {
-      // ignore desktop bridge probe failure
-    } finally {
-      setLoadingFirewall(false);
-    }
-  }, []);
-
-  const loadTunnelStatus = useCallback(async (refreshBinary = false) => {
-    setLoadingTunnel(true);
-    try {
-      const status = await api.getCloudflareTunnelStatus(refreshBinary);
-      setTunnel(status);
-      if (status.namedHostname) {
-        setNamedHostnameInput((prev) => (prev.trim() ? prev : status.namedHostname ?? ''));
-      }
-      if (status.mode) {
-        setTunnelMode(status.mode);
-      }
-    } catch {
-      // ignore if tunnel route unavailable on older daemon
-    } finally {
-      setLoadingTunnel(false);
-    }
-  }, []);
-
   useEffect(() => {
     void generateSession('');
     void loadDevices();
-    void loadTunnelStatus(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  useEffect(() => {
-    if (!canManageFirewall) return;
-    void loadFirewallStatus(activePort);
-  }, [canManageFirewall, activePort, loadFirewallStatus]);
-
-  useEffect(() => {
-    // Re-sync tunnel status whenever remote auth toggles (disabling remote auth stops any active tunnel)
-    if (remoteAccess === null) return;
-    void loadTunnelStatus(false);
-  }, [remoteAccess?.enabled, loadTunnelStatus]);
 
   useEffect(() => {
     if (!session) return;
@@ -266,166 +234,29 @@ export function MobilePairingCard({
     }
   };
 
-  const activeDevices = devices.filter((d) => !d.revokedAt);
-
-  const hasCustomHttpsUrl = /^https:\/\//i.test(customPublicUrl.trim());
-  const hasActiveTunnelUrl = Boolean(
-    tunnel?.state === 'running' && tunnel.publicUrl && /^https:\/\//i.test(tunnel.publicUrl),
-  );
-  const showLoopbackWarning = Boolean(
-    remoteAccess &&
-      remoteAccess.host === '127.0.0.1' &&
-      !remoteAccess.restartRequired &&
-      !hasCustomHttpsUrl &&
-      !hasActiveTunnelUrl,
-  );
-  const isRestartGated = Boolean(remoteAccess?.restartRequired);
-  const isLoopbackGated = Boolean(
-    remoteAccess &&
-      remoteAccess.host === '127.0.0.1' &&
-      !hasCustomHttpsUrl &&
-      !hasActiveTunnelUrl,
-  );
-  const isQrGated = isRestartGated || isLoopbackGated;
-  const canRestartDesktop = typeof window.commandCenterDesktop?.restartApp === 'function';
-
-  const handleAllowFirewallPort = async () => {
-    if (!window.commandCenterDesktop?.allowFirewallPort) return;
-    setAllowingFirewall(true);
+  const handleToggleRemoteAuth = async () => {
+    if (!remoteAccess) return;
+    setTogglingRemoteAuth(true);
     setLocalError(null);
     try {
-      const result = await window.commandCenterDesktop.allowFirewallPort(activePort);
-      if (result.status) {
-        setFirewallStatus(result.status);
-      } else {
-        await loadFirewallStatus(activePort);
-      }
-      if (result.ok) {
-        onNotice?.(result.message);
-      } else if (result.cancelled) {
-        onNotice?.(result.message);
-      } else {
-        setLocalError(result.message);
-        onError?.(result.message);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setLocalError(msg);
-      onError?.(msg);
-    } finally {
-      setAllowingFirewall(false);
-    }
-  };
-
-  const handleSaveNamedTunnelConfig = async () => {
-    setTunnelBusy(true);
-    setLocalError(null);
-    try {
-      const next = await api.updateCloudflareTunnelConfig({
-        hostname: namedHostnameInput.trim() || null,
-        ...(namedTokenInput.trim() ? { token: namedTokenInput.trim() } : {}),
-      });
-      setTunnel(next);
-      setNamedHostnameInput(next.namedHostname ?? '');
-      setNamedTokenInput('');
-      onNotice?.('Saved Cloudflare Named Tunnel configuration (token encrypted in host Vault).');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setLocalError(msg);
-      onError?.(msg);
-    } finally {
-      setTunnelBusy(false);
-    }
-  };
-
-  const handleClearNamedTunnelToken = async () => {
-    setTunnelBusy(true);
-    setLocalError(null);
-    try {
-      const next = await api.updateCloudflareTunnelConfig({ token: null });
-      setTunnel(next);
-      setNamedTokenInput('');
-      onNotice?.('Cleared Cloudflare Tunnel token from host Vault.');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setLocalError(msg);
-      onError?.(msg);
-    } finally {
-      setTunnelBusy(false);
-    }
-  };
-
-  const handleStartTunnel = async () => {
-    setTunnelBusy(true);
-    setLocalError(null);
-    try {
-      const next = await api.startCloudflareTunnel(
-        tunnelMode === 'quick'
-          ? { mode: 'quick' }
-          : {
-              mode: 'named',
-              hostname: namedHostnameInput.trim() || undefined,
-              token: namedTokenInput.trim() || undefined,
-            },
-      );
-      setTunnel(next);
-      if (next.namedHostname) setNamedHostnameInput(next.namedHostname);
-      setNamedTokenInput('');
-      await generateSession();
-      onNotice?.(
-        next.publicUrl
-          ? `Cloudflare Tunnel active at ${next.publicUrl} and added to QR pairing URLs.`
-          : 'Cloudflare Tunnel started.',
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setLocalError(msg);
-      onError?.(msg);
-      await loadTunnelStatus(false);
-    } finally {
-      setTunnelBusy(false);
-    }
-  };
-
-  const handleStopTunnel = async () => {
-    setTunnelBusy(true);
-    setLocalError(null);
-    try {
-      const next = await api.stopCloudflareTunnel();
-      setTunnel(next);
-      await generateSession();
-      onNotice?.('Cloudflare Tunnel stopped.');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setLocalError(msg);
-      onError?.(msg);
-    } finally {
-      setTunnelBusy(false);
-    }
-  };
-
-  const handleEnableLanAccess = async () => {
-    setEnablingLan(true);
-    setLocalError(null);
-    try {
-      const res = await api.updateRemoteAccess({ enabled: true, lanListen: true });
+      const res = await api.updateRemoteAccess({ enabled: !remoteAccess.enabled });
       setLocalRemoteAccess(res.settings);
       onRemoteAccessUpdated?.(res.settings);
       if (res.generatedToken) {
         setAuthToken(res.generatedToken);
       }
-      await generateSession();
       onNotice?.(
-        res.settings.restartRequired
-          ? `LAN access & remote auth enabled. Restart Command Center to bind 0.0.0.0:${res.settings.port}. If Windows Defender Firewall prompts, allow TCP port ${res.settings.port} on Private networks.`
-          : `LAN access & remote auth enabled on 0.0.0.0:${res.settings.port}. If Windows Defender Firewall prompts, allow TCP port ${res.settings.port} on Private networks.`,
+        res.settings.enabled
+          ? 'Remote Bearer Auth enabled for Tailscale mobile access.'
+          : 'Remote Bearer Auth disabled. Daemon reverted to local loopback.',
       );
+      await generateSession();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setLocalError(msg);
       onError?.(msg);
     } finally {
-      setEnablingLan(false);
+      setTogglingRemoteAuth(false);
     }
   };
 
@@ -443,6 +274,25 @@ export function MobilePairingCard({
     }
   };
 
+  const activeDevices = devices.filter((d) => !d.revokedAt);
+
+  const detectedTailscaleHttpsUrl = useMemo(
+    () =>
+      session?.urls.find((url) => classifyTailscaleUrl(url) === 'tailscale_https') ?? null,
+    [session?.urls],
+  );
+  const detectedTailscaleIpUrl = useMemo(
+    () => session?.urls.find((url) => classifyTailscaleUrl(url) === 'tailscale_ip') ?? null,
+    [session?.urls],
+  );
+  const detectedTailscaleUrl = detectedTailscaleHttpsUrl ?? detectedTailscaleIpUrl;
+  const hasTailscaleUrl = Boolean(detectedTailscaleUrl);
+
+  const isRestartGated = Boolean(remoteAccess?.restartRequired);
+  const isLoopbackGated = !hasTailscaleUrl;
+  const isQrGated = isRestartGated || isLoopbackGated;
+  const canRestartDesktop = typeof window.commandCenterDesktop?.restartApp === 'function';
+
   return (
     <div
       data-testid="mobile-pairing-card"
@@ -458,10 +308,10 @@ export function MobilePairingCard({
               className="font-mono-tech text-[10.5px] font-semibold tracking-wider"
               style={{ color: 'var(--accent-primary)' }}
             >
-              PAIR MOBILE DEVICE
+              PAIR MOBILE DEVICE (TAILSCALE)
             </div>
             <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-              Scan from the Command Center Android app to issue a revocable per-device token.
+              Scan from the Command Center Android app over Tailscale to issue a revocable per-device token.
             </div>
           </div>
         </div>
@@ -519,65 +369,136 @@ export function MobilePairingCard({
             color: 'var(--status-danger-text)',
           }}
         >
-          <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
           <span>{localError}</span>
         </div>
       )}
 
-      {showLoopbackWarning && remoteAccess && (
-        <div
-          data-testid="lan-access-callout"
-          className="p-3 border control-radius space-y-2"
-          style={{
-            backgroundColor: 'var(--status-warning-bg)',
-            borderColor: 'var(--status-warning-border)',
-            color: 'var(--status-warning-text)',
-          }}
-        >
-          <div className="flex items-start gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-            <div className="space-y-1 min-w-0 flex-1">
-              <div className="font-mono-tech text-[10.5px] font-semibold tracking-wider">
-                LOOPBACK ONLY ({remoteAccess.host}:{remoteAccess.port})
-              </div>
-              <p className="text-[11px] leading-snug">
-                Command Center is currently listening on <code>127.0.0.1</code> only — reachable on
-                this PC or via Tailscale Serve, not directly over LAN Wi-Fi.
-              </p>
-              {remoteAccess.lanListen && (
-                <p className="text-[10.5px] opacity-90">
-                  If Windows Defender Firewall prompts, allow TCP port{' '}
-                  <strong>{remoteAccess.port}</strong> on <strong>Private</strong> networks.
-                </p>
-              )}
-            </div>
-          </div>
-          {!remoteAccess.lanListen && (
-            <div className="flex items-center gap-2 flex-wrap pl-6">
-              <button
-                type="button"
-                disabled={enablingLan}
-                onClick={() => void handleEnableLanAccess()}
-                data-testid="enable-lan-access-btn"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-50"
+      {/* Tailscale status & concise setup tip */}
+      <div
+        data-testid="tailscale-status-panel"
+        className="p-3 border control-radius space-y-2"
+        style={{
+          backgroundColor: 'var(--bg-input)',
+          borderColor: detectedTailscaleHttpsUrl
+            ? 'var(--status-success)'
+            : detectedTailscaleIpUrl
+              ? 'var(--accent-primary)'
+              : 'var(--status-warning-border)',
+        }}
+      >
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 min-w-0">
+            <Wifi
+              className="w-3.5 h-3.5 shrink-0"
+              style={{
+                color: detectedTailscaleHttpsUrl
+                  ? 'var(--status-success)'
+                  : detectedTailscaleIpUrl
+                    ? 'var(--accent-primary)'
+                    : 'var(--status-warning-text)',
+              }}
+            />
+            <div className="min-w-0">
+              <div
+                className="font-mono-tech text-[10px] font-semibold tracking-wider"
                 style={{
-                  backgroundColor: 'var(--accent-primary)',
-                  borderColor: 'var(--accent-primary)',
-                  color: '#090a0d',
+                  color: detectedTailscaleHttpsUrl
+                    ? 'var(--status-success)'
+                    : detectedTailscaleIpUrl
+                      ? 'var(--accent-primary)'
+                      : 'var(--status-warning-text)',
                 }}
               >
-                <Wifi className={`w-3.5 h-3.5 ${enablingLan ? 'animate-pulse' : ''}`} />
-                {enablingLan ? 'ENABLING...' : 'ENABLE LAN ACCESS & REMOTE AUTH'}
-              </button>
-              <span className="text-[10px] opacity-90">
-                Allow TCP port {remoteAccess.port} on <strong>Private</strong> networks if Windows
-                Defender Firewall prompts.
-              </span>
+                {detectedTailscaleHttpsUrl
+                  ? 'TAILSCALE HTTPS SERVE DETECTED'
+                  : detectedTailscaleIpUrl
+                    ? 'TAILSCALE IP DETECTED (HTTP)'
+                    : 'TAILSCALE NOT DETECTED (LOOPBACK ONLY)'}
+              </div>
+              <div className="text-[10.5px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                {detectedTailscaleHttpsUrl ? (
+                  <code className="font-mono-tech text-[10.5px] break-all">
+                    {detectedTailscaleHttpsUrl}
+                  </code>
+                ) : detectedTailscaleIpUrl ? (
+                  <code className="font-mono-tech text-[10.5px] break-all">
+                    {detectedTailscaleIpUrl}
+                  </code>
+                ) : (
+                  <span>
+                    Start Tailscale on this PC or enter a <code>https://*.ts.net</code> /{' '}
+                    <code>100.64.x.x</code> URL below.
+                  </span>
+                )}
+              </div>
             </div>
+          </div>
+
+          {remoteAccess && (
+            <button
+              type="button"
+              disabled={togglingRemoteAuth}
+              onClick={() => void handleToggleRemoteAuth()}
+              data-testid="remote-auth-toggle-btn"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40 shrink-0"
+              style={{
+                backgroundColor: remoteAccess.enabled
+                  ? 'var(--status-success-bg)'
+                  : 'var(--bg-elevated)',
+                borderColor: remoteAccess.enabled
+                  ? 'var(--status-success)'
+                  : 'var(--border-default)',
+                color: remoteAccess.enabled
+                  ? 'var(--status-success)'
+                  : 'var(--text-secondary)',
+              }}
+            >
+              <ShieldCheck className="w-3 h-3" />
+              {togglingRemoteAuth
+                ? 'UPDATING...'
+                : remoteAccess.enabled
+                  ? 'REMOTE AUTH: ON'
+                  : 'ENABLE REMOTE AUTH'}
+            </button>
           )}
         </div>
-      )}
 
+        {/* Concise Tailscale Serve tip */}
+        <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 pt-1.5 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+          <span className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+            End-to-end HTTPS on mobile/5G:
+          </span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <code
+              data-testid="tailscale-serve-tip"
+              className="flex-1 min-w-0 truncate px-2 py-1 border control-radius font-mono-tech text-[10px]"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+              title={serveTip}
+            >
+              {serveTip}
+            </code>
+            <button
+              type="button"
+              onClick={() => void handleCopy(serveTip, 'ts-serve', 'Tailscale Serve command')}
+              className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer shrink-0"
+              style={{
+                borderColor: 'var(--border-default)',
+                color: copiedKey === 'ts-serve' ? 'var(--status-success)' : 'var(--accent-primary)',
+              }}
+            >
+              {copiedKey === 'ts-serve' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+              {copiedKey === 'ts-serve' ? 'COPIED' : 'COPY'}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Restart Required Banner */}
       {remoteAccess?.restartRequired && (
         <div
           data-testid="restart-required-banner"
@@ -599,12 +520,6 @@ export function MobilePairingCard({
                   ? `Currently bound to ${remoteAccess.host}:${remoteAccess.port}. Restart to apply the updated network binding.`
                   : `Currently bound to ${remoteAccess.host}:${remoteAccess.port}. Restart the Command Center daemon to apply this change.`}
               </div>
-              {remoteAccess.lanListen && (
-                <div className="text-[10px] opacity-90 mt-0.5">
-                  Allow TCP port <strong>{remoteAccess.port}</strong> on <strong>Private</strong>{' '}
-                  networks if Windows Defender Firewall prompts.
-                </div>
-              )}
             </div>
           </div>
           {canRestartDesktop && (
@@ -621,156 +536,55 @@ export function MobilePairingCard({
               }}
             >
               <RotateCw className={`w-3.5 h-3.5 ${restartingApp ? 'animate-spin' : ''}`} />
-              {restartingApp ? 'RESTARTING...' : 'RESTART TO APPLY LAN ACCESS'}
+              {restartingApp ? 'RESTARTING...' : 'RESTART NOW'}
             </button>
           )}
         </div>
       )}
 
-      {/* Windows Defender Firewall & Network Profile Status (Desktop Windows only) */}
-      {canManageFirewall && firewallStatus?.supported && (
-        <div
-          data-testid="windows-firewall-panel"
-          className="p-3 border control-radius space-y-2"
-          style={{
-            backgroundColor: 'var(--bg-input)',
-            borderColor:
-              firewallStatus.ruleEnabled && !firewallStatus.hasPublicProfile
-                ? 'var(--border-subtle)'
-                : 'var(--status-warning-border)',
-          }}
-        >
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-2 min-w-0">
-              {firewallStatus.ruleEnabled ? (
-                <ShieldCheck className="w-4 h-4 shrink-0" style={{ color: 'var(--status-success)' }} />
-              ) : (
-                <Shield className="w-4 h-4 shrink-0" style={{ color: 'var(--status-warning-text)' }} />
-              )}
-              <div className="min-w-0">
-                <div
-                  className="font-mono-tech text-[10px] font-semibold tracking-wider"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  WINDOWS DEFENDER FIREWALL · TCP PORT {firewallStatus.port}
-                </div>
-                <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                  {firewallStatus.ruleEnabled
-                    ? `Inbound rule active (${firewallStatus.matchingRuleNames.slice(0, 2).join(', ') || `TCP ${firewallStatus.port}`}).`
-                    : `No enabled inbound TCP ${firewallStatus.port} allow rule found — phones on the same Wi-Fi may time out until allowed.`}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={loadingFirewall || allowingFirewall}
-                onClick={() => void loadFirewallStatus(activePort)}
-                className="p-1.5 border control-radius cursor-pointer disabled:opacity-40"
-                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
-                title="Re-check Windows Firewall status"
-                aria-label="Re-check Windows Firewall status"
-              >
-                <RefreshCw className={`w-3 h-3 ${loadingFirewall ? 'animate-spin' : ''}`} />
-              </button>
-              <button
-                type="button"
-                disabled={allowingFirewall}
-                onClick={() => void handleAllowFirewallPort()}
-                data-testid="allow-firewall-port-btn"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-50"
-                style={{
-                  backgroundColor: firewallStatus.ruleEnabled ? 'var(--bg-elevated)' : 'var(--accent-primary)',
-                  borderColor: firewallStatus.ruleEnabled ? 'var(--border-default)' : 'var(--accent-primary)',
-                  color: firewallStatus.ruleEnabled ? 'var(--text-secondary)' : '#090a0d',
-                }}
-              >
-                <Shield className="w-3 h-3" />
-                {allowingFirewall
-                  ? 'REQUESTING UAC...'
-                  : firewallStatus.ruleEnabled
-                    ? `RE-APPLY PORT ${firewallStatus.port} RULE`
-                    : `ALLOW PORT ${firewallStatus.port} IN WINDOWS FIREWALL`}
-              </button>
-            </div>
-          </div>
-
-          {firewallStatus.networkProfiles.length > 0 && (
-            <div className="flex items-center gap-1.5 flex-wrap pl-6">
-              {firewallStatus.networkProfiles.map((prof, idx) => {
-                const isPub = prof.networkCategory === 'Public';
-                return (
-                  <span
-                    key={`${prof.interfaceAlias}-${idx}`}
-                    className="px-1.5 py-0.5 border rounded font-mono-tech text-[9px]"
-                    style={{
-                      backgroundColor: isPub ? 'var(--status-warning-bg)' : 'var(--bg-elevated)',
-                      borderColor: isPub ? 'var(--status-warning-border)' : 'var(--border-subtle)',
-                      color: isPub ? 'var(--status-warning-text)' : 'var(--text-secondary)',
-                    }}
-                  >
-                    {prof.interfaceAlias}: {prof.networkCategory}
-                  </span>
-                );
-              })}
-            </div>
-          )}
-
-          {firewallStatus.hasPublicProfile && (
-            <div
-              data-testid="public-network-profile-hint"
-              className="pl-6 text-[10.5px] leading-snug"
-              style={{ color: 'var(--status-warning-text)' }}
-            >
-              Public network profile detected on{' '}
-              <strong>
-                {firewallStatus.networkProfiles
-                  .filter((p) => p.networkCategory === 'Public')
-                  .map((p) => p.interfaceAlias)
-                  .join(', ')}
-              </strong>
-              . The Private-network firewall rule will not apply to a Public adapter — switch your
-              home Wi-Fi/Ethernet profile to <strong>Private</strong> in Windows Settings → Network
-              &amp; internet for same-Wi-Fi pairing, or use Cloudflare Tunnel / Tailscale below.
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Optional Custom Public / Tailscale URL */}
-      <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-end">
-        <label className="flex-1 space-y-1">
-          <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-            CUSTOM PUBLIC / TAILSCALE URL (OPTIONAL)
-          </span>
-          <input
-            type="url"
-            value={customPublicUrl}
-            onChange={(e) => setCustomPublicUrl(e.target.value)}
-            placeholder="https://my-host.tail12345.ts.net"
-            data-testid="pairing-custom-url-input"
-            className="w-full px-2.5 py-1.5 border control-radius font-mono-tech text-[11px] outline-none"
+      {/* Optional Tailscale URL Override */}
+      <div className="space-y-1">
+        <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-end">
+          <label className="flex-1 space-y-1 min-w-0">
+            <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+              TAILSCALE URL OVERRIDE (OPTIONAL)
+            </span>
+            <input
+              type="url"
+              value={customPublicUrl}
+              onChange={(e) => setCustomPublicUrl(e.target.value)}
+              placeholder="https://my-pc.tailnet.ts.net"
+              data-testid="pairing-custom-url-input"
+              className="w-full px-2.5 py-1.5 border control-radius font-mono-tech text-[11px] outline-none"
+              style={{
+                backgroundColor: 'var(--bg-input)',
+                borderColor: overrideError
+                  ? 'var(--status-danger)'
+                  : 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            />
+          </label>
+          <button
+            type="button"
+            disabled={loadingSession || !overrideValid}
+            onClick={() => void generateSession(customPublicUrl)}
+            data-testid="pairing-apply-url-btn"
+            className="px-3 py-1.5 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40 whitespace-nowrap"
             style={{
               backgroundColor: 'var(--bg-input)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-primary)',
+              borderColor: 'var(--border-default)',
+              color: 'var(--text-secondary)',
             }}
-          />
-        </label>
-        <button
-          type="button"
-          disabled={loadingSession}
-          onClick={() => void generateSession(customPublicUrl)}
-          className="px-3 py-1.5 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40 whitespace-nowrap"
-          style={{
-            backgroundColor: 'var(--bg-input)',
-            borderColor: 'var(--border-default)',
-            color: 'var(--text-secondary)',
-          }}
-        >
-          APPLY TO QR
-        </button>
+          >
+            APPLY TO QR
+          </button>
+        </div>
+        {overrideError && (
+          <div className="text-[10px] leading-snug" style={{ color: 'var(--status-danger-text)' }}>
+            {overrideError}
+          </div>
+        )}
       </div>
 
       {/* QR Code + Fallback Details */}
@@ -812,12 +626,12 @@ export function MobilePairingCard({
               >
                 <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
                 <div className="font-mono-tech text-[10px] font-semibold tracking-wider leading-tight">
-                  {isRestartGated ? 'RESTART REQUIRED' : 'LOOPBACK ONLY (127.0.0.1)'}
+                  {isRestartGated ? 'RESTART REQUIRED' : 'TAILSCALE REQUIRED'}
                 </div>
                 <div className="text-[10px] leading-snug opacity-90">
                   {isRestartGated
                     ? `Restart to bind ${remoteAccess?.configuredHost}:${activePort} before scanning.`
-                    : 'Enable LAN access, start a Cloudflare Tunnel, or enter an HTTPS URL to unlock QR pairing.'}
+                    : 'Start Tailscale (or enter a https://*.ts.net URL) to unlock QR pairing.'}
                 </div>
                 {isRestartGated && canRestartDesktop ? (
                   <button
@@ -828,16 +642,6 @@ export function MobilePairingCard({
                     style={{ backgroundColor: 'var(--accent-primary)', color: '#090a0d' }}
                   >
                     {restartingApp ? 'RESTARTING...' : 'RESTART NOW'}
-                  </button>
-                ) : !isRestartGated && remoteAccess && !remoteAccess.lanListen ? (
-                  <button
-                    type="button"
-                    disabled={enablingLan}
-                    onClick={() => void handleEnableLanAccess()}
-                    className="mt-0.5 px-2.5 py-1 rounded font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-50"
-                    style={{ backgroundColor: 'var(--accent-primary)', color: '#090a0d' }}
-                  >
-                    {enablingLan ? 'ENABLING...' : 'ENABLE LAN ACCESS'}
                   </button>
                 ) : null}
               </div>
@@ -936,7 +740,7 @@ export function MobilePairingCard({
               </div>
             ) : (
               <div className="font-mono-tech text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                {loadingSession ? 'Discovering LAN interfaces...' : 'No URLs reported by daemon.'}
+                {loadingSession ? 'Detecting Tailscale interface...' : 'No URLs reported by daemon.'}
               </div>
             )}
           </div>
@@ -958,327 +762,6 @@ export function MobilePairingCard({
             </button>
           )}
         </div>
-      </div>
-
-      {/* Managed Cloudflare Tunnel (Off-LAN / 5G Pairing without Tailscale) */}
-      <div
-        data-testid="cloudflare-tunnel-panel"
-        className="pt-3 border-t space-y-2.5"
-        style={{ borderColor: 'var(--border-subtle)' }}
-      >
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2">
-            <Cloud className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
-            <div>
-              <div
-                className="font-mono-tech text-[10px] font-semibold tracking-wider"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                CLOUDFLARE TUNNEL (OFF-LAN / 5G PAIRING)
-              </div>
-              <div
-                data-testid="pairing-privacy-notice"
-                className="text-[10px]"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                Local Wi-Fi: 100% private · Cloudflare Tunnel: TLS via Cloudflare · Tailscale: private mesh VPN
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            {tunnel && (
-              <span
-                data-testid="cloudflare-tunnel-state"
-                className="px-2 py-0.5 border control-radius font-mono-tech text-[9.5px] uppercase"
-                style={{
-                  backgroundColor:
-                    tunnel.state === 'running'
-                      ? 'var(--status-success-bg)'
-                      : tunnel.state === 'error'
-                        ? 'var(--status-danger-bg)'
-                        : 'var(--bg-input)',
-                  borderColor:
-                    tunnel.state === 'running'
-                      ? 'var(--status-success)'
-                      : tunnel.state === 'error'
-                        ? 'var(--status-danger)'
-                        : 'var(--border-subtle)',
-                  color:
-                    tunnel.state === 'running'
-                      ? 'var(--status-success)'
-                      : tunnel.state === 'error'
-                        ? 'var(--status-danger-text)'
-                        : 'var(--text-muted)',
-                }}
-              >
-                {tunnel.installed ? tunnel.state : 'NOT INSTALLED'}
-              </span>
-            )}
-            <button
-              type="button"
-              disabled={loadingTunnel || tunnelBusy}
-              onClick={() => void loadTunnelStatus(true)}
-              className="p-1 border control-radius cursor-pointer disabled:opacity-40"
-              style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
-              title="Re-detect cloudflared"
-              aria-label="Re-detect cloudflared"
-            >
-              <RefreshCw className={`w-3 h-3 ${loadingTunnel ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
-        </div>
-
-        {tunnel && !tunnel.installed ? (
-          <div
-            data-testid="cloudflared-missing-notice"
-            className="p-2.5 border control-radius space-y-1.5"
-            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-          >
-            <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-              Optional: install <code>cloudflared</code> to pair and connect from cellular (5G) without Tailscale or router port forwarding.
-            </div>
-            <div className="flex items-center gap-1.5">
-              <code
-                className="flex-1 min-w-0 truncate px-2 py-1 border control-radius font-mono-tech text-[10.5px]"
-                style={{
-                  backgroundColor: 'var(--bg-elevated)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
-              >
-                {tunnel.installHint}
-              </code>
-              <button
-                type="button"
-                onClick={() => void handleCopy(tunnel.installHint, 'cf-install', 'install command')}
-                className="px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer shrink-0"
-                style={{ borderColor: 'var(--border-default)', color: 'var(--accent-primary)' }}
-              >
-                {copiedKey === 'cf-install' ? 'COPIED' : 'COPY'}
-              </button>
-            </div>
-          </div>
-        ) : tunnel ? (
-          <div
-            className="p-3 border control-radius space-y-2.5"
-            style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)' }}
-          >
-            {!remoteAccess?.enabled && (
-              <div
-                className="px-2.5 py-1.5 border control-radius text-[10.5px] flex items-center gap-1.5"
-                style={{
-                  backgroundColor: 'var(--status-warning-bg)',
-                  borderColor: 'var(--status-warning-border)',
-                  color: 'var(--status-warning-text)',
-                }}
-              >
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  Enable <strong>Remote Bearer Auth</strong> first before starting a Cloudflare Tunnel (fail-closed protection).
-                </span>
-              </div>
-            )}
-
-            {tunnel.lastError && (
-              <div
-                className="px-2.5 py-1.5 border control-radius text-[10.5px]"
-                style={{
-                  backgroundColor: 'var(--status-danger-bg)',
-                  borderColor: 'var(--status-danger)',
-                  color: 'var(--status-danger-text)',
-                }}
-              >
-                {tunnel.lastError}
-              </div>
-            )}
-
-            {/* Mode switcher */}
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="inline-flex border control-radius overflow-hidden" style={{ borderColor: 'var(--border-subtle)' }}>
-                <button
-                  type="button"
-                  disabled={tunnelBusy || tunnel.state === 'running'}
-                  onClick={() => setTunnelMode('quick')}
-                  className="px-2.5 py-1 font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-50"
-                  style={{
-                    backgroundColor: tunnelMode === 'quick' ? 'var(--accent-bg)' : 'var(--bg-elevated)',
-                    color: tunnelMode === 'quick' ? 'var(--accent-primary)' : 'var(--text-muted)',
-                  }}
-                >
-                  QUICK TUNNEL (ZERO ACCOUNT)
-                </button>
-                <button
-                  type="button"
-                  disabled={tunnelBusy || tunnel.state === 'running'}
-                  onClick={() => setTunnelMode('named')}
-                  className="px-2.5 py-1 font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-50 border-l"
-                  style={{
-                    borderColor: 'var(--border-subtle)',
-                    backgroundColor: tunnelMode === 'named' ? 'var(--accent-bg)' : 'var(--bg-elevated)',
-                    color: tunnelMode === 'named' ? 'var(--accent-primary)' : 'var(--text-muted)',
-                  }}
-                >
-                  NAMED TUNNEL (STABLE URL)
-                </button>
-              </div>
-              {tunnel.version && (
-                <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
-                  cloudflared {tunnel.version}
-                </span>
-              )}
-            </div>
-
-            {tunnelMode === 'quick' ? (
-              <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
-                Starts a temporary <code>https://*.trycloudflare.com</code> tunnel forwarding to{' '}
-                <code>127.0.0.1:{activePort}</code> and automatically adds it to the QR code alongside your LAN IP.
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="font-mono-tech text-[9px] flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>
-                      <Globe className="w-3 h-3" />
-                      STABLE HTTPS HOSTNAME
-                    </span>
-                    <input
-                      type="url"
-                      value={namedHostnameInput}
-                      onChange={(e) => setNamedHostnameInput(e.target.value)}
-                      placeholder="https://cc.example.com"
-                      disabled={tunnelBusy || tunnel.state === 'running'}
-                      className="w-full px-2 py-1 border control-radius font-mono-tech text-[10.5px] outline-none disabled:opacity-50"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-primary)',
-                      }}
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="font-mono-tech text-[9px] flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>
-                      <KeyRound className="w-3 h-3" />
-                      TUNNEL TOKEN {tunnel.hasStoredToken ? '(STORED IN VAULT)' : '(ENCRYPTED IN VAULT)'}
-                    </span>
-                    <input
-                      type="password"
-                      value={namedTokenInput}
-                      onChange={(e) => setNamedTokenInput(e.target.value)}
-                      placeholder={tunnel.hasStoredToken ? '•••••••••••••••• (leave blank to reuse)' : 'eyJhIjoi...'}
-                      disabled={tunnelBusy || tunnel.state === 'running'}
-                      className="w-full px-2 py-1 border control-radius font-mono-tech text-[10.5px] outline-none disabled:opacity-50"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-primary)',
-                      }}
-                    />
-                  </label>
-                </div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    disabled={tunnelBusy || tunnel.state === 'running'}
-                    onClick={() => void handleSaveNamedTunnelConfig()}
-                    className="px-2.5 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      borderColor: 'var(--border-default)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    SAVE NAMED CONFIG
-                  </button>
-                  {tunnel.hasStoredToken && tunnel.state !== 'running' && (
-                    <button
-                      type="button"
-                      disabled={tunnelBusy}
-                      onClick={() => void handleClearNamedTunnelToken()}
-                      className="px-2 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-40"
-                      style={{
-                        borderColor: 'var(--status-danger)',
-                        color: 'var(--status-danger)',
-                      }}
-                    >
-                      CLEAR VAULT TOKEN
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Active public URL */}
-            {tunnel.state === 'running' && tunnel.publicUrl && (
-              <div
-                data-testid="cloudflare-tunnel-url"
-                className="flex items-center gap-1.5 px-2.5 py-1.5 border control-radius"
-                style={{
-                  backgroundColor: 'var(--status-success-bg)',
-                  borderColor: 'var(--status-success)',
-                }}
-              >
-                <Globe className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />
-                <code
-                  className="flex-1 min-w-0 truncate font-mono-tech text-[10.5px]"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  {tunnel.publicUrl}
-                </code>
-                <button
-                  type="button"
-                  onClick={() => void handleCopy(tunnel.publicUrl!, 'cf-url', 'Cloudflare Tunnel URL')}
-                  className="inline-flex items-center gap-1 font-mono-tech text-[9.5px] cursor-pointer shrink-0"
-                  style={{ color: 'var(--status-success)' }}
-                >
-                  {copiedKey === 'cf-url' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  {copiedKey === 'cf-url' ? 'COPIED' : 'COPY'}
-                </button>
-              </div>
-            )}
-
-            {/* Start / Stop button */}
-            <div className="flex items-center gap-2">
-              {tunnel.state === 'running' || tunnel.state === 'starting' ? (
-                <button
-                  type="button"
-                  disabled={tunnelBusy}
-                  onClick={() => void handleStopTunnel()}
-                  data-testid="stop-cloudflare-tunnel-btn"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
-                  style={{
-                    backgroundColor: 'var(--status-danger-bg)',
-                    borderColor: 'var(--status-danger)',
-                    color: 'var(--status-danger-text)',
-                  }}
-                >
-                  <Square className="w-3 h-3" />
-                  {tunnelBusy ? 'STOPPING...' : 'STOP TUNNEL'}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={tunnelBusy || !remoteAccess?.enabled}
-                  onClick={() => void handleStartTunnel()}
-                  data-testid="start-cloudflare-tunnel-btn"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
-                  style={{
-                    backgroundColor: 'var(--accent-primary)',
-                    borderColor: 'var(--accent-primary)',
-                    color: '#090a0d',
-                  }}
-                >
-                  <Play className="w-3 h-3" />
-                  {tunnelBusy
-                    ? 'STARTING...'
-                    : tunnelMode === 'quick'
-                      ? 'START QUICK TUNNEL'
-                      : 'START NAMED TUNNEL'}
-                </button>
-              )}
-            </div>
-          </div>
-        ) : null}
       </div>
 
       {/* Paired Devices List */}

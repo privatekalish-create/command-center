@@ -36,19 +36,10 @@ export interface HostProbeResult {
   }>;
 }
 
-function isPrivateLanUrl(url: string): boolean {
+function isTailscaleHttpsUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
-    const host = parsed.hostname.toLowerCase();
-    if (host.endsWith('.local')) return true;
-    const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-    if (!m) return false;
-    const a = Number(m[1]);
-    const b = Number(m[2]);
-    if (a === 192 && b === 168) return true;
-    if (a === 10) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    return false;
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase().endsWith('.ts.net');
   } catch {
     return false;
   }
@@ -196,13 +187,10 @@ export async function probeCandidateUrls(
   const raceController = new AbortController();
   const safeGraceMs = Math.max(0, Math.min(graceWindowMs, timeoutMs));
   let graceTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
-  let lanGraceArmed = false;
 
-  const armGraceAbort = (delayMs: number, isLan: boolean) => {
+  const armGraceAbort = (delayMs: number, isPreferredHttps: boolean) => {
     if (deduped.length <= 1 || raceController.signal.aborted) return;
-    if (lanGraceArmed) return;
-    if (isLan) {
-      lanGraceArmed = true;
+    if (isPreferredHttps) {
       if (graceTimer !== null) {
         globalThis.clearTimeout(graceTimer);
         graceTimer = null;
@@ -211,6 +199,8 @@ export async function probeCandidateUrls(
         raceController.abort();
       }, delayMs);
     } else if (graceTimer === null) {
+      // Wait a short Tailscale HTTPS preference window (~200ms) for https://*.ts.net
+      // before settling on http://100.64.x.x.
       graceTimer = globalThis.setTimeout(() => {
         raceController.abort();
       }, delayMs);
@@ -228,13 +218,11 @@ export async function probeCandidateUrls(
       deduped.map(async (url) => {
         const res = await api.probeHostStatus(url, token, timeoutMs, raceController.signal);
         if (res.ok && res.status) {
-          const lan = isPrivateLanUrl(url);
-          // Once a reachable LAN host responds, allow a short grace window (~200ms) for any
-          // faster peer LAN interface and abort slow/dead Tailscale or secondary NIC probes.
-          // If an HTTPS/Tailscale host responds first, allow a brief window (<=250ms) so a
-          // same-Wi-Fi LAN host can still win without stalling for the full 2.5s timeout on 5G.
-          const delay = lan ? safeGraceMs : Math.min(timeoutMs, Math.max(safeGraceMs, 250));
-          armGraceAbort(delay, lan);
+          const isHttps = isTailscaleHttpsUrl(url);
+          // If Tailscale HTTPS responds first, allow the brief window (~200ms) and abort
+          // slower peers. If a Tailscale IP/loopback responds first, wait ~200ms for
+          // https://*.ts.net before settling.
+          armGraceAbort(safeGraceMs, isHttps);
         }
         return { url, ...res };
       }),
@@ -251,15 +239,12 @@ export async function probeCandidateUrls(
     return { bestUrl: null, latencyMs: null, status: null, results: settled };
   }
 
-  // Prefer LAN on tie (within 50ms) so Wi-Fi stays local even when a tunnel/Tailscale URL is present
+  // Prefer Tailscale HTTPS (https://*.ts.net) over Tailscale IP (http://100.64.x.x).
   reachable.sort((a, b) => {
-    const diff = a.latencyMs - b.latencyMs;
-    if (Math.abs(diff) <= 50) {
-      const aLan = isPrivateLanUrl(a.url) ? 0 : 1;
-      const bLan = isPrivateLanUrl(b.url) ? 0 : 1;
-      if (aLan !== bLan) return aLan - bLan;
-    }
-    return diff;
+    const aHttps = isTailscaleHttpsUrl(a.url) ? 0 : 1;
+    const bHttps = isTailscaleHttpsUrl(b.url) ? 0 : 1;
+    if (aHttps !== bHttps) return aHttps - bHttps;
+    return a.latencyMs - b.latencyMs;
   });
 
   const best = reachable[0];
@@ -314,7 +299,7 @@ export async function pairFromSessionPayload(
   const probe = await probeCandidateUrls(payload.urls, undefined, 2500);
   if (!probe.bestUrl) {
     throw new Error(
-      `Could not reach ${payload.hostName} on any advertised address (${payload.urls.join(', ')}). Check Wi-Fi or Tailscale.`,
+      `Could not reach ${payload.hostName} on any advertised address (${payload.urls.join(', ')}). Check that Tailscale is running and connected.`,
     );
   }
 

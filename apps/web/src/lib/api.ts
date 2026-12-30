@@ -1,3 +1,4 @@
+import { isAllowedTailscaleMobileUrl, isTailscaleHostname } from '@command-center/shared';
 import type {
   AgentBrainSnapshot,
   AgentCompactionStatus,
@@ -16,7 +17,6 @@ import type {
   ChangelogEntry,
   ChannelWithMembers,
   ChatBridgeRecord,
-  CloudflareTunnelStatus,
   ComposioBrowserAuthSession,
   ComposioCatalogResponse,
   ComposioConnectedAccountRecord,
@@ -98,7 +98,6 @@ import type {
   SkillFile,
   SkillRevisionRecord,
   SseEvent,
-  StartCloudflareTunnelInput,
   StartTeachInput,
   SubscriptionUsageSummary,
   SweepTablesInput,
@@ -123,7 +122,6 @@ import type {
   UpdateMemoryItemInput,
   UpdateProviderInput,
   UpdateRemoteAccessInput,
-  UpdateCloudflareTunnelConfigInput,
   UpdateRoutineInput,
   UpdateSharedTableInput,
   UpdateTaughtSkillWorkflowInput,
@@ -147,24 +145,9 @@ const HOST_BASE_URL_STORAGE_KEY = 'cc_host_base_url';
 let inMemoryAuthToken: string | null = null;
 let inMemoryHostBaseUrl: string | null = null;
 
-function isPrivateOrLocalHostname(hostname: string): boolean {
+function isLoopbackHostname(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (lower === 'localhost' || lower.endsWith('.localhost') || lower.endsWith('.local') || lower === '::1') {
-    return true;
-  }
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower);
-  if (!m) return false;
-  const a = Number(m[1]);
-  const b = Number(m[2]);
-  const c = Number(m[3]);
-  const d = Number(m[4]);
-  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 10) return true; // 10.0.0.0/8 RFC1918
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 Tailscale / CGNAT
-  return false;
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1' || lower.endsWith('.localhost');
 }
 
 export function normalizeHostBaseUrl(raw: string): string {
@@ -173,7 +156,11 @@ export function normalizeHostBaseUrl(raw: string): string {
   let candidate = trimmed;
   if (!/^https?:\/\//i.test(candidate)) {
     const bareHost = candidate.split('/')[0].replace(/^\[|\]$/g, '').split(':')[0];
-    const scheme = isPrivateOrLocalHostname(bareHost) ? 'http://' : 'https://';
+    const lowerHost = bareHost.toLowerCase();
+    const isTailscaleDns = isTailscaleHostname(lowerHost) && lowerHost.endsWith('.ts.net');
+    const scheme = !isTailscaleDns && (isLoopbackHostname(bareHost) || isTailscaleHostname(lowerHost))
+      ? 'http://'
+      : 'https://';
     candidate = `${scheme}${candidate}`;
   }
   try {
@@ -194,26 +181,14 @@ export function isAllowedHostUrl(url: string): { ok: boolean; reason?: string } 
   if (!normalized) {
     return { ok: false, reason: 'Invalid host URL format.' };
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(normalized);
-  } catch {
-    return { ok: false, reason: 'Invalid host URL format.' };
-  }
-  if (parsed.protocol === 'https:') {
-    return { ok: true };
-  }
-  if (parsed.protocol === 'http:') {
-    if (isPrivateOrLocalHostname(parsed.hostname)) {
-      return { ok: true };
-    }
+  const check = isAllowedTailscaleMobileUrl(normalized);
+  if (!check.ok) {
     return {
       ok: false,
-      reason:
-        'Plain HTTP is only allowed for localhost, *.local, private LAN, or Tailscale addresses. Use HTTPS for public domains.',
+      reason: check.reason ?? 'Only Tailscale URLs (https://*.ts.net or http://100.64.x.x:4040) are allowed.',
     };
   }
-  return { ok: false, reason: 'Host URL must use http:// or https://.' };
+  return { ok: true };
 }
 
 export function getHostBaseUrl(): string {
@@ -1192,25 +1167,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
-  getCloudflareTunnelStatus: (refresh = false) =>
-    apiFetch<{ tunnel: CloudflareTunnelStatus }>(
-      refresh ? '/api/settings/cloudflare-tunnel?refresh=true' : '/api/settings/cloudflare-tunnel',
-    ).then((r) => r.tunnel),
-  startCloudflareTunnel: (input: StartCloudflareTunnelInput) =>
-    apiFetch<{ tunnel: CloudflareTunnelStatus }>('/api/settings/cloudflare-tunnel/start', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }).then((r) => r.tunnel),
-  stopCloudflareTunnel: () =>
-    apiFetch<{ tunnel: CloudflareTunnelStatus }>('/api/settings/cloudflare-tunnel/stop', {
-      method: 'POST',
-      body: JSON.stringify({}),
-    }).then((r) => r.tunnel),
-  updateCloudflareTunnelConfig: (input: UpdateCloudflareTunnelConfigInput) =>
-    apiFetch<{ tunnel: CloudflareTunnelStatus }>('/api/settings/cloudflare-tunnel/config', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }).then((r) => r.tunnel),
 
   // Unified Global Settings, Backgrounds, Disk Usage & Backups
   getGlobalSettings: () =>

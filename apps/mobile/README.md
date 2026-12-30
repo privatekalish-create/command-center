@@ -64,15 +64,12 @@ adb install -r apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk
 
 ## Network Security & Cleartext Guard
 
-Android `network_security_config.xml` does not support IPv4 CIDR ranges in `<domain-config>`. Because Command Center connects to self-hosted daemons on private LANs (e.g. `http://192.168.1.50:3001`, `http://10.0.0.12:3001`, `http://100.64.x.x:3001`), cleartext HTTP is allowed at the XML layer and strictly enforced in Kotlin by **`PrivateLanCleartextGuard.kt`**:
+Android `network_security_config.xml` does not support IPv4 CIDR ranges in `<domain-config>`. Because Command Center connects to Tailscale-only hosts (`https://*.ts.net` or `http://100.64.x.x:4040`) and loopback, cleartext HTTP is allowed at the XML layer and strictly enforced in Kotlin by **`PrivateLanCleartextGuard.kt`**:
 
-- **WebView guard**: `MainActivity` installs a custom `BridgeWebViewClient` whose `shouldInterceptRequest` blocks (returns HTTP `403`) any `http://` request targeting a host outside:
-  - `10.0.0.0/8`
-  - `172.16.0.0/12`
-  - `192.168.0.0/16`
+- **WebView guard**: `MainActivity` installs a custom `BridgeWebViewClient` whose `shouldInterceptRequest` blocks (returns HTTP `403`) any `http://` request targeting a host outside Tailscale CGNAT or loopback:
   - `100.64.0.0/10` (Tailscale / CGNAT)
-  - `127.0.0.0/8`, `localhost`, `::1`, `*.local`
-- **URL validation**: `SecureHostStorePlugin.validateHostUrl` rejects public `http://` URLs before saving; public hosts must use `https://`.
+  - `127.0.0.0/8`, `localhost`, `::1`
+- **URL validation**: `SecureHostStorePlugin.validateHostUrl` allows only `https://*.ts.net`, `100.64.0.0/10`, or loopback (`localhost`, `127.0.0.1`, `::1`) before saving.
 
 ## On-Device QA Checklist
 

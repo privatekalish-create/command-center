@@ -6,7 +6,6 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   AuthStatusResponse,
-  CloudflareTunnelStatus,
   PairDeviceResponse,
   PairedDeviceRecord,
   PairingSessionPayload,
@@ -20,11 +19,6 @@ import {
   MAX_PAIRING_CANDIDATE_URLS,
   parseTailscaleDnsUrl,
 } from '../routes/api.js';
-import {
-  CLOUDFLARE_TUNNEL_VAULT_HANDLE,
-  extractTryCloudflareUrl,
-  normalizeNamedTunnelHostname,
-} from '../network/cloudflareTunnelController.js';
 
 interface TestResult {
   name: string;
@@ -448,11 +442,12 @@ async function main(): Promise<void> {
 
     // 11. CORS preflight (including Private Network Access) & SSE /api/events headers
     await runCheck(
-      'CORS preflight (with PNA header) & SSE /api/events permit http://localhost, https://localhost, capacitor://localhost',
+      'CORS preflight (with PNA header) & SSE /api/events permit loopback/Tailscale/Capacitor origins',
       async () => {
         for (const origin of [
           'http://localhost',
           'https://localhost',
+          'https://my-pc.tail1234.ts.net',
           'capacitor://localhost',
           'ionic://localhost',
         ]) {
@@ -481,16 +476,18 @@ async function main(): Promise<void> {
           );
         }
 
-        const evilPreflight = await fetch(`${baseUrl}/api/agents`, {
-          method: 'OPTIONS',
-          headers: {
-            Origin: 'https://evil.example.com',
-            'Access-Control-Request-Method': 'GET',
-            'Access-Control-Request-Private-Network': 'true',
-          },
-        });
-        assert.equal(evilPreflight.headers.get('access-control-allow-origin'), null);
-        assert.equal(evilPreflight.headers.get('access-control-allow-private-network'), null);
+        for (const rejectedOrigin of ['https://evil.example.com', 'https://foo.trycloudflare.com']) {
+          const evilPreflight = await fetch(`${baseUrl}/api/agents`, {
+            method: 'OPTIONS',
+            headers: {
+              Origin: rejectedOrigin,
+              'Access-Control-Request-Method': 'GET',
+              'Access-Control-Request-Private-Network': 'true',
+            },
+          });
+          assert.equal(evilPreflight.headers.get('access-control-allow-origin'), null);
+          assert.equal(evilPreflight.headers.get('access-control-allow-private-network'), null);
+        }
 
         for (const origin of ['http://localhost', 'https://localhost', 'capacitor://localhost']) {
           const ac = new AbortController();
@@ -681,291 +678,73 @@ async function main(): Promise<void> {
       }
     });
 
-    // 15. Managed Cloudflare Tunnel controller (fail-closed auth, Quick/Named modes, Vault token, QR injection, clean shutdown)
+    // 15. Tailscale-only pairing URL validation & Cloudflare Tunnel route removal
     await runCheck(
-      'Managed Cloudflare Tunnel enforces fail-closed auth, Vault token secrecy, QR injection, and clean shutdown',
+      'Pairing sessions enforce Tailscale-only URLs and Cloudflare Tunnel routes are absent (404)',
       async () => {
-        // Pure helper sanity checks
-        assert.equal(
-          extractTryCloudflareUrl('INF +--- https://bright-forest-42.trycloudflare.com ---+'),
-          'https://bright-forest-42.trycloudflare.com',
-        );
-        assert.equal(normalizeNamedTunnelHostname('cc.example.test'), 'https://cc.example.test');
-        assert.throws(() => normalizeNamedTunnelHostname('http://cc.example.test'));
-        assert.throws(() => normalizeNamedTunnelHostname('https://192.168.1.10'));
-        assert.throws(() => normalizeNamedTunnelHostname('https://cc.example.test/path'));
-
-        const cfTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-verify-cf-tunnel-'));
-        const pidFile = path.join(cfTmpDir, 'fake-cf.pid');
-        const fakeCloudflaredScript = path.join(cfTmpDir, 'fake-cloudflared.mjs');
-        fs.writeFileSync(
-          fakeCloudflaredScript,
-          [
-            "import fs from 'node:fs';",
-            'const args = process.argv.slice(2);',
-            "if (args.includes('--version')) {",
-            "  console.log('cloudflared version 2025.9.0 (built 2025-09-01)');",
-            '  process.exit(0);',
-            '}',
-            `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
-            "if (args[0] === 'tunnel' && args[1] === '--url') {",
-            "  console.error('INF Your quick Tunnel has been created! Visit it at:');",
-            "  console.error('INF |  https://fast-owl-verify.trycloudflare.com  |');",
-            "  setInterval(() => {}, 1000);",
-            "} else if (args[0] === 'tunnel' && args[1] === 'run' && args[2] === '--token' && args[3]) {",
-            "  console.error('INF Registered tunnel connection connIndex=0');",
-            "  setInterval(() => {}, 1000);",
-            '} else {',
-            "  console.error('ERR invalid arguments');",
-            '  process.exit(2);',
-            '}',
-            "process.on('SIGTERM', () => process.exit(0));",
-            "process.on('SIGINT', () => process.exit(0));",
-          ].join('\n'),
-          'utf-8',
-        );
-
-        const cfHandle = await createDaemonApp({
-          dataDir: cfTmpDir,
-          host: '127.0.0.1',
-          port: 0,
-          healthCheckIntervalMs: 0,
-          serveWeb: false,
-          autoConnectMcp: false,
-          startScheduler: false,
-          logger: false,
-          cloudflareTunnel: {
-            binaryPath: process.execPath,
-            argsPrefix: [fakeCloudflaredScript],
-            quickStartTimeoutMs: 5000,
-            namedReadyFallbackMs: 800,
-          },
+        // Never emit RFC1918 or .local URLs
+        const baseSessRes = await fetch(`${baseUrl}/api/auth/pairing-sessions`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({}),
         });
-
-        try {
-          // Status detects fake binary while remoteAuthEnabled is false
-          const initRes = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel`);
-          assert.equal(initRes.status, 200);
-          const initBody = (await initRes.json()) as { tunnel: CloudflareTunnelStatus };
-          assert.equal(initBody.tunnel.installed, true);
-          assert.equal(initBody.tunnel.version, '2025.9.0');
-          assert.equal(initBody.tunnel.state, 'stopped');
-          assert.equal(initBody.tunnel.remoteAuthEnabled, false);
-
-          // Fail-closed: MUST refuse Quick and Named tunnels with HTTP 400 when Remote Auth is OFF
-          const refuseQuick = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/start`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ mode: 'quick' }),
-          });
-          assert.equal(refuseQuick.status, 400);
-
-          const refuseNamed = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/start`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              mode: 'named',
-              hostname: 'https://cc.example.test',
-              token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_fake_named_token_0001',
-            }),
-          });
-          assert.equal(refuseNamed.status, 400);
-
-          // Enable Remote Auth first
-          const enableAuth = await fetch(`${cfHandle.url}/api/settings/remote-access`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: true }),
-          });
-          assert.equal(enableAuth.status, 200);
-          const enableBody = (await enableAuth.json()) as {
-            settings: RemoteAccessSettings;
-            generatedToken: string | null;
-          };
-          assert.ok(enableBody.generatedToken);
-          const cfAuthHeaders = {
-            Authorization: `Bearer ${enableBody.generatedToken}`,
-            'Content-Type': 'application/json',
-          };
-
-          // Start Quick Tunnel -> parses trycloudflare URL & injects into pairing session URLs
-          const startQuick = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/start`, {
-            method: 'POST',
-            headers: cfAuthHeaders,
-            body: JSON.stringify({ mode: 'quick' }),
-          });
-          assert.equal(startQuick.status, 200);
-          const quickBody = (await startQuick.json()) as { tunnel: CloudflareTunnelStatus };
-          assert.equal(quickBody.tunnel.state, 'running');
-          assert.equal(quickBody.tunnel.mode, 'quick');
-          assert.equal(quickBody.tunnel.publicUrl, 'https://fast-owl-verify.trycloudflare.com');
-
-          const pairWithQuickRes = await fetch(`${cfHandle.url}/api/auth/pairing-sessions`, {
-            method: 'POST',
-            headers: cfAuthHeaders,
-            body: JSON.stringify({}),
-          });
-          assert.equal(pairWithQuickRes.status, 200);
-          const pairWithQuick = (await pairWithQuickRes.json()) as PairingSessionResponse;
-          assert.ok(
-            pairWithQuick.urls.some((candidate) => {
-              try {
-                return new URL(candidate).origin === 'https://fast-owl-verify.trycloudflare.com';
-              } catch {
-                return false;
-              }
-            }),
-            `Expected active Quick Tunnel URL in pairing URLs: ${JSON.stringify(pairWithQuick.urls)}`,
-          );
-          assert.ok(pairWithQuick.urls.length <= MAX_PAIRING_CANDIDATE_URLS);
-
-          // Active tunnel origin permitted in CORS preflight while running
-          const tunnelCors = await fetch(`${cfHandle.url}/api/agents`, {
-            method: 'OPTIONS',
-            headers: {
-              Origin: 'https://fast-owl-verify.trycloudflare.com',
-              'Access-Control-Request-Method': 'GET',
-            },
-          });
+        assert.equal(baseSessRes.status, 200);
+        const baseSess = (await baseSessRes.json()) as PairingSessionResponse;
+        for (const candidate of baseSess.urls) {
+          const parsed = new URL(candidate);
+          const host = parsed.hostname.toLowerCase();
+          assert.equal(host.endsWith('.local'), false, `Must never emit .local URL: ${candidate}`);
+          assert.equal(host.startsWith('192.168.'), false, `Must never emit RFC1918 192.168.x.x URL: ${candidate}`);
+          assert.equal(host.startsWith('10.'), false, `Must never emit RFC1918 10.x.x.x URL: ${candidate}`);
           assert.equal(
-            tunnelCors.headers.get('access-control-allow-origin'),
-            'https://fast-owl-verify.trycloudflare.com',
-          );
-
-          // Stop Quick Tunnel -> removed from next pairing session & CORS
-          const stopQuick = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/stop`, {
-            method: 'POST',
-            headers: cfAuthHeaders,
-            body: JSON.stringify({}),
-          });
-          assert.equal(stopQuick.status, 200);
-          const stoppedBody = (await stopQuick.json()) as { tunnel: CloudflareTunnelStatus };
-          assert.equal(stoppedBody.tunnel.state, 'stopped');
-          assert.equal(stoppedBody.tunnel.publicUrl, null);
-
-          const tunnelCorsAfterStop = await fetch(`${cfHandle.url}/api/agents`, {
-            method: 'OPTIONS',
-            headers: {
-              Origin: 'https://fast-owl-verify.trycloudflare.com',
-              'Access-Control-Request-Method': 'GET',
-            },
-          });
-          assert.equal(tunnelCorsAfterStop.headers.get('access-control-allow-origin'), null);
-
-          // Named Tunnel -> stores token ONLY in encrypted Vault (never config.json, never agent-accessible, never returned)
-          const secretNamedToken = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_SUPER_SECRET_CF_TOKEN_987654';
-          const startNamed = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/start`, {
-            method: 'POST',
-            headers: cfAuthHeaders,
-            body: JSON.stringify({
-              mode: 'named',
-              hostname: 'cc.example.test',
-              token: secretNamedToken,
-            }),
-          });
-          assert.equal(startNamed.status, 200);
-          const namedRawText = await startNamed.text();
-          assert.equal(
-            namedRawText.includes(secretNamedToken),
+            /^172\.(1[6-9]|2\d|3[01])\./.test(host),
             false,
-            'Named tunnel response must NEVER contain raw tunnel token',
+            `Must never emit RFC1918 172.16-31.x.x URL: ${candidate}`,
           );
-          const namedBody = JSON.parse(namedRawText) as { tunnel: CloudflareTunnelStatus };
-          assert.equal(namedBody.tunnel.state, 'running');
-          assert.equal(namedBody.tunnel.mode, 'named');
-          assert.equal(namedBody.tunnel.publicUrl, 'https://cc.example.test');
-          assert.equal(namedBody.tunnel.namedHostname, 'https://cc.example.test');
-          assert.equal(namedBody.tunnel.hasStoredToken, true);
-
-          const rawConfigText = fs.readFileSync(cfHandle.config.configPath, 'utf-8');
-          assert.equal(
-            rawConfigText.includes(secretNamedToken),
-            false,
-            'config.json must NEVER contain plaintext Cloudflare Tunnel token',
-          );
-          assert.equal(
-            (JSON.parse(rawConfigText) as { cloudflareTunnel?: { namedHostname?: string } }).cloudflareTunnel
-              ?.namedHostname,
-            'https://cc.example.test',
-            'config.json should persist non-secret namedHostname',
-          );
-
-          // Vault entry must deny agent runtime resolution (allowedAgentIds: [])
-          assert.throws(
-            () => cfHandle.vaultService.resolveForRuntime(CLOUDFLARE_TUNNEL_VAULT_HANDLE, 'any-agent-id'),
-            /VAULT DENIED/,
-          );
-
-          const pairWithNamedRes = await fetch(`${cfHandle.url}/api/auth/pairing-sessions`, {
-            method: 'POST',
-            headers: cfAuthHeaders,
-            body: JSON.stringify({}),
-          });
-          assert.equal(pairWithNamedRes.status, 200);
-          const pairWithNamed = (await pairWithNamedRes.json()) as PairingSessionResponse;
-          assert.ok(
-            pairWithNamed.urls.some((candidate) => {
-              try {
-                return new URL(candidate).origin === 'https://cc.example.test';
-              } catch {
-                return false;
-              }
-            }),
-            `Expected Named Tunnel URL in pairing URLs: ${JSON.stringify(pairWithNamed.urls)}`,
-          );
-
-          // Fail-closed: disabling Remote Auth MUST immediately stop active Cloudflare Tunnel
-          const disableAuth = await fetch(`${cfHandle.url}/api/settings/remote-access`, {
-            method: 'POST',
-            headers: cfAuthHeaders,
-            body: JSON.stringify({ enabled: false }),
-          });
-          assert.equal(disableAuth.status, 200);
-
-          const afterDisableRes = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel`);
-          assert.equal(afterDisableRes.status, 200);
-          const afterDisable = (await afterDisableRes.json()) as { tunnel: CloudflareTunnelStatus };
-          assert.equal(afterDisable.tunnel.state, 'stopped');
-          assert.equal(afterDisable.tunnel.publicUrl, null);
-          assert.equal(afterDisable.tunnel.remoteAuthEnabled, false);
-
-          // Clean daemon shutdown while tunnel is running must not hang and must terminate child PID
-          const reEnable = await fetch(`${cfHandle.url}/api/settings/remote-access`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: true }),
-          });
-          const reEnableBody = (await reEnable.json()) as { generatedToken: string | null };
-          const reAuthHeaders = {
-            Authorization: `Bearer ${reEnableBody.generatedToken ?? enableBody.generatedToken}`,
-            'Content-Type': 'application/json',
-          };
-          const restartQuick = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/start`, {
-            method: 'POST',
-            headers: reAuthHeaders,
-            body: JSON.stringify({ mode: 'quick' }),
-          });
-          assert.equal(restartQuick.status, 200);
-          const childPid = Number(fs.readFileSync(pidFile, 'utf-8').trim());
-          assert.ok(Number.isInteger(childPid) && childPid > 0, `Expected valid child PID, got ${childPid}`);
-
-          const closeStart = origDateNow();
-          await cfHandle.close();
-          const closeElapsed = origDateNow() - closeStart;
-          assert.ok(closeElapsed < 3000, `Daemon close with active tunnel took too long (${closeElapsed}ms)`);
-
-          let childAlive = true;
-          try {
-            process.kill(childPid, 0);
-          } catch {
-            childAlive = false;
-          }
-          assert.equal(childAlive, false, `Expected cloudflared child PID ${childPid} to be terminated on daemon close`);
-          return `quick+named+vault+fail-closed+shutdown(${closeElapsed}ms)`;
-        } finally {
-          await cfHandle.close().catch(() => {});
-          fs.rmSync(cfTmpDir, { recursive: true, force: true });
         }
+
+        // Valid Tailscale HTTPS URL accepted
+        const tsHttpsRes = await fetch(`${baseUrl}/api/auth/pairing-sessions`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ customPublicUrl: 'https://my-pc.tail1234.ts.net' }),
+        });
+        assert.equal(tsHttpsRes.status, 200);
+        const tsHttps = (await tsHttpsRes.json()) as PairingSessionResponse;
+        assert.ok(
+          tsHttps.urls.includes('https://my-pc.tail1234.ts.net'),
+          `Expected https://my-pc.tail1234.ts.net in pairing URLs: ${JSON.stringify(tsHttps.urls)}`,
+        );
+
+        // Valid Tailscale CGNAT IPv4 URL accepted
+        const tsIpRes = await fetch(`${baseUrl}/api/auth/pairing-sessions`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ customPublicUrl: 'http://100.100.10.2:4040' }),
+        });
+        assert.equal(tsIpRes.status, 200);
+        const tsIp = (await tsIpRes.json()) as PairingSessionResponse;
+        assert.ok(
+          tsIp.urls.includes('http://100.100.10.2:4040'),
+          `Expected http://100.100.10.2:4040 in pairing URLs: ${JSON.stringify(tsIp.urls)}`,
+        );
+
+        // RFC1918 and Cloudflare Tunnel URLs rejected with HTTP 400
+        for (const badUrl of ['http://192.168.1.50:4040', 'https://foo.trycloudflare.com']) {
+          const badRes = await fetch(`${baseUrl}/api/auth/pairing-sessions`, {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({ customPublicUrl: badUrl }),
+          });
+          assert.equal(badRes.status, 400, `Expected 400 for customPublicUrl=${badUrl}, got ${badRes.status}`);
+        }
+
+        // Cloudflare Tunnel settings route removed (404)
+        const cfRes = await fetch(`${baseUrl}/api/settings/cloudflare-tunnel`, {
+          headers: { Authorization: `Bearer ${bearerToken}` },
+        });
+        assert.equal(cfRes.status, 404);
+        return `urls=${JSON.stringify(baseSess.urls)}`;
       },
     );
 

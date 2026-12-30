@@ -16,8 +16,6 @@ contextBridge.exposeInMainWorld('commandCenterDesktop', {
   setSpellCheck: (enabled: boolean, languages?: string[]): Promise<{ enabled: boolean }> =>
     ipcRenderer.invoke('cc:set-spellcheck', enabled, languages ?? []),
   getSpellCheckLanguages: (): Promise<string[]> => ipcRenderer.invoke('cc:get-spellcheck-languages'),
-  getFirewallPortStatus: (port?: number) => ipcRenderer.invoke('cc:get-firewall-port-status', port),
-  allowFirewallPort: (port?: number) => ipcRenderer.invoke('cc:allow-firewall-port', port),
   onUpdateState: (cb: (state: unknown) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, state: unknown) => cb(state);
     ipcRenderer.on('cc:update-state', handler);

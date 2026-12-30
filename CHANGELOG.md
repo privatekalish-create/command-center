@@ -4,6 +4,10 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.0] - 2026-12-30 — Tailscale-Only Mobile Server Connection
+### Changed
+- **Tailscale-Only Mobile Pairing (`packages/shared/src/types.ts`, `apps/daemon/src/routes/api.ts`, `apps/daemon/src/routes/remoteAuth.ts`, `apps/desktop/src/main.ts`, `apps/desktop/src/preload.ts`, `apps/web/src/lib/api.ts`, `apps/web/src/lib/hostProfiles.ts`, `apps/web/src/components/modals/MobilePairingCard.tsx`, `apps/web/src/components/mobile/MobileOnboarding.tsx`, `apps/mobile/android/.../PrivateLanCleartextGuard.kt`):** Restricted mobile device pairing to Tailscale only (`https://*.ts.net` preferred via `tailscale serve`, with Tailscale CGNAT `100.64.0.0/10` fallback), removed Managed Cloudflare Tunnel (`cloudflareTunnelController.ts` and `/api/settings/cloudflare-tunnel*` routes) and all RFC1918 / `*.local` LAN pairing URL emission, removed Windows Defender Firewall LAN IPC, and tightened daemon, web, and Android guards to accept only Tailscale (`*.ts.net` / `100.64.0.0/10`) and loopback URLs.
+
 ## [0.26.1] - 2026-12-30 — Wave 10 CodeQL Security Hardening
 ### Security
 - **CodeQL `#112`–`#126` Resolved (Zero Open Alerts):** Replaced backtracking regexes in `ChatBridgeManager.parseCommand` (`#112`) and `skillAutoReviser` (`#113`–`#114`) with linear string scanning; eliminated dynamic interpolation in the `avatar-frames` SVG fallback (`#115`) using static constant SVGs with `Content-Security-Policy: sandbox`; and enforced inline `fs.realpathSync` + `.startsWith(rootPrefix)` containment before every filesystem operation in `SitesManager` and `registerSiteRoutes` (`#116`–`#126`).

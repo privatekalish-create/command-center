@@ -13,9 +13,6 @@ export interface DaemonConfig {
     enabled: boolean;
     bearerToken: string;
   };
-  cloudflareTunnel: {
-    namedHostname: string | null;
-  };
   healthCheckIntervalMs: number;
 }
 
@@ -25,9 +22,6 @@ interface PersistedConfigFile {
   remoteAccess?: {
     enabled?: boolean;
     bearerToken?: string;
-  };
-  cloudflareTunnel?: {
-    namedHostname?: string | null;
   };
   healthCheckIntervalMs?: number;
 }
@@ -84,11 +78,6 @@ export function loadConfig(overrides?: {
   const bearerToken = overrides?.bearerToken ?? envToken ?? fileCfg.remoteAccess?.bearerToken ?? '';
   const remoteEnabled = Boolean(overrides?.bearerToken || envToken || fileCfg.remoteAccess?.enabled);
   const healthCheckIntervalMs = overrides?.healthCheckIntervalMs ?? fileCfg.healthCheckIntervalMs ?? 30_000;
-  const namedHostnameRaw = fileCfg.cloudflareTunnel?.namedHostname;
-  const namedHostname =
-    typeof namedHostnameRaw === 'string' && namedHostnameRaw.trim().length > 0
-      ? namedHostnameRaw.trim()
-      : null;
 
   return {
     dataDir,
@@ -100,9 +89,6 @@ export function loadConfig(overrides?: {
     remoteAccess: {
       enabled: remoteEnabled && bearerToken.length > 0,
       bearerToken,
-    },
-    cloudflareTunnel: {
-      namedHostname,
     },
     healthCheckIntervalMs,
   };
@@ -155,33 +141,3 @@ export function persistRemoteAccessConfig(
   config.remoteAccess.bearerToken = next.bearerToken;
 }
 
-/**
- * Persists ONLY non-secret Cloudflare Tunnel configuration (stable named hostname)
- * into config.json. Tunnel tokens MUST NEVER be stored in config.json; they live
- * exclusively in the encrypted host Vault.
- */
-export function persistCloudflareTunnelConfig(
-  config: DaemonConfig,
-  next: { namedHostname: string | null },
-): void {
-  let existing: PersistedConfigFile = {};
-  if (fs.existsSync(config.configPath)) {
-    try {
-      existing = JSON.parse(fs.readFileSync(config.configPath, 'utf-8')) as PersistedConfigFile;
-    } catch {
-      existing = {};
-    }
-  }
-  const cleanHost = next.namedHostname && next.namedHostname.trim().length > 0 ? next.namedHostname.trim() : null;
-  const updated: PersistedConfigFile = {
-    ...existing,
-    host: existing.host ?? config.host,
-    port: existing.port ?? config.port,
-    healthCheckIntervalMs: existing.healthCheckIntervalMs ?? config.healthCheckIntervalMs,
-    cloudflareTunnel: {
-      namedHostname: cleanHost,
-    },
-  };
-  fs.writeFileSync(config.configPath, JSON.stringify(updated, null, 2) + '\n', 'utf-8');
-  config.cloudflareTunnel.namedHostname = cleanHost;
-}

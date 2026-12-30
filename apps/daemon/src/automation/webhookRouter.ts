@@ -26,9 +26,19 @@ function escapeAttr(v: string): string {
 
 export function registerWebhookRoutes(
   app: FastifyInstance,
-  deps: { store: CommandCenterStore; orchestrator: AgentOrchestrator },
+  deps: {
+    store: CommandCenterStore;
+    orchestrator: AgentOrchestrator;
+    eventWaitRegistry?: {
+      dispatchWebhook: (slug: string, payload: Record<string, unknown>) => Promise<unknown[]>;
+    };
+    workflowEngine?: {
+      startRun: (workflowId: string, triggerType?: string, initialContext?: Record<string, unknown>) => Promise<unknown>;
+      listWorkflows?: () => Array<{ id: string; enabled: boolean; nodes: Array<{ type: string; config?: Record<string, unknown> }> }>;
+    };
+  },
 ): void {
-  const { store, orchestrator } = deps;
+  const { store, orchestrator, eventWaitRegistry, workflowEngine } = deps;
 
   app.post('/hooks/:slug', async (req, reply) => {
     const { slug } = req.params as { slug: string };
@@ -78,6 +88,27 @@ export function registerWebhookRoutes(
     }
 
     store.recordWebhookTrigger(hook.id);
+
+    const payloadObj: Record<string, unknown> =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : { raw: req.body };
+    if (eventWaitRegistry) {
+      void eventWaitRegistry.dispatchWebhook(slug, payloadObj).catch(() => {});
+    }
+    if (workflowEngine?.listWorkflows) {
+      for (const wf of workflowEngine.listWorkflows()) {
+        if (!wf.enabled) continue;
+        const matchesHook = (wf.nodes ?? []).some((n) => {
+          if (n.type !== 'trigger') return false;
+          const cfg = n.config ?? {};
+          return cfg.webhookSlug === slug || cfg.slug === slug;
+        });
+        if (matchesHook) {
+          void workflowEngine.startRun(wf.id, 'webhook', payloadObj).catch(() => {});
+        }
+      }
+    }
 
     const payloadRaw = typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {}, null, 2);
     const safePayload = payloadRaw.replace(/<\/?\s*untrusted_webhook_payload/gi, '&lt;untrusted_webhook_payload');

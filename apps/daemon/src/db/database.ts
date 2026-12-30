@@ -86,6 +86,18 @@ import {
   WebhookRecord,
   RoutineRunSummary,
   type MemoryEntrySource,
+  normalizeMemoryTier,
+  type MemoryAutoCaptureStatus,
+  type MemoryBudgetSummary,
+  type SkillRevisionRecord,
+  type PublishedSiteRecord,
+  type EventSubscriptionRecord,
+  type UsageSpendReport,
+  type UsageSpendBreakdownRow,
+  type UsageSpendDailyRow,
+  type ChatBridgeRecord,
+  type WorkflowDefinition,
+  type WorkflowRunRecord,
 } from '@command-center/shared';
 import {
   classifyBillingMode,
@@ -525,7 +537,7 @@ export class CommandCenterStore {
       CREATE TABLE IF NOT EXISTS memory_items (
         id TEXT PRIMARY KEY,
         agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
-        tier TEXT NOT NULL DEFAULT 'core' CHECK (tier IN ('core', 'archive')),
+        tier TEXT NOT NULL DEFAULT 'essential' CHECK (tier IN ('essential', 'searchable', 'core', 'archive')),
         category TEXT NOT NULL DEFAULT 'fact',
         content TEXT NOT NULL,
         pinned INTEGER NOT NULL DEFAULT 0,
@@ -941,7 +953,162 @@ export class CommandCenterStore {
         revoked_at TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_paired_devices_token_hash ON paired_devices(token_hash);
+
+      CREATE TABLE IF NOT EXISTS memory_auto_capture_meta (
+        agent_id TEXT PRIMARY KEY,
+        run_count INTEGER NOT NULL DEFAULT 0,
+        captured_count INTEGER NOT NULL DEFAULT 0,
+        last_run_at TEXT,
+        last_captured_at TEXT,
+        last_status TEXT NOT NULL DEFAULT 'never',
+        last_skip_reason TEXT,
+        last_captured_ids_json TEXT NOT NULL DEFAULT '[]'
+      );
+
+      CREATE TABLE IF NOT EXISTS skill_revisions (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        skill_filename TEXT NOT NULL,
+        skill_name TEXT NOT NULL,
+        step_index INTEGER NOT NULL DEFAULT 0,
+        original_step_text TEXT NOT NULL,
+        proposed_step_text TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        trigger_type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_skill_revisions_agent ON skill_revisions(agent_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS published_sites (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        agent_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        entry_file TEXT NOT NULL DEFAULT 'index.html',
+        public_access INTEGER NOT NULL DEFAULT 0,
+        local_url TEXT NOT NULL,
+        remote_url TEXT,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS event_subscriptions (
+        id TEXT PRIMARY KEY,
+        agent_id TEXT NOT NULL,
+        channel_id TEXT,
+        job_id TEXT,
+        event_type TEXT NOT NULL,
+        match_key TEXT NOT NULL,
+        resume_prompt TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'waiting',
+        expires_at TEXT,
+        triggered_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_event_subscriptions_status ON event_subscriptions(status, event_type, match_key);
+
+      CREATE TABLE IF NOT EXISTS chat_bridges (
+        id TEXT PRIMARY KEY,
+        platform TEXT NOT NULL,
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'connected',
+        default_agent_id TEXT,
+        channel_id TEXT,
+        vault_token_handle TEXT,
+        vault_secret_handle TEXT,
+        allow_approvals INTEGER NOT NULL DEFAULT 0,
+        allow_digest_routing INTEGER NOT NULL DEFAULT 0,
+        allowed_external_users_json TEXT NOT NULL DEFAULT '[]',
+        webhook_url TEXT,
+        last_inbound_at TEXT,
+        last_error TEXT,
+        config_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS workflows (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        nodes_json TEXT NOT NULL DEFAULT '[]',
+        edges_json TEXT NOT NULL DEFAULT '[]',
+        last_run_at TEXT,
+        last_status TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS workflow_runs (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        trigger_type TEXT NOT NULL,
+        node_states_json TEXT NOT NULL DEFAULT '{}',
+        pending_approval_node_id TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow ON workflow_runs(workflow_id, started_at DESC);
     `);
+
+    // Idempotent Wave 10 upgrade for memory_items CHECK constraint to allow essential/searchable tiers
+    {
+      const memoryTblSqlRow = this.db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_items'")
+        .get() as unknown as { sql?: string } | undefined;
+      if (memoryTblSqlRow?.sql && !memoryTblSqlRow.sql.includes("'essential'")) {
+        this.db.exec('PRAGMA foreign_keys = OFF;');
+        this.db.exec('BEGIN;');
+        try {
+          this.db.exec(`
+            CREATE TABLE memory_items_new (
+              id TEXT PRIMARY KEY,
+              agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+              tier TEXT NOT NULL DEFAULT 'essential' CHECK (tier IN ('essential', 'searchable', 'core', 'archive')),
+              category TEXT NOT NULL DEFAULT 'fact',
+              content TEXT NOT NULL,
+              pinned INTEGER NOT NULL DEFAULT 0,
+              source TEXT NOT NULL DEFAULT 'manual',
+              auto_captured_at TEXT,
+              undone_at TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            INSERT INTO memory_items_new (id, agent_id, tier, category, content, pinned, source, auto_captured_at, undone_at, created_at, updated_at)
+              SELECT id, agent_id, tier, category, content, pinned, source, auto_captured_at, undone_at, created_at, updated_at FROM memory_items;
+            DROP TABLE memory_items;
+            ALTER TABLE memory_items_new RENAME TO memory_items;
+            CREATE INDEX IF NOT EXISTS idx_memory_agent_tier ON memory_items(agent_id, tier, pinned);
+            CREATE TRIGGER IF NOT EXISTS memory_items_ai AFTER INSERT ON memory_items BEGIN
+              INSERT INTO memory_fts(content, category, agent_id, item_id)
+              VALUES (new.content, new.category, new.agent_id, new.id);
+            END;
+            CREATE TRIGGER IF NOT EXISTS memory_items_ad AFTER DELETE ON memory_items BEGIN
+              DELETE FROM memory_fts WHERE item_id = old.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS memory_items_au AFTER UPDATE ON memory_items BEGIN
+              DELETE FROM memory_fts WHERE item_id = old.id;
+              INSERT INTO memory_fts(content, category, agent_id, item_id)
+              VALUES (new.content, new.category, new.agent_id, new.id);
+            END;
+          `);
+          this.db.exec('COMMIT;');
+        } catch (err) {
+          this.db.exec('ROLLBACK;');
+          this.db.exec('PRAGMA foreign_keys = ON;');
+          throw err;
+        }
+        this.db.exec('PRAGMA foreign_keys = ON;');
+      }
+    }
 
     // Idempotent column upgrades for pre-Phase-2 SQLite databases
     const agentCols = new Set(
@@ -2044,6 +2211,50 @@ export class CommandCenterStore {
       this.db
         .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
         .run('migration_wave9_tools_v1', now);
+    }
+
+    // Idempotent Wave 10 tools backfill on existing agents
+    const wave10ToolsMig = this.db
+      .prepare('SELECT value FROM schema_meta WHERE key = ?')
+      .get('migration_wave10_tools_v1') as unknown as { value: string } | undefined;
+    if (!wave10ToolsMig) {
+      const wave10Tools = [
+        'routine_no_update',
+        'html_render',
+        'site_publish',
+        'site_list',
+        'site_get',
+        'site_delete',
+        'await_event',
+        'event_subscriptions_list',
+        'event_subscription_cancel',
+        'agent_usage_report',
+      ];
+      const agentRows = this.db
+        .prepare('SELECT id, tool_policy_json FROM agents')
+        .all() as unknown as Array<{ id: string; tool_policy_json: string }>;
+      const upd = this.db.prepare('UPDATE agents SET tool_policy_json = ?, updated_at = ? WHERE id = ?');
+      const now = nowIso();
+      for (const ar of agentRows) {
+        const policy = safeJsonParse<Record<string, unknown>>(ar.tool_policy_json, {});
+        if (Array.isArray(policy.allowedBuiltInTools)) {
+          const list = new Set(policy.allowedBuiltInTools.map((x) => String(x)));
+          let changed = false;
+          for (const t of wave10Tools) {
+            if (!list.has(t)) {
+              list.add(t);
+              changed = true;
+            }
+          }
+          if (changed) {
+            policy.allowedBuiltInTools = Array.from(list);
+            upd.run(JSON.stringify(policy), now, ar.id);
+          }
+        }
+      }
+      this.db
+        .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?)')
+        .run('migration_wave10_tools_v1', now);
     }
   }
 
@@ -6540,6 +6751,675 @@ export class CommandCenterStore {
       )
       .get(id) as unknown as Parameters<CommandCenterStore['mapPairedDeviceRow']>[0] | undefined;
     return row ? this.mapPairedDeviceRow(row) : null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Wave 10 Tables & Analytics (#129, #130, #135, #137, #138, #140, #142, #143)
+  // -------------------------------------------------------------------------
+
+  getMemoryBudgetSummary(agentId: string): MemoryBudgetSummary {
+    const items = this.listMemoryItems(agentId).filter((m) => !m.undoneAt);
+    const budget = this.getGlobalSettings().contextMemory.essentialMemoryBudgetBytes ?? 8192;
+    let essentialCount = 0;
+    let searchableCount = 0;
+    let essentialBytesUsed = 0;
+    for (const m of items) {
+      const norm = normalizeMemoryTier(m.tier);
+      if (norm === 'essential' || m.pinned) {
+        essentialCount += 1;
+        essentialBytesUsed += Buffer.byteLength(`${m.content}\n`, 'utf-8');
+      } else {
+        searchableCount += 1;
+      }
+    }
+    return {
+      essentialBytesUsed,
+      essentialBudgetBytes: budget,
+      essentialCount,
+      searchableCount,
+    };
+  }
+
+  recordMemoryAutoCaptureRun(
+    agentId: string,
+    result: { status: MemoryAutoCaptureStatus['lastStatus']; capturedIds?: string[]; skipReason?: string | null },
+    enabled = true,
+  ): MemoryAutoCaptureStatus {
+    const now = nowIso();
+    const existing = this.db
+      .prepare('SELECT * FROM memory_auto_capture_meta WHERE agent_id = ?')
+      .get(agentId) as unknown as {
+      agent_id: string;
+      run_count: number;
+      captured_count: number;
+      last_run_at: string | null;
+      last_captured_at: string | null;
+      last_status: string;
+      last_skip_reason: string | null;
+      last_captured_ids_json: string;
+    } | undefined;
+    const capturedIds = result.capturedIds ?? [];
+    const runCount = (existing?.run_count ?? 0) + 1;
+    const capturedCount = (existing?.captured_count ?? 0) + capturedIds.length;
+    const lastCapturedAt = capturedIds.length > 0 ? now : (existing?.last_captured_at ?? null);
+    this.db
+      .prepare(
+        `INSERT INTO memory_auto_capture_meta
+          (agent_id, run_count, captured_count, last_run_at, last_captured_at, last_status, last_skip_reason, last_captured_ids_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           run_count = excluded.run_count,
+           captured_count = excluded.captured_count,
+           last_run_at = excluded.last_run_at,
+           last_captured_at = excluded.last_captured_at,
+           last_status = excluded.last_status,
+           last_skip_reason = excluded.last_skip_reason,
+           last_captured_ids_json = excluded.last_captured_ids_json`,
+      )
+      .run(
+        agentId,
+        runCount,
+        capturedCount,
+        now,
+        lastCapturedAt,
+        result.status,
+        result.skipReason ?? null,
+        JSON.stringify(capturedIds),
+      );
+    return this.getMemoryAutoCaptureStatus(agentId, enabled);
+  }
+
+  getMemoryAutoCaptureStatus(agentId: string, enabled?: boolean): MemoryAutoCaptureStatus {
+    const autoEnabled =
+      enabled ?? this.getGlobalSettings().contextMemory?.autoCaptureMemories !== false;
+    const row = this.db
+      .prepare('SELECT * FROM memory_auto_capture_meta WHERE agent_id = ?')
+      .get(agentId) as unknown as {
+      run_count: number;
+      captured_count: number;
+      last_run_at: string | null;
+      last_captured_at: string | null;
+      last_status: string;
+      last_skip_reason: string | null;
+      last_captured_ids_json: string;
+    } | undefined;
+    if (!row) {
+      return {
+        enabled: autoEnabled,
+        runCount: 0,
+        capturedCount: 0,
+        lastRunAt: null,
+        lastCapturedAt: null,
+        lastStatus: autoEnabled ? 'never' : 'disabled',
+        lastSkipReason: null,
+        lastCapturedIds: [],
+      };
+    }
+    return {
+      enabled: autoEnabled,
+      runCount: row.run_count,
+      capturedCount: row.captured_count,
+      lastRunAt: row.last_run_at,
+      lastCapturedAt: row.last_captured_at,
+      lastStatus: row.last_status as MemoryAutoCaptureStatus['lastStatus'],
+      lastSkipReason: row.last_skip_reason,
+      lastCapturedIds: safeJsonParse<string[]>(row.last_captured_ids_json, []),
+    };
+  }
+
+  createSkillRevision(input: {
+    id?: string;
+    agentId: string;
+    skillFilename: string;
+    skillName: string;
+    stepIndex: number;
+    originalStepText: string;
+    proposedStepText: string;
+    reason: string;
+    triggerType: 'tool_failure' | 'user_correction';
+    status?: 'pending' | 'approved' | 'dismissed';
+  }): SkillRevisionRecord {
+    const id = input.id ?? genId('skrev');
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO skill_revisions
+          (id, agent_id, skill_filename, skill_name, step_index, original_step_text, proposed_step_text, reason, trigger_type, status, created_at, resolved_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        input.agentId,
+        input.skillFilename,
+        input.skillName,
+        input.stepIndex,
+        input.originalStepText,
+        input.proposedStepText,
+        input.reason,
+        input.triggerType,
+        input.status ?? 'pending',
+        now,
+      );
+    return this.getSkillRevision(id)!;
+  }
+
+  private mapSkillRevision(row: Record<string, unknown>): SkillRevisionRecord {
+    return {
+      id: String(row.id),
+      agentId: String(row.agent_id),
+      skillFilename: String(row.skill_filename),
+      skillName: String(row.skill_name),
+      stepIndex: Number(row.step_index),
+      originalStepText: String(row.original_step_text),
+      proposedStepText: String(row.proposed_step_text),
+      reason: String(row.reason),
+      triggerType: row.trigger_type as 'tool_failure' | 'user_correction',
+      status: row.status as 'pending' | 'approved' | 'dismissed',
+      createdAt: String(row.created_at),
+      resolvedAt: row.resolved_at ? String(row.resolved_at) : undefined,
+    };
+  }
+
+  getSkillRevision(id: string): SkillRevisionRecord | null {
+    const row = this.db.prepare('SELECT * FROM skill_revisions WHERE id = ?').get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapSkillRevision(row) : null;
+  }
+
+  listSkillRevisions(agentId?: string, status?: string): SkillRevisionRecord[] {
+    const rows = agentId
+      ? status
+        ? (this.db
+            .prepare('SELECT * FROM skill_revisions WHERE agent_id = ? AND status = ? ORDER BY created_at DESC')
+            .all(agentId, status) as unknown as Record<string, unknown>[])
+        : (this.db
+            .prepare('SELECT * FROM skill_revisions WHERE agent_id = ? ORDER BY created_at DESC')
+            .all(agentId) as unknown as Record<string, unknown>[])
+      : (this.db.prepare('SELECT * FROM skill_revisions ORDER BY created_at DESC').all() as unknown as Record<string, unknown>[]);
+    return rows.map((r) => this.mapSkillRevision(r));
+  }
+
+  updateSkillRevisionStatus(id: string, status: 'approved' | 'dismissed'): SkillRevisionRecord | null {
+    const now = nowIso();
+    this.db
+      .prepare('UPDATE skill_revisions SET status = ?, resolved_at = ? WHERE id = ?')
+      .run(status, now, id);
+    return this.getSkillRevision(id);
+  }
+
+  deleteSkillRevision(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM skill_revisions WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  private mapPublishedSite(row: Record<string, unknown>): PublishedSiteRecord {
+    return {
+      id: String(row.id),
+      slug: String(row.slug),
+      agentId: String(row.agent_id),
+      title: String(row.title),
+      description: String(row.description ?? ''),
+      entryFile: String(row.entry_file ?? 'index.html'),
+      publicAccess: Boolean(row.public_access),
+      localUrl: String(row.local_url),
+      remoteUrl: row.remote_url ? String(row.remote_url) : null,
+      sizeBytes: Number(row.size_bytes ?? 0),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertPublishedSite(record: PublishedSiteRecord): PublishedSiteRecord {
+    this.db
+      .prepare(
+        `INSERT INTO published_sites
+          (id, slug, agent_id, title, description, entry_file, public_access, local_url, remote_url, size_bytes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(slug) DO UPDATE SET
+           agent_id = excluded.agent_id,
+           title = excluded.title,
+           description = excluded.description,
+           entry_file = excluded.entry_file,
+           public_access = excluded.public_access,
+           local_url = excluded.local_url,
+           remote_url = excluded.remote_url,
+           size_bytes = excluded.size_bytes,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.id,
+        record.slug,
+        record.agentId,
+        record.title,
+        record.description,
+        record.entryFile,
+        record.publicAccess ? 1 : 0,
+        record.localUrl,
+        record.remoteUrl,
+        record.sizeBytes,
+        record.createdAt,
+        record.updatedAt,
+      );
+    return this.getPublishedSite(record.slug)!;
+  }
+
+  listPublishedSites(): PublishedSiteRecord[] {
+    const rows = this.db.prepare('SELECT * FROM published_sites ORDER BY updated_at DESC').all() as unknown as Record<string, unknown>[];
+    return rows.map((r) => this.mapPublishedSite(r));
+  }
+
+  getPublishedSite(slug: string): PublishedSiteRecord | null {
+    const row = this.db.prepare('SELECT * FROM published_sites WHERE slug = ?').get(slug) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapPublishedSite(row) : null;
+  }
+
+  deletePublishedSite(slug: string): boolean {
+    const res = this.db.prepare('DELETE FROM published_sites WHERE slug = ?').run(slug);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  private mapEventSubscription(row: Record<string, unknown>): EventSubscriptionRecord {
+    return {
+      id: String(row.id),
+      agentId: String(row.agent_id),
+      channelId: row.channel_id ? String(row.channel_id) : null,
+      jobId: row.job_id ? String(row.job_id) : null,
+      eventType: row.event_type as EventSubscriptionRecord['eventType'],
+      matchKey: String(row.match_key),
+      resumePrompt: String(row.resume_prompt),
+      status: row.status as EventSubscriptionRecord['status'],
+      expiresAt: row.expires_at ? String(row.expires_at) : null,
+      triggeredAt: row.triggered_at ? String(row.triggered_at) : null,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  createEventSubscription(record: EventSubscriptionRecord): EventSubscriptionRecord {
+    this.db
+      .prepare(
+        `INSERT INTO event_subscriptions
+          (id, agent_id, channel_id, job_id, event_type, match_key, resume_prompt, status, expires_at, triggered_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.agentId,
+        record.channelId ?? null,
+        record.jobId ?? null,
+        record.eventType,
+        record.matchKey,
+        record.resumePrompt,
+        record.status,
+        record.expiresAt ?? null,
+        record.triggeredAt ?? null,
+        record.createdAt,
+      );
+    return record;
+  }
+
+  listEventSubscriptions(agentId?: string): EventSubscriptionRecord[] {
+    const rows = agentId
+      ? (this.db.prepare('SELECT * FROM event_subscriptions WHERE agent_id = ? ORDER BY created_at DESC').all(agentId) as unknown as Record<string, unknown>[])
+      : (this.db.prepare('SELECT * FROM event_subscriptions ORDER BY created_at DESC').all() as unknown as Record<string, unknown>[]);
+    return rows.map((r) => this.mapEventSubscription(r));
+  }
+
+  updateEventSubscriptionStatus(
+    id: string,
+    status: EventSubscriptionRecord['status'],
+    triggeredAt?: string | null,
+  ): EventSubscriptionRecord | null {
+    this.db
+      .prepare('UPDATE event_subscriptions SET status = ?, triggered_at = COALESCE(?, triggered_at) WHERE id = ?')
+      .run(status, triggeredAt ?? null, id);
+    const row = this.db.prepare('SELECT * FROM event_subscriptions WHERE id = ?').get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapEventSubscription(row) : null;
+  }
+
+  upsertChatBridge(record: ChatBridgeRecord): ChatBridgeRecord {
+    this.db
+      .prepare(
+        `INSERT INTO chat_bridges
+          (id, platform, name, enabled, status, default_agent_id, channel_id, vault_token_handle, vault_secret_handle,
+           allow_approvals, allow_digest_routing, allowed_external_users_json, webhook_url, last_inbound_at, last_error, config_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           enabled = excluded.enabled,
+           status = excluded.status,
+           default_agent_id = excluded.default_agent_id,
+           channel_id = excluded.channel_id,
+           vault_token_handle = excluded.vault_token_handle,
+           vault_secret_handle = excluded.vault_secret_handle,
+           allow_approvals = excluded.allow_approvals,
+           allow_digest_routing = excluded.allow_digest_routing,
+           allowed_external_users_json = excluded.allowed_external_users_json,
+           webhook_url = excluded.webhook_url,
+           last_inbound_at = excluded.last_inbound_at,
+           last_error = excluded.last_error,
+           config_json = excluded.config_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.id,
+        record.platform,
+        record.name,
+        record.enabled ? 1 : 0,
+        record.status,
+        record.defaultAgentId ?? null,
+        record.channelId ?? null,
+        record.vaultTokenHandle ?? null,
+        record.vaultSecretHandle ?? null,
+        record.allowApprovals ? 1 : 0,
+        record.allowDigestRouting ? 1 : 0,
+        JSON.stringify(record.allowedExternalUsers ?? []),
+        record.webhookUrl ?? null,
+        record.lastInboundAt ?? null,
+        record.lastError ?? null,
+        JSON.stringify(record.config ?? {}),
+        record.createdAt,
+        record.updatedAt,
+      );
+    return this.getChatBridge(record.id)!;
+  }
+
+  private mapChatBridgeRow(row: Record<string, unknown>): ChatBridgeRecord {
+    return {
+      id: String(row.id),
+      platform: row.platform as ChatBridgeRecord['platform'],
+      name: String(row.name),
+      enabled: Boolean(row.enabled),
+      status: row.status as ChatBridgeRecord['status'],
+      defaultAgentId: row.default_agent_id ? String(row.default_agent_id) : null,
+      channelId: row.channel_id ? String(row.channel_id) : null,
+      vaultTokenHandle: row.vault_token_handle ? String(row.vault_token_handle) : null,
+      vaultSecretHandle: row.vault_secret_handle ? String(row.vault_secret_handle) : null,
+      allowApprovals: Boolean(row.allow_approvals),
+      allowDigestRouting: Boolean(row.allow_digest_routing),
+      allowedExternalUsers: safeJsonParse<string[]>(String(row.allowed_external_users_json ?? '[]'), []),
+      webhookUrl: row.webhook_url ? String(row.webhook_url) : null,
+      lastInboundAt: row.last_inbound_at ? String(row.last_inbound_at) : null,
+      lastError: row.last_error ? String(row.last_error) : null,
+      config: safeJsonParse<Record<string, unknown>>(String(row.config_json ?? '{}'), {}),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listChatBridges(): ChatBridgeRecord[] {
+    const rows = this.db.prepare('SELECT * FROM chat_bridges ORDER BY created_at DESC').all() as unknown as Record<string, unknown>[];
+    return rows.map((r) => this.mapChatBridgeRow(r));
+  }
+
+  getChatBridge(id: string): ChatBridgeRecord | null {
+    const row = this.db.prepare('SELECT * FROM chat_bridges WHERE id = ?').get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapChatBridgeRow(row) : null;
+  }
+
+  deleteChatBridge(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM chat_bridges WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  upsertWorkflow(def: WorkflowDefinition): WorkflowDefinition {
+    this.db
+      .prepare(
+        `INSERT INTO workflows (id, name, description, enabled, nodes_json, edges_json, last_run_at, last_status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           description = excluded.description,
+           enabled = excluded.enabled,
+           nodes_json = excluded.nodes_json,
+           edges_json = excluded.edges_json,
+           last_run_at = excluded.last_run_at,
+           last_status = excluded.last_status,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        def.id,
+        def.name,
+        def.description ?? '',
+        def.enabled ? 1 : 0,
+        JSON.stringify(def.nodes ?? []),
+        JSON.stringify(def.edges ?? []),
+        def.lastRunAt ?? null,
+        def.lastStatus ?? null,
+        def.createdAt,
+        def.updatedAt,
+      );
+    return this.getWorkflow(def.id)!;
+  }
+
+  private mapWorkflow(row: Record<string, unknown>): WorkflowDefinition {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      description: String(row.description ?? ''),
+      enabled: Boolean(row.enabled),
+      nodes: safeJsonParse<WorkflowDefinition['nodes']>(String(row.nodes_json ?? '[]'), []),
+      edges: safeJsonParse<WorkflowDefinition['edges']>(String(row.edges_json ?? '[]'), []),
+      lastRunAt: row.last_run_at ? String(row.last_run_at) : null,
+      lastStatus: row.last_status ? (String(row.last_status) as WorkflowDefinition['lastStatus']) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  listWorkflows(): WorkflowDefinition[] {
+    const rows = this.db.prepare('SELECT * FROM workflows ORDER BY updated_at DESC').all() as unknown as Record<string, unknown>[];
+    return rows.map((r) => this.mapWorkflow(r));
+  }
+
+  getWorkflow(id: string): WorkflowDefinition | null {
+    const row = this.db.prepare('SELECT * FROM workflows WHERE id = ?').get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapWorkflow(row) : null;
+  }
+
+  deleteWorkflow(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM workflows WHERE id = ?').run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  upsertWorkflowRun(run: WorkflowRunRecord): WorkflowRunRecord {
+    this.db
+      .prepare(
+        `INSERT INTO workflow_runs
+          (id, workflow_id, status, trigger_type, node_states_json, pending_approval_node_id, started_at, finished_at, error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           node_states_json = excluded.node_states_json,
+           pending_approval_node_id = excluded.pending_approval_node_id,
+           finished_at = excluded.finished_at,
+           error = excluded.error`,
+      )
+      .run(
+        run.id,
+        run.workflowId,
+        run.status,
+        run.triggerType,
+        JSON.stringify(run.nodeStates ?? {}),
+        run.pendingApprovalNodeId ?? null,
+        run.startedAt,
+        run.finishedAt ?? null,
+        run.error ?? null,
+      );
+    return this.getWorkflowRun(run.id)!;
+  }
+
+  private mapWorkflowRun(row: Record<string, unknown>): WorkflowRunRecord {
+    return {
+      id: String(row.id),
+      workflowId: String(row.workflow_id),
+      status: row.status as WorkflowRunRecord['status'],
+      triggerType: String(row.trigger_type),
+      nodeStates: safeJsonParse<Record<string, unknown>>(String(row.node_states_json ?? '{}'), {}),
+      pendingApprovalNodeId: row.pending_approval_node_id ? String(row.pending_approval_node_id) : null,
+      startedAt: String(row.started_at),
+      finishedAt: row.finished_at ? String(row.finished_at) : null,
+      error: row.error ? String(row.error) : null,
+    };
+  }
+
+  listWorkflowRuns(workflowId?: string): WorkflowRunRecord[] {
+    const rows = workflowId
+      ? (this.db.prepare('SELECT * FROM workflow_runs WHERE workflow_id = ? ORDER BY started_at DESC').all(workflowId) as unknown as Record<string, unknown>[])
+      : (this.db.prepare('SELECT * FROM workflow_runs ORDER BY started_at DESC').all() as unknown as Record<string, unknown>[]);
+    return rows.map((r) => this.mapWorkflowRun(r));
+  }
+
+  getWorkflowRun(id: string): WorkflowRunRecord | null {
+    const row = this.db.prepare('SELECT * FROM workflow_runs WHERE id = ?').get(id) as unknown as Record<string, unknown> | undefined;
+    return row ? this.mapWorkflowRun(row) : null;
+  }
+
+  getUsageSpendReport(options?: { range?: string; agentId?: string }): UsageSpendReport {
+    const range = options?.range ?? '30d';
+    const nowMs = Date.now();
+    const cutoffMs =
+      range === '24h'
+        ? nowMs - 24 * 60 * 60 * 1000
+        : range === '7d'
+          ? nowMs - 7 * 24 * 60 * 60 * 1000
+          : range === '30d'
+            ? nowMs - 30 * 24 * 60 * 60 * 1000
+            : 0;
+    const cutoffIso = cutoffMs > 0 ? new Date(cutoffMs).toISOString() : null;
+    const where: string[] = [];
+    const params: string[] = [];
+    if (cutoffIso) {
+      where.push('l.created_at >= ?');
+      params.push(cutoffIso);
+    }
+    if (options?.agentId) {
+      where.push('l.agent_id = ?');
+      params.push(options.agentId);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT l.agent_id, a.name AS agent_name, l.provider_id, p.name AS provider_name,
+                l.provider_kind, l.model_id, l.input_tokens, l.output_tokens, l.cached_tokens,
+                l.estimated_cost_usd, l.created_at
+         FROM token_usage_ledger l
+         LEFT JOIN agents a ON a.id = l.agent_id
+         LEFT JOIN providers p ON p.id = l.provider_id
+         ${whereSql}
+         ORDER BY l.created_at ASC`,
+      )
+      .all(...params) as unknown as Array<{
+      agent_id: string;
+      agent_name: string | null;
+      provider_id: string | null;
+      provider_name: string | null;
+      provider_kind: string | null;
+      model_id: string | null;
+      input_tokens: number;
+      output_tokens: number;
+      cached_tokens: number;
+      estimated_cost_usd: number;
+      created_at: string;
+    }>;
+
+    const totals = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      requestCount: 0,
+    };
+    const byAgentMap = new Map<string, UsageSpendBreakdownRow>();
+    const byModelMap = new Map<string, UsageSpendBreakdownRow>();
+    const byProviderMap = new Map<string, UsageSpendBreakdownRow>();
+    const dailyMap = new Map<string, UsageSpendDailyRow>();
+
+    const addTo = (
+      map: Map<string, UsageSpendBreakdownRow>,
+      id: string,
+      name: string | undefined,
+      inp: number,
+      out: number,
+      cached: number,
+      usd: number,
+    ) => {
+      let row = map.get(id);
+      if (!row) {
+        row = {
+          id,
+          ...(name ? { name } : {}),
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          totalTokens: 0,
+          estimatedCostUsd: 0,
+          requestCount: 0,
+        };
+        map.set(id, row);
+      }
+      row.inputTokens += inp;
+      row.outputTokens += out;
+      row.cachedTokens += cached;
+      row.totalTokens += inp + out;
+      row.estimatedCostUsd += usd;
+      row.requestCount += 1;
+    };
+
+    const roundUsd = (n: number) => Math.round(n * 10000) / 10000;
+    for (const r of rows) {
+      const inp = Number(r.input_tokens) || 0;
+      const out = Number(r.output_tokens) || 0;
+      const cached = Number(r.cached_tokens) || 0;
+      const usd = Number(r.estimated_cost_usd) || 0;
+      totals.inputTokens += inp;
+      totals.outputTokens += out;
+      totals.cachedTokens += cached;
+      totals.totalTokens += inp + out;
+      totals.estimatedCostUsd += usd;
+      totals.requestCount += 1;
+
+      addTo(byAgentMap, r.agent_id, r.agent_name ?? r.agent_id, inp, out, cached, usd);
+      addTo(byModelMap, r.model_id ?? 'unknown', r.model_id ?? 'unknown', inp, out, cached, usd);
+      const provId = r.provider_id ?? r.provider_kind ?? 'unknown';
+      addTo(byProviderMap, provId, r.provider_name ?? provId, inp, out, cached, usd);
+
+      const date = r.created_at.slice(0, 10);
+      let day = dailyMap.get(date);
+      if (!day) {
+        day = {
+          date,
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedTokens: 0,
+          totalTokens: 0,
+          estimatedCostUsd: 0,
+          requestCount: 0,
+        };
+        dailyMap.set(date, day);
+      }
+      day.inputTokens += inp;
+      day.outputTokens += out;
+      day.cachedTokens += cached;
+      day.totalTokens += inp + out;
+      day.estimatedCostUsd += usd;
+      day.requestCount += 1;
+    }
+
+    const finalize = (map: Map<string, UsageSpendBreakdownRow>) =>
+      Array.from(map.values())
+        .map((r) => ({ ...r, estimatedCostUsd: roundUsd(r.estimatedCostUsd) }))
+        .sort((a, b) => b.totalTokens - a.totalTokens);
+
+    return {
+      range,
+      totals: { ...totals, estimatedCostUsd: roundUsd(totals.estimatedCostUsd) },
+      byAgent: finalize(byAgentMap),
+      byModel: finalize(byModelMap),
+      byProvider: finalize(byProviderMap),
+      daily: Array.from(dailyMap.values())
+        .map((d) => ({ ...d, estimatedCostUsd: roundUsd(d.estimatedCostUsd) }))
+        .sort((a, b) => a.date.localeCompare(b.date)),
+    };
   }
 
   close(): void {

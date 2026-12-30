@@ -1,5 +1,6 @@
+import { useEffect, useState } from 'react';
 import type { ChangelogEntry } from '@command-center/shared';
-import { CheckCircle2, Download, History, RefreshCw, X } from 'lucide-react';
+import { BellRing, CheckCircle2, Download, History, RefreshCw, X } from 'lucide-react';
 import type { DesktopUpdateState } from '../../types/desktop.js';
 
 interface ChangelogModalProps {
@@ -23,12 +24,43 @@ export function ChangelogModal({
   onInstallUpdate,
   onToggleAutoUpdate,
 }: ChangelogModalProps) {
+  const [autoOpenOnUpgrade, setAutoOpenOnUpgrade] = useState(true);
+
+  useEffect(() => {
+    try {
+      const pref = localStorage.getItem('cc_changelog_auto_open_on_upgrade');
+      if (pref === '0') setAutoOpenOnUpgrade(false);
+    } catch {
+      // ignore storage failures
+    }
+  }, []);
+
+  const handleMarkSeen = () => {
+    try {
+      localStorage.setItem('cc_last_seen_changelog_version', version);
+      localStorage.setItem('cc_changelog_auto_open_on_upgrade', autoOpenOnUpgrade ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    onClose();
+  };
+
   if (!open) return null;
 
   const isChecking = updateState?.status === 'checking';
   const isAvailable = updateState?.status === 'available';
   const isInstalling = updateState?.status === 'installing';
   const isError = updateState?.status === 'error';
+  const sortedEntries = [...entries].sort((a, b) => {
+    const pa = a.version.split('.').map(Number);
+    const pb = b.version.split('.').map(Number);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+      const diff = (pb[i] ?? 0) - (pa[i] ?? 0);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  });
+  const latestVersion = sortedEntries[0]?.version ?? version;
 
   return (
     <div
@@ -65,15 +97,28 @@ export function ChangelogModal({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            aria-label="Close changelog modal"
-            onClick={onClose}
-            className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer cc-hover-surface"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <label
+              className="inline-flex items-center gap-1.5 font-mono-tech text-[9.5px] cursor-pointer"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <input
+                type="checkbox"
+                checked={autoOpenOnUpgrade}
+                onChange={(e) => setAutoOpenOnUpgrade(e.target.checked)}
+              />
+              AUTO-OPEN
+            </label>
+            <button
+              type="button"
+              onClick={handleMarkSeen}
+              aria-label="Close changelog modal"
+              className="w-7 h-7 rounded-md flex items-center justify-center cursor-pointer cc-hover-surface"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
@@ -191,25 +236,27 @@ export function ChangelogModal({
 
           {/* Release History */}
           <div className="space-y-3">
-            {entries.map((entry) => {
+            {sortedEntries.map((entry) => {
+              const isLatest = entry.version === latestVersion;
               const isCurrent = entry.version === version;
               return (
                 <article
                   key={entry.version}
+                  data-testid={isLatest ? 'changelog-latest-entry' : undefined}
                   className="p-3.5 border control-radius space-y-2"
                   style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    borderColor: isCurrent ? 'var(--border-focus)' : 'var(--border-subtle)',
+                    backgroundColor: isLatest ? 'var(--accent-bg)' : 'var(--bg-elevated)',
+                    borderColor: isLatest ? 'var(--accent-primary)' : isCurrent ? 'var(--border-focus)' : 'var(--border-subtle)',
                   }}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span
                         className="px-2 py-0.5 border font-mono-tech text-[11px] font-bold"
                         style={{
-                          backgroundColor: isCurrent ? 'var(--accent-bg-strong)' : 'var(--bg-panel)',
-                          borderColor: isCurrent ? 'var(--border-focus)' : 'var(--border-subtle)',
-                          color: isCurrent ? 'var(--accent-primary)' : 'var(--text-primary)',
+                          backgroundColor: isLatest ? 'var(--accent-bg-strong)' : 'var(--bg-panel)',
+                          borderColor: isLatest ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                          color: isLatest ? 'var(--accent-primary)' : 'var(--text-primary)',
                         }}
                       >
                         v{entry.version}
@@ -217,6 +264,20 @@ export function ChangelogModal({
                       <span className="font-semibold text-[13px]" style={{ color: 'var(--text-primary)' }}>
                         {entry.title}
                       </span>
+                      {isLatest && (
+                        <span
+                          data-testid="changelog-whats-new-badge"
+                          className="inline-flex items-center gap-1 font-mono-tech text-[9.5px] px-1.5 py-0.5 border"
+                          style={{
+                            borderColor: 'var(--accent-primary)',
+                            backgroundColor: 'var(--accent-bg-strong)',
+                            color: 'var(--accent-primary)',
+                          }}
+                        >
+                          <BellRing className="w-2.5 h-2.5" />
+                          WHAT&apos;S NEW
+                        </span>
+                      )}
                       {isCurrent && (
                         <span
                           className="font-mono-tech text-[9.5px] px-1.5 py-0.5 border"

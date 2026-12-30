@@ -13,6 +13,7 @@ import {
   type ChannelWithMembers,
   type EffectiveApprovalMode,
   type HandoffPacket,
+  type HtmlCardAttachment,
   type JobRecord,
   type MessageActivityStep,
   type MessageActivitySummary,
@@ -135,6 +136,7 @@ import type { ApprovalStrictnessFlags } from './ApprovalPolicyMatrixPanel.js';
 import { BrowserTakeoverCard } from './BrowserTakeoverCard.js';
 import { ApprovalCard } from './ApprovalCard.js';
 import { ChatComposer, type ChatComposerHandle } from './ChatComposer.js';
+import { HtmlCardFrame } from './HtmlCardFrame.js';
 import { TeachDraftCard } from './TeachDraftCard.js';
 
 function toSafeAssetUrl(rawUrl: string): string | undefined {
@@ -526,6 +528,29 @@ export const OperationsConsole = memo(function OperationsConsole({
     (m) => m.id.toLowerCase() === rawModelId.toLowerCase(),
   );
   const turnActive = Boolean(activeJob || streaming);
+
+  const handlePublishHtmlCard = async (card: HtmlCardAttachment) => {
+    const slugBase =
+      card.title
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40) || 'html-card';
+    const slug = `${slugBase}-${card.id.slice(0, 6)}`;
+    try {
+      const site = await api.publishSite({
+        slug,
+        title: card.title || 'Published HTML Card',
+        html: card.html,
+        agentId: agent.id,
+      });
+      setSessionToast(`Published site at ${site.localUrl}`);
+      window.setTimeout(() => setSessionToast(null), 3500);
+    } catch (err) {
+      setSessionToast(err instanceof Error ? err.message : 'Failed to publish site');
+      window.setTimeout(() => setSessionToast(null), 3500);
+    }
+  };
 
   const handleDragEnter = (e: React.DragEvent) => {
     if (!e.dataTransfer?.types?.includes('Files')) return;
@@ -2034,6 +2059,23 @@ export const OperationsConsole = memo(function OperationsConsole({
               {msg.contentMd.trim() && (
                 <MemoizedMarkdown content={msg.contentMd} />
               )}
+              {(() => {
+                const htmlCards = Array.isArray(msg.metadata?.htmlCards)
+                  ? (msg.metadata.htmlCards as HtmlCardAttachment[])
+                  : [];
+                if (htmlCards.length === 0) return null;
+                return (
+                  <div className="mt-2 space-y-2">
+                    {htmlCards.map((card) => (
+                      <HtmlCardFrame
+                        key={card.id}
+                        card={card}
+                        onPublishSite={(c) => void handlePublishHtmlCard(c)}
+                      />
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
           );
         })}

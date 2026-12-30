@@ -584,6 +584,25 @@ export const PROVIDER_FAMILIES: ProviderFamilyMeta[] = [
     domainScope: null,
     defaultModels: [],
   },
+  {
+    family: 'opencode' as ProviderFamily,
+    displayName: 'OpenCode',
+    subscriptionLabel: 'OpenCode CLI & OpenCode Zen API',
+    cliKind: 'opencode_cli',
+    apiKind: 'opencode',
+    cliCommand: 'opencode',
+    cliInstall: {
+      method: 'npm_global',
+      packageName: 'opencode-ai',
+      windowsCommand: 'npm install -g opencode-ai',
+      unixCommand: 'npm install -g opencode-ai',
+    },
+    installHint: 'npm install -g opencode-ai',
+    apiKeyEnv: 'OPENCODE_API_KEY',
+    defaultApiBaseUrl: 'https://opencode.ai/zen/v1',
+    domainScope: 'opencode.ai',
+    defaultModels: [],
+  },
 ];
 
 export function getProviderFamily(kind: ProviderKind): ProviderFamily {
@@ -604,14 +623,16 @@ export function getProviderFamily(kind: ProviderKind): ProviderFamily {
       return 'fireworks';
     case 'openrouter_api':
       return 'openrouter';
+    case 'opencode_cli':
     case 'opencode':
+      return 'opencode' as ProviderFamily;
     case 'openai_compat':
       return 'local';
   }
 }
 
 export function getFamilyMeta(family: ProviderFamily): ProviderFamilyMeta {
-  return PROVIDER_FAMILIES.find((f) => f.family === family)!;
+  return PROVIDER_FAMILIES.find((f) => f.family === family || (String(f.family) === String(family)))!;
 }
 
 export function getCliInstallSpec(
@@ -642,7 +663,13 @@ export function isApiProviderKind(kind: ProviderKind): boolean {
 }
 
 export function isCliProviderKind(kind: ProviderKind): boolean {
-  return kind === 'google_acp' || kind === 'claude_cli' || kind === 'codex_cli' || kind === 'grok_cli';
+  return (
+    kind === 'google_acp' ||
+    kind === 'claude_cli' ||
+    kind === 'codex_cli' ||
+    kind === 'grok_cli' ||
+    kind === 'opencode_cli'
+  );
 }
 
 export function providerVaultHandle(providerId: string): string {

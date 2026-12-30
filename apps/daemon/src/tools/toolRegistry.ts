@@ -158,6 +158,8 @@ export class ToolRegistry {
   private defaultInboxWakeHandler?: InboxWakeHandler;
   private routineScheduler?: RoutineScheduler;
   private teachRecorder?: TeachRecorder;
+  private sitesManager?: BuiltInExecutionContext['sitesManager'];
+  private eventWaitRegistry?: BuiltInExecutionContext['eventWaitRegistry'];
 
   constructor(
     private readonly store: CommandCenterStore,
@@ -186,6 +188,14 @@ export class ToolRegistry {
 
   setTeachRecorder(recorder: TeachRecorder): void {
     this.teachRecorder = recorder;
+  }
+
+  setSitesManager(sitesManager: BuiltInExecutionContext['sitesManager']): void {
+    this.sitesManager = sitesManager;
+  }
+
+  setEventWaitRegistry(registry: BuiltInExecutionContext['eventWaitRegistry']): void {
+    this.eventWaitRegistry = registry;
   }
 
   filterToolsForTurn(
@@ -360,6 +370,9 @@ export class ToolRegistry {
     onActivateTools?: (toolNames: string[]) => void;
     channelKind?: 'dm' | 'room';
     quietExitEnabled?: boolean;
+    wakeRoomMembers?: BuiltInExecutionContext['wakeRoomMembers'];
+    onHtmlCard?: BuiltInExecutionContext['onHtmlCard'];
+    onAwaitEvent?: BuiltInExecutionContext['onAwaitEvent'];
     activityCallbacks?: {
       onStart?: (info: { callId: string; toolName: string; source: 'builtin' | 'mcp'; args: Record<string, unknown> }) => void;
       onApprovalWait?: (info: {
@@ -387,6 +400,9 @@ export class ToolRegistry {
       onActivateTools,
       channelKind,
       quietExitEnabled: turnQuietExitEnabled,
+      wakeRoomMembers,
+      onHtmlCard,
+      onAwaitEvent,
       activityCallbacks,
     } = params;
     const args = params.args && typeof params.args === 'object' && !Array.isArray(params.args) ? params.args : {};
@@ -951,6 +967,11 @@ export class ToolRegistry {
           onInboxMessageSent: onInboxMessageSent ?? this.defaultInboxWakeHandler,
           channelKind,
           quietExitEnabled: turnQuietExitEnabled,
+          sitesManager: this.sitesManager,
+          eventWaitRegistry: this.eventWaitRegistry,
+          wakeRoomMembers,
+          onHtmlCard,
+          onAwaitEvent,
         };
         const res = await executeBuiltInTool(rawToolName, executedArgs, execCtx);
         rawOutput = res.output;

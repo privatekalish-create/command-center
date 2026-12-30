@@ -15,6 +15,8 @@ import type {
   QueuedMessageMode,
   QueuedMessageRecord,
   TeachRecordingRecord,
+  VoiceSettings,
+  VoiceStatus,
 } from '@command-center/shared';
 import {
   AlertTriangle,
@@ -41,6 +43,7 @@ import { captureNativePhoto, isCapacitorNative, triggerHaptic } from '../../lib/
 import { ApprovalModeSwitcher } from './ApprovalModeSwitcher.js';
 import type { ApprovalStrictnessFlags } from './ApprovalPolicyMatrixPanel.js';
 import { ComposerActionMenu } from './ComposerActionMenu.js';
+import { VoiceDictationPane } from './VoiceDictationPane.js';
 import { WebcamCaptureModal } from './WebcamCaptureModal.js';
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
@@ -251,6 +254,15 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
   const [teachBusy, setTeachBusy] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueDraft, setEditingQueueDraft] = useState('');
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
+  const [voiceSettings, setVoiceSettings] = useState<Partial<VoiceSettings>>(() => {
+    try {
+      const tts = localStorage.getItem('cc_voice_tts_enabled');
+      return { ttsEnabled: tts === '1' };
+    } catch {
+      return { ttsEnabled: false };
+    }
+  });
   const composerInputRef = useRef<HTMLTextAreaElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const workspacePhotoInputRef = useRef<HTMLInputElement>(null);
@@ -669,6 +681,37 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
       setTeachNameDraft(activeTeachRecording.name);
     }
   }, [activeTeachRecording?.id]);
+
+  useEffect(() => {
+    void api
+      .getVoiceStatus()
+      .then((st) => setVoiceStatus(st))
+      .catch(() => {
+        // Voice status is optional; browser dictation still works offline.
+      });
+  }, []);
+
+  const handleVoiceInsert = (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    setDraft((prev) => (prev.trim() ? `${prev.trimEnd()} ${clean}` : clean));
+    composerInputRef.current?.focus();
+  };
+
+  const handleVoiceSend = (text: string) => {
+    const clean = text.trim();
+    if (!clean || sending) return;
+    onUserSubmitScroll();
+    if (turnActive && onQueueOrSteer) {
+      void onQueueOrSteer(clean, [], 'queue').catch((err) => {
+        setAttachError(err instanceof Error ? err.message : String(err));
+      });
+    } else {
+      void onSendMessage(clean, []).catch((err) => {
+        setAttachError(err instanceof Error ? err.message : String(err));
+      });
+    }
+  };
 
   useEffect(() => {
     for (const ctrl of uploadControlRef.current.values()) {
@@ -1482,6 +1525,27 @@ export const ChatComposer = forwardRef<ChatComposerHandle, ChatComposerProps>(fu
           </div>
         </div>
       )}
+
+      <VoiceDictationPane
+        voiceStatus={voiceStatus}
+        settings={voiceSettings}
+        onInsert={handleVoiceInsert}
+        onSend={handleVoiceSend}
+        onTranscribeAudio={(audioBase64, mimeType) => api.transcribeVoiceAudio(audioBase64, mimeType)}
+        onSettingsChange={(patch) => {
+          setVoiceSettings((prev) => {
+            const next = { ...prev, ...patch };
+            if (patch.ttsEnabled !== undefined) {
+              try {
+                localStorage.setItem('cc_voice_tts_enabled', patch.ttsEnabled ? '1' : '0');
+              } catch {
+                // ignore storage errors
+              }
+            }
+            return next;
+          });
+        }}
+      />
 
       <div className="cc-composer-shell space-y-1.5">
       <div

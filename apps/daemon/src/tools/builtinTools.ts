@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import {
@@ -14,6 +16,7 @@ import {
   CreateRoutineInputSchema,
   DashboardWidgetInputSchema,
   ImportAgentInputSchema,
+  normalizeMemoryTier,
   parseStrictDashboardWidgetInput,
   queryAppChangelog,
   FeedbackKindSchema,
@@ -34,11 +37,14 @@ import {
   type AppearanceSettings,
   type BackgroundAssetRecord,
   type BuiltInToolMetadata,
+  type ChannelWithMembers,
   type DashboardWidgetInput,
   type FeedbackKind,
   type FeedbackSeverity,
   type FeedbackStatus,
+  type HtmlCardAttachment,
   type MemoryTier,
+  type MessageRecord,
   type ReasoningEffort,
   type SkillProvenance,
   type SkillStatus,
@@ -1133,20 +1139,34 @@ export interface WebFetchResult {
   warning?: string;
 }
 
-function isPrivateOrLocalIp(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  if (lower === '::1' || lower === '::' || lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) {
+function isPrivateOrLocalIp(rawIp: string): boolean {
+  let ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return true;
+  // Handle IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice(7);
+    if (net.isIPv4(mapped)) return isPrivateOrLocalIp(mapped);
     return true;
   }
-  if (net.isIPv4(lower)) {
-    const parts = lower.split('.').map((n) => Number(n));
-    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return true;
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map((n) => Number(n));
+    if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n) || n < 0 || n > 255)) return true;
     const [a, b] = parts;
     if (a === 0 || a === 10 || a === 127) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 198 && b === 51 && parts[2] === 100) return true;
+    if (a === 203 && b === 0 && parts[2] === 113) return true;
+    if (a >= 224) return true; // multicast (224/4) and reserved (240/4)
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    if (ip === '::1' || ip === '::') return true;
+    if (ip.startsWith('fe80:') || ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('ff')) return true;
     return false;
   }
   return false;
@@ -1176,25 +1196,110 @@ function validatePublicHttpUrl(rawUrl: string): URL {
   ) {
     throw new Error(`SSRF guard: blocked private/local hostname "${host}".`);
   }
+  // Reject octal, hexadecimal, integer, or dotted-numeric IP encodings (e.g. 0x7f000001, 0177.0.0.1, 2130706433)
+  if (/^(0x[0-9a-f]+|[0-9]+|0[0-7]+)(\.(0x[0-9a-f]+|[0-9]+|0[0-7]+)){0,3}$/i.test(host)) {
+    const parts = host.split('.');
+    if (net.isIPv4(host)) {
+      if (isPrivateOrLocalIp(host)) {
+        throw new Error(`SSRF guard: blocked private/local IP "${host}".`);
+      }
+    } else {
+      throw new Error(`SSRF guard: rejected non-canonical numeric IP host "${host}".`);
+    }
+    if (parts.length === 4) return parsed;
+    throw new Error(`SSRF guard: rejected non-canonical numeric IP host "${host}".`);
+  }
   if (isPrivateOrLocalIp(host)) {
     throw new Error(`SSRF guard: blocked private/local IP "${host}".`);
   }
   return parsed;
 }
 
-async function assertHostResolvesPublic(hostname: string): Promise<void> {
-  if (net.isIP(hostname)) return;
+async function resolveValidatedPublicIp(hostname: string, opts?: { allowDnsError?: boolean }): Promise<string | null> {
+  const cleanHost = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(cleanHost)) {
+    if (isPrivateOrLocalIp(cleanHost)) {
+      throw new Error(`SSRF guard: blocked private/local IP "${cleanHost}".`);
+    }
+    return cleanHost;
+  }
   try {
-    const resolved = await dns.promises.lookup(hostname, { all: true });
+    const resolved = await dns.promises.lookup(cleanHost, { all: true });
+    if (!resolved || resolved.length === 0) {
+      if (opts?.allowDnsError) return null;
+      throw new Error(`SSRF guard: DNS lookup returned no addresses for "${cleanHost}".`);
+    }
     for (const entry of resolved) {
       if (isPrivateOrLocalIp(entry.address)) {
-        throw new Error(`SSRF guard: hostname "${hostname}" resolved to private/local IP "${entry.address}".`);
+        throw new Error(`SSRF guard: hostname "${cleanHost}" resolved to private/local IP "${entry.address}".`);
       }
     }
+    return resolved[0].address;
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('SSRF guard:')) throw err;
-    // DNS lookup failure will be surfaced by fetch itself
+    if (opts?.allowDnsError) return null;
+    throw new Error(`web_fetch failed to resolve "${cleanHost}": ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+interface PublicHttpResponse {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: Buffer;
+}
+
+function requestPublicHttp(
+  targetUrl: URL,
+  method: 'GET' | 'HEAD',
+  validatedPublicIp: string,
+  signal: AbortSignal,
+  maxBytes: number,
+): Promise<PublicHttpResponse> {
+  const isHttps = targetUrl.protocol === 'https:';
+  const port = targetUrl.port ? Number(targetUrl.port) : isHttps ? 443 : 80;
+  const reqFn = isHttps ? https.request : http.request;
+  return new Promise<PublicHttpResponse>((resolve, reject) => {
+    const req = reqFn(
+      {
+        protocol: isHttps ? 'https:' : 'http:',
+        hostname: validatedPublicIp,
+        port,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method,
+        headers: {
+          Host: targetUrl.host,
+          Accept: 'text/html,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5',
+          'User-Agent': `CommandCenter/${APP_VERSION} (Local-First Workspace)`,
+        },
+        ...(isHttps ? { servername: targetUrl.hostname } : {}),
+        signal,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let collected = 0;
+        res.on('data', (chunk: Buffer | string) => {
+          if (method === 'HEAD') return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          if (collected < maxBytes + 1) {
+            const remain = maxBytes + 1 - collected;
+            const slice = buf.length > remain ? buf.subarray(0, remain) : buf;
+            chunks.push(slice);
+            collected += slice.length;
+          }
+        });
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+        res.on('error', reject);
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 const WEB_FETCH_TIMEOUT_MS = 15_000;
@@ -1238,7 +1343,6 @@ export async function executeWebFetch(
   }
 
   let currentUrl = validatePublicHttpUrl(rawUrl);
-  await assertHostResolvesPublic(currentUrl.hostname);
 
   const timeoutCtrl = new AbortController();
   const onParentAbort = () => timeoutCtrl.abort(opts?.signal?.reason);
@@ -1249,33 +1353,61 @@ export async function executeWebFetch(
   const timer = setTimeout(() => timeoutCtrl.abort(new Error('web_fetch timed out')), WEB_FETCH_TIMEOUT_MS);
   timer.unref?.();
 
-  const fetchImpl = opts?.fetchFn ?? fetch;
   try {
-    let res: Response | null = null;
-    for (let hop = 0; hop <= WEB_FETCH_MAX_REDIRECTS; hop += 1) {
-      res = await fetchImpl(currentUrl.toString(), {
-        method,
-        headers: {
-          Accept: 'text/html,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5',
-          'User-Agent': `CommandCenter/${APP_VERSION} (Local-First Workspace)`,
-        },
-        redirect: 'manual',
-        signal: timeoutCtrl.signal,
-      });
-      if (res.status >= 300 && res.status < 400) {
-        const loc = res.headers.get('location');
-        if (!loc) break;
-        const nextUrl = new URL(loc, currentUrl);
-        currentUrl = validatePublicHttpUrl(nextUrl.toString());
-        await assertHostResolvesPublic(currentUrl.hostname);
-        continue;
-      }
-      break;
-    }
-    if (!res) throw new Error('web_fetch failed to produce a response');
+    let status = 0;
+    let headers: Record<string, string | string[] | undefined> = {};
+    let rawBuf: Buffer = Buffer.alloc(0);
 
-    const contentType = res.headers.get('content-type') ?? '';
-    const rawBuf = method === 'HEAD' ? Buffer.alloc(0) : Buffer.from(await res.arrayBuffer());
+    if (opts?.fetchFn) {
+      // Test-mock path: resolve DNS validator when possible, then delegate to injected fetchFn
+      await resolveValidatedPublicIp(currentUrl.hostname, { allowDnsError: true });
+      let res: Response | null = null;
+      for (let hop = 0; hop <= WEB_FETCH_MAX_REDIRECTS; hop += 1) {
+        res = await opts.fetchFn(currentUrl.toString(), {
+          method,
+          headers: {
+            Accept: 'text/html,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5',
+            'User-Agent': `CommandCenter/${APP_VERSION} (Local-First Workspace)`,
+          },
+          redirect: 'manual',
+          signal: timeoutCtrl.signal,
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get('location');
+          if (!loc) break;
+          const nextUrl = new URL(loc, currentUrl);
+          currentUrl = validatePublicHttpUrl(nextUrl.toString());
+          await resolveValidatedPublicIp(currentUrl.hostname, { allowDnsError: true });
+          continue;
+        }
+        break;
+      }
+      if (!res) throw new Error('web_fetch failed to produce a response');
+      status = res.status;
+      const contentTypeHeader = res.headers.get('content-type');
+      headers = { 'content-type': contentTypeHeader ?? '' };
+      rawBuf = method === 'HEAD' ? Buffer.alloc(0) : Buffer.from(await res.arrayBuffer());
+    } else {
+      // Live network path: resolve DNS once, validate every IP is public, connect to pinned validated IP.
+      for (let hop = 0; hop <= WEB_FETCH_MAX_REDIRECTS; hop += 1) {
+        const validatedIp = await resolveValidatedPublicIp(currentUrl.hostname);
+        if (!validatedIp) throw new Error('SSRF guard: no validated public IP resolved.');
+        const resp = await requestPublicHttp(currentUrl, method, validatedIp, timeoutCtrl.signal, rawMaxBytes);
+        status = resp.status;
+        headers = resp.headers;
+        const locationHeader = headers['location'];
+        const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
+        if (status >= 300 && status < 400 && location) {
+          const nextUrl = new URL(location, currentUrl);
+          currentUrl = validatePublicHttpUrl(nextUrl.toString());
+          continue;
+        }
+        rawBuf = resp.body;
+        break;
+      }
+    }
+
+    const contentType = String(headers['content-type'] ?? '');
     const truncated = rawBuf.length > rawMaxBytes;
     const slice = truncated ? rawBuf.subarray(0, rawMaxBytes) : rawBuf;
     const rawText = slice.toString('utf-8');
@@ -1288,8 +1420,8 @@ export async function executeWebFetch(
     return {
       url: rawUrl,
       finalUrl: currentUrl.toString(),
-      status: res.status,
-      ok: res.ok,
+      status,
+      ok: status >= 200 && status < 300,
       contentType,
       title,
       text,
@@ -1527,7 +1659,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       properties: {
         content: { type: 'string', description: 'Memory fact or note to record' },
         category: { type: 'string', description: 'Category tag (e.g. fact, decision, project)' },
-        tier: { type: 'string', enum: ['core', 'archive'], description: 'core injects into every prompt; archive is searchable' },
+        tier: { type: 'string', enum: ['essential', 'searchable', 'core', 'archive'], description: 'essential injects into every prompt; searchable is FTS5-searched on demand' },
         pinned: { type: 'boolean', description: 'Pin to always include in system prompt' },
       },
       required: ['content'],
@@ -1543,6 +1675,19 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       type: 'object',
       properties: {
         reason: { type: 'string', description: 'Short internal note explaining why no alert is needed' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'routine_no_update',
+    description: 'End a scheduled routine or automated turn silently when there are no updates to report.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', description: 'Short internal note explaining why no update is needed' },
       },
       additionalProperties: false,
     },
@@ -2576,7 +2721,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        tier: { type: 'string', enum: ['core', 'archive'] },
+        tier: { type: 'string', enum: ['essential', 'searchable', 'core', 'archive'] },
         category: { type: 'string' },
         limit: { type: 'integer', minimum: 1, maximum: 200 },
       },
@@ -2594,7 +2739,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
         itemId: { type: 'string', description: 'Memory item ID' },
         content: { type: 'string' },
         category: { type: 'string' },
-        tier: { type: 'string', enum: ['core', 'archive'] },
+        tier: { type: 'string', enum: ['essential', 'searchable', 'core', 'archive'] },
         pinned: { type: 'boolean' },
       },
       required: ['itemId'],
@@ -3122,6 +3267,7 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       properties: {
         channelId: { type: 'string', description: 'Target channel or room ID (defaults to current channel)' },
         content: { type: 'string', description: 'Markdown message content (1-16000 chars)' },
+        notifyMembers: { type: 'boolean', description: 'Wake other room members when posting (default true)' },
       },
       required: ['content'],
       additionalProperties: false,
@@ -3733,6 +3879,138 @@ export const BUILTIN_TOOL_CATALOG: BuiltInToolMetadata[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'html_render',
+    description: 'Render a sandboxed interactive HTML card inline in the chat interface (max 64 KB).',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Card title (1-160 chars)' },
+        html: { type: 'string', description: 'HTML markup to render (max 64 KB)' },
+        heightPx: { type: 'integer', minimum: 80, maximum: 800, description: 'Card height in pixels (clamped 80-800, default 320)' },
+        allowScripts: { type: 'boolean', description: 'Allow sandboxed scripts inside iframe (default true)' },
+      },
+      required: ['title', 'html'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'site_publish',
+    description: 'Publish a static HTML site (with optional asset files) under /sites/<slug>/.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        slug: { type: 'string', description: 'Site slug (a-z, 0-9, hyphen)' },
+        title: { type: 'string', description: 'Site title' },
+        description: { type: 'string', description: 'Optional description' },
+        html: { type: 'string', description: 'Entry index.html content' },
+        assetFiles: { type: 'object', description: 'Optional map of relative path -> content' },
+      },
+      required: ['slug', 'title', 'html'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'site_list',
+    description: 'List published static sites.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'site_get',
+    description: 'Get metadata for a published static site by slug.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        slug: { type: 'string', description: 'Site slug' },
+      },
+      required: ['slug'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'site_delete',
+    description: 'Delete a published static site by slug.',
+    riskTier: 'DESTRUCTIVE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        slug: { type: 'string', description: 'Site slug' },
+      },
+      required: ['slug'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'await_event',
+    description: 'Pause this turn until a matching webhook/file/custom event arrives, then resume automatically.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        eventType: { type: 'string', enum: ['webhook', 'file_change', 'inbox', 'custom'], description: 'Event type to wait for' },
+        matchKey: { type: 'string', description: 'Webhook slug, file path, or custom event key' },
+        resumePrompt: { type: 'string', description: 'Prompt to run when the event fires' },
+        expiresAt: { type: 'string', description: 'Optional ISO-8601 expiration timestamp' },
+      },
+      required: ['eventType', 'matchKey', 'resumePrompt'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'event_subscriptions_list',
+    description: 'List active and historical event subscriptions for this agent.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: 'Optional filter by agent ID (defaults to this agent)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'event_subscription_cancel',
+    description: 'Cancel a waiting event subscription by ID.',
+    riskTier: 'WORKSPACE_WRITE',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        subscriptionId: { type: 'string', description: 'Subscription ID to cancel' },
+      },
+      required: ['subscriptionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'agent_usage_report',
+    description: 'Get aggregated token usage and estimated spend report from the local token ledger.',
+    riskTier: 'READ_ONLY',
+    tainted: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        range: { type: 'string', enum: ['24h', '7d', '30d', 'all'], description: 'Time range (default 30d)' },
+        agentId: { type: 'string', description: 'Optional agent ID filter' },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 export function formatCompactBrowserSnapshot(snap: BrowserSnapshotResult): {
@@ -3850,6 +4128,38 @@ export interface BuiltInExecutionContext {
   onActivateTools?: (toolNames: string[]) => void;
   channelKind?: 'dm' | 'room';
   quietExitEnabled?: boolean;
+  sitesManager?: {
+    publishSite: (agentId: string, input: unknown) => unknown;
+    listSites: () => unknown[];
+    getSite: (slug: string) => unknown | null;
+    deleteSite: (slug: string) => boolean;
+  };
+  eventWaitRegistry?: {
+    subscribe: (input: {
+      agentId: string;
+      channelId?: string | null;
+      jobId?: string | null;
+      eventType: 'webhook' | 'file_change' | 'inbox' | 'custom';
+      matchKey: string;
+      resumePrompt: string;
+      expiresAt?: string | null;
+    }) => unknown;
+    list: (agentId?: string) => unknown[];
+    cancel: (subscriptionId: string) => boolean;
+  };
+  wakeRoomMembers?: (input: {
+    channel: ChannelWithMembers;
+    message: MessageRecord;
+    senderAgent: AgentRecord;
+    notifyMembers: boolean;
+  }) => { wokenAgents: string[]; skippedAgents: string[] };
+  onHtmlCard?: (card: HtmlCardAttachment) => void;
+  onAwaitEvent?: (sub: {
+    eventType: 'webhook' | 'file_change' | 'inbox' | 'custom';
+    matchKey: string;
+    resumePrompt: string;
+    expiresAt?: string | null;
+  }) => void;
 }
 
 export function validateDashboardWidgetTableBinding(
@@ -4073,7 +4383,17 @@ export async function executeBuiltInTool(
       return {
         output: JSON.stringify({
           count: items.length,
-          items: items.map((i) => ({ id: i.id, tier: i.tier, category: i.category, pinned: i.pinned, content: i.content })),
+          items: items.map((i) => ({
+            id: i.id,
+            tier: normalizeMemoryTier(i.tier),
+            legacyTier: i.tier,
+            category: i.category,
+            pinned: i.pinned,
+            content: i.content,
+            source: i.source ?? 'manual',
+            autoCapturedAt: i.autoCapturedAt ?? null,
+            undoneAt: i.undoneAt ?? null,
+          })),
         }),
         tainted: false,
         mutatedBrain: false,
@@ -4086,8 +4406,14 @@ export async function executeBuiltInTool(
         throw new Error('memory_save requires non-empty content');
       }
       const category = typeof args.category === 'string' && args.category.trim() ? args.category.trim() : 'fact';
-      const tier: MemoryTier = args.tier === 'archive' ? 'archive' : 'core';
-      const pinned = typeof args.pinned === 'boolean' ? args.pinned : tier === 'core';
+      const normalizedTier =
+        args.tier === 'essential' || args.tier === 'core'
+          ? 'essential'
+          : args.tier === 'searchable' || args.tier === 'archive'
+            ? 'searchable'
+            : 'essential';
+      const tier: MemoryTier = normalizedTier;
+      const pinned = typeof args.pinned === 'boolean' ? args.pinned : normalizedTier === 'essential';
       const res = ctx.store.createMemoryItemWithCap({
         agentId: ctx.agent.id,
         tier,
@@ -4121,14 +4447,32 @@ export async function executeBuiltInTool(
           mutatedBrain: false,
         };
       }
+      const budgetSummary = ctx.store.getMemoryBudgetSummary(ctx.agent.id);
+      const autoStatus = ctx.store.getMemoryAutoCaptureStatus(ctx.agent.id);
       return {
-        output: JSON.stringify({ ok: true, item: res.item, prunedCount: res.prunedCount }),
+        output: JSON.stringify({
+          ok: true,
+          item: res.item
+            ? {
+                ...res.item,
+                tier: normalizeMemoryTier(res.item.tier),
+                source: res.item.source ?? 'manual',
+                autoCapturedAt: res.item.autoCapturedAt ?? null,
+                undoneAt: res.item.undoneAt ?? null,
+              }
+            : null,
+          prunedCount: res.prunedCount,
+          autoCaptureStatus: autoStatus,
+          essentialBytesUsed: budgetSummary.essentialBytesUsed,
+          essentialBudgetBytes: budgetSummary.essentialBudgetBytes,
+        }),
         tainted: false,
         mutatedBrain: true,
       };
     }
 
-    case 'report_quiet_exit': {
+    case 'report_quiet_exit':
+    case 'routine_no_update': {
       const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : 'Nothing actionable to report';
       return {
         output: JSON.stringify({ ok: true, quietExit: true, reason }),
@@ -6125,8 +6469,10 @@ export async function executeBuiltInTool(
 
     case 'memory_list': {
       let items = ctx.store.listMemoryItems(ctx.agent.id);
-      if (args.tier === 'core' || args.tier === 'archive') {
-        items = items.filter((i) => i.tier === args.tier);
+      if (args.tier === 'essential' || args.tier === 'core') {
+        items = items.filter((i) => normalizeMemoryTier(i.tier) === 'essential');
+      } else if (args.tier === 'searchable' || args.tier === 'archive') {
+        items = items.filter((i) => normalizeMemoryTier(i.tier) === 'searchable');
       }
       if (typeof args.category === 'string' && args.category.trim()) {
         const cat = args.category.trim().toLowerCase();
@@ -6136,9 +6482,25 @@ export async function executeBuiltInTool(
         typeof args.limit === 'number' && Number.isFinite(args.limit)
           ? Math.max(1, Math.min(200, Math.round(args.limit)))
           : 50;
-      const sliced = items.slice(0, limit);
+      const sliced = items.slice(0, limit).map((i) => ({
+        ...i,
+        tier: normalizeMemoryTier(i.tier),
+        legacyTier: i.tier,
+        source: i.source ?? 'manual',
+        autoCapturedAt: i.autoCapturedAt ?? null,
+        undoneAt: i.undoneAt ?? null,
+      }));
+      const autoCaptureStatus = ctx.store.getMemoryAutoCaptureStatus(ctx.agent.id);
+      const budget = ctx.store.getMemoryBudgetSummary(ctx.agent.id);
       return {
-        output: JSON.stringify({ count: sliced.length, total: items.length, items: sliced }),
+        output: JSON.stringify({
+          count: sliced.length,
+          total: items.length,
+          items: sliced,
+          autoCaptureStatus,
+          essentialBytesUsed: budget.essentialBytesUsed,
+          essentialBudgetBytes: budget.essentialBudgetBytes,
+        }),
         tainted: false,
         mutatedBrain: false,
       };
@@ -6685,7 +7047,12 @@ export async function executeBuiltInTool(
       const tokens = query ? query.split(/[\s_]+/).filter(Boolean) : [];
       const pool = (ctx.availableToolsForSearch ?? []).filter((t) => {
         if (t.name === 'delegate_task' && ctx.channelKind === 'dm') return false;
-        if (t.name === 'report_quiet_exit' && (ctx.channelKind === 'dm' || ctx.quietExitEnabled === false)) return false;
+        if (
+          (t.name === 'report_quiet_exit' || t.name === 'routine_no_update') &&
+          ctx.quietExitEnabled !== true
+        ) {
+          return false;
+        }
         if (
           t.name.startsWith('desktop_') &&
           normalizeAgentEnvironmentConfig(ctx.agent.environment ?? ctx.agent.toolPolicy?.environment).mode !==
@@ -6826,7 +7193,7 @@ export async function executeBuiltInTool(
       if (!targetChannelId) {
         throw new Error('channelId is required when called outside an active channel.');
       }
-      const channel = ctx.store.getChannel(targetChannelId);
+      const channel = ctx.store.getChannelWithMembers(targetChannelId) ?? ctx.store.getChannel(targetChannelId);
       if (!channel) {
         throw new Error(`Channel not found: ${targetChannelId}`);
       }
@@ -6834,6 +7201,7 @@ export async function executeBuiltInTool(
       if (!content || content.length > 16_000) {
         throw new Error('content must be between 1 and 16000 characters.');
       }
+      const notifyMembers = args.notifyMembers !== false;
       const created = ctx.store.createMessage({
         channelId: channel.id,
         jobId: ctx.jobId ?? null,
@@ -6843,6 +7211,18 @@ export async function executeBuiltInTool(
         metadata: { viaTool: 'channel_post_message' },
       });
       ctx.eventBus?.emitEvent({ type: 'message_created', data: created });
+      let wokenAgents: string[] = [];
+      let skippedAgents: string[] = [];
+      if (notifyMembers && ctx.wakeRoomMembers) {
+        const wakeRes = ctx.wakeRoomMembers({
+          channel: channel as ChannelWithMembers,
+          message: created,
+          senderAgent: ctx.agent,
+          notifyMembers,
+        });
+        wokenAgents = wakeRes.wokenAgents;
+        skippedAgents = wakeRes.skippedAgents;
+      }
       return {
         output: JSON.stringify({
           ok: true,
@@ -6850,6 +7230,8 @@ export async function executeBuiltInTool(
           channelId: channel.id,
           channelName: channel.name,
           createdAt: created.createdAt,
+          wokenAgents,
+          skippedAgents,
         }),
         tainted: false,
         mutatedBrain: false,
@@ -7616,6 +7998,10 @@ export async function executeBuiltInTool(
         division: target.division,
         role: target.role,
         icon: target.icon,
+        avatarStateFrames: {
+          modelId: target.icon,
+          states: ['idle', 'working', 'waiting', 'typing_a', 'typing_b', 'blink'],
+        },
         modelOverride: target.modelOverride,
         reasoningEffort: target.reasoningEffort,
         environmentMode: target.environment?.mode ?? 'native',
@@ -7627,6 +8013,128 @@ export async function executeBuiltInTool(
       };
       return {
         output: JSON.stringify(exported),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'html_render': {
+      const title = String(args.title ?? '').trim();
+      const html = String(args.html ?? '');
+      if (!title || title.length > 160) throw new Error('html_render requires title (1-160 chars)');
+      const htmlBytes = Buffer.byteLength(html, 'utf-8');
+      if (htmlBytes === 0) throw new Error('html_render requires non-empty html');
+      if (htmlBytes > 64 * 1024) throw new Error(`html_render exceeds 64 KB limit (${htmlBytes} bytes)`);
+      const rawHeight = typeof args.heightPx === 'number' && Number.isFinite(args.heightPx) ? Math.round(args.heightPx) : 320;
+      const heightPx = Math.max(80, Math.min(800, rawHeight));
+      const allowScripts = args.allowScripts !== false;
+      const card: HtmlCardAttachment = {
+        id: `html-${crypto.randomUUID().slice(0, 12)}`,
+        title,
+        html,
+        heightPx,
+        allowScripts,
+        createdAt: new Date().toISOString(),
+      };
+      ctx.onHtmlCard?.(card);
+      return {
+        output: JSON.stringify({ ok: true, card }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'site_publish': {
+      const sm = ctx.sitesManager;
+      if (!sm) throw new Error('SitesManager unavailable');
+      const agentId = ctx.agent.id;
+      const record = sm.publishSite(agentId, {
+        slug: String(args.slug ?? ''),
+        title: String(args.title ?? ''),
+        description: typeof args.description === 'string' ? args.description : '',
+        html: String(args.html ?? ''),
+        assetFiles:
+          args.assetFiles && typeof args.assetFiles === 'object'
+            ? (args.assetFiles as Record<string, string>)
+            : undefined,
+      });
+      return { output: JSON.stringify({ ok: true, site: record }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'site_list': {
+      const sm = ctx.sitesManager;
+      if (!sm) throw new Error('SitesManager unavailable');
+      const sites = sm.listSites();
+      return { output: JSON.stringify({ ok: true, sites }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'site_get': {
+      const sm = ctx.sitesManager;
+      if (!sm) throw new Error('SitesManager unavailable');
+      const slug = String(args.slug ?? '').trim();
+      const site = sm.getSite(slug);
+      if (!site) throw new Error(`Published site not found: ${slug}`);
+      return { output: JSON.stringify({ ok: true, site }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'site_delete': {
+      const sm = ctx.sitesManager;
+      if (!sm) throw new Error('SitesManager unavailable');
+      const slug = String(args.slug ?? '').trim();
+      const deleted = sm.deleteSite(slug);
+      return { output: JSON.stringify({ ok: true, slug, deleted }), tainted: false, mutatedBrain: false };
+    }
+
+    case 'await_event': {
+      const eventType = String(args.eventType ?? 'custom') as 'webhook' | 'file_change' | 'inbox' | 'custom';
+      const matchKey = String(args.matchKey ?? '').trim();
+      const resumePrompt = String(args.resumePrompt ?? '').trim();
+      if (!matchKey) throw new Error('await_event requires matchKey');
+      if (!resumePrompt) throw new Error('await_event requires resumePrompt');
+      const expiresAt = typeof args.expiresAt === 'string' && args.expiresAt.trim() ? args.expiresAt.trim() : null;
+      ctx.onAwaitEvent?.({ eventType, matchKey, resumePrompt, expiresAt });
+      return {
+        output: JSON.stringify({ ok: true, awaitingEvent: true, eventType, matchKey, resumePrompt }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'event_subscriptions_list': {
+      const filterAgentId =
+        typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : ctx.agent.id;
+      const subscriptions = ctx.eventWaitRegistry
+        ? ctx.eventWaitRegistry.list(filterAgentId)
+        : ctx.store.listEventSubscriptions(filterAgentId);
+      return {
+        output: JSON.stringify({ ok: true, subscriptions }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'event_subscription_cancel': {
+      const subscriptionId = String(args.subscriptionId ?? '').trim();
+      if (!subscriptionId) throw new Error('subscriptionId is required');
+      let cancelled = false;
+      if (ctx.eventWaitRegistry) {
+        cancelled = ctx.eventWaitRegistry.cancel(subscriptionId);
+      }
+      const updated = ctx.store.updateEventSubscriptionStatus(subscriptionId, 'cancelled');
+      cancelled = cancelled || Boolean(updated);
+      return {
+        output: JSON.stringify({ ok: true, subscriptionId, cancelled }),
+        tainted: false,
+        mutatedBrain: false,
+      };
+    }
+
+    case 'agent_usage_report': {
+      const range = typeof args.range === 'string' ? args.range : '30d';
+      const agentId = typeof args.agentId === 'string' && args.agentId.trim() ? args.agentId.trim() : undefined;
+      const report = ctx.store.getUsageSpendReport({ range, agentId });
+      return {
+        output: JSON.stringify(report),
         tainted: false,
         mutatedBrain: false,
       };

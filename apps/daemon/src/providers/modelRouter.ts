@@ -20,6 +20,7 @@ import { GrokCliAdapter } from './grokCliAdapter.js';
 import { OpenAIApiAdapter } from './openaiApiAdapter.js';
 import { OpenAICompatAdapter } from './openAICompatAdapter.js';
 import { OpenCodeApiAdapter } from './openCodeApiAdapter.js';
+import { OpenCodeCliAdapter } from './openCodeCliAdapter.js';
 import { OpenRouterApiAdapter } from './openRouterApiAdapter.js';
 import { probeCliRuntime } from './processUtils.js';
 import { getCliInstallSpec, getProviderFamily, PROVIDER_FAMILIES } from './providerCatalog.js';
@@ -84,6 +85,8 @@ export class ModelRouter {
         return new OpenRouterApiAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange, this.vault);
       case 'opencode':
         return new OpenCodeApiAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange, this.vault);
+      case 'opencode_cli':
+        return new OpenCodeCliAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange);
       case 'openai_compat':
         return new OpenAICompatAdapter(record.id, record.name, record.config, record.maxSlots, onSlotChange, this.vault);
     }

@@ -40,6 +40,8 @@ import {
   type TeachRecordingRecord,
   type TerminalSessionState,
   type ThemeMode,
+  type WorkflowDefinition,
+  type WorkflowRunRecord,
 } from '@command-center/shared';
 import {
   Activity,
@@ -100,6 +102,7 @@ import { TablesModal } from './components/modals/TablesModal.js';
 import { TeachTaskModal } from './components/modals/TeachTaskModal.js';
 import { TelemetryModal } from './components/modals/TelemetryModal.js';
 import { VaultModal } from './components/modals/VaultModal.js';
+import { WorkflowCanvasModal } from './components/modals/WorkflowCanvasModal.js';
 import { useDevicePosture } from './hooks/useDevicePosture.js';
 import { api, clearAuthToken, getAuthToken, setAuthToken, subscribeSettingsWs, subscribeSse } from './lib/api.js';
 import {
@@ -237,6 +240,11 @@ export function App() {
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [mcpInitialTab, setMcpInitialTab] = useState<McpHubTab>('servers');
   const [automationModalOpen, setAutomationModalOpen] = useState(false);
+  const [workflowsModalOpen, setWorkflowsModalOpen] = useState(false);
+  const [workflows, setWorkflows] = useState<WorkflowDefinition[]>([]);
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRunRecord[]>([]);
+  const [memoryAutoCaptureTick, setMemoryAutoCaptureTick] = useState(0);
+  const [skillRevisionTick, setSkillRevisionTick] = useState(0);
   const [vaultModalOpen, setVaultModalOpen] = useState(false);
   const [tablesModalOpen, setTablesModalOpen] = useState(false);
   const [telemetryModalOpen, setTelemetryModalOpen] = useState(false);
@@ -625,6 +633,7 @@ export function App() {
         if (providersModalOpen) { setProvidersModalOpen(false); return true; }
         if (mcpModalOpen) { setMcpModalOpen(false); return true; }
         if (settingsModalOpen) { setSettingsModalOpen(false); return true; }
+        if (workflowsModalOpen) { setWorkflowsModalOpen(false); return true; }
         if (automationModalOpen) { setAutomationModalOpen(false); return true; }
         if (vaultModalOpen) { setVaultModalOpen(false); return true; }
         if (tablesModalOpen) { setTablesModalOpen(false); return true; }
@@ -697,6 +706,19 @@ export function App() {
       setGlobalSettings(next);
     });
   }, [authState, authEpoch, refreshProviders, refreshAgents, refreshOps]);
+
+  useEffect(() => {
+    if (!changelogVersion) return;
+    try {
+      const lastSeen = localStorage.getItem('cc_last_seen_changelog_version');
+      const autoOpenPref = localStorage.getItem('cc_changelog_auto_open_on_upgrade');
+      if (lastSeen && lastSeen !== changelogVersion && autoOpenPref !== '0') {
+        setChangelogModalOpen(true);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [changelogVersion]);
 
   useEffect(() => {
     const bridge = window.commandCenterDesktop;
@@ -1486,6 +1508,30 @@ export function App() {
 
         case 'mcp_status':
           break;
+
+        case 'memory_auto_captured':
+          if (selectedAgentIdRef.current === ev.data.agentId) {
+            void refreshBrain(ev.data.agentId);
+            setMemoryAutoCaptureTick((n) => n + 1);
+          }
+          break;
+
+        case 'skill_revision_proposed':
+          if (selectedAgentIdRef.current === ev.data.agentId) {
+            void refreshBrain(ev.data.agentId);
+            setSkillRevisionTick((n) => n + 1);
+          }
+          break;
+
+        case 'workflow_run_updated':
+          setWorkflowRuns((prev) => {
+            const exists = prev.some((r) => r.id === ev.data.id);
+            return exists ? prev.map((r) => (r.id === ev.data.id ? ev.data : r)) : [ev.data, ...prev];
+          });
+          break;
+
+        case 'bridge_status_updated':
+          break;
       }
     };
 
@@ -1854,6 +1900,14 @@ export function App() {
       onSelect: () => setVaultModalOpen(true),
     },
     {
+      id: 'tool-workflows',
+      group: 'Tools & Settings',
+      label: 'Workflows',
+      subtitle: 'Visual workflow canvas, runs & approvals',
+      icon: <Globe className="w-3.5 h-3.5" />,
+      onSelect: () => setWorkflowsModalOpen(true),
+    },
+    {
       id: 'tool-automation',
       group: 'Tools & Settings',
       label: 'Automations & Webhooks',
@@ -2174,6 +2228,7 @@ export function App() {
         setChannelModalOpen(true);
       }}
       onNewDashboard={() => setDashboardModalOpen(true)}
+      onOpenWorkflows={() => setWorkflowsModalOpen(true)}
       onQuickMessageTarget={async (channelId, text) => {
         await api.sendMessage(channelId, text, []);
       }}
@@ -2667,6 +2722,8 @@ export function App() {
         setTeachModalReRecord({ name: wf.name, targetKind: wf.targetKind });
         setTeachModalOpen(true);
       }}
+      memoryAutoCaptureTick={memoryAutoCaptureTick}
+      skillRevisionTick={skillRevisionTick}
     />
   );
 
@@ -3299,6 +3356,54 @@ export function App() {
         onSkillSaved={async (aId) => {
           await refreshBrain(aId);
           await refreshRoutinesCount();
+        }}
+      />
+
+      <WorkflowCanvasModal
+        open={workflowsModalOpen}
+        onClose={() => setWorkflowsModalOpen(false)}
+        agents={agents}
+        initialWorkflows={workflows}
+        initialRuns={workflowRuns}
+        onSaveWorkflow={async (wf) => {
+          try {
+            const saved = wf.id.startsWith('wf-')
+              ? await api.createWorkflow({ name: wf.name, description: wf.description, enabled: wf.enabled, nodes: wf.nodes, edges: wf.edges })
+              : await api.updateWorkflow(wf.id, wf);
+            setWorkflows((prev) => {
+              const exists = prev.some((x) => x.id === saved.id);
+              return exists ? prev.map((x) => (x.id === saved.id ? saved : x)) : [...prev, saved];
+            });
+          } catch {
+            // Keep local state if workflow endpoint unavailable
+          }
+        }}
+        onRunWorkflow={async (workflowId) => {
+          try {
+            const run = await api.runWorkflow(workflowId);
+            setWorkflowRuns((prev) => [run, ...prev]);
+            return run;
+          } catch {
+            return undefined;
+          }
+        }}
+        onApproveRun={async (runId, approve, note) => {
+          try {
+            const updated = approve
+              ? await api.approveWorkflowRun(runId, note)
+              : await api.denyWorkflowRun(runId, note);
+            setWorkflowRuns((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+          } catch {
+            // ignore transient errors
+          }
+        }}
+        onDeleteWorkflow={async (workflowId) => {
+          try {
+            await api.deleteWorkflow(workflowId);
+            setWorkflows((prev) => prev.filter((w) => w.id !== workflowId));
+          } catch {
+            // ignore
+          }
         }}
       />
 

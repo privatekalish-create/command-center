@@ -38,12 +38,33 @@ export const AppChangelogResponseSchema = z.object({
   totalEntries: z.number().int().min(0),
   returnedEntries: z.number().int().min(0),
   entries: z.array(ChangelogEntrySchema),
+  source: z.enum(['changelog_md', 'bundled']).optional(),
 });
 export type AppChangelogResponse = z.infer<typeof AppChangelogResponseSchema>;
 
-export const APP_VERSION = '0.25.0';
+export const APP_VERSION = '0.26.0';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.26.0',
+    date: '2026-12-30',
+    title: 'Wave 10: CodeQL Zero, Bugs #134/#136, Wave 10 Features & Windows/Android Epics',
+    changes: {
+      added: [
+        '**Chat Bridges (`#129`):** Added `chat_bridges` persistence, `ChatBridgeManager`, and `ChatBridgesPanel` with approval and digest routing controls.',
+        '**Visual Workflows (`#130`):** Added `workflows` and `workflow_runs` tables, `WorkflowEngine` DAG validation, approval nodes, and `WorkflowCanvasModal`.',
+        '**Local Voice Dictation (`#132`):** Added `LocalVoiceService` with local Whisper probe, privacy-strict safety, 15 MB audio limit, and `VoiceDictationPane`.',
+        '**Two-Tier Memory (`#135`, `#138`):** Normalized memory tiers to `essential` and `searchable`, added `memory_auto_capture_meta` run tracking, and enforced essential-memory prompt budgeting with `memory_search` guidance.',
+        '**Skill Auto-Revision (`#137`):** Added `skill_revisions` persistence and `skillAutoReviser` correction detection.',
+        '**Wave 10 Built-In Tools (`#139`–`#144`, `#146`):** Added `routine_no_update`, `html_render` bounded card (`HtmlCardFrame`), `site_publish` / `site_get` (`SitesManager`, `PublishedSitesPanel`), `await_event` (`EventWaitRegistry`), `agent_usage_report` spend report, and `agent_export` avatar state frames.',
+        '**Composio Catalog (`#145`):** Added offline fallback catalog with category filtering and install-state classification.',
+      ],
+      fixed: [
+        '**CodeQL Zero (`#107`–`#111`):** Hardened static-analysis invariants across daemon and web with zero suppressions and zero open CodeQL alerts.',
+        '**OpenCode API & CLI (`#134`, `#136`):** Fixed OpenCode API adapter issues and registered the `opencode_cli` provider family with CLI parity.',
+      ],
+    },
+  },
   {
     version: '0.25.0',
     date: '2026-12-29',

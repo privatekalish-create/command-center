@@ -11,11 +11,16 @@ import {
   type DesktopContainerState,
   type EnvActivityItem,
   type JobRecord,
+  type MemoryAutoCaptureStatus,
+  type MemoryBudgetSummary,
   type MemoryItem,
   type MemoryTier,
+  type NormalizedMemoryTier,
+  normalizeMemoryTier,
   type ReplayTaughtSkillResult,
   type ResolveApprovalInput,
   type SkillFile,
+  type SkillRevisionRecord,
   type TaughtSkillStep,
   type TaughtSkillWorkflow,
   type TerminalSessionState,
@@ -88,6 +93,8 @@ interface IntelDrawerProps {
   onResolveApproval: (approvalId: string, input: ResolveApprovalInput) => Promise<void>;
   onReRecordTaughtSkill?: (workflow: TaughtSkillWorkflow) => void;
   onOpenTeachModal?: () => void;
+  memoryAutoCaptureTick?: number;
+  skillRevisionTick?: number;
 }
 
 export const IntelDrawer = memo(function IntelDrawer({
@@ -119,6 +126,8 @@ export const IntelDrawer = memo(function IntelDrawer({
   onResolveApproval,
   onReRecordTaughtSkill,
   onOpenTeachModal,
+  memoryAutoCaptureTick = 0,
+  skillRevisionTick = 0,
 }: IntelDrawerProps) {
   const [soulDraft, setSoulDraft] = useState('');
   const [selectedPersonaPresetId, setSelectedPersonaPresetId] = useState<string | null>(null);
@@ -134,8 +143,13 @@ export const IntelDrawer = memo(function IntelDrawer({
   const [showRawMemMd, setShowRawMemMd] = useState(false);
   const [newMemContent, setNewMemContent] = useState('');
   const [newMemCategory, setNewMemCategory] = useState('fact');
-  const [newMemTier, setNewMemTier] = useState<MemoryTier>('core');
+  const [newMemTier, setNewMemTier] = useState<MemoryTier>('essential');
   const [newMemPinned, setNewMemPinned] = useState(true);
+  const [memTierFilter, setMemTierFilter] = useState<'all' | NormalizedMemoryTier | 'auto'>('all');
+  const [memAutoStatus, setMemAutoStatus] = useState<MemoryAutoCaptureStatus | null>(null);
+  const [memBudget, setMemBudget] = useState<MemoryBudgetSummary | null>(null);
+  const [pendingSkillRevisions, setPendingSkillRevisions] = useState<SkillRevisionRecord[]>([]);
+  const [revisionActionBusyId, setRevisionActionBusyId] = useState<string | null>(null);
 
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [editingSkillFilename, setEditingSkillFilename] = useState<string | null>(null);
@@ -283,6 +297,29 @@ export const IntelDrawer = memo(function IntelDrawer({
     return () => clearTimeout(t);
   }, [saveNotice]);
 
+  useEffect(() => {
+    if (!open || !agent?.id || activeTab !== 'memory') return;
+    void api
+      .getMemoryAutoCaptureStatus(agent.id)
+      .then((res) => {
+        setMemAutoStatus(res.status);
+        if (res.budget) setMemBudget(res.budget);
+      })
+      .catch(() => {
+        // Keep locally derived fallback status if endpoint not wired yet
+      });
+  }, [open, agent?.id, activeTab, memoryAutoCaptureTick, brain?.memoryItems]);
+
+  useEffect(() => {
+    if (!open || !agent?.id || activeTab !== 'orders') return;
+    void api
+      .listSkillRevisions(agent.id, 'pending')
+      .then((revs) => setPendingSkillRevisions(Array.isArray(revs) ? revs : []))
+      .catch(() => {
+        // Keep existing revisions if endpoint unavailable
+      });
+  }, [open, agent?.id, activeTab, skillRevisionTick, brain?.skills]);
+
   if (!open) return null;
 
   const soulDirty = brain !== null && soulDraft !== brain.soulMd;
@@ -394,9 +431,51 @@ export const IntelDrawer = memo(function IntelDrawer({
       if (memQuery.trim()) {
         setMemResults(await api.searchMemory(agent.id, memQuery));
       }
-      setSaveNotice('Memory pinned to Core');
+      setSaveNotice('Memory pinned to Essential');
     } finally {
       setMemoryActionBusyId(null);
+    }
+  };
+
+  const handleSetMemoryTier = async (item: MemoryItem, nextTier: MemoryTier) => {
+    if (!agent || memoryActionBusyId) return;
+    setMemoryActionBusyId(item.id);
+    try {
+      await api.updateMemoryTier(agent.id, item.id, nextTier);
+      await onRefreshBrain(agent.id);
+      if (memQuery.trim()) {
+        setMemResults(await api.searchMemory(agent.id, memQuery));
+      }
+      setSaveNotice(
+        nextTier === 'essential' ? 'Promoted to Essential (always in prompt)' : 'Demoted to Searchable (FTS5 archive)',
+      );
+    } finally {
+      setMemoryActionBusyId(null);
+    }
+  };
+
+  const handleApproveSkillRevision = async (rev: SkillRevisionRecord) => {
+    if (!agent || revisionActionBusyId) return;
+    setRevisionActionBusyId(rev.id);
+    try {
+      await api.approveSkillRevision(agent.id, rev.id);
+      setPendingSkillRevisions((prev) => prev.filter((r) => r.id !== rev.id));
+      await onRefreshBrain(agent.id);
+      setSaveNotice(`Step patch applied to "${rev.skillName || rev.skillFilename}"`);
+    } finally {
+      setRevisionActionBusyId(null);
+    }
+  };
+
+  const handleDismissSkillRevision = async (rev: SkillRevisionRecord) => {
+    if (!agent || revisionActionBusyId) return;
+    setRevisionActionBusyId(rev.id);
+    try {
+      await api.dismissSkillRevision(agent.id, rev.id);
+      setPendingSkillRevisions((prev) => prev.filter((r) => r.id !== rev.id));
+      setSaveNotice('Skill revision dismissed');
+    } finally {
+      setRevisionActionBusyId(null);
     }
   };
 
@@ -581,7 +660,29 @@ export const IntelDrawer = memo(function IntelDrawer({
     };
   };
 
-  const visibleMemoryItems = memResults ?? brain?.memoryItems ?? [];
+  const allMemoryItems = memResults ?? brain?.memoryItems ?? [];
+  const essentialMemoryItems = allMemoryItems.filter((m) => normalizeMemoryTier(m.tier) === 'essential');
+  const searchableMemoryItems = allMemoryItems.filter((m) => normalizeMemoryTier(m.tier) === 'searchable');
+  const effectiveBudget: MemoryBudgetSummary = memBudget ?? {
+    essentialBytesUsed: essentialMemoryItems.reduce((sum, m) => sum + new Blob([m.content]).size, 0),
+    essentialBudgetBytes: 8192,
+    essentialCount: essentialMemoryItems.length,
+    searchableCount: searchableMemoryItems.length,
+  };
+  const effectiveAutoStatus: MemoryAutoCaptureStatus = memAutoStatus ?? {
+    enabled: true,
+    runCount: 0,
+    capturedCount: allMemoryItems.filter((m) => m.source === 'auto').length,
+    lastRunAt: allMemoryItems.find((m) => m.source === 'auto')?.autoCapturedAt ?? null,
+    lastCapturedAt: allMemoryItems.find((m) => m.source === 'auto')?.autoCapturedAt ?? null,
+    lastStatus: allMemoryItems.some((m) => m.source === 'auto') ? 'captured' : 'never',
+    lastCapturedIds: [],
+  };
+  const visibleMemoryItems = allMemoryItems.filter((item) => {
+    if (memTierFilter === 'all') return true;
+    if (memTierFilter === 'auto') return item.source === 'auto';
+    return normalizeMemoryTier(item.tier) === memTierFilter;
+  });
   const activeSkill = brain?.skills.find((s) => s.filename === selectedSkill) ?? null;
 
   const isIsolatedDesktop = agent?.environment?.mode === 'isolated_desktop';
@@ -890,10 +991,10 @@ export const IntelDrawer = memo(function IntelDrawer({
             <div className="flex items-center justify-between gap-2">
               <div>
                 <div className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--status-success)' }}>
-                  MEMORY // CORE &amp; FTS5 ARCHIVE
+                  MEMORY // ESSENTIAL &amp; SEARCHABLE
                 </div>
                 <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  Core &amp; pinned facts inject automatically into every prompt.
+                  Essential items always inject into every prompt · Searchable items stay in FTS5 archive.
                 </div>
               </div>
               <button
@@ -944,6 +1045,105 @@ export const IntelDrawer = memo(function IntelDrawer({
               </div>
             ) : (
               <>
+                {/* Essential Budget Meter (X / 8 KB) */}
+                {(() => {
+                  const used = effectiveBudget.essentialBytesUsed;
+                  const limit = Math.max(1, effectiveBudget.essentialBudgetBytes || 8192);
+                  const pct = Math.min(100, Math.round((used / limit) * 100));
+                  const nearFull = pct >= 85;
+                  const barColor = pct >= 100 ? 'var(--status-danger)' : nearFull ? 'var(--status-warning)' : 'var(--status-success)';
+                  return (
+                    <div
+                      data-testid="memory-budget-meter"
+                      className="p-2.5 border control-radius space-y-1.5"
+                      style={{ backgroundColor: 'var(--bg-panel)', borderColor: nearFull ? barColor : 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono-tech text-[10px]">
+                        <span className="font-semibold" style={{ color: barColor }}>
+                          ESSENTIAL PROMPT BUDGET
+                        </span>
+                        <span className="tabular-nums" style={{ color: nearFull ? barColor : 'var(--text-secondary)' }}>
+                          {formatFileSize(used)} / {formatFileSize(limit)} ({pct}%)
+                        </span>
+                      </div>
+                      <div className="h-2 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--bg-input)' }}>
+                        <div
+                          className="h-full transition-all duration-300"
+                          style={{ width: `${Math.max(2, pct)}%`, backgroundColor: barColor }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                        <span>{effectiveBudget.essentialCount} essential always-in-prompt</span>
+                        <span>{effectiveBudget.searchableCount} searchable (FTS5)</span>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Auto-Capture Status Bar */}
+                <div
+                  data-testid="memory-auto-capture-status"
+                  className="p-2.5 border control-radius space-y-1"
+                  style={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="flex items-center justify-between gap-2 font-mono-tech text-[9.5px]">
+                    <span
+                      className="inline-flex items-center gap-1.5 font-semibold"
+                      style={{ color: effectiveAutoStatus.enabled ? 'var(--status-success)' : 'var(--text-muted)' }}
+                    >
+                      <span
+                        className="w-1.5 h-1.5 rounded-full"
+                        style={{ backgroundColor: effectiveAutoStatus.enabled ? 'var(--status-success)' : 'var(--text-muted)' }}
+                      />
+                      MEMORY AUTO-CAPTURE {effectiveAutoStatus.enabled ? 'LIVE' : 'OFF'}
+                    </span>
+                    <span style={{ color: 'var(--text-muted)' }}>
+                      {effectiveAutoStatus.lastRunAt ? `last run ${new Date(effectiveAutoStatus.lastRunAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : 'no runs yet'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 font-mono-tech text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                    <span>runs: {effectiveAutoStatus.runCount}</span>
+                    <span>·</span>
+                    <span style={{ color: 'var(--accent-primary)' }}>captured: {effectiveAutoStatus.capturedCount}</span>
+                    <span>·</span>
+                    <span>status: {effectiveAutoStatus.lastStatus}</span>
+                  </div>
+                  {effectiveAutoStatus.lastSkipReason && (
+                    <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                      note: {effectiveAutoStatus.lastSkipReason}
+                    </div>
+                  )}
+                </div>
+
+                {/* Filter Pills */}
+                <div className="flex flex-wrap items-center gap-1" data-testid="memory-tier-filter-pills">
+                  {(
+                    [
+                      { id: 'all', label: `ALL (${allMemoryItems.length})` },
+                      { id: 'essential', label: `Essential (${essentialMemoryItems.length})` },
+                      { id: 'searchable', label: `Searchable (${searchableMemoryItems.length})` },
+                      { id: 'auto', label: `Auto-Captured (${allMemoryItems.filter((m) => m.source === 'auto').length})` },
+                    ] as const
+                  ).map((pill) => {
+                    const active = memTierFilter === pill.id;
+                    return (
+                      <button
+                        key={pill.id}
+                        type="button"
+                        onClick={() => setMemTierFilter(pill.id)}
+                        className="px-2 py-0.5 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: active ? 'var(--accent-bg)' : 'var(--bg-input)',
+                          borderColor: active ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                          color: active ? 'var(--accent-primary)' : 'var(--text-muted)',
+                        }}
+                      >
+                        {pill.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
                 {/* Search FTS5 */}
                 <div
                   className="flex items-center gap-2 px-2.5 py-1.5 border control-radius"
@@ -996,8 +1196,8 @@ export const IntelDrawer = memo(function IntelDrawer({
                           color: 'var(--text-secondary)',
                         }}
                       >
-                        <option value="core">core</option>
-                        <option value="archive">archive</option>
+                        <option value="essential">essential</option>
+                        <option value="searchable">searchable</option>
                       </select>
                       <button
                         type="button"
@@ -1033,104 +1233,115 @@ export const IntelDrawer = memo(function IntelDrawer({
                 <div className="space-y-2">
                   {visibleMemoryItems.length === 0 ? (
                     <div className="text-xs py-4 text-center font-mono-tech" style={{ color: 'var(--text-muted)' }}>
-                      {memQuery ? 'No matching memory items.' : 'No memory items recorded yet.'}
+                      {memQuery
+                        ? 'No matching memory items.'
+                        : memTierFilter === 'auto'
+                          ? 'No auto-captured memories yet.'
+                          : 'No memory items recorded yet.'}
                     </div>
                   ) : (
-                    visibleMemoryItems.map((item) => (
-                      <div
-                        key={item.id}
-                        className="p-2.5 border control-radius space-y-1.5"
-                        style={{
-                          backgroundColor: 'var(--bg-elevated)',
-                          borderColor: item.pinned ? 'var(--border-default)' : 'var(--border-subtle)',
-                        }}
-                      >
-                        <div className="flex items-center justify-between gap-2 font-mono-tech text-[9px] uppercase tracking-wider">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className="px-1.5 py-0.5 border"
-                              style={{
-                                borderColor:
-                                  item.tier === 'core' ? 'var(--status-success-muted)' : 'rgba(143,152,166,0.3)',
-                                color: item.tier === 'core' ? 'var(--status-success)' : 'var(--text-muted)',
-                              }}
-                            >
-                              {item.tier}
-                            </span>
-                            {item.source === 'auto' && (
+                    visibleMemoryItems.map((item) => {
+                      const normalizedTier = normalizeMemoryTier(item.tier);
+                      const isEssential = normalizedTier === 'essential';
+                      return (
+                        <div
+                          key={item.id}
+                          className="p-2.5 border control-radius space-y-1.5"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: isEssential ? 'var(--border-default)' : 'var(--border-subtle)',
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2 font-mono-tech text-[9px] uppercase tracking-wider">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <span
-                                data-testid={`memory-auto-badge-${item.id}`}
+                                data-testid={`memory-tier-badge-${item.id}`}
                                 className="px-1.5 py-0.5 border"
                                 style={{
-                                  borderColor: 'var(--status-warning-border, #f59e0b)',
-                                  backgroundColor: 'var(--status-warning-bg, rgba(245, 158, 11, 0.14))',
-                                  color: 'var(--status-warning-text, #fbbf24)',
+                                  borderColor: isEssential ? 'var(--status-success-muted)' : 'rgba(143,152,166,0.3)',
+                                  backgroundColor: isEssential ? 'var(--status-success-bg)' : 'transparent',
+                                  color: isEssential ? 'var(--status-success)' : 'var(--text-muted)',
                                 }}
                               >
-                                AUTO
+                                {isEssential ? 'Essential' : 'Searchable'}
                               </span>
-                            )}
-                            <span style={{ color: 'var(--accent-primary)' }}>{item.category}</span>
+                              {item.source === 'auto' && (
+                                <>
+                                  <span
+                                    data-testid={`memory-auto-badge-${item.id}`}
+                                    className="px-1.5 py-0.5 border"
+                                    style={{
+                                      borderColor: 'var(--status-warning-border, #f59e0b)',
+                                      backgroundColor: 'var(--status-warning-bg, rgba(245, 158, 11, 0.14))',
+                                      color: 'var(--status-warning-text, #fbbf24)',
+                                    }}
+                                  >
+                                    AUTO
+                                  </span>
+                                  <button
+                                    type="button"
+                                    data-testid={`memory-undo-btn-${item.id}`}
+                                    disabled={memoryActionBusyId === item.id}
+                                    onClick={() => void handleUndoAutoMemory(item)}
+                                    className="px-1.5 py-0.5 border font-mono-tech text-[8.5px] font-semibold cursor-pointer disabled:opacity-40"
+                                    style={{
+                                      borderColor: 'var(--status-danger)',
+                                      color: 'var(--status-danger-text)',
+                                    }}
+                                    title="Undo / Prune auto-captured memory"
+                                  >
+                                    Undo / Prune
+                                  </button>
+                                </>
+                              )}
+                              <span style={{ color: 'var(--accent-primary)' }}>{item.category}</span>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                data-testid={`memory-tier-toggle-btn-${item.id}`}
+                                disabled={memoryActionBusyId === item.id}
+                                onClick={() => void handleSetMemoryTier(item, isEssential ? 'searchable' : 'essential')}
+                                className="px-1.5 py-0.5 border font-mono-tech text-[8.5px] font-semibold cursor-pointer disabled:opacity-40"
+                                style={{
+                                  borderColor: isEssential ? 'var(--border-default)' : 'var(--status-success-muted)',
+                                  backgroundColor: isEssential ? 'var(--bg-input)' : 'var(--status-success-bg)',
+                                  color: isEssential ? 'var(--text-secondary)' : 'var(--status-success)',
+                                }}
+                                title={
+                                  isEssential
+                                    ? 'Demote to Searchable (FTS5 archive)'
+                                    : 'Promote to Essential (always in prompt)'
+                                }
+                              >
+                                {isEssential ? 'Demote to Searchable' : 'Promote to Essential'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleTogglePin(item)}
+                                className="p-0.5 cursor-pointer hover:brightness-125"
+                                style={{ color: item.pinned ? 'var(--accent-primary)' : 'var(--text-muted)' }}
+                                title={item.pinned ? 'Unpin' : 'Pin'}
+                              >
+                                <Pin className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteMemoryItem(item)}
+                                className="p-0.5 cursor-pointer hover:brightness-125"
+                                style={{ color: 'var(--text-muted)' }}
+                                title="Delete"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-1">
-                            {item.source === 'auto' && (
-                              <>
-                                <button
-                                  type="button"
-                                  data-testid={`memory-undo-btn-${item.id}`}
-                                  disabled={memoryActionBusyId === item.id}
-                                  onClick={() => void handleUndoAutoMemory(item)}
-                                  className="px-1.5 py-0.5 border font-mono-tech text-[8.5px] font-semibold cursor-pointer disabled:opacity-40"
-                                  style={{
-                                    borderColor: 'var(--status-danger)',
-                                    color: 'var(--status-danger-text)',
-                                  }}
-                                  title="Undo / Prune auto-captured memory"
-                                >
-                                  Undo / Prune
-                                </button>
-                                <button
-                                  type="button"
-                                  data-testid={`memory-promote-btn-${item.id}`}
-                                  disabled={memoryActionBusyId === item.id}
-                                  onClick={() => void handlePromoteAutoMemory(item)}
-                                  className="px-1.5 py-0.5 border font-mono-tech text-[8.5px] font-semibold cursor-pointer disabled:opacity-40"
-                                  style={{
-                                    borderColor: 'var(--status-success-muted)',
-                                    backgroundColor: 'var(--status-success-bg)',
-                                    color: 'var(--status-success)',
-                                  }}
-                                  title="Pin to Core memory"
-                                >
-                                  Pin to Core
-                                </button>
-                              </>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => void handleTogglePin(item)}
-                              className="p-0.5 cursor-pointer hover:brightness-125"
-                              style={{ color: item.pinned ? 'var(--accent-primary)' : 'var(--text-muted)' }}
-                              title={item.pinned ? 'Unpin' : 'Pin'}
-                            >
-                              <Pin className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleDeleteMemoryItem(item)}
-                              className="p-0.5 cursor-pointer hover:brightness-125"
-                              style={{ color: 'var(--text-muted)' }}
-                              title="Delete"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          </div>
+                          <p className="text-xs leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+                            {item.content}
+                          </p>
                         </div>
-                        <p className="text-xs leading-relaxed" style={{ color: 'var(--text-primary)' }}>
-                          {item.content}
-                        </p>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </>
@@ -1138,6 +1349,98 @@ export const IntelDrawer = memo(function IntelDrawer({
           </div>
         ) : activeTab === 'orders' ? (
           <div className="flex flex-col gap-4 min-w-0">
+            {pendingSkillRevisions.length > 0 && (
+              <div
+                data-testid="rules-skill-revisions-section"
+                className="flex flex-col gap-2 p-2.5 border control-radius min-w-0"
+                style={{ backgroundColor: 'var(--status-warning-bg)', borderColor: 'var(--status-warning-border)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono-tech text-[10px] font-semibold tracking-[0.14em]" style={{ color: 'var(--status-warning-text)' }}>
+                    PENDING SKILL AUTO-REVISIONS ({pendingSkillRevisions.length})
+                  </span>
+                  <span className="font-mono-tech text-[9px] uppercase" style={{ color: 'var(--text-muted)' }}>
+                    Review diff
+                  </span>
+                </div>
+                {pendingSkillRevisions.map((rev) => {
+                  const busy = revisionActionBusyId === rev.id;
+                  return (
+                    <div
+                      key={rev.id}
+                      data-testid={`skill-revision-card-${rev.id}`}
+                      className="p-2.5 border control-radius space-y-2 min-w-0"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-semibold text-[11.5px] truncate" style={{ color: 'var(--text-primary)' }}>
+                          {rev.skillName || rev.skillFilename}
+                        </span>
+                        <span
+                          className="px-1.5 py-0.5 border font-mono-tech text-[8.5px] uppercase"
+                          style={{
+                            borderColor: rev.triggerType === 'tool_failure' ? 'var(--status-danger)' : 'var(--accent-primary)',
+                            color: rev.triggerType === 'tool_failure' ? 'var(--status-danger-text)' : 'var(--accent-primary)',
+                          }}
+                        >
+                          {rev.triggerType.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <div className="font-mono-tech text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                        Step #{rev.stepIndex + 1} · {rev.reason}
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5 font-mono-tech text-[10.5px]">
+                        <div
+                          className="p-2 border control-radius"
+                          style={{ backgroundColor: 'var(--status-danger-bg)', borderColor: 'rgba(244,63,94,0.35)', color: 'var(--text-secondary)' }}
+                        >
+                          <div className="text-[9px] font-semibold mb-0.5" style={{ color: 'var(--status-danger-text)' }}>- ORIGINAL</div>
+                          <div className="break-words">{rev.originalStepText}</div>
+                        </div>
+                        <div
+                          className="p-2 border control-radius"
+                          style={{ backgroundColor: 'var(--status-success-bg)', borderColor: 'var(--status-success-muted)', color: 'var(--text-primary)' }}
+                        >
+                          <div className="text-[9px] font-semibold mb-0.5" style={{ color: 'var(--status-success)' }}>+ PROPOSED</div>
+                          <div className="break-words">{rev.proposedStepText}</div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 justify-end">
+                        <button
+                          type="button"
+                          data-testid={`approve-skill-revision-${rev.id}`}
+                          disabled={busy}
+                          onClick={() => void handleApproveSkillRevision(rev)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 border control-radius font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                          style={{
+                            backgroundColor: 'var(--status-success-bg)',
+                            borderColor: 'var(--status-success-muted)',
+                            color: 'var(--status-success)',
+                          }}
+                        >
+                          <Check className="w-3 h-3" />
+                          Approve Step Patch
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`dismiss-skill-revision-${rev.id}`}
+                          disabled={busy}
+                          onClick={() => void handleDismissSkillRevision(rev)}
+                          className="px-2.5 py-1 border control-radius font-mono-tech text-[9.5px] cursor-pointer disabled:opacity-40"
+                          style={{
+                            backgroundColor: 'var(--bg-input)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             <div className="flex flex-col gap-2 min-w-0">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono-tech text-[11px] font-semibold tracking-[0.12em]" style={{ color: 'var(--accent-primary)' }}>

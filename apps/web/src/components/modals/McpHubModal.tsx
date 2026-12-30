@@ -5,19 +5,23 @@ import type {
   ApprovalGrantRecord,
   BuiltInToolMetadata,
   ComposioBrowserAuthSession,
+  ComposioCatalogItem,
+  ComposioCatalogResponse,
   ComposioConnectLinkResult,
   ComposioDefaultAgentAccess,
   ComposioStatusSnapshot,
   ComposioToolkitRecord,
   ComposioToolRecord,
+  ChatBridgeRecord,
   McpServerRecord,
   McpTransport,
   VaultHandleRecord,
 } from '@command-center/shared';
 import { Check, Clock, Copy, ExternalLink, KeyRound, Lock, Plug, Plus, RefreshCw, Shield, Trash2, Unplug, X } from 'lucide-react';
 import { api } from '../../lib/api.js';
+import { ChatBridgesPanel } from './ChatBridgesPanel.js';
 
-export type McpHubTab = 'composio' | 'toolkits' | 'servers' | 'allowlists' | 'grants';
+export type McpHubTab = 'composio' | 'toolkits' | 'bridges' | 'servers' | 'allowlists' | 'grants';
 
 interface McpHubModalProps {
   open: boolean;
@@ -98,6 +102,41 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
   const [composioConnectLink, setComposioConnectLink] = useState<ComposioConnectLinkResult | null>(null);
   const [inspectedToolkit, setInspectedToolkit] = useState<string | null>(null);
   const [inspectedTools, setInspectedTools] = useState<ComposioToolRecord[]>([]);
+
+  // Wave 10 Plugin Catalog Browser (#145) + Chat Bridges (#129)
+  const [catalog, setCatalog] = useState<ComposioCatalogResponse | null>(null);
+  const [catalogCategory, setCatalogCategory] = useState('All');
+  const [catalogQuery, setCatalogQuery] = useState('');
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const [bridges, setBridges] = useState<ChatBridgeRecord[]>([]);
+
+  const loadCatalog = useCallback(async () => {
+    setCatalogBusy(true);
+    try {
+      const res = await api.getComposioCatalog({
+        category: catalogCategory === 'All' ? undefined : catalogCategory,
+        search: catalogQuery.trim() || undefined,
+      });
+      setCatalog(res);
+    } catch {
+      // Keep previous catalog on transient error
+    } finally {
+      setCatalogBusy(false);
+    }
+  }, [catalogCategory, catalogQuery]);
+
+  useEffect(() => {
+    if (!open || tab !== 'toolkits') return;
+    void loadCatalog();
+  }, [open, tab, loadCatalog]);
+
+  useEffect(() => {
+    if (!open || tab !== 'bridges') return;
+    void api
+      .listBridges()
+      .then((list) => setBridges(list))
+      .catch(() => {});
+  }, [open, tab]);
 
   const loadComposio = useCallback(async (refreshAccounts = false) => {
     try {
@@ -635,7 +674,7 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
 
         {/* Sub-tabs */}
         <div className="shrink-0 flex border-b px-4 gap-4 overflow-x-auto" style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-panel)' }}>
-          {(['composio', 'toolkits', 'servers', 'allowlists', 'grants'] as const).map((t) => (
+          {(['composio', 'toolkits', 'bridges', 'servers', 'allowlists', 'grants'] as const).map((t) => (
             <button
               key={t}
               type="button"
@@ -649,12 +688,14 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
               {t === 'composio'
                 ? 'COMPOSIO'
                 : t === 'toolkits'
-                  ? `TOOLKITS${toolkitBadgeCount ? ` (${toolkitBadgeCount})` : ''}`
-                  : t === 'servers'
-                    ? `MCP SERVERS (${servers.length})`
-                    : t === 'allowlists'
-                      ? 'AGENT ALLOWLISTS'
-                      : `STANDING APPROVALS (${grants.filter((g) => !g.revokedAt).length})`}
+                  ? `PLUGIN CATALOG${catalog?.connectedCount ? ` (${catalog.connectedCount})` : ''}`
+                  : t === 'bridges'
+                    ? 'CHAT BRIDGES'
+                    : t === 'servers'
+                      ? `MCP SERVERS (${servers.length})`
+                      : t === 'allowlists'
+                        ? 'AGENT ALLOWLISTS'
+                        : `STANDING APPROVALS (${grants.filter((g) => !g.revokedAt).length})`}
             </button>
           ))}
         </div>
@@ -1104,7 +1145,155 @@ export function McpHubModal({ open, initialTab = 'servers', agents, selectedAgen
                 </div>
               )}
             </div>
+          ) : tab === 'bridges' ? (
+            <ChatBridgesPanel
+              agents={agents}
+              bridges={bridges}
+              onBridgesChange={setBridges}
+            />
           ) : tab === 'toolkits' ? (
+            <div className="space-y-3" data-testid="plugin-catalog-browser">
+              {composioConnectLink && (
+                <div
+                  className="p-3 border control-radius flex items-center justify-between gap-3 flex-wrap"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--accent-primary)' }}
+                >
+                  <div className="text-[11px]">
+                    <div className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+                      OAUTH CONNECT LINK READY — {composioConnectLink.toolkitSlug.toUpperCase()}
+                    </div>
+                    <div style={{ color: 'var(--text-secondary)' }}>
+                      Complete sign-in in your browser, then click Refresh below.
+                    </div>
+                  </div>
+                  <a
+                    href={composioConnectLink.redirectUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 border control-radius font-mono-tech text-[10px] font-semibold"
+                    style={{
+                      backgroundColor: 'var(--accent-bg-strong)',
+                      borderColor: 'var(--accent-primary)',
+                      color: 'var(--accent-primary)',
+                    }}
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    OPEN OAUTH LINK
+                  </a>
+                </div>
+              )}
+
+              <div
+                className="p-3 border control-radius space-y-2.5"
+                style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="font-mono-tech text-[10.5px] font-semibold tracking-wider" style={{ color: 'var(--accent-primary)' }}>
+                    PLUGIN CATALOG BROWSER ({catalog?.total ?? 0} TOOLKITS)
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={catalogQuery}
+                      onChange={(e) => setCatalogQuery(e.target.value)}
+                      placeholder="Search plugin catalog..."
+                      className="px-2 py-1 border font-mono-tech text-[10.5px] outline-none"
+                      style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                    />
+                    <button
+                      type="button"
+                      disabled={catalogBusy}
+                      onClick={() => void loadCatalog()}
+                      className="inline-flex items-center gap-1 px-2 py-1 border font-mono-tech text-[10px] cursor-pointer"
+                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                    >
+                      <RefreshCw className={`w-3 h-3 ${catalogBusy ? 'animate-spin' : ''}`} />
+                      REFRESH
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-1" data-testid="plugin-catalog-category-chips">
+                  {['All', ...(catalog?.categories ?? [])].map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setCatalogCategory(cat)}
+                      className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: catalogCategory === cat ? 'var(--accent-bg)' : 'var(--bg-input)',
+                        borderColor: catalogCategory === cat ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                        color: catalogCategory === cat ? 'var(--accent-primary)' : 'var(--text-muted)',
+                      }}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {(catalog?.items ?? []).map((item: ComposioCatalogItem) => {
+                  const badgeColor =
+                    item.installState === 'connected'
+                      ? 'var(--status-success)'
+                      : item.installState === 'enabled'
+                        ? 'var(--accent-primary)'
+                        : 'var(--text-muted)';
+                  return (
+                    <div
+                      key={item.slug}
+                      data-testid={`catalog-item-${item.slug}`}
+                      className="p-2.5 border control-radius space-y-1.5"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[11.5px] truncate" style={{ color: 'var(--text-primary)' }}>
+                            {item.name}
+                          </div>
+                          <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                            {item.slug} · {item.category} · {item.toolCount} tools
+                          </div>
+                        </div>
+                        <span
+                          className="px-1.5 py-0.5 border font-mono-tech text-[8.5px] font-semibold uppercase shrink-0"
+                          style={{ borderColor: badgeColor, color: badgeColor }}
+                        >
+                          {item.installState}
+                        </span>
+                      </div>
+                      <p className="text-[10.5px] line-clamp-2" style={{ color: 'var(--text-secondary)' }}>
+                        {item.description}
+                      </p>
+                      <div className="flex items-center justify-between gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleComposioInspectTools(item.slug)}
+                          className="px-2 py-0.5 border font-mono-tech text-[9.5px] cursor-pointer"
+                          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                        >
+                          DETAIL
+                        </button>
+                        <button
+                          type="button"
+                          disabled={composioConnectingSlug === item.slug}
+                          onClick={() => void handleComposioConnect(item.slug)}
+                          className="px-2 py-0.5 border font-mono-tech text-[9.5px] font-semibold cursor-pointer disabled:opacity-40"
+                          style={{
+                            backgroundColor: 'var(--accent-bg)',
+                            borderColor: 'var(--accent-primary)',
+                            color: 'var(--accent-primary)',
+                          }}
+                        >
+                          {composioConnectingSlug === item.slug ? 'CONNECTING...' : 'CONNECT OAUTH'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (tab as string) === 'toolkits' ? (
             !composioStatus?.configured ? (
               <div
                 className="p-6 border control-radius text-center space-y-3"

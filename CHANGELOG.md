@@ -4,6 +4,24 @@ All notable changes to **Command Center** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.0] - 2026-12-30 — Wave 10: CodeQL Zero, Bugs #134/#136, Wave 10 Features & Windows/Android Epics
+### Security
+- **CodeQL Zero (#107–#111):** Resolved remaining CodeQL code scanning alerts across daemon and web with zero suppressions, preserving zero open alerts on `main`.
+
+### Added
+- **Windows & Android Epics (#129, #130, #132):**
+  - **Chat Bridges (#129):** Added `chat_bridges` persistence, `ChatBridgeManager`, and `ChatBridgesPanel` for connecting external messaging channels with approval and digest routing controls.
+  - **Workflows (#130):** Added `workflows` / `workflow_runs` persistence, `WorkflowEngine` with DAG validation, condition evaluation, approval nodes, and `WorkflowCanvasModal`.
+  - **Local Voice Dictation (#132):** Added `LocalVoiceService` (privacy-strict-safe local Whisper probe, 15 MB audio upload cap) and `VoiceDictationPane`.
+- **Wave 10 Features (#135, #137–#146):**
+  - **Two-Tier Memory (#135, #138):** Normalized memory tiers to `essential` / `searchable` (`core` / `archive` legacy compatibility), tracked `memory_auto_capture_meta` runs, and enforced essential-memory prompt budgeting with `memory_search` guidance in `ContextBuilder`.
+  - **Skill Auto-Revision (#137):** Added `skill_revisions` persistence and `skillAutoReviser` correction-signal detection with approval workflow.
+  - **Built-In Tools (#139–#144, #146):** Added `routine_no_update` quiet exit, `html_render` bounded card (`HtmlCardFrame`), `site_publish` / `site_get` + `SitesManager` (`PublishedSitesPanel`), `await_event` + `EventWaitRegistry`, usage spend reports (`agent_usage_report`), and agent export avatar state frames.
+  - **Composio Catalog (#145):** Added deterministic offline fallback catalog with categories and install state classification.
+
+### Fixed
+- **OpenCode API & CLI Provider Bugs (#134, #136):** Fixed OpenCode API adapter issues (`#134`) and registered the `opencode_cli` provider family (`#136`, `openCodeCliAdapter`) with install hints and CLI parity.
+
 ## [0.25.0] - 2026-12-29 — Tailscale-Free LAN QR Pairing & Managed Cloudflare Tunnel
 ### Added
 - **Option 1 — Same-Wi-Fi LAN QR Pairing (`apps/mobile/capacitor.config.ts`, `apps/daemon/src/routes/remoteAuth.ts`, `apps/desktop/src/main.ts`, `apps/desktop/src/preload.ts`, `apps/web/src/components/modals/MobilePairingCard.tsx`, `apps/web/src/lib/hostProfiles.ts`):** Switched Capacitor `server.androidScheme` to `http` (preserving `allowMixedContent: false` and `PrivateLanCleartextGuard.kt` private-LAN-only guards) so Android WebView can pair directly over `http://192.168.x.x:4040` without Tailscale. Added `Access-Control-Allow-Private-Network: true` on allowed CORS preflights, expanded virtual-adapter filtering (`Bluetooth`, `ZeroTier`, `WireGuard`, `NordLynx`, `OpenVPN`/`TAP`, `Hamachi`, `Radmin`), capped pairing QR candidate URLs (`<= 5`, `MAX_PAIRING_QR_BYTES = 650`), raced candidate probes with a ~200ms LAN grace window to eliminate dead-URL stalls, stopped overriding saved `config.json` `port` unless `CC_PORT` is explicitly set, added non-elevated Windows Defender Firewall TCP port status + Public/Private NIC detection with one-click UAC rule creation, and gated loopback-only or `restartRequired` QR codes in the pairing card.

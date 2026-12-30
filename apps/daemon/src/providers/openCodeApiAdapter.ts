@@ -16,8 +16,8 @@ export const OPENCODE_DEFAULT_BASE_URL = 'https://opencode.ai/zen/v1';
 
 export const OPENCODE_FREE_MODELS: ModelCatalogEntry[] = [
   {
-    id: 'opencode/big-pickle',
-    label: 'OpenCode Big Pickle (Free)',
+    id: 'big-pickle',
+    label: 'Big Pickle (Free)',
     contextWindow: 200_000,
     supportsVision: false,
     supportsTools: true,
@@ -26,18 +26,8 @@ export const OPENCODE_FREE_MODELS: ModelCatalogEntry[] = [
     pricingTier: 'free',
   },
   {
-    id: 'opencode/grok-code',
-    label: 'OpenCode Grok Code (Free)',
-    contextWindow: 200_000,
-    supportsVision: false,
-    supportsTools: true,
-    supportsReasoningEffort: false,
-    isFree: true,
-    pricingTier: 'free',
-  },
-  {
-    id: 'opencode/minimax-m2.5-free',
-    label: 'MiniMax M2.5 Free (OpenCode)',
+    id: 'mimo-v2.6-flash-free',
+    label: 'MiMo V2.6 Flash (Free)',
     contextWindow: 128_000,
     supportsVision: false,
     supportsTools: true,
@@ -46,10 +36,70 @@ export const OPENCODE_FREE_MODELS: ModelCatalogEntry[] = [
     pricingTier: 'free',
   },
   {
-    id: 'opencode/glm-4.7-free',
-    label: 'GLM 4.7 Free (OpenCode)',
+    id: 'deepseek-v4.1-flash-free',
+    label: 'DeepSeek V4.1 Flash (Free)',
     contextWindow: 128_000,
     supportsVision: false,
+    supportsTools: true,
+    supportsReasoningEffort: true,
+    isFree: true,
+    pricingTier: 'free',
+  },
+  {
+    id: 'nemotron-3.5-lightning-free',
+    label: 'Nemotron 3.5 Lightning (Free)',
+    contextWindow: 128_000,
+    supportsVision: false,
+    supportsTools: true,
+    supportsReasoningEffort: false,
+    isFree: true,
+    pricingTier: 'free',
+  },
+  {
+    id: 'flint-v1.1-free',
+    label: 'Flint V1.1 (Free)',
+    contextWindow: 128_000,
+    supportsVision: false,
+    supportsTools: true,
+    supportsReasoningEffort: false,
+    isFree: true,
+    pricingTier: 'free',
+  },
+  {
+    id: 'crux-alpha-free',
+    label: 'Crux Alpha (Free)',
+    contextWindow: 128_000,
+    supportsVision: false,
+    supportsTools: true,
+    supportsReasoningEffort: false,
+    isFree: true,
+    pricingTier: 'free',
+  },
+  {
+    id: 'hy4-flash-free',
+    label: 'HY4 Flash (Free)',
+    contextWindow: 128_000,
+    supportsVision: false,
+    supportsTools: true,
+    supportsReasoningEffort: false,
+    isFree: true,
+    pricingTier: 'free',
+  },
+  {
+    id: 'iceman-free',
+    label: 'Iceman (Free)',
+    contextWindow: 128_000,
+    supportsVision: false,
+    supportsTools: true,
+    supportsReasoningEffort: false,
+    isFree: true,
+    pricingTier: 'free',
+  },
+  {
+    id: 'nemotron-3.5-super-vl-free',
+    label: 'Nemotron 3.5 Super VL (Free, Vision)',
+    contextWindow: 128_000,
+    supportsVision: true,
     supportsTools: true,
     supportsReasoningEffort: false,
     isFree: true,
@@ -57,29 +107,74 @@ export const OPENCODE_FREE_MODELS: ModelCatalogEntry[] = [
   },
 ];
 
-const NON_CHAT_MODEL_RE = /(embed|whisper|flux|stable-diffusion|sdxl|sd3|rerank|tts|audio-only|imagen|moderation|guard)/i;
-const FREE_MODEL_HINT_RE = /(free|pickle|grok-code|:free)$/i;
-
-function mapOpenCodeModel(m: { id?: string; name?: string; context_length?: number; is_free?: boolean }): ModelCatalogEntry | null {
-  const id = (m.id || '').trim();
-  if (!id || NON_CHAT_MODEL_RE.test(id)) return null;
-  const curated = OPENCODE_FREE_MODELS.find((c) => c.id.toLowerCase() === id.toLowerCase());
-  if (curated) {
-    return {
-      ...curated,
-      label: m.name?.trim() || curated.label,
-      contextWindow:
-        typeof m.context_length === 'number' && m.context_length > 0 ? m.context_length : curated.contextWindow,
-    };
+export function normalizeOpenCodeModelId(model: string): string {
+  const trimmed = (model || '').trim();
+  if (!trimmed) return 'big-pickle';
+  if (trimmed.toLowerCase().startsWith('opencode/')) {
+    return trimmed.slice('opencode/'.length).trim() || 'big-pickle';
   }
-  const isFree = m.is_free === true || id.startsWith('opencode/') || FREE_MODEL_HINT_RE.test(id);
+  return trimmed;
+}
+
+interface OpenCodeZenRawModel {
+  id?: string;
+  name?: string;
+  cost?: {
+    text?: {
+      input?: { price?: number };
+      output?: { price?: number };
+    };
+  };
+  limit?: {
+    context?: number;
+    output?: number;
+  };
+  modalities?: {
+    input?: string[];
+    output?: string[];
+  };
+  capabilities?: {
+    tools?: { supported?: boolean };
+    reasoning?: { supported?: boolean };
+  };
+  api?: {
+    'chat-completions'?: {
+      base_url?: string;
+    };
+  };
+}
+
+const NON_CHAT_MODEL_RE = /(embed|whisper|flux|stable-diffusion|sdxl|sd3|rerank|tts|audio-only|imagen|moderation|guard)/i;
+
+function mapOpenCodeZenModel(m: OpenCodeZenRawModel): ModelCatalogEntry | null {
+  const rawId = typeof m.id === 'string' ? m.id.trim() : '';
+  if (!rawId || NON_CHAT_MODEL_RE.test(rawId)) return null;
+  // Filter out non-chat-completions models without a chat-completions entry
+  if (!m.api || !m.api['chat-completions']) return null;
+
+  const id = normalizeOpenCodeModelId(rawId);
+  const isFree =
+    typeof m.cost?.text?.input?.price === 'number' &&
+    typeof m.cost?.text?.output?.price === 'number' &&
+    m.cost.text.input.price === 0 &&
+    m.cost.text.output.price === 0;
+
+  const contextWindow =
+    typeof m.limit?.context === 'number' && m.limit.context > 0 ? m.limit.context : 128_000;
+  const supportsVision = Array.isArray(m.modalities?.input)
+    ? m.modalities.input.some((mod) => mod.toLowerCase() === 'image')
+    : false;
+  const supportsTools = m.capabilities?.tools?.supported ?? true;
+  const supportsReasoningEffort = m.capabilities?.reasoning?.supported ?? false;
+
+  const curated = OPENCODE_FREE_MODELS.find((c) => c.id.toLowerCase() === id.toLowerCase());
   return {
     id,
-    label: m.name?.trim() || id,
-    contextWindow: typeof m.context_length === 'number' && m.context_length > 0 ? m.context_length : 128_000,
-    supportsVision: /(vision|vl|gpt-4o|gemini)/i.test(id),
-    supportsTools: true,
-    supportsReasoningEffort: /(reason|think|o3|o4|r1)/i.test(id),
+    label: m.name?.trim() || curated?.label || id,
+    contextWindow,
+    supportsVision,
+    supportsTools,
+    supportsReasoningEffort,
     isFree,
     pricingTier: isFree ? 'free' : 'paid',
   };
@@ -114,7 +209,7 @@ export class OpenCodeApiAdapter implements ModelProviderAdapter {
     this.id = id;
     this.name = name;
     this.baseUrl = normalizeBaseUrl(cfg.baseUrl);
-    this.defaultModel = cfg.model || 'opencode/big-pickle';
+    this.defaultModel = normalizeOpenCodeModelId(cfg.model || 'big-pickle');
     this.rawConfig = cfg;
     const meta = OPENCODE_FREE_MODELS.find((m) => m.id.toLowerCase() === this.defaultModel.toLowerCase());
     this.capabilities = {
@@ -135,8 +230,8 @@ export class OpenCodeApiAdapter implements ModelProviderAdapter {
           supportsVision: false,
           supportsTools: true,
           supportsReasoningEffort: false,
-          isFree: true,
-          pricingTier: 'free',
+          isFree: false,
+          pricingTier: 'paid',
         },
         ...OPENCODE_FREE_MODELS,
       ];
@@ -182,18 +277,19 @@ export class OpenCodeApiAdapter implements ModelProviderAdapter {
       cliInstalled: false,
       cliPath: null,
       cliVersion: null,
-      installHint: 'Zero-key OpenCode free tier (https://opencode.ai/zen/v1). Optional API key unlocks extra capacity.',
+      installHint:
+        'OpenCode Zen free tier (https://opencode.ai/zen/v1). Add an OpenCode Console API key (https://opencode.ai/auth), use the opencode_cli provider, or switch models.',
       authMode: 'api_key',
       hasVaultApiKey: Boolean(handle && this.vault?.hasEntry(handle)),
       vaultKeyHandle: handle,
     };
   }
 
-  private mergeLiveModels(rawList: Array<{ id?: string; name?: string; context_length?: number; is_free?: boolean }>): void {
+  private mergeLiveModels(rawList: OpenCodeZenRawModel[]): void {
     const curatedMap = new Map(OPENCODE_FREE_MODELS.map((m) => [m.id.toLowerCase(), m]));
     const liveByKey = new Map<string, ModelCatalogEntry>();
     for (const raw of rawList) {
-      const mapped = mapOpenCodeModel(raw);
+      const mapped = mapOpenCodeZenModel(raw);
       if (!mapped) continue;
       const key = mapped.id.toLowerCase();
       if (!liveByKey.has(key)) liveByKey.set(key, mapped);
@@ -216,14 +312,14 @@ export class OpenCodeApiAdapter implements ModelProviderAdapter {
       });
       if (res.ok) {
         const body = (await res.json()) as {
-          data?: Array<{ id?: string; name?: string; context_length?: number; is_free?: boolean }>;
-          models?: Array<{ id?: string; name?: string; context_length?: number; is_free?: boolean }>;
+          data?: OpenCodeZenRawModel[];
+          models?: OpenCodeZenRawModel[];
         };
         const raw = Array.isArray(body.data) ? body.data : Array.isArray(body.models) ? body.models : [];
         this.mergeLiveModels(raw);
       }
     } catch {
-      // Keep curated zero-key free model list on offline/error paths
+      // Keep curated zero-cost free model list on offline/error paths
     }
     return this.cachedModels;
   }
@@ -247,8 +343,8 @@ export class OpenCodeApiAdapter implements ModelProviderAdapter {
         };
       }
       const body = (await res.json()) as {
-        data?: Array<{ id?: string; name?: string; context_length?: number; is_free?: boolean }>;
-        models?: Array<{ id?: string; name?: string; context_length?: number; is_free?: boolean }>;
+        data?: OpenCodeZenRawModel[];
+        models?: OpenCodeZenRawModel[];
       };
       const raw = Array.isArray(body.data) ? body.data : Array.isArray(body.models) ? body.models : [];
       this.mergeLiveModels(raw);
@@ -272,7 +368,7 @@ export class OpenCodeApiAdapter implements ModelProviderAdapter {
 
   async *executeTurn(req: AgentTurnRequest): AsyncGenerator<TurnEvent> {
     const release = await this.semaphore.acquire(req.signal);
-    const model = req.modelOverride || this.defaultModel;
+    const model = normalizeOpenCodeModelId(req.modelOverride || this.defaultModel);
 
     try {
       const messages = [
@@ -344,6 +440,20 @@ export class OpenCodeApiAdapter implements ModelProviderAdapter {
 
       if (!res.ok || !res.body) {
         const errBody = await res.text().catch(() => '');
+        if (
+          res.status === 429 &&
+          (/FreeUsageLimitError/i.test(errBody) ||
+            /free\s+(?:usage|tier|limit|rate)/i.test(errBody))
+        ) {
+          yield {
+            type: 'error',
+            code: 'opencode_free_usage_limit',
+            message:
+              'OpenCode Zen free-tier usage limit reached (FreeUsageLimitError). Add an OpenCode Console API key from https://opencode.ai/auth, switch to the opencode_cli provider, or switch to another model.',
+            retryable: false,
+          };
+          return;
+        }
         const classified = classifyProviderHttpError(res.status, errBody, res.headers.get('retry-after'));
         yield {
           type: 'error',
@@ -418,7 +528,8 @@ export class OpenCodeApiAdapter implements ModelProviderAdapter {
             if (Array.isArray(choice?.delta?.tool_calls)) {
               for (const tc of choice.delta.tool_calls) {
                 const idx = typeof tc.index === 'number' ? tc.index : 0;
-                const entry = toolCallBuffers.get(idx) ?? { id: tc.id || `call_${idx}_${Date.now()}`, name: '', argsRaw: '' };
+                const entry =
+                  toolCallBuffers.get(idx) ?? { id: tc.id || `call_${idx}_${Date.now()}`, name: '', argsRaw: '' };
                 if (tc.id) entry.id = tc.id;
                 if (tc.function?.name) entry.name += tc.function.name;
                 if (tc.function?.arguments) entry.argsRaw += tc.function.arguments;

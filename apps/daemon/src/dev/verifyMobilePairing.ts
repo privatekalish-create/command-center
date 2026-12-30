@@ -808,7 +808,13 @@ async function main(): Promise<void> {
           assert.equal(pairWithQuickRes.status, 200);
           const pairWithQuick = (await pairWithQuickRes.json()) as PairingSessionResponse;
           assert.ok(
-            pairWithQuick.urls.includes('https://fast-owl-verify.trycloudflare.com'),
+            pairWithQuick.urls.some((candidate) => {
+              try {
+                return new URL(candidate).origin === 'https://fast-owl-verify.trycloudflare.com';
+              } catch {
+                return false;
+              }
+            }),
             `Expected active Quick Tunnel URL in pairing URLs: ${JSON.stringify(pairWithQuick.urls)}`,
           );
           assert.ok(pairWithQuick.urls.length <= MAX_PAIRING_CANDIDATE_URLS);
@@ -877,8 +883,10 @@ async function main(): Promise<void> {
             false,
             'config.json must NEVER contain plaintext Cloudflare Tunnel token',
           );
-          assert.ok(
-            rawConfigText.includes('https://cc.example.test'),
+          assert.equal(
+            (JSON.parse(rawConfigText) as { cloudflareTunnel?: { namedHostname?: string } }).cloudflareTunnel
+              ?.namedHostname,
+            'https://cc.example.test',
             'config.json should persist non-secret namedHostname',
           );
 
@@ -896,7 +904,13 @@ async function main(): Promise<void> {
           assert.equal(pairWithNamedRes.status, 200);
           const pairWithNamed = (await pairWithNamedRes.json()) as PairingSessionResponse;
           assert.ok(
-            pairWithNamed.urls.includes('https://cc.example.test'),
+            pairWithNamed.urls.some((candidate) => {
+              try {
+                return new URL(candidate).origin === 'https://cc.example.test';
+              } catch {
+                return false;
+              }
+            }),
             `Expected Named Tunnel URL in pairing URLs: ${JSON.stringify(pairWithNamed.urls)}`,
           );
 

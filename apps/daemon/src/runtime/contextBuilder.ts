@@ -1,4 +1,4 @@
-import type { AgentRecord } from '@command-center/shared';
+import { normalizeMemoryTier, type AgentRecord } from '@command-center/shared';
 import type { ComposioService } from '../connectors/composioService.js';
 import type { CommandCenterStore } from '../db/database.js';
 import { normalizeAgentToolPolicy } from '../safety/policyEngine.js';
@@ -42,7 +42,9 @@ export class ContextBuilder {
     const agentsMd = this.workspaces.readAgentsMd(agent.workspacePath).trim();
     const memoryMd = this.workspaces.readMemoryMd(agent.workspacePath).trim();
     const memoryItems = this.store.listMemoryItems(agent.id);
-    const coreItems = memoryItems.filter((item) => item.tier === 'core' || item.pinned);
+    const essentialItems = memoryItems.filter(
+      (item) => normalizeMemoryTier(item.tier) === 'essential' || item.pinned,
+    );
     const skills = this.workspaces.listSkills(agent.workspacePath).filter((s) => s.status !== 'proposed');
 
     const sections: string[] = [];
@@ -87,14 +89,14 @@ export class ContextBuilder {
       );
     }
 
-    const budgetBytes = this.store.getGlobalSettings().contextMemory.essentialMemoryBudgetBytes;
-    const pinnedCore = coreItems.filter((m) => m.pinned);
-    const otherCore = coreItems.filter((m) => !m.pinned);
+    const budgetBytes = this.store.getGlobalSettings().contextMemory?.essentialMemoryBudgetBytes ?? 8192;
+    const pinnedCore = essentialItems.filter((m) => m.pinned);
+    const otherCore = essentialItems.filter((m) => !m.pinned);
     const orderedCore = [...pinnedCore, ...otherCore];
 
     let usedBytes = 0;
     const fitLines: string[] = [];
-    const header = '### Structured Core Memory Facts\n';
+    const header = '### Structured Essential Memory Facts\n';
     if (orderedCore.length > 0) {
       usedBytes += Buffer.byteLength(header, 'utf-8');
       for (const m of orderedCore) {
@@ -128,6 +130,9 @@ export class ContextBuilder {
     if (memoryBlocks.length > 0) {
       sections.push(`<memory>\n${memoryBlocks.join('\n\n')}\n</memory>`);
     }
+    sections.push(
+      `<memory_search_note>Searchable memories are excluded from this default prompt to conserve tokens (essential budget: ${budgetBytes} bytes). Use \`memory_search\` to retrieve searchable or archived memories on demand.</memory_search_note>`,
+    );
 
     if (skills.length > 0) {
       sections.push(

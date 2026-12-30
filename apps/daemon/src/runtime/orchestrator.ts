@@ -15,7 +15,9 @@ import {
   type AgentRecord,
   type AgentTaskCompletionNotification,
   type AgentTaskCompletionStatus,
+  type ChannelWithMembers,
   type HandoffPacket,
+  type HtmlCardAttachment,
   type JobRecord,
   type JobTriggerType,
   type MessageActivityStep,
@@ -64,6 +66,7 @@ import {
   sliceUncompactedMessages,
 } from './sessionCompactor.js';
 import { runMemoryAutoCapture } from './memoryAutoCapture.js';
+import { detectSkillCorrectionSignal, proposeSkillRevision, skillFileExists } from './skillAutoReviser.js';
 
 /**
  * Micro-compaction / observation masking (#66): replaces aged bulky tool outputs
@@ -214,6 +217,8 @@ export class AgentOrchestrator {
   private pendingSteers = new Map<string, QueuedMessageRecord[]>();
   private pendingInboxWakes = new Map<string, AgentInboxMessageRecord[]>();
   private pendingInboxWakeMeta = new Map<string, { parentWakeDepth: number; senderChannelId: string | null }>();
+  private activeRoomTurnChannels = new Map<string, Set<string>>();
+  private skillsUsedInTurn = new Map<string, Set<string>>();
   private abortingAll = false;
 
   constructor(
@@ -458,6 +463,78 @@ export class AgentOrchestrator {
       type: 'channel_queue_updated',
       data: { channelId, items: this.listChannelQueue(channelId) },
     });
+  }
+
+  wakeRoomMembers(params: {
+    channel: ChannelWithMembers;
+    message: MessageRecord;
+    senderAgent: AgentRecord;
+    notifyMembers: boolean;
+    parentWakeDepth?: number;
+  }): { wokenAgents: string[]; skippedAgents: string[] } {
+    const { channel, message, senderAgent, notifyMembers } = params;
+    const wokenAgents: string[] = [];
+    const skippedAgents: string[] = [];
+    if (!notifyMembers || channel.kind !== 'room') {
+      return { wokenAgents, skippedAgents };
+    }
+    const parentWakeDepth = params.parentWakeDepth ?? 0;
+    const mentionedSlugs = new Set<string>();
+    const mentionRe = /@([a-z0-9-]+)/gi;
+    let match: RegExpExecArray | null;
+    while ((match = mentionRe.exec(message.contentMd)) !== null) {
+      mentionedSlugs.add(match[1].toLowerCase());
+    }
+
+    const candidateIds = channel.memberAgentIds.filter((id) => id !== senderAgent.id);
+    const activeInChannel = new Set<string>();
+    const activeJobId = this.activeChannelJobs.get(channel.id);
+    if (activeJobId && this.activeJobs.has(activeJobId)) {
+      activeInChannel.add(senderAgent.id);
+    }
+
+    const peerAgents: AgentRecord[] = [];
+    for (const id of candidateIds) {
+      const peer = this.store.getAgent(id);
+      if (!peer) continue;
+      peerAgents.push(peer);
+    }
+
+    const mentionedPeers = peerAgents.filter((p) => mentionedSlugs.has(p.slug.toLowerCase()));
+    const targets = mentionedPeers.length > 0 ? mentionedPeers : peerAgents;
+
+    for (const peer of targets) {
+      if (activeInChannel.has(peer.id)) {
+        skippedAgents.push(peer.slug);
+        continue;
+      }
+      if (parentWakeDepth >= MAX_INBOX_WAKE_HOPS) {
+        skippedAgents.push(peer.slug);
+        continue;
+      }
+      if (peer.status !== 'idle') {
+        skippedAgents.push(peer.slug);
+        continue;
+      }
+      const wakePrompt = [
+        `[Room mention from @${senderAgent.slug} in #${channel.name}]`,
+        message.contentMd,
+      ].join('\n');
+      try {
+        this.startAutomatedTurn({
+          channelId: channel.id,
+          agentId: peer.id,
+          promptMd: wakePrompt,
+          triggerType: 'handoff',
+          quietExitEnabled: true,
+          initialTainted: true,
+        });
+        wokenAgents.push(peer.slug);
+      } catch {
+        skippedAgents.push(peer.slug);
+      }
+    }
+    return { wokenAgents, skippedAgents };
   }
 
   enqueueOrSteerChannelMessage(
@@ -1249,6 +1326,8 @@ export class AgentOrchestrator {
     let turnTainted = opts.initialTainted;
     let mutatedBrain = false;
     let quietExitReason: string | null = null;
+    let pendingAwaitEvent: { eventType: 'webhook' | 'file_change' | 'inbox' | 'custom'; matchKey: string; resumePrompt: string; expiresAt?: string | null } | null = null;
+    const htmlCards: HtmlCardAttachment[] = [];
     let turnError: { code: string; message: string; retryAfterSec?: number } | null = null;
     const toolSteps: RecordedToolStep[] = [];
     const activitySteps: MessageActivityStep[] = [];
@@ -1854,7 +1933,7 @@ export class AgentOrchestrator {
           : undefined;
 
       turnError = null;
-      let finishReason: 'stop' | 'quiet_exit' | 'cancelled' = 'stop';
+      let finishReason: 'stop' | 'quiet_exit' | 'cancelled' | 'awaiting_event' = 'stop';
       const MAX_MALFORMED_TOOL_RETRIES = 2;
       let malformedToolRetries = 0;
       let malformedToolCallCount = 0;
@@ -2614,7 +2693,26 @@ export class AgentOrchestrator {
             turnTainted,
             signal,
             channelKind: channelRec?.kind,
-            quietExitEnabled: opts.quietExitEnabled,
+            quietExitEnabled: opts.quietExitEnabled || isAutomated || opts.triggerType === 'handoff',
+            wakeRoomMembers: ({ channel: targetChannel, message: postedMsg, senderAgent, notifyMembers }) =>
+              this.wakeRoomMembers({
+                channel: targetChannel,
+                message: postedMsg,
+                senderAgent,
+                notifyMembers,
+                parentWakeDepth: opts.inboxWakeDepth ?? 0,
+              }),
+            onHtmlCard: (card: HtmlCardAttachment) => {
+              htmlCards.push(card);
+            },
+            onAwaitEvent: (sub: {
+              eventType: 'webhook' | 'file_change' | 'inbox' | 'custom';
+              matchKey: string;
+              resumePrompt: string;
+              expiresAt?: string | null;
+            }) => {
+              pendingAwaitEvent = sub;
+            },
             onActivateTools: (names) => {
               for (const n of names) activatedTools.add(n);
             },
@@ -2691,6 +2789,11 @@ export class AgentOrchestrator {
 
         const updatedJob = this.store.updateJob(jobId, { stepCount });
         if (updatedJob) this.eventBus.emitEvent({ type: 'job_updated', data: updatedJob });
+
+        if (pendingAwaitEvent) {
+          finishReason = 'awaiting_event';
+          break;
+        }
 
         if (opts.quietExitEnabled && quietExitReason) {
           finishReason = 'quiet_exit';
@@ -2872,10 +2975,13 @@ export class AgentOrchestrator {
         return { text: accumulatedText, tainted: turnTainted };
       }
 
+      const upperTrim = accumulatedText.trim().toUpperCase();
       const isSentinelQuiet =
         opts.quietExitEnabled &&
-        accumulatedText.trim().length > 0 &&
-        accumulatedText.trim().toUpperCase().startsWith('[QUIET_EXIT]');
+        upperTrim.length > 0 &&
+        (upperTrim.startsWith('[QUIET_EXIT]') ||
+          upperTrim.startsWith('[NO_UPDATE]') ||
+          upperTrim.startsWith('[ROUTINE_NO_UPDATE]'));
       if (finishReason === 'quiet_exit' || quietExitReason || isSentinelQuiet) {
         const qJob = this.store.updateJob(jobId, {
           status: 'quiet_exit',
@@ -2914,6 +3020,29 @@ export class AgentOrchestrator {
           durationMs: Date.now() - startedAt,
         });
         this.eventBus.emitEvent({ type: 'audit_logged', data: audit });
+        return { text: '', tainted: turnTainted };
+      }
+
+      if (finishReason === 'awaiting_event' || pendingAwaitEvent) {
+        const aJob = this.store.updateJob(jobId, {
+          status: 'completed',
+          stepCount,
+          providerId: providerIdUsed,
+          modelUsed,
+        });
+        if (aJob) this.eventBus.emitEvent({ type: 'job_updated', data: aJob });
+        const awaited = pendingAwaitEvent as { eventType: string; matchKey: string } | null;
+        if (awaited) {
+          this.store.logAudit({
+            jobId,
+            agentId,
+            actionType: 'await_event',
+            decision: 'ok',
+            inputSummary: `${awaited.eventType}:${awaited.matchKey}`,
+            outputSummary: 'Turn paused awaiting external event',
+            durationMs: Date.now() - startedAt,
+          });
+        }
         return { text: '', tainted: turnTainted };
       }
 
@@ -2966,6 +3095,7 @@ export class AgentOrchestrator {
           activitySummary,
           turnTainted,
           mutatedBrain,
+          ...(htmlCards.length > 0 ? { htmlCards } : {}),
           ...(malformedToolCallCount > 0 ? { malformedToolCallCount } : {}),
           ...(failedToolCallCount > 0 ? { failedToolCallCount } : {}),
           ...(endedWithUnresolvedToolFailure ? { hasUnresolvedToolFailure: true } : {}),
@@ -2974,20 +3104,79 @@ export class AgentOrchestrator {
       });
       this.store.saveMessageSteps(assistantMsg.id, channelId, jobId, activitySteps);
       assistantMsg.metadata = { ...assistantMsg.metadata, activitySteps };
-      if (!isAutomated && !turnTainted && !opts.initialTainted) {
+      if (!isAutomated && !opts.initialTainted) {
         try {
           const freshSettings = this.store.getGlobalSettings();
-          if (freshSettings.contextMemory?.autoCaptureMemories !== false) {
-            runMemoryAutoCapture({
-              store: this.store,
-              agent,
-              userText: opts.promptMd,
-              assistantText: finalContent,
-              tainted: false,
-            });
-          }
+          const autoEnabled = freshSettings.contextMemory?.autoCaptureMemories !== false;
+          const captureRes = runMemoryAutoCapture({
+            store: this.store,
+            agent,
+            userText: opts.promptMd,
+            assistantText: finalContent,
+            tainted: false,
+          });
+          const status = this.store.recordMemoryAutoCaptureRun(
+            agent.id,
+            {
+              status: captureRes.status,
+              capturedIds: captureRes.captured.map((c) => c.id),
+              skipReason: captureRes.skipReason,
+            },
+            autoEnabled,
+          );
+          this.eventBus.emitEvent({
+            type: 'memory_auto_captured',
+            data: {
+              agentId: agent.id,
+              capturedCount: captureRes.captured.length,
+              capturedIds: captureRes.captured.map((c) => c.id),
+              skippedReason: captureRes.skipReason,
+            },
+          });
         } catch {
           // Post-turn memory auto-capture must never fail a completed turn
+        }
+      }
+      if (this.workspaces) {
+        try {
+          const signal = detectSkillCorrectionSignal(opts.promptMd);
+          if (signal.detected) {
+            const skills = this.workspaces.listSkills(agent.workspacePath);
+            const targetSkill =
+              skills.find((s) =>
+                signal.stepIndex !== undefined
+                  ? s.filename.toLowerCase() === `skill-${signal.stepIndex}.md`
+                  : true,
+              ) ?? skills[0];
+            if (targetSkill && skillFileExists(agent.workspacePath, targetSkill.filename)) {
+              const proposed = proposeSkillRevision({
+                agentWorkspaceDir: agent.workspacePath,
+                agentId: agent.id,
+                skillFilename: targetSkill.filename,
+                stepIndex: signal.stepIndex ?? 0,
+                proposedStepText: signal.replacementText ?? targetSkill.description,
+                reason: signal.reason,
+                triggerType: signal.triggerType,
+              });
+              const saved = this.store.createSkillRevision({
+                id: proposed.revision.id,
+                agentId: proposed.revision.agentId,
+                skillFilename: proposed.revision.skillFilename,
+                skillName: proposed.revision.skillName,
+                stepIndex: proposed.revision.stepIndex,
+                originalStepText: proposed.revision.originalStepText,
+                proposedStepText: proposed.revision.proposedStepText,
+                reason: proposed.revision.reason,
+                triggerType: proposed.revision.triggerType,
+              });
+              this.eventBus.emitEvent({
+                type: 'skill_revision_proposed',
+                data: saved,
+              });
+            }
+          }
+        } catch {
+          // Skill auto-revision proposal must never fail a completed turn
         }
       }
       if (activeDmSessionId && hasContextWindowUsage && lastStepContextTokens > 0) {

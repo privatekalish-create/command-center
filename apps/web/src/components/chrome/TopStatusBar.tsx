@@ -139,6 +139,17 @@ export const TopStatusBar = memo(function TopStatusBar({
   const [showRecentOps, setShowRecentOps] = useState(false);
   const opsBtnRef = useRef<HTMLButtonElement | null>(null);
   const opsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [unseenChangelog, setUnseenChangelog] = useState(false);
+
+  useEffect(() => {
+    const ver = appVersion || '0.16.1';
+    try {
+      const lastSeen = localStorage.getItem('cc_last_seen_changelog_version');
+      setUnseenChangelog(lastSeen !== ver);
+    } catch {
+      setUnseenChangelog(false);
+    }
+  }, [appVersion]);
 
   const hasRateLimitedProvider = providers.some((p) => p.enabled && p.healthStatus === 'rate_limited');
   const localProviders = providers.filter((p) => p.isLocal && p.enabled);
@@ -278,14 +289,17 @@ export const TopStatusBar = memo(function TopStatusBar({
           </span>
           <button
             type="button"
-            onClick={onOpenChangelog}
+            onClick={() => {
+              setUnseenChangelog(false);
+              onOpenChangelog?.();
+            }}
             aria-label="Open changelog"
-            title="View Changelog & Updates"
-            className="px-1.5 py-0.5 rounded-md border font-mono-tech text-[10px] tabular-nums cursor-pointer cc-hover-surface whitespace-nowrap hidden sm:inline-flex items-center gap-1"
+            title={unseenChangelog ? 'What’s New in Command Center' : 'View Changelog & Updates'}
+            className="relative px-1.5 py-0.5 rounded-md border font-mono-tech text-[10px] tabular-nums cursor-pointer cc-hover-surface whitespace-nowrap hidden sm:inline-flex items-center gap-1"
             style={{
               backgroundColor: 'var(--bg-panel)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-muted)',
+              borderColor: unseenChangelog ? 'var(--accent-primary)' : 'var(--border-subtle)',
+              color: unseenChangelog ? 'var(--accent-primary)' : 'var(--text-muted)',
             }}
           >
             <span
@@ -296,6 +310,14 @@ export const TopStatusBar = memo(function TopStatusBar({
               title={connected ? 'Local daemon online' : 'Reconnecting to local daemon'}
             />
             v{appVersion || '0.16.1'}
+            {unseenChangelog && (
+              <span
+                data-testid="changelog-whats-new-dot"
+                title="What's New"
+                className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              />
+            )}
           </button>
         </div>
 

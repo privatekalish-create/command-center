@@ -150,6 +150,17 @@ export const BUILTIN_RISK_MAP: Record<string, RiskTier> = {
   agent_delete: 'DESTRUCTIVE',
   agent_import: 'SETTINGS_CHANGE',
   agent_export: 'READ_ONLY',
+  // Wave 10 tool parity
+  routine_no_update: 'READ_ONLY',
+  html_render: 'READ_ONLY',
+  site_publish: 'WORKSPACE_WRITE',
+  site_list: 'READ_ONLY',
+  site_get: 'READ_ONLY',
+  site_delete: 'DESTRUCTIVE',
+  await_event: 'READ_ONLY',
+  event_subscriptions_list: 'READ_ONLY',
+  event_subscription_cancel: 'WORKSPACE_WRITE',
+  agent_usage_report: 'READ_ONLY',
 };
 
 const FINANCIAL_RE = /\b(pay|payment|charge|transfer|wire|refund|checkout|purchase|buy|invoice_pay|funds|bank|card|billing|stripe|wallet|crypto|withdraw)\b/i;

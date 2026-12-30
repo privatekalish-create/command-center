@@ -9,14 +9,17 @@ import {
   APP_VERSION,
   APPROVAL_TIER_METADATA,
   ApprovalStatusSchema,
+  AvatarStateFrameStateSchema,
   BrowserInteractInputSchema,
   CHANGELOG,
+  type ChangelogEntry,
   CompactSessionInputSchema,
   countUnseenCompletedFeedbackReports,
   CreateAgentInputSchema,
   CreateApprovalGrantInputSchema,
   CreateBrowserProfileInputSchema,
   CreateChannelInputSchema,
+  CreateChatBridgeInputSchema,
   UpdateChannelInputSchema,
   CreateDashboardInputSchema,
   CreateFeedbackReportInputSchema,
@@ -51,6 +54,7 @@ import {
   StartTeachInputSchema,
   SweepTablesInputSchema,
   UpdateAgentInputSchema,
+  UpdateChatBridgeInputSchema,
   UpdateCloudflareTunnelConfigInputSchema,
   UpdateDashboardInputSchema,
   UpdateFeedbackReportInputSchema,
@@ -68,6 +72,7 @@ import {
   UpsertAgentMcpBindingInputSchema,
   UpsertDashboardWidgetInputSchema,
   UpsertSharedRowInputSchema,
+  WorkflowDefinitionSchema,
   type AgentBrainSnapshot,
   type AgentCompactionStatus,
   type AgentContextUsage,
@@ -83,7 +88,12 @@ import {
   type SseEvent,
 } from '@command-center/shared';
 import { computeNextRun, parseCronExpression } from '../automation/cronParser.js';
+import type { EventWaitRegistry } from '../automation/eventWaitRegistry.js';
 import type { RoutineScheduler } from '../automation/routineScheduler.js';
+import type { ChatBridgeManager } from '../bridges/chatBridgeManager.js';
+import type { WorkflowEngine } from '../workflows/workflowEngine.js';
+import { MAX_VOICE_AUDIO_BYTES, type LocalVoiceService } from '../voice/localVoiceService.js';
+import { resolveRepoRoot } from '../config/config.js';
 import { generateWebhookSecret, hashWebhookSecret } from '../automation/webhookRouter.js';
 import type { BrowserManager } from '../browser/browserManager.js';
 import type { TeachRecorder } from '../browser/teachRecorder.js';
@@ -288,6 +298,16 @@ export interface ApiDependencies {
   teachRecorder: TeachRecorder;
   routineScheduler: RoutineScheduler;
   cloudflareTunnel?: CloudflareTunnelController;
+  eventWaitRegistry?: EventWaitRegistry;
+  chatBridgeManager?: ChatBridgeManager;
+  workflowEngine?: WorkflowEngine;
+  localVoiceService?: LocalVoiceService;
+  sitesManager?: {
+    listSites: () => unknown[];
+    publishSite: (agentId: string, input: unknown) => unknown;
+    getSite: (slug: string) => unknown | null;
+    deleteSite: (slug: string) => boolean;
+  };
 }
 
 export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): void {
@@ -312,6 +332,11 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     teachRecorder,
     routineScheduler,
     cloudflareTunnel,
+    eventWaitRegistry,
+    chatBridgeManager,
+    workflowEngine,
+    localVoiceService,
+    sitesManager,
   } = deps;
 
   const PAIRING_TTL_MS = 5 * 60 * 1000;
@@ -636,10 +661,79 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     return { ok: true, device };
   });
 
-  app.get('/api/changelog', async () => ({
-    version: APP_VERSION,
-    entries: CHANGELOG,
-  }));
+  app.get('/api/changelog', async () => {
+    const parseChangelogMd = (md: string): ChangelogEntry[] => {
+      const entries: ChangelogEntry[] = [];
+      let current: ChangelogEntry | null = null;
+      let section: 'added' | 'changed' | 'fixed' | null = null;
+      for (const rawLine of md.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        const heading = line.match(/^##\s+\[?([^\]]+)\]?(?:\s*[-–—]\s*(.+))?$/);
+        if (heading) {
+          const ver = heading[1].trim();
+          const rest = (heading[2] ?? '').trim();
+          const dateMatch = rest.match(/\d{4}-\d{2}-\d{2}/);
+          current = {
+            version: ver.replace(/^v/i, ''),
+            date: dateMatch ? dateMatch[0] : '',
+            title: rest.replace(/\d{4}-\d{2}-\d{2}/, '').replace(/^[-–—:\s]+/, '').trim() || `v${ver}`,
+            changes: {},
+          };
+          entries.push(current);
+          section = null;
+          continue;
+        }
+        if (!current) continue;
+        if (/^###\s+Added/i.test(line)) {
+          section = 'added';
+          continue;
+        }
+        if (/^###\s+Changed/i.test(line)) {
+          section = 'changed';
+          continue;
+        }
+        if (/^###\s+Fixed/i.test(line)) {
+          section = 'fixed';
+          continue;
+        }
+        if (section && /^[-*]\s+/.test(line)) {
+          const item = line.replace(/^[-*]\s+/, '').trim();
+          if (item) {
+            const arr = current.changes[section] ?? [];
+            arr.push(item);
+            current.changes[section] = arr;
+          }
+        }
+      }
+      return entries;
+    };
+    try {
+      const changelogPath = path.join(resolveRepoRoot(), 'CHANGELOG.md');
+      if (fs.existsSync(changelogPath)) {
+        const parsed = parseChangelogMd(fs.readFileSync(changelogPath, 'utf-8'));
+        if (parsed.length > 0) {
+          return {
+            version: APP_VERSION,
+            currentVersion: APP_VERSION,
+            totalEntries: parsed.length,
+            returnedEntries: parsed.length,
+            entries: parsed,
+            source: 'changelog_md' as const,
+          };
+        }
+      }
+    } catch {
+      // Fall back to bundled changelog
+    }
+    return {
+      version: APP_VERSION,
+      currentVersion: APP_VERSION,
+      totalEntries: CHANGELOG.length,
+      returnedEntries: CHANGELOG.length,
+      entries: CHANGELOG,
+      source: 'bundled' as const,
+    };
+  });
 
   app.get('/api/telemetry', async () => orchestrator.getTelemetrySnapshot());
 
@@ -3984,5 +4078,415 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
     } catch (err) {
       return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // Wave 10 Routes (#129, #130, #132, #137, #142, #143, #144, #145, #146)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/analytics/usage-report', generalRateLimit, async (req) => {
+    const q = (req.query ?? {}) as { range?: string; agentId?: string };
+    const range =
+      q.range === '24h' || q.range === '7d' || q.range === '30d' || q.range === 'all' ? q.range : '30d';
+    return store.getUsageSpendReport({ range, agentId: q.agentId?.trim() || undefined });
+  });
+
+  app.get('/api/composio/catalog', generalRateLimit, async (req, reply) => {
+    if (!composioService) return reply.code(503).send({ error: 'Composio service unavailable' });
+    const q = (req.query ?? {}) as { category?: string; q?: string; search?: string; status?: string };
+    const catalog = await composioService.getCatalog({
+      category: q.category,
+      q: q.q ?? q.search,
+      status:
+        q.status === 'connected' || q.status === 'enabled' || q.status === 'available'
+          ? q.status
+          : undefined,
+    });
+    return catalog;
+  });
+
+  const AVATAR_STATES = ['idle', 'working', 'waiting', 'typing_a', 'typing_b', 'blink'] as const;
+  const avatarAssetsRoot = path.resolve(resolveRepoRoot(), 'apps', 'web', 'src', 'assets', 'portraits3d');
+
+  app.get('/api/agents/:id/avatar-frames', generalRateLimit, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const modelId = agent.icon || 'terminal-dev';
+    const rootReal = fs.existsSync(avatarAssetsRoot) ? fs.realpathSync(avatarAssetsRoot) : avatarAssetsRoot;
+    const frames = AVATAR_STATES.map((state) => {
+      const candidate = path.resolve(rootReal, modelId, `${state}.webp`);
+      const rel = path.relative(rootReal, candidate);
+      const contained = rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+      const exists =
+        contained && fs.existsSync(candidate) && fs.realpathSync(candidate).startsWith(rootReal + path.sep);
+      return {
+        state,
+        mimeType: exists ? 'image/webp' : 'image/svg+xml',
+        width: 512,
+        height: 512,
+        url: `/api/agents/${encodeURIComponent(agent.id)}/avatar-frames/${state}`,
+      };
+    });
+    return {
+      agentId: agent.id,
+      modelId,
+      currentState: agent.status === 'executing' ? 'working' : agent.status === 'awaiting_auth' ? 'waiting' : 'idle',
+      frames,
+    };
+  });
+
+  app.get('/api/agents/:id/avatar-frames/:state', generalRateLimit, async (req, reply) => {
+    const { id, state } = req.params as { id: string; state: string };
+    const parsedState = AvatarStateFrameStateSchema.safeParse(state);
+    if (!parsedState.success) return reply.code(400).send({ error: 'Invalid avatar state' });
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const modelId = String(agent.icon || 'terminal-dev').replace(/[^a-z0-9_-]/gi, '');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    if (fs.existsSync(avatarAssetsRoot)) {
+      try {
+        const rootReal = fs.realpathSync(avatarAssetsRoot);
+        const target = path.resolve(rootReal, modelId, `${parsedState.data}.webp`);
+        const rel = path.relative(rootReal, target);
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(target)) {
+          const targetReal = fs.realpathSync(target);
+          if (targetReal.startsWith(rootReal + path.sep)) {
+            reply.header('Content-Type', 'image/webp');
+            return reply.send(fs.readFileSync(targetReal));
+          }
+        }
+      } catch {
+        // Fall through to SVG fallback
+      }
+    }
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="64" fill="#1a1b26"/><circle cx="256" cy="216" r="108" fill="#7aa2f7"/><text x="256" y="450" text-anchor="middle" fill="#c0caf5" font-family="sans-serif" font-size="36">${modelId} (${parsedState.data})</text></svg>`;
+    reply.header('Content-Type', 'image/svg+xml; charset=utf-8');
+    return reply.send(svg);
+  });
+
+  app.post('/api/sites', generalRateLimit, async (req, reply) => {
+    if (!sitesManager) return reply.code(503).send({ error: 'Sites manager unavailable' });
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { agentId?: string };
+      const record = sitesManager.publishSite(body.agentId || 'user', req.body);
+      return reply.code(201).send({ site: record });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+  app.get('/api/sites', generalRateLimit, async (req, reply) => {
+    if (!sitesManager) return reply.code(503).send({ error: 'Sites manager unavailable' });
+    return { sites: sitesManager.listSites() };
+  });
+  app.get('/api/sites/:slug', generalRateLimit, async (req, reply) => {
+    if (!sitesManager) return reply.code(503).send({ error: 'Sites manager unavailable' });
+    const site = sitesManager.getSite((req.params as { slug: string }).slug);
+    if (!site) return reply.code(404).send({ error: 'Site not found' });
+    return { site };
+  });
+  app.delete('/api/sites/:slug', generalRateLimit, async (req, reply) => {
+    if (!sitesManager) return reply.code(503).send({ error: 'Sites manager unavailable' });
+    const deleted = sitesManager.deleteSite((req.params as { slug: string }).slug);
+    return { deleted };
+  });
+
+  app.get('/api/agents/:id/memory-auto-capture/status', generalRateLimit, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id);
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    const settings = store.getGlobalSettings();
+    const enabled = settings.contextMemory?.autoCaptureMemories !== false;
+    return {
+      status: store.getMemoryAutoCaptureStatus(agent.id, enabled),
+      budget: store.getMemoryBudgetSummary(agent.id),
+    };
+  });
+
+  app.patch('/api/agents/:id/memory/:memoryId', generalRateLimit, async (req, reply) => {
+    const { id, memoryId } = req.params as { id: string; memoryId: string };
+    const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    if (typeof raw.tier === 'string') patch.tier = raw.tier;
+    if (typeof raw.pinned === 'boolean') patch.pinned = raw.pinned;
+    if (typeof raw.content === 'string') patch.content = raw.content;
+    if (typeof raw.category === 'string') patch.category = raw.category;
+    if (Object.keys(patch).length === 0) {
+      return reply.code(400).send({ error: 'No valid memory fields provided' });
+    }
+    const item = store.updateMemoryItem(id, memoryId, patch as { tier?: 'essential' | 'searchable' | 'core' | 'archive'; pinned?: boolean; content?: string; category?: string });
+    if (!item) return reply.code(404).send({ error: 'Memory item not found' });
+    return { ok: true, item };
+  });
+
+  app.get('/api/agents/:id/skill-revisions', generalRateLimit, async (req) => {
+    const { id } = req.params as { id: string };
+    const q = (req.query ?? {}) as { status?: string };
+    return { revisions: store.listSkillRevisions(id, q.status) };
+  });
+
+  app.post('/api/agents/:id/skill-revisions', generalRateLimit, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    if (typeof body.skillFilename !== 'string' || !body.skillFilename.trim()) {
+      return reply.code(400).send({ error: 'skillFilename is required' });
+    }
+    const revision = store.createSkillRevision({
+      agentId: id,
+      skillFilename: body.skillFilename.trim(),
+      skillName: typeof body.skillName === 'string' && body.skillName.trim() ? body.skillName.trim() : body.skillFilename.trim(),
+      stepIndex: typeof body.stepIndex === 'number' ? body.stepIndex : 0,
+      originalStepText: typeof body.originalStepText === 'string' ? body.originalStepText : '',
+      proposedStepText: typeof body.proposedStepText === 'string' ? body.proposedStepText : '',
+      reason: typeof body.reason === 'string' ? body.reason : 'Manual revision request',
+      triggerType: body.triggerType === 'tool_failure' ? 'tool_failure' : 'user_correction',
+    });
+    return reply.code(201).send({ revision });
+  });
+
+  app.post('/api/agents/:id/skill-revisions/:revId/approve', generalRateLimit, async (req, reply) => {
+    const { id, revId } = req.params as { id: string; revId: string };
+    const revision = store.getSkillRevision(revId);
+    if (!revision || revision.agentId !== id) return reply.code(404).send({ error: 'Skill revision not found' });
+    const updated = store.updateSkillRevisionStatus(revId, 'approved');
+    if (!updated) return reply.code(404).send({ error: 'Skill revision not found' });
+    return { ok: true, revision: updated };
+  });
+
+  app.post('/api/agents/:id/skill-revisions/:revId/dismiss', generalRateLimit, async (req, reply) => {
+    const { id, revId } = req.params as { id: string; revId: string };
+    const revision = store.getSkillRevision(revId);
+    if (!revision || revision.agentId !== id) return reply.code(404).send({ error: 'Skill revision not found' });
+    const updated = store.updateSkillRevisionStatus(revId, 'dismissed');
+    if (!updated) return reply.code(404).send({ error: 'Skill revision not found' });
+    return { ok: true, revision: updated };
+  });
+
+  app.get('/api/events/subscriptions', generalRateLimit, async (req) => {
+    const q = (req.query ?? {}) as { agentId?: string };
+    const subscriptions = eventWaitRegistry
+      ? eventWaitRegistry.list(q.agentId)
+      : store.listEventSubscriptions(q.agentId);
+    return { subscriptions };
+  });
+
+  app.delete('/api/events/subscriptions/:id', generalRateLimit, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    let cancelled = false;
+    if (eventWaitRegistry) cancelled = eventWaitRegistry.cancel(id);
+    const updated = store.updateEventSubscriptionStatus(id, 'cancelled');
+    cancelled = cancelled || Boolean(updated);
+    if (!cancelled) return reply.code(404).send({ error: 'Subscription not found' });
+    return { ok: true, cancelled: true };
+  });
+
+  // #129 Chat Bridges API + inbound webhook route
+  app.get('/api/bridges', generalRateLimit, async (req, reply) => {
+    if (!chatBridgeManager) return reply.code(503).send({ error: 'ChatBridgeManager unavailable' });
+    return { bridges: chatBridgeManager.listBridges() };
+  });
+  app.post('/api/bridges', generalRateLimit, async (req, reply) => {
+    if (!chatBridgeManager) return reply.code(503).send({ error: 'ChatBridgeManager unavailable' });
+    try {
+      const input = CreateChatBridgeInputSchema.parse(req.body ?? {});
+      const bridge = chatBridgeManager.createBridge(input);
+      store.upsertChatBridge(bridge);
+      return reply.code(201).send({ bridge });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+  app.patch('/api/bridges/:id', generalRateLimit, async (req, reply) => {
+    if (!chatBridgeManager) return reply.code(503).send({ error: 'ChatBridgeManager unavailable' });
+    try {
+      const patch = UpdateChatBridgeInputSchema.parse(req.body ?? {});
+      const bridge = chatBridgeManager.updateBridge((req.params as { id: string }).id, patch);
+      if (!bridge) return reply.code(404).send({ error: 'Bridge not found' });
+      store.upsertChatBridge(bridge);
+      return { bridge };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+  app.delete('/api/bridges/:id', generalRateLimit, async (req, reply) => {
+    if (!chatBridgeManager) return reply.code(503).send({ error: 'ChatBridgeManager unavailable' });
+    const id = (req.params as { id: string }).id;
+    const deleted = chatBridgeManager.deleteBridge(id);
+    store.deleteChatBridge(id);
+    if (!deleted) return reply.code(404).send({ error: 'Bridge not found' });
+    return { ok: true, deleted: true };
+  });
+  app.post('/api/bridges/:id/test', authRateLimit, async (req, reply) => {
+    if (!chatBridgeManager) return reply.code(503).send({ error: 'ChatBridgeManager unavailable' });
+    const bridge = chatBridgeManager.getBridge((req.params as { id: string }).id);
+    if (!bridge) return reply.code(404).send({ error: 'Bridge not found' });
+    const result = await chatBridgeManager.sendOutboundReply(bridge.id, 'Command Center bridge test');
+    return { ok: true, bridgeId: bridge.id, result };
+  });
+  app.post('/bridges/:platform/:bridgeId', authRateLimit, async (req, reply) => {
+    if (!chatBridgeManager) return reply.code(503).send({ error: 'ChatBridgeManager unavailable' });
+    const { platform, bridgeId } = req.params as { platform: string; bridgeId: string };
+    const bridge = chatBridgeManager.getBridge(bridgeId);
+    if (!bridge || bridge.platform !== platform) return reply.code(404).send({ error: 'Bridge not found' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const token =
+      (typeof req.headers['x-bridge-token'] === 'string' ? req.headers['x-bridge-token'] : '') ||
+      (typeof body.token === 'string' ? body.token : '');
+    if (!chatBridgeManager.verifyBridgeRequest(bridge, token)) {
+      return reply.code(401).send({ error: 'Unauthorized bridge request' });
+    }
+    const externalUserId = typeof body.userId === 'string' ? body.userId : 'external';
+    const text = typeof body.text === 'string' ? body.text : '';
+    const inbound = chatBridgeManager.handleInboundMessage({
+      bridgeId,
+      platform: bridge.platform,
+      externalUserId,
+      text,
+      rawPayload: body,
+    });
+    return { ok: inbound.accepted, command: inbound.command, initialTainted: true };
+  });
+
+  // #130 Workflows API
+  app.get('/api/workflows', generalRateLimit, async () => ({ workflows: store.listWorkflows() }));
+  app.post('/api/workflows', generalRateLimit, async (req, reply) => {
+    const now = new Date().toISOString();
+    const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const parsed = WorkflowDefinitionSchema.parse({
+      ...raw,
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `wf-${crypto.randomUUID().slice(0, 12)}`,
+      name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : 'Untitled Workflow',
+      createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now,
+      updatedAt: now,
+    });
+    const validation = workflowEngine?.registerWorkflow(parsed) ?? { valid: true, errors: [] };
+    if (!validation.valid) return reply.code(400).send({ error: 'Invalid workflow DAG', errors: validation.errors });
+    const saved = store.upsertWorkflow(parsed);
+    return reply.code(201).send({ workflow: saved });
+  });
+  app.patch('/api/workflows/:id', generalRateLimit, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const existing = store.getWorkflow(id);
+    if (!existing) return reply.code(404).send({ error: 'Workflow not found' });
+    const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const merged = WorkflowDefinitionSchema.parse({ ...existing, ...raw, id, updatedAt: new Date().toISOString() });
+    const validation = workflowEngine?.registerWorkflow(merged) ?? { valid: true, errors: [] };
+    if (!validation.valid) return reply.code(400).send({ error: 'Invalid workflow DAG', errors: validation.errors });
+    const saved = store.upsertWorkflow(merged);
+    return { workflow: saved };
+  });
+  app.delete('/api/workflows/:id', generalRateLimit, async (req, reply) => {
+    const deleted = store.deleteWorkflow((req.params as { id: string }).id);
+    if (!deleted) return reply.code(404).send({ error: 'Workflow not found' });
+    return { ok: true, deleted: true };
+  });
+  app.post('/api/workflows/:id/run', generalRateLimit, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!workflowEngine) return reply.code(503).send({ error: 'WorkflowEngine unavailable' });
+    const wf = store.getWorkflow(id);
+    if (!wf) return reply.code(404).send({ error: 'Workflow not found' });
+    workflowEngine.registerWorkflow(wf);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const run = await workflowEngine.startRun(id, 'manual', body);
+    store.upsertWorkflowRun(run);
+    return reply.code(202).send({ run });
+  });
+  app.get('/api/workflows/runs', generalRateLimit, async (req) => {
+    const q = (req.query ?? {}) as { workflowId?: string };
+    return { runs: store.listWorkflowRuns(q.workflowId?.trim() || undefined) };
+  });
+  app.get('/api/workflows/:id/runs', generalRateLimit, async (req) => {
+    const { id } = req.params as { id: string };
+    return { runs: store.listWorkflowRuns(id) };
+  });
+  app.post('/api/workflows/runs/:runId/approve', generalRateLimit, async (req, reply) => {
+    if (!workflowEngine) return reply.code(503).send({ error: 'WorkflowEngine unavailable' });
+    const runId = (req.params as { runId: string }).runId;
+    const run = await workflowEngine.approveWorkflowRun(runId);
+    if (!run) return reply.code(404).send({ error: 'Workflow run not found' });
+    store.upsertWorkflowRun(run);
+    return { run };
+  });
+  app.post('/api/workflows/runs/:runId/deny', generalRateLimit, async (req, reply) => {
+    if (!workflowEngine) return reply.code(503).send({ error: 'WorkflowEngine unavailable' });
+    const runId = (req.params as { runId: string }).runId;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { reason?: string; note?: string };
+    const run = await workflowEngine.denyWorkflowRun(runId, body.reason ?? body.note);
+    if (!run) return reply.code(404).send({ error: 'Workflow run not found' });
+    store.upsertWorkflowRun(run);
+    return { run };
+  });
+  app.post('/api/workflow-runs/:runId/approve', generalRateLimit, async (req, reply) => {
+    if (!workflowEngine) return reply.code(503).send({ error: 'WorkflowEngine unavailable' });
+    const runId = (req.params as { runId: string }).runId;
+    const run = await workflowEngine.approveWorkflowRun(runId);
+    if (!run) return reply.code(404).send({ error: 'Workflow run not found' });
+    store.upsertWorkflowRun(run);
+    return { run };
+  });
+  app.post('/api/workflow-runs/:runId/deny', generalRateLimit, async (req, reply) => {
+    if (!workflowEngine) return reply.code(503).send({ error: 'WorkflowEngine unavailable' });
+    const runId = (req.params as { runId: string }).runId;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { reason?: string };
+    const run = await workflowEngine.denyWorkflowRun(runId, body.reason);
+    if (!run) return reply.code(404).send({ error: 'Workflow run not found' });
+    store.upsertWorkflowRun(run);
+    return { run };
+  });
+
+  // #132 Voice API
+  app.get('/api/voice/status', generalRateLimit, async () => {
+    return localVoiceService
+      ? localVoiceService.probeStatus()
+      : { localWhisperAvailable: false, whisperPath: null, privacyStrictSafe: true };
+  });
+  app.post('/api/voice/transcribe', authRateLimit, async (req, reply) => {
+    if (!localVoiceService) return reply.code(503).send({ error: 'LocalVoiceService unavailable' });
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { audioBase64?: string; filename?: string; model?: string };
+    if (typeof body.audioBase64 !== 'string' || !body.audioBase64.trim()) {
+      return reply.code(400).send({ error: 'audioBase64 is required' });
+    }
+    const buf = Buffer.from(body.audioBase64, 'base64');
+    if (buf.length > MAX_VOICE_AUDIO_BYTES) {
+      return reply.code(413).send({ error: 'Audio exceeds 15 MB limit' });
+    }
+    try {
+      const result = await localVoiceService.transcribeLocalAudio(buf, body.filename ?? 'audio.webm', body.model ?? 'base');
+      return result;
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/agents/:id/export', generalRateLimit, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const agent = store.getAgent(id) ?? store.getAgentBySlug(id.toLowerCase());
+    if (!agent) return reply.code(404).send({ error: 'Agent not found' });
+    return {
+      format: 'command-center-agent-v1',
+      exportedAt: new Date().toISOString(),
+      slug: agent.slug,
+      name: agent.name,
+      division: agent.division,
+      role: agent.role,
+      icon: agent.icon,
+      avatarStateFrames: {
+        modelId: agent.icon,
+        states: [...AVATAR_STATES],
+      },
+      modelOverride: agent.modelOverride,
+      reasoningEffort: agent.reasoningEffort,
+      environmentMode: agent.environment?.mode ?? 'native',
+      soulMd: workspaces.readSoul(agent.workspacePath),
+      agentsMd: workspaces.readAgentsMd(agent.workspacePath),
+      memoryMd: workspaces.readMemoryMd(agent.workspacePath),
+      memories: store.listMemoryItems(agent.id).map((m) => ({
+        category: m.category,
+        content: m.content,
+        tier: m.tier,
+        pinned: m.pinned,
+      })),
+      allowedBuiltInTools: agent.toolPolicy?.allowedBuiltInTools ?? [],
+    };
   });
 }

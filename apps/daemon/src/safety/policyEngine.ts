@@ -154,6 +154,17 @@ export const DEFAULT_BUILTIN_TOOLS = [
   'agent_delete',
   'agent_import',
   'agent_export',
+  // Wave 10 tool parity
+  'routine_no_update',
+  'html_render',
+  'site_publish',
+  'site_list',
+  'site_get',
+  'site_delete',
+  'await_event',
+  'event_subscriptions_list',
+  'event_subscription_cancel',
+  'agent_usage_report',
 ];
 
 export const HOST_DESKTOP_TOOLS: ReadonlySet<string> = HOST_DESKTOP_TOOL_SET;

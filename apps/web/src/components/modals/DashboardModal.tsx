@@ -1,7 +1,8 @@
-import { useState } from 'react';
-import type { AgentRecord, DashboardRecord, DashboardWidgetInput } from '@command-center/shared';
-import { LayoutDashboard, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import type { AgentRecord, DashboardRecord, DashboardWidgetInput, PublishedSiteRecord } from '@command-center/shared';
+import { Globe, LayoutDashboard, Plus, X } from 'lucide-react';
 import { api } from '../../lib/api.js';
+import { PublishedSitesPanel } from './PublishedSitesPanel.js';
 
 interface DashboardModalProps {
   open: boolean;
@@ -67,6 +68,17 @@ export function DashboardModal({ open, agents, onClose, onCreated }: DashboardMo
   const [template, setTemplate] = useState<TemplateId>('ops_kpi');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sites, setSites] = useState<PublishedSiteRecord[]>([]);
+
+  useEffect(() => {
+    if (!open) return;
+    void api
+      .listSites()
+      .then((list) => setSites(list))
+      .catch(() => {
+        // Sites endpoint optional until wired
+      });
+  }, [open]);
 
   if (!open) return null;
 
@@ -194,6 +206,40 @@ export function DashboardModal({ open, agents, onClose, onCreated }: DashboardMo
                 <option value="blank">Blank Canvas</option>
               </select>
             </label>
+          </div>
+
+          <button
+            type="button"
+            data-testid="dashboard-add-usage-widget-btn"
+            onClick={() => {
+              setTemplate('blank');
+              setTitle((prev) => prev.trim() || 'Usage & Spend');
+              setDescription((prev) => prev.trim() || 'Live token & USD usage tracking');
+            }}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer hover:brightness-115"
+            style={{
+              backgroundColor: 'var(--status-success-bg)',
+              borderColor: 'var(--status-success-muted)',
+              color: 'var(--status-success)',
+            }}
+          >
+            <Plus className="w-3.5 h-3.5" />
+            + USAGE &amp; SPEND WIDGET
+          </button>
+
+          <div
+            className="pt-3 border-t space-y-2"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="flex items-center gap-1.5 font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--accent-primary)' }}>
+              <Globe className="w-3 h-3" />
+              PUBLISHED SITES
+            </div>
+            <PublishedSitesPanel
+              sites={sites}
+              agents={agents}
+              onSitesChange={setSites}
+            />
           </div>
 
           <div className="pt-2 flex justify-end gap-2 border-t" style={{ borderColor: 'var(--border-subtle)' }}>

@@ -185,6 +185,8 @@ export function ProvidersModal({
   const [busyFamily, setBusyFamily] = useState<string | null>(null);
   const [opencodeBusy, setOpencodeBusy] = useState(false);
   const [opencodeApiKeyDraft, setOpencodeApiKeyDraft] = useState('');
+  const [opencodeCliBusy, setOpencodeCliBusy] = useState(false);
+  const [opencodeCliCommandDraft, setOpencodeCliCommandDraft] = useState('opencode');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -509,7 +511,7 @@ export function ProvidersModal({
       const existing = providers.find((p) => p.kind === 'opencode');
       if (!existing) {
         await api.createProvider({
-          name: 'OpenCode (Free Tier)',
+          name: 'OpenCode Zen (API)',
           kind: 'opencode',
           config: {
             model: 'opencode/big-pickle',
@@ -520,13 +522,43 @@ export function ProvidersModal({
           enabled: true,
         });
       }
-      setNotice('OpenCode (Free Tier) enabled with zero-key default models.');
+      setNotice('OpenCode Zen API enabled with zero-key default models.');
       await onRefresh();
       await loadCatalog();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setOpencodeBusy(false);
+    }
+  };
+
+  const handleEnableOpenCodeCli = async () => {
+    if (opencodeCliBusy) return;
+    setOpencodeCliBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const existing = providers.find((p) => p.kind === 'opencode_cli');
+      if (!existing) {
+        await api.createProvider({
+          name: 'OpenCode CLI',
+          kind: 'opencode_cli',
+          config: {
+            command: opencodeCliCommandDraft.trim() || 'opencode',
+            model: '',
+            args: [],
+          },
+          maxSlots: 2,
+          enabled: true,
+        });
+      }
+      setNotice('OpenCode CLI provider enabled.');
+      await onRefresh();
+      await loadCatalog();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpencodeCliBusy(false);
     }
   };
 
@@ -991,8 +1023,10 @@ export function ProvidersModal({
             <>
               {(() => {
                 const openCodeProv = providers.find((p) => p.kind === 'opencode') ?? null;
+                const openCodeCliProv = providers.find((p) => p.kind === 'opencode_cli') ?? null;
                 const openCodeIsConnected = openCodeProv?.healthStatus === 'healthy';
                 const openCodeBadge = statusBadgeMeta(openCodeProv?.healthStatus ?? 'not_configured');
+                const openCodeCliBadge = statusBadgeMeta(openCodeCliProv?.healthStatus ?? 'not_configured');
                 return (
                   <div
                     data-testid="opencode-free-tier-card"
@@ -1006,7 +1040,7 @@ export function ProvidersModal({
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                            OpenCode (Free Tier)
+                            OpenCode Zen API &amp; OpenCode CLI
                           </span>
                           <span
                             className="px-1.5 py-0.5 border rounded font-mono-tech text-[8.5px] font-semibold"
@@ -1017,10 +1051,9 @@ export function ProvidersModal({
                             }}
                           >
                             FREE
-                          </span>
-                        </div>
+                          </span></div>
                         <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          Zero-key setup by default — free-tier coding &amp; reasoning models with optional API key override.
+                          Zero-key Zen API models or local OpenCode CLI provider.
                         </div>
                       </div>
                       <span
@@ -1049,7 +1082,7 @@ export function ProvidersModal({
                         }}
                       >
                         <Plus className="w-3 h-3" />
-                        {openCodeProv ? 'RECHECK FREE TIER' : 'ENABLE ZERO-KEY FREE TIER'}
+                        {openCodeProv ? 'RECHECK ZEN API' : 'ENABLE ZEN API'}
                       </button>
                       {openCodeProv && (
                         <>
@@ -1072,6 +1105,64 @@ export function ProvidersModal({
                           </button>
                         </>
                       )}
+                    </div>
+
+                    {/* OpenCode CLI Provider Row */}
+                    <div
+                      data-testid="opencode-cli-row"
+                      className="pt-2 border-t flex flex-wrap items-center justify-between gap-2"
+                      style={{ borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono-tech text-[10px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          OpenCode CLI
+                        </span>
+                        <input
+                          value={opencodeCliCommandDraft}
+                          onChange={(e) => setOpencodeCliCommandDraft(e.target.value)}
+                          placeholder="opencode"
+                          aria-label="OpenCode CLI command"
+                          className="w-24 px-1.5 py-0.5 border font-mono-tech text-[10px] outline-none"
+                          style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
+                        />
+                        <span
+                          className="px-1.5 py-0.5 border font-mono-tech text-[8.5px]"
+                          style={{
+                            borderColor: openCodeCliBadge.border,
+                            color: openCodeCliBadge.color,
+                          }}
+                        >
+                          {openCodeCliProv ? openCodeCliBadge.label : 'OFF'}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="opencode-enable-cli-btn"
+                          disabled={opencodeCliBusy}
+                          onClick={() => void handleEnableOpenCodeCli()}
+                          className="inline-flex items-center gap-1 px-2 py-1 border control-radius font-mono-tech text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                          style={{
+                            backgroundColor: 'var(--accent-bg)',
+                            borderColor: 'var(--accent-primary)',
+                            color: 'var(--accent-primary)',
+                          }}
+                        >
+                          <Plus className="w-3 h-3" />
+                          {openCodeCliProv ? 'RECHECK CLI' : 'ENABLE CLI'}
+                        </button>
+                        {openCodeCliProv && (
+                          <button
+                            type="button"
+                            onClick={() => void handleTest(openCodeCliProv.id)}
+                            disabled={testingId === openCodeCliProv.id}
+                            className="px-2 py-1 border control-radius font-mono-tech text-[10px] cursor-pointer disabled:opacity-40"
+                            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                          >
+                            {testingId === openCodeCliProv.id ? 'TESTING...' : 'TEST'}
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>

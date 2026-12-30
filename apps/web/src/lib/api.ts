@@ -3,6 +3,7 @@ import type {
   AgentCompactionStatus,
   AgentMcpBindingRecord,
   AgentRecord,
+  AgentAvatarFramesResponse,
   ApprovalGrantRecord,
   ApprovalRecord,
   AuditLogRecord,
@@ -14,8 +15,10 @@ import type {
   BuiltInToolMetadata,
   ChangelogEntry,
   ChannelWithMembers,
+  ChatBridgeRecord,
   CloudflareTunnelStatus,
   ComposioBrowserAuthSession,
+  ComposioCatalogResponse,
   ComposioConnectedAccountRecord,
   ComposioConnectLinkResult,
   ComposioSessionResult,
@@ -27,6 +30,7 @@ import type {
   CreateApprovalGrantInput,
   CreateBrowserProfileInput,
   CreateChannelInput,
+  CreateChatBridgeInput,
   CreateDashboardInput,
   CreateFeedbackReportInput,
   CreateMcpServerInput,
@@ -46,6 +50,7 @@ import type {
   ContainerEngineHealthStatus,
   EnvActivityItem,
   EnvironmentFileEntry,
+  EventSubscriptionRecord,
   FeedbackKind,
   FeedbackReportRecord,
   FeedbackStatus,
@@ -57,7 +62,10 @@ import type {
   JobRecord,
   MarkFeedbackCompletionSeenInput,
   McpServerRecord,
+  MemoryAutoCaptureStatus,
+  MemoryBudgetSummary,
   MemoryItem,
+  MemoryTier,
   MessageActivityStep,
   MessageAttachmentRecord,
   MessageRecord,
@@ -77,6 +85,8 @@ import type {
   ProviderFamilyCatalogItem,
   ProviderRecord,
   ProviderTelemetry,
+  PublishedSiteRecord,
+  PublishSiteInput,
   QueuedMessageMode,
   QueuedMessageRecord,
   RemoteAccessSettings,
@@ -86,6 +96,7 @@ import type {
   SharedRowRecord,
   SharedTableRecord,
   SkillFile,
+  SkillRevisionRecord,
   SseEvent,
   StartCloudflareTunnelInput,
   StartTeachInput,
@@ -105,6 +116,7 @@ import type {
   TelemetrySnapshot,
   TerminalSessionState,
   UpdateAgentInput,
+  UpdateChatBridgeInput,
   UpdateDashboardInput,
   UpdateFeedbackReportInput,
   UpdateMcpServerInput,
@@ -120,8 +132,13 @@ import type {
   UploadAttachmentInput,
   UpsertAgentMcpBindingInput,
   UpsertSharedRowInput,
+  UsageSpendReport,
   VaultHandleRecord,
+  VoiceStatus,
+  VoiceTranscribeResponse,
   WebhookRecord,
+  WorkflowDefinition,
+  WorkflowRunRecord,
 } from '@command-center/shared';
 
 const AUTH_TOKEN_STORAGE_KEY = 'cc_auth_token';
@@ -453,6 +470,129 @@ export const api = {
     apiFetch<{ ok: boolean }>(`/api/auth/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getTelemetry: () => apiFetch<TelemetrySnapshot>('/api/telemetry'),
   getChangelog: () => apiFetch<{ version: string; entries: ChangelogEntry[] }>('/api/changelog'),
+
+  // ── Wave 10: Memory Auto-Capture & Tiers (#135, #138) ───────────────────
+  getMemoryAutoCaptureStatus: (agentId: string) =>
+    apiFetch<{ status: MemoryAutoCaptureStatus; budget?: MemoryBudgetSummary }>(
+      `/api/agents/${encodeURIComponent(agentId)}/memory-auto-capture/status`,
+    ),
+  updateMemoryTier: (agentId: string, memoryId: string, tier: MemoryTier) =>
+    apiFetch<{ ok?: boolean; item?: MemoryItem }>(
+      `/api/agents/${encodeURIComponent(agentId)}/memory/${encodeURIComponent(memoryId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ tier }),
+      },
+    ),
+  // ── Wave 10: Skill Auto-Revisions (#137) ────────────────────────────────
+  listSkillRevisions: (agentId: string, status?: 'pending' | 'approved' | 'dismissed') => {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+    return apiFetch<{ revisions: SkillRevisionRecord[] }>(
+      `/api/agents/${encodeURIComponent(agentId)}/skill-revisions${qs}`,
+    ).then((r) => r.revisions);
+  },
+  approveSkillRevision: (agentId: string, revisionId: string) =>
+    apiFetch<{ ok?: boolean; revision?: SkillRevisionRecord }>(
+      `/api/agents/${encodeURIComponent(agentId)}/skill-revisions/${encodeURIComponent(revisionId)}/approve`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  dismissSkillRevision: (agentId: string, revisionId: string) =>
+    apiFetch<{ ok?: boolean; revision?: SkillRevisionRecord }>(
+      `/api/agents/${encodeURIComponent(agentId)}/skill-revisions/${encodeURIComponent(revisionId)}/dismiss`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  // ── Wave 10: Published Static Sites (#140) ──────────────────────────────
+  listSites: () =>
+    apiFetch<{ sites: PublishedSiteRecord[] }>('/api/sites').then((r) => r.sites),
+  publishSite: (input: PublishSiteInput & { agentId?: string }) =>
+    apiFetch<{ site: PublishedSiteRecord }>('/api/sites', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.site),
+  deleteSite: (slug: string) =>
+    apiFetch<{ ok: boolean }>(`/api/sites/${encodeURIComponent(slug)}`, { method: 'DELETE' }),
+  // ── Wave 10: Event Subscriptions (#142) ─────────────────────────────────
+  listEventSubscriptions: (agentId?: string) =>
+    apiFetch<{ subscriptions: EventSubscriptionRecord[] }>(
+      agentId ? `/api/events/subscriptions?agentId=${encodeURIComponent(agentId)}` : '/api/events/subscriptions',
+    ).then((r) => r.subscriptions),
+  deleteEventSubscription: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/events/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  // ── Wave 10: Usage & Spend Report (#143) ────────────────────────────────
+  getUsageSpendReport: (range: '24h' | '7d' | '30d' | 'all' = '7d') =>
+    apiFetch<UsageSpendReport>(`/api/analytics/usage-report?range=${encodeURIComponent(range)}`),
+  // ── Wave 10: Composio Catalog (#145) ────────────────────────────────────
+  getComposioCatalog: (opts?: { category?: string; search?: string }) => {
+    const qs = new URLSearchParams();
+    if (opts?.category) qs.set('category', opts.category);
+    if (opts?.search) qs.set('search', opts.search);
+    const q = qs.toString();
+    return apiFetch<ComposioCatalogResponse>(`/api/composio/catalog${q ? `?${q}` : ''}`);
+  },
+  // ── Wave 10: Avatar Frames (#146) ───────────────────────────────────────
+  getAgentAvatarFrames: (agentId: string) =>
+    apiFetch<AgentAvatarFramesResponse>(`/api/agents/${encodeURIComponent(agentId)}/avatar-frames`),
+  // ── Wave 10: Chat Bridges (#129) ────────────────────────────────────────
+  listBridges: () =>
+    apiFetch<{ bridges: ChatBridgeRecord[] }>('/api/bridges').then((r) => r.bridges),
+  createBridge: (input: CreateChatBridgeInput) =>
+    apiFetch<{ bridge: ChatBridgeRecord }>('/api/bridges', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.bridge),
+  updateBridge: (id: string, patch: UpdateChatBridgeInput) =>
+    apiFetch<{ bridge: ChatBridgeRecord }>(`/api/bridges/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.bridge),
+  deleteBridge: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/bridges/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testBridge: (id: string) =>
+    apiFetch<{ ok: boolean; detail?: string }>(`/api/bridges/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  // ── Wave 10: Workflow Canvas (#130) ─────────────────────────────────────
+  listWorkflows: () =>
+    apiFetch<{ workflows: WorkflowDefinition[] }>('/api/workflows').then((r) => r.workflows),
+  createWorkflow: (input: Partial<WorkflowDefinition> & { name: string }) =>
+    apiFetch<{ workflow: WorkflowDefinition }>('/api/workflows', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.workflow),
+  updateWorkflow: (id: string, patch: Partial<WorkflowDefinition>) =>
+    apiFetch<{ workflow: WorkflowDefinition }>(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }).then((r) => r.workflow),
+  deleteWorkflow: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  runWorkflow: (id: string) =>
+    apiFetch<{ run: WorkflowRunRecord }>(`/api/workflows/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }).then((r) => r.run),
+  listWorkflowRuns: (workflowId?: string) =>
+    apiFetch<{ runs: WorkflowRunRecord[] }>(
+      workflowId ? `/api/workflows/runs?workflowId=${encodeURIComponent(workflowId)}` : '/api/workflows/runs',
+    ).then((r) => r.runs),
+  approveWorkflowRun: (runId: string, note?: string) =>
+    apiFetch<{ run: WorkflowRunRecord }>(`/api/workflows/runs/${encodeURIComponent(runId)}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(note ? { note } : {}),
+    }).then((r) => r.run),
+  denyWorkflowRun: (runId: string, note?: string) =>
+    apiFetch<{ run: WorkflowRunRecord }>(`/api/workflows/runs/${encodeURIComponent(runId)}/deny`, {
+      method: 'POST',
+      body: JSON.stringify(note ? { note } : {}),
+    }).then((r) => r.run),
+  // ── Wave 10: Local Voice (#132) ─────────────────────────────────────────
+  getVoiceStatus: () => apiFetch<VoiceStatus>('/api/voice/status'),
+  transcribeVoiceAudio: (audioBase64: string, mimeType: string) =>
+    apiFetch<VoiceTranscribeResponse>('/api/voice/transcribe', {
+      method: 'POST',
+      body: JSON.stringify({ audioBase64, mimeType }),
+    }),
 
   listProviders: () => apiFetch<{ providers: ProviderRecord[] }>('/api/providers').then((r) => r.providers),
   getProviderCatalog: () =>
@@ -1517,6 +1657,10 @@ const SSE_EVENT_TYPE_MAP: Record<SseEvent['type'], true> = {
   agent_inbox_updated: true,
   agent_message_delivery: true,
   skill_proposed: true,
+  memory_auto_captured: true,
+  skill_revision_proposed: true,
+  bridge_status_updated: true,
+  workflow_run_updated: true,
   error: true,
 };
 

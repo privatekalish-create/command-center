@@ -51,7 +51,9 @@ export interface ParsedExternalAgentDefinition {
   warnings: string[];
 }
 
-const BUILTIN_TOOL_NAMES = new Set<string>(BUILTIN_TOOL_CATALOG.map((t) => t.name));
+function getBuiltinToolNames(): Set<string> {
+  return new Set<string>(BUILTIN_TOOL_CATALOG.map((t) => t.name));
+}
 
 const EXTERNAL_TOOL_ALIASES: Record<string, string[]> = {
   shell: ['terminal_exec'],
@@ -208,7 +210,7 @@ function mapExternalTools(
       );
       continue;
     }
-    if (BUILTIN_TOOL_NAMES.has(norm)) {
+    if (getBuiltinToolNames().has(norm)) {
       mapped.add(norm);
       continue;
     }

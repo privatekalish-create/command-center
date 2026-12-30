@@ -7,9 +7,14 @@ import fastifyStatic from '@fastify/static';
 import websocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { RoutineScheduler } from './automation/routineScheduler.js';
+import { EventWaitRegistry } from './automation/eventWaitRegistry.js';
 import { registerWebhookRoutes } from './automation/webhookRouter.js';
 import { BrowserManager } from './browser/browserManager.js';
 import { TeachRecorder } from './browser/teachRecorder.js';
+import { ChatBridgeManager } from './bridges/chatBridgeManager.js';
+import { registerSiteRoutes, SitesManager } from './routes/sites.js';
+import { LocalVoiceService } from './voice/localVoiceService.js';
+import { WorkflowEngine } from './workflows/workflowEngine.js';
 import { loadConfig, resolveRepoRoot, type DaemonConfig } from './config/config.js';
 export { loadConfig } from './config/config.js';
 export { SESSION_COOKIE_NAME, deriveSessionCookieValue } from './routes/remoteAuth.js';
@@ -73,6 +78,11 @@ export interface DaemonAppHandle {
   teachRecorder: TeachRecorder;
   routineScheduler: RoutineScheduler;
   cloudflareTunnel: CloudflareTunnelController;
+  eventWaitRegistry: EventWaitRegistry;
+  chatBridgeManager: ChatBridgeManager;
+  workflowEngine: WorkflowEngine;
+  localVoiceService: LocalVoiceService;
+  sitesManager: SitesManager;
   url: string;
   dataDir: string;
   close: () => Promise<void>;
@@ -216,6 +226,29 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
   const routineScheduler = new RoutineScheduler(store, orchestrator, eventBus);
   toolRegistry.setRoutineScheduler(routineScheduler);
   toolRegistry.setTeachRecorder(teachRecorder);
+  const eventWaitRegistry = new EventWaitRegistry({
+    store,
+    onWake: (sub, payload) => {
+      const channel = sub.channelId ? store.getChannel(sub.channelId) : null;
+      if (channel) {
+        orchestrator.startAutomatedTurn({
+          channelId: channel.id,
+          agentId: sub.agentId,
+          promptMd: `${sub.resumePrompt}\n\nEvent payload:\n${JSON.stringify(payload).slice(0, 8000)}`,
+          triggerType: 'webhook',
+          quietExitEnabled: false,
+          initialTainted: true,
+          routineName: `Event: ${sub.eventType}:${sub.matchKey}`,
+        });
+      }
+    },
+  });
+  const chatBridgeManager = new ChatBridgeManager(store, vaultService, eventBus);
+  const workflowEngine = new WorkflowEngine(store, eventBus);
+  const localVoiceService = new LocalVoiceService();
+  const sitesManager = new SitesManager(config.dataDir, `http://127.0.0.1:${config.port}`);
+  toolRegistry.setSitesManager(sitesManager);
+  toolRegistry.setEventWaitRegistry(eventWaitRegistry);
 
   let boundPort = config.port;
   const cloudflareTunnel = new CloudflareTunnelController({
@@ -283,9 +316,15 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     teachRecorder,
     routineScheduler,
     cloudflareTunnel,
+    eventWaitRegistry,
+    chatBridgeManager,
+    workflowEngine,
+    localVoiceService,
+    sitesManager,
   });
+  registerSiteRoutes(app, sitesManager);
   registerWsRoutes(app, { config, browserManager, store, environmentRuntime, desktopRuntime, eventBus });
-  registerWebhookRoutes(app, { store, orchestrator });
+  registerWebhookRoutes(app, { store, orchestrator, eventWaitRegistry, workflowEngine });
 
   const webDist = options?.webDistDir ?? path.join(resolveRepoRoot(), 'apps', 'web', 'dist');
   const shouldServeWeb = options?.serveWeb !== false && fs.existsSync(path.join(webDist, 'index.html'));
@@ -333,6 +372,8 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     environmentRuntime.dispose();
     await browserManager.dispose();
     composioService.dispose();
+    eventWaitRegistry.dispose();
+    chatBridgeManager.dispose();
     await mcpHub.dispose();
     cliUpdateChecker.dispose();
     cliInstallManager.dispose();
@@ -384,6 +425,11 @@ export async function createDaemonApp(options?: CreateDaemonOptions): Promise<Da
     teachRecorder,
     routineScheduler,
     cloudflareTunnel,
+    eventWaitRegistry,
+    chatBridgeManager,
+    workflowEngine,
+    localVoiceService,
+    sitesManager,
     url: address,
     dataDir: config.dataDir,
     close,

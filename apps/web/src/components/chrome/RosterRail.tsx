@@ -17,6 +17,7 @@ import {
   Clock,
   FileUp,
   FolderOpen,
+  GitBranch,
   Hash,
   KeyRound,
   LayoutDashboard,
@@ -147,6 +148,7 @@ interface RosterRailProps {
   onOpenTables?: () => void;
   onOpenTelemetry?: () => void;
   onOpenFeedback?: () => void;
+  onOpenWorkflows?: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onCloseMobileDrawer?: () => void;
@@ -192,6 +194,7 @@ export const RosterRail = memo(function RosterRail({
   onOpenTables,
   onOpenTelemetry,
   onOpenFeedback,
+  onOpenWorkflows,
   mobileOpen,
   onCloseMobile,
   onCloseMobileDrawer,
@@ -427,6 +430,7 @@ export const RosterRail = memo(function RosterRail({
   };
 
   const toolItems = [
+    { id: 'workflows', label: 'Workflows', icon: <GitBranch className="w-3.5 h-3.5" />, badge: null, onClick: onOpenWorkflows },
     { id: 'automation', label: 'Automations', icon: <Clock className="w-3.5 h-3.5" />, badge: scheduledRoutines > 0 ? scheduledRoutines : null, onClick: onOpenAutomation },
     { id: 'vault', label: 'Vault', icon: <KeyRound className="w-3.5 h-3.5" />, badge: null, onClick: onOpenVault },
     { id: 'mcp', label: 'MCP Hub', icon: <Plug className="w-3.5 h-3.5" />, badge: null, onClick: onOpenMcpHub },
@@ -622,6 +626,19 @@ export const RosterRail = memo(function RosterRail({
       <div className="w-6 h-px my-0.5" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
       <div className="flex flex-col items-center gap-1">
+        {onOpenWorkflows && (
+          <button
+            type="button"
+            data-testid="roster-workflows-btn"
+            onClick={onOpenWorkflows}
+            title="Workflows"
+            aria-label="Open workflows"
+            className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer cc-hover-surface"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <GitBranch className="w-4 h-4" />
+          </button>
+        )}
         {onOpenProviders && (
           <button
             type="button"

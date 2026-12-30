@@ -5,6 +5,8 @@ import {
   type AgentRecord,
   type ComposioBrowserAuthSession,
   type ComposioConnectedAccountRecord,
+  type ComposioCatalogItem,
+  type ComposioCatalogResponse,
   type ComposioConnectLinkResult,
   type ComposioSessionResult,
   type ComposioSettings,
@@ -1057,5 +1059,142 @@ export class ComposioService {
       };
     }
     return { allowed: true, toolkitSlug };
+  }
+
+  private classifyToolkitCategory(slug: string, rawCategory?: string): string {
+    const s = `${slug} ${rawCategory ?? ''}`.toLowerCase();
+    if (/(slack|discord|telegram|whatsapp|twilio|teams|zoom)/.test(s)) return 'Communication';
+    if (/(gmail|outlook|calendar|email|mail)/.test(s)) return 'Calendar & Email';
+    if (/(drive|dropbox|box|onedrive|storage|file|s3|notion)/.test(s)) return 'Files & Storage';
+    if (/(github|gitlab|bitbucket|jira|linear|vercel|netlify|sentry|engineering|dev|code)/.test(s)) return 'Engineering & Dev';
+    if (/(hubspot|salesforce|pipedrive|crm|sales|intercom|zendesk)/.test(s)) return 'CRM & Sales';
+    if (/(twitter|linkedin|facebook|instagram|marketing|mailchimp|buffer|social)/.test(s)) return 'Social & Marketing';
+    if (/(openai|anthropic|gemini|ai|data|snowflake|bigquery|sql|analytics)/.test(s)) return 'AI & Data';
+    if (/(notion|asana|trello|monday|productivity|todo|task|sheets|docs)/.test(s)) return 'Productivity';
+    return 'Other';
+  }
+
+  async getCatalog(opts?: {
+    category?: string;
+    q?: string;
+    status?: 'connected' | 'enabled' | 'available';
+  }): Promise<ComposioCatalogResponse> {
+    const configured = Boolean(this.resolveApiKey());
+    const settings = this.getSettings();
+    const enabledSet = new Set(normalizeSlugList(settings.enabledToolkits));
+    const accountCounts = new Map<string, number>();
+    for (const acc of this.cachedAccounts) {
+      if (acc.status.toUpperCase() !== 'ACTIVE') continue;
+      const slug = (acc.toolkitSlug || '').toLowerCase();
+      if (slug) accountCounts.set(slug, (accountCounts.get(slug) ?? 0) + 1);
+    }
+
+    const rawItems: Array<{
+      slug: string;
+      name: string;
+      description: string;
+      category?: string;
+      logoUrl?: string | null;
+      toolCount?: number;
+    }> = [];
+
+    if (configured) {
+      try {
+        const toolkits = await this.listToolkits({ limit: 200 });
+        for (const tk of toolkits) {
+          rawItems.push({
+            slug: tk.slug,
+            name: tk.name,
+            description: tk.description ?? '',
+            category: tk.categories?.join(' '),
+            logoUrl: tk.logo ?? null,
+            toolCount: 0,
+          });
+        }
+      } catch {
+        // Fall through to curated fallback catalog
+      }
+    }
+
+    if (rawItems.length === 0) {
+      const fallback: Array<[string, string, string, string, number]> = [
+        ['slack', 'Slack', 'Send messages and manage channels in Slack', 'Communication', 24],
+        ['discord', 'Discord', 'Post updates and interact with Discord channels', 'Communication', 18],
+        ['telegram', 'Telegram', 'Send and receive Telegram bot messages', 'Communication', 12],
+        ['gmail', 'Gmail', 'Search, draft, and send Gmail emails', 'Calendar & Email', 20],
+        ['googlecalendar', 'Google Calendar', 'Inspect and schedule calendar events', 'Calendar & Email', 14],
+        ['github', 'GitHub', 'Inspect repositories, issues, and pull requests', 'Engineering & Dev', 32],
+        ['jira', 'Jira', 'Track issues, sprints, and project boards', 'Engineering & Dev', 22],
+        ['linear', 'Linear', 'Manage Linear issues and cycles', 'Engineering & Dev', 16],
+        ['notion', 'Notion', 'Query and create Notion workspace pages and databases', 'Productivity', 19],
+        ['googledrive', 'Google Drive', 'Browse and upload files in Google Drive', 'Files & Storage', 15],
+        ['dropbox', 'Dropbox', 'Access and manage Dropbox files', 'Files & Storage', 13],
+        ['hubspot', 'HubSpot', 'Manage CRM contacts, deals, and pipelines', 'CRM & Sales', 28],
+        ['salesforce', 'Salesforce', 'Query and update Salesforce CRM records', 'CRM & Sales', 25],
+        ['twitter', 'X (Twitter)', 'Publish and monitor X posts', 'Social & Marketing', 11],
+      ];
+      for (const [slug, name, description, category, toolCount] of fallback) {
+        rawItems.push({ slug, name, description, category, logoUrl: null, toolCount });
+      }
+    }
+
+    const allCategories = [
+      'Communication',
+      'Productivity',
+      'Engineering & Dev',
+      'CRM & Sales',
+      'Files & Storage',
+      'Calendar & Email',
+      'Social & Marketing',
+      'AI & Data',
+      'Other',
+    ];
+
+    let items: ComposioCatalogItem[] = rawItems.map((raw) => {
+      const slug = raw.slug.toLowerCase();
+      const connectedAccounts = accountCounts.get(slug) ?? 0;
+      const installState: ComposioCatalogItem['installState'] =
+        connectedAccounts > 0 ? 'connected' : enabledSet.has(slug) ? 'enabled' : 'available';
+      return {
+        slug,
+        name: raw.name,
+        description: raw.description,
+        category: this.classifyToolkitCategory(slug, raw.category),
+        logoUrl: raw.logoUrl ?? null,
+        installState,
+        connectedAccountCount: connectedAccounts,
+        toolCount: raw.toolCount ?? 0,
+      };
+    });
+
+    // Deduplicate by slug
+    const dedup = new Map<string, ComposioCatalogItem>();
+    for (const it of items) dedup.set(it.slug, it);
+    items = Array.from(dedup.values());
+
+    if (opts?.category) {
+      const cat = opts.category.trim().toLowerCase();
+      items = items.filter((i) => i.category.toLowerCase() === cat);
+    }
+    if (opts?.q) {
+      const q = opts.q.trim().toLowerCase();
+      items = items.filter(
+        (i) =>
+          i.slug.includes(q) ||
+          i.name.toLowerCase().includes(q) ||
+          i.description.toLowerCase().includes(q),
+      );
+    }
+    if (opts?.status) {
+      items = items.filter((i) => i.installState === opts.status);
+    }
+
+    return {
+      categories: allCategories,
+      items,
+      total: items.length,
+      connectedCount: items.filter((i) => i.installState === 'connected').length,
+      configured,
+    };
   }
 }

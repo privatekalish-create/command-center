@@ -58,6 +58,7 @@ export const ProviderKindSchema = z.enum([
   'fireworks_api',
   'openrouter_api',
   'opencode',
+  'opencode_cli',
   'openai_compat',
 ]);
 export type ProviderKind = z.infer<typeof ProviderKindSchema>;
@@ -305,6 +306,13 @@ export const OpenCodeApiConfigSchema = z.object({
 });
 export type OpenCodeApiConfig = z.infer<typeof OpenCodeApiConfigSchema>;
 
+export const OpenCodeCliConfigSchema = z.object({
+  command: z.string().min(1).default('opencode'),
+  model: z.string().default(''),
+  args: z.array(z.string()).default([]),
+});
+export type OpenCodeCliConfig = z.infer<typeof OpenCodeCliConfigSchema>;
+
 export const ProviderConfigSchema = z.union([
   GoogleAcpConfigSchema,
   OpenAICompatConfigSchema,
@@ -318,6 +326,7 @@ export const ProviderConfigSchema = z.union([
   FireworksApiConfigSchema,
   OpenRouterApiConfigSchema,
   OpenCodeApiConfigSchema,
+  OpenCodeCliConfigSchema,
 ]);
 export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
 
@@ -913,8 +922,34 @@ export interface ImportAgentReport {
 // Soul, Memory, Skills & Workspace
 // ============================================================================
 
-export const MemoryTierSchema = z.enum(['core', 'archive']);
+export const MemoryTierSchema = z.enum(['essential', 'searchable', 'core', 'archive']);
 export type MemoryTier = z.infer<typeof MemoryTierSchema>;
+
+export type NormalizedMemoryTier = 'essential' | 'searchable';
+export function normalizeMemoryTier(tier: MemoryTier | string): NormalizedMemoryTier {
+  if (tier === 'core' || tier === 'essential') return 'essential';
+  return 'searchable';
+}
+
+export const MemoryAutoCaptureStatusSchema = z.object({
+  enabled: z.boolean(),
+  runCount: z.number().int().min(0),
+  capturedCount: z.number().int().min(0),
+  lastRunAt: z.string().nullable(),
+  lastCapturedAt: z.string().nullable(),
+  lastStatus: z.enum(['captured', 'skipped', 'no_candidates', 'disabled', 'never']),
+  lastSkipReason: z.string().nullable().optional(),
+  lastCapturedIds: z.array(z.string()),
+});
+export type MemoryAutoCaptureStatus = z.infer<typeof MemoryAutoCaptureStatusSchema>;
+
+export const MemoryBudgetSummarySchema = z.object({
+  essentialBytesUsed: z.number().int().min(0),
+  essentialBudgetBytes: z.number().int().min(0),
+  essentialCount: z.number().int().min(0),
+  searchableCount: z.number().int().min(0),
+});
+export type MemoryBudgetSummary = z.infer<typeof MemoryBudgetSummarySchema>; 
 
 export const MemoryEntrySourceSchema = z.enum(['manual', 'auto']);
 export type MemoryEntrySource = z.infer<typeof MemoryEntrySourceSchema>;
@@ -974,6 +1009,22 @@ export type SkillProvenance = z.infer<typeof SkillProvenanceSchema>;
 
 export const SkillStatusSchema = z.enum(['active', 'proposed']);
 export type SkillStatus = z.infer<typeof SkillStatusSchema>;
+
+export const SkillRevisionRecordSchema = z.object({
+  id: z.string().min(1),
+  agentId: z.string().min(1),
+  skillFilename: z.string().min(1),
+  skillName: z.string(),
+  stepIndex: z.number().int().min(0),
+  originalStepText: z.string(),
+  proposedStepText: z.string(),
+  reason: z.string(),
+  triggerType: z.enum(['tool_failure', 'user_correction']),
+  status: z.enum(['pending', 'approved', 'dismissed']),
+  createdAt: z.string(),
+  resolvedAt: z.string().nullable().optional(),
+});
+export type SkillRevisionRecord = z.infer<typeof SkillRevisionRecordSchema>;
 
 export interface SkillFile {
   filename: string;
@@ -2357,6 +2408,25 @@ const MarkdownWidgetSchema = z.object({
   markdown: z.string().max(8000),
 });
 
+export const UsageSpendWidgetSchema = z.object({
+  ...DashboardWidgetBaseShape,
+  type: z.literal('usage_spend'),
+  range: z.enum(['24h', '7d', '30d', 'all']).optional(),
+  agentId: z.string().max(120).optional(),
+});
+export type UsageSpendWidget = z.infer<typeof UsageSpendWidgetSchema>;
+
+export const DashboardWidgetTypeSchema = z.enum([
+  'kpi',
+  'bar_chart',
+  'line_chart',
+  'table',
+  'status_list',
+  'markdown',
+  'usage_spend',
+]);
+export type DashboardWidgetType = z.infer<typeof DashboardWidgetTypeSchema>;
+
 export const DashboardWidgetSchema = z.discriminatedUnion('type', [
   KpiWidgetSchema,
   BarChartWidgetSchema,
@@ -2364,6 +2434,7 @@ export const DashboardWidgetSchema = z.discriminatedUnion('type', [
   TableWidgetSchema,
   StatusListWidgetSchema,
   MarkdownWidgetSchema,
+  UsageSpendWidgetSchema,
 ]);
 export type DashboardWidget = z.infer<typeof DashboardWidgetSchema>;
 
@@ -2374,6 +2445,7 @@ export const DashboardWidgetInputSchema = z.discriminatedUnion('type', [
   TableWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }),
   StatusListWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }),
   MarkdownWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }),
+  UsageSpendWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }),
 ]);
 export type DashboardWidgetInput = z.infer<typeof DashboardWidgetInputSchema>;
 
@@ -2384,6 +2456,7 @@ const StrictDashboardWidgetInputSchemas = {
   table: TableWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }).strict(),
   status_list: StatusListWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }).strict(),
   markdown: MarkdownWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }).strict(),
+  usage_spend: UsageSpendWidgetSchema.extend({ id: z.string().min(1).max(80).optional() }).strict(),
 } as const;
 
 const WIDGET_SCHEMA_HINTS: Record<keyof typeof StrictDashboardWidgetInputSchemas, string> = {
@@ -2393,6 +2466,7 @@ const WIDGET_SCHEMA_HINTS: Record<keyof typeof StrictDashboardWidgetInputSchemas
   table: 'Use "columns": string[] + "rows": Array<Array<string|number|boolean|null>> or bind a shared table via "tableSlug" (+ optional "limit").',
   status_list: 'Use "items": [{ label, status: "ok"|"warn"|"error"|"info", detail? }].',
   markdown: 'Use "markdown": string (not "content").',
+  usage_spend: 'Use optional "range" ("24h"|"7d"|"30d"|"all") and optional "agentId".',
 };
 
 /**
@@ -2484,6 +2558,49 @@ export const UpsertDashboardWidgetInputSchema = z.object({
   widget: DashboardWidgetInputSchema,
 });
 export type UpsertDashboardWidgetInput = z.infer<typeof UpsertDashboardWidgetInputSchema>;
+
+export const UsageSpendTotalsSchema = z.object({
+  inputTokens: z.number().int().min(0),
+  outputTokens: z.number().int().min(0),
+  cachedTokens: z.number().int().min(0),
+  totalTokens: z.number().int().min(0),
+  estimatedCostUsd: z.number().min(0),
+  requestCount: z.number().int().min(0),
+});
+export type UsageSpendTotals = z.infer<typeof UsageSpendTotalsSchema>;
+
+export const UsageSpendBreakdownRowSchema = z.object({
+  id: z.string(),
+  name: z.string().optional(),
+  inputTokens: z.number().int().min(0),
+  outputTokens: z.number().int().min(0),
+  cachedTokens: z.number().int().min(0),
+  totalTokens: z.number().int().min(0),
+  estimatedCostUsd: z.number().min(0),
+  requestCount: z.number().int().min(0),
+});
+export type UsageSpendBreakdownRow = z.infer<typeof UsageSpendBreakdownRowSchema>;
+
+export const UsageSpendDailyRowSchema = z.object({
+  date: z.string(),
+  inputTokens: z.number().int().min(0),
+  outputTokens: z.number().int().min(0),
+  cachedTokens: z.number().int().min(0),
+  totalTokens: z.number().int().min(0),
+  estimatedCostUsd: z.number().min(0),
+  requestCount: z.number().int().min(0),
+});
+export type UsageSpendDailyRow = z.infer<typeof UsageSpendDailyRowSchema>;
+
+export const UsageSpendReportSchema = z.object({
+  range: z.string(),
+  totals: UsageSpendTotalsSchema,
+  byAgent: z.array(UsageSpendBreakdownRowSchema),
+  byModel: z.array(UsageSpendBreakdownRowSchema),
+  byProvider: z.array(UsageSpendBreakdownRowSchema),
+  daily: z.array(UsageSpendDailyRowSchema),
+});
+export type UsageSpendReport = z.infer<typeof UsageSpendReportSchema>;
 
 export interface DashboardDetailResponse {
   dashboard: DashboardRecord;
@@ -2877,7 +2994,254 @@ export type SseEvent =
     }
   | { type: 'agent_message_delivery'; data: AgentMessageDeliveryEvent }
   | { type: 'skill_proposed'; data: { agentId: string; filename: string; name: string } }
+  | { type: 'memory_auto_captured'; data: { agentId: string; capturedCount: number; capturedIds?: string[]; skippedReason?: string | null } }
+  | { type: 'skill_revision_proposed'; data: SkillRevisionRecord }
+  | { type: 'bridge_status_updated'; data: ChatBridgeRecord }
+  | { type: 'workflow_run_updated'; data: WorkflowRunRecord }
   | { type: 'error'; data: { channelId?: string; jobId?: string; agentId?: string; providerId?: string; code: string; message: string } };
+
+// ============================================================================
+// Wave 10: HTML Cards, Published Sites, Event Subscriptions, Composio, Avatars,
+// Chat Bridges, Workflow Canvas & Local Voice
+// ============================================================================
+
+export const HtmlCardAttachmentSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().max(200).default(''),
+  html: z.string(),
+  heightPx: z.number().int().min(40).max(2000).default(320),
+  allowScripts: z.boolean().default(false),
+  createdAt: z.string(),
+});
+export type HtmlCardAttachment = z.infer<typeof HtmlCardAttachmentSchema>;
+
+export const PublishedSiteRecordSchema = z.object({
+  id: z.string().min(1),
+  slug: z.string().min(1).max(80),
+  agentId: z.string().min(1),
+  title: z.string(),
+  description: z.string().default(''),
+  entryFile: z.string().default('index.html'),
+  publicAccess: z.boolean().default(false),
+  localUrl: z.string(),
+  remoteUrl: z.string().nullable(),
+  sizeBytes: z.number().int().min(0).default(0),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type PublishedSiteRecord = z.infer<typeof PublishedSiteRecordSchema>;
+
+export const PublishSiteInputSchema = z.object({
+  slug: z.string().min(1).max(80),
+  title: z.string().min(1).max(200),
+  description: z.string().max(1000).optional(),
+  html: z.string(),
+  assetFiles: z.record(z.string(), z.string()).optional(),
+});
+export type PublishSiteInput = z.infer<typeof PublishSiteInputSchema>;
+
+export const EventSubscriptionRecordSchema = z.object({
+  id: z.string().min(1),
+  agentId: z.string().min(1),
+  channelId: z.string().nullable().optional(),
+  jobId: z.string().nullable().optional(),
+  eventType: z.enum(['webhook', 'file_change', 'inbox', 'custom']),
+  matchKey: z.string(),
+  resumePrompt: z.string(),
+  status: z.enum(['waiting', 'triggered', 'expired', 'cancelled']),
+  expiresAt: z.string().nullable().optional(),
+  triggeredAt: z.string().nullable().optional(),
+  createdAt: z.string(),
+});
+export type EventSubscriptionRecord = z.infer<typeof EventSubscriptionRecordSchema>;
+
+export const ComposioCatalogItemSchema = z.object({
+  slug: z.string().min(1),
+  name: z.string(),
+  description: z.string(),
+  category: z.string(),
+  logoUrl: z.string().nullable().optional(),
+  installState: z.enum(['connected', 'enabled', 'available']),
+  connectedAccountCount: z.number().int().min(0),
+  toolCount: z.number().int().min(0),
+});
+export type ComposioCatalogItem = z.infer<typeof ComposioCatalogItemSchema>;
+
+export const ComposioCatalogResponseSchema = z.object({
+  categories: z.array(z.string()),
+  items: z.array(ComposioCatalogItemSchema),
+  total: z.number().int().min(0),
+  connectedCount: z.number().int().min(0),
+  configured: z.boolean(),
+});
+export type ComposioCatalogResponse = z.infer<typeof ComposioCatalogResponseSchema>;
+
+export const AvatarStateFrameStateSchema = z.enum([
+  'idle',
+  'working',
+  'waiting',
+  'typing_a',
+  'typing_b',
+  'blink',
+]);
+export type AvatarStateFrameState = z.infer<typeof AvatarStateFrameStateSchema>;
+
+export const AvatarStateFrameDescriptorSchema = z.object({
+  state: AvatarStateFrameStateSchema,
+  mimeType: z.string().min(1),
+  width: z.number().int().min(1),
+  height: z.number().int().min(1),
+  url: z.string().min(1),
+});
+export type AvatarStateFrameDescriptor = z.infer<typeof AvatarStateFrameDescriptorSchema>;
+
+export const AgentAvatarFramesResponseSchema = z.object({
+  agentId: z.string().min(1),
+  modelId: z.string().min(1),
+  currentState: AvatarStateFrameStateSchema,
+  frames: z.array(AvatarStateFrameDescriptorSchema),
+});
+export type AgentAvatarFramesResponse = z.infer<typeof AgentAvatarFramesResponseSchema>;
+
+export const ChatBridgePlatformSchema = z.enum(['slack', 'telegram', 'discord', 'whatsapp']);
+export type ChatBridgePlatform = z.infer<typeof ChatBridgePlatformSchema>;
+
+export const ChatBridgeStatusSchema = z.enum(['disconnected', 'connecting', 'connected', 'error']);
+export type ChatBridgeStatus = z.infer<typeof ChatBridgeStatusSchema>;
+
+export const ChatBridgeRecordSchema = z.object({
+  id: z.string().min(1),
+  platform: ChatBridgePlatformSchema,
+  name: z.string(),
+  enabled: z.boolean(),
+  status: ChatBridgeStatusSchema,
+  defaultAgentId: z.string().nullable().optional(),
+  channelId: z.string().nullable().optional(),
+  vaultTokenHandle: z.string().nullable().optional(),
+  vaultSecretHandle: z.string().nullable().optional(),
+  allowApprovals: z.boolean(),
+  allowDigestRouting: z.boolean(),
+  allowedExternalUsers: z.array(z.string()),
+  webhookUrl: z.string().nullable().optional(),
+  lastInboundAt: z.string().nullable().optional(),
+  lastError: z.string().nullable().optional(),
+  config: z.record(z.string(), z.unknown()),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type ChatBridgeRecord = z.infer<typeof ChatBridgeRecordSchema>;
+
+export const CreateChatBridgeInputSchema = z.object({
+  platform: ChatBridgePlatformSchema,
+  name: z.string().min(1).max(120),
+  enabled: z.boolean().default(true),
+  defaultAgentId: z.string().nullable().optional(),
+  channelId: z.string().nullable().optional(),
+  vaultTokenHandle: z.string().nullable().optional(),
+  vaultSecretHandle: z.string().nullable().optional(),
+  allowApprovals: z.boolean().default(false),
+  allowDigestRouting: z.boolean().default(false),
+  allowedExternalUsers: z.array(z.string()).default([]),
+  webhookUrl: z.string().nullable().optional(),
+  config: z.record(z.string(), z.unknown()).prefault({}),
+});
+export type CreateChatBridgeInput = z.infer<typeof CreateChatBridgeInputSchema>;
+
+export const UpdateChatBridgeInputSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  enabled: z.boolean().optional(),
+  defaultAgentId: z.string().nullable().optional(),
+  channelId: z.string().nullable().optional(),
+  vaultTokenHandle: z.string().nullable().optional(),
+  vaultSecretHandle: z.string().nullable().optional(),
+  allowApprovals: z.boolean().optional(),
+  allowDigestRouting: z.boolean().optional(),
+  allowedExternalUsers: z.array(z.string()).optional(),
+  webhookUrl: z.string().nullable().optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
+});
+export type UpdateChatBridgeInput = z.infer<typeof UpdateChatBridgeInputSchema>;
+
+export const WorkflowNodeTypeSchema = z.enum(['trigger', 'agent', 'condition', 'approval', 'output']);
+export type WorkflowNodeType = z.infer<typeof WorkflowNodeTypeSchema>;
+
+export const WorkflowNodeSchema = z.object({
+  id: z.string().min(1),
+  type: WorkflowNodeTypeSchema,
+  label: z.string(),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  config: z.record(z.string(), z.unknown()).prefault({}),
+});
+export type WorkflowNode = z.infer<typeof WorkflowNodeSchema>;
+
+export const WorkflowEdgeSchema = z.object({
+  id: z.string().min(1),
+  source: z.string().min(1),
+  target: z.string().min(1),
+  branch: z.enum(['default', 'true', 'false']).optional(),
+});
+export type WorkflowEdge = z.infer<typeof WorkflowEdgeSchema>;
+
+export const WorkflowRunStatusSchema = z.enum([
+  'running',
+  'waiting_approval',
+  'completed',
+  'failed',
+  'cancelled',
+]);
+export type WorkflowRunStatus = z.infer<typeof WorkflowRunStatusSchema>;
+
+export const WorkflowDefinitionSchema = z.object({
+  id: z.string().min(1),
+  name: z.string(),
+  description: z.string().default(''),
+  enabled: z.boolean().default(true),
+  nodes: z.array(WorkflowNodeSchema).default([]),
+  edges: z.array(WorkflowEdgeSchema).default([]),
+  lastRunAt: z.string().nullable().optional(),
+  lastStatus: WorkflowRunStatusSchema.nullable().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type WorkflowDefinition = z.infer<typeof WorkflowDefinitionSchema>;
+
+export const WorkflowRunRecordSchema = z.object({
+  id: z.string().min(1),
+  workflowId: z.string().min(1),
+  status: WorkflowRunStatusSchema,
+  triggerType: z.string(),
+  nodeStates: z.record(z.string(), z.unknown()),
+  pendingApprovalNodeId: z.string().nullable().optional(),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type WorkflowRunRecord = z.infer<typeof WorkflowRunRecordSchema>;
+
+export const VoiceSettingsSchema = z.object({
+  sttProvider: z.enum(['browser_speech', 'local_whisper']).default('browser_speech'),
+  whisperCommand: z.string().default('whisper'),
+  whisperModel: z.string().default('base'),
+  ttsEnabled: z.boolean().default(true),
+  ttsVoice: z.string().default(''),
+  autoSendOnFinal: z.boolean().default(false),
+});
+export type VoiceSettings = z.infer<typeof VoiceSettingsSchema>;
+
+export const VoiceStatusSchema = z.object({
+  localWhisperAvailable: z.boolean(),
+  whisperPath: z.string().nullable(),
+  privacyStrictSafe: z.literal(true),
+});
+export type VoiceStatus = z.infer<typeof VoiceStatusSchema>;
+
+export const VoiceTranscribeResponseSchema = z.object({
+  text: z.string(),
+  provider: z.enum(['browser_speech', 'local_whisper']),
+  durationMs: z.number().min(0),
+});
+export type VoiceTranscribeResponse = z.infer<typeof VoiceTranscribeResponseSchema>;
 
 // ============================================================================
 // UI Theme & Unified Global Settings

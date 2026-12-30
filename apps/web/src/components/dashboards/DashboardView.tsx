@@ -10,6 +10,7 @@ import type {
   DashboardWidgetInput,
   SharedRowRecord,
   SharedTableRecord,
+  UsageSpendReport,
 } from '@command-center/shared';
 import {
   ArrowDown,
@@ -93,13 +94,167 @@ function resolveSeriesFromTable(
   });
 }
 
+type ExtendedDashboardWidget =
+  | DashboardWidget
+  | (Omit<DashboardWidget, 'type'> & { type: 'usage_spend'; subtitle?: string });
+
+type ExtendedDashboardWidgetInput =
+  | DashboardWidgetInput
+  | { type: 'usage_spend'; title: string; span?: DashboardSpan; subtitle?: string };
+
+function formatTokensCompact(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
+  return String(tokens);
+}
+
+function UsageSpendWidgetBody({ widget }: { widget: ExtendedDashboardWidget }) {
+  const [range, setRange] = useState<'24h' | '7d' | '30d' | 'all'>('7d');
+  const [report, setReport] = useState<UsageSpendReport | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    void api
+      .getUsageSpendReport(range)
+      .then((rep) => {
+        if (!cancelled) setReport(rep);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [range, widget.updatedAt]);
+
+  const agents = report?.byAgent ?? [];
+  const maxTokens = Math.max(1, ...agents.map((a) => a.totalTokens));
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-1">
+          {(['24h', '7d', '30d', 'all'] as const).map((r) => (
+            <button
+              key={r}
+              type="button"
+              data-testid={`usage-range-${r}`}
+              onClick={() => setRange(r)}
+              className="px-2 py-0.5 border rounded font-mono-tech text-[9.5px] font-semibold cursor-pointer"
+              style={{
+                backgroundColor: range === r ? 'var(--accent-bg)' : 'var(--bg-input)',
+                borderColor: range === r ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                color: range === r ? 'var(--accent-primary)' : 'var(--text-muted)',
+              }}
+            >
+              {r.toUpperCase()}
+            </button>
+          ))}
+        </div>
+        {loading && (
+          <span className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+            LOADING...
+          </span>
+        )}
+      </div>
+
+      {error ? (
+        <div className="text-[11px] font-mono-tech" style={{ color: 'var(--status-danger)' }}>
+          {error}
+        </div>
+      ) : !report ? (
+        <div className="text-[11px] font-mono-tech" style={{ color: 'var(--text-muted)' }}>
+          No usage spend data yet.
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-2">
+            <div
+              className="p-2 border control-radius"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="font-mono-tech text-[9px] uppercase" style={{ color: 'var(--text-muted)' }}>
+                TOTAL TOKENS
+              </div>
+              <div className="font-mono-tech text-lg font-bold tabular-nums" style={{ color: 'var(--accent-primary)' }}>
+                {formatTokensCompact(report.totals.totalTokens)}
+              </div>
+              <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                in {formatTokensCompact(report.totals.inputTokens)} · out {formatTokensCompact(report.totals.outputTokens)}
+              </div>
+            </div>
+            <div
+              className="p-2 border control-radius"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="font-mono-tech text-[9px] uppercase" style={{ color: 'var(--text-muted)' }}>
+                ESTIMATED SPEND
+              </div>
+              <div className="font-mono-tech text-lg font-bold tabular-nums" style={{ color: 'var(--status-success)' }}>
+                ${report.totals.estimatedCostUsd.toFixed(4)}
+              </div>
+              <div className="font-mono-tech text-[9.5px]" style={{ color: 'var(--text-muted)' }}>
+                {report.totals.requestCount} request{report.totals.requestCount === 1 ? '' : 's'}
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="font-mono-tech text-[9.5px] uppercase" style={{ color: 'var(--text-muted)' }}>
+              BY AGENT
+            </div>
+            {agents.length === 0 ? (
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                No per-agent usage recorded in this timeframe.
+              </div>
+            ) : (
+              agents.slice(0, 8).map((row) => {
+                const pct = Math.max(4, Math.round((row.totalTokens / maxTokens) * 100));
+                return (
+                  <div key={row.id} className="space-y-0.5 font-mono-tech text-[10px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate" style={{ color: 'var(--text-secondary)' }}>
+                        {row.name || row.id}
+                      </span>
+                      <span className="tabular-nums" style={{ color: 'var(--accent-primary)' }}>
+                        {formatTokensCompact(row.totalTokens)} · ${row.estimatedCostUsd.toFixed(4)}
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--bg-input)' }}>
+                      <div
+                        className="h-full rounded-full"
+                        style={{ width: `${pct}%`, backgroundColor: 'var(--accent-primary)' }}
+                      />
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 function WidgetBody({
   widget,
   resolvedTables,
 }: {
-  widget: DashboardWidget;
+  widget: ExtendedDashboardWidget;
   resolvedTables: DashboardDetailResponse['resolvedTables'];
 }) {
+  if (widget.type === 'usage_spend') {
+    return <UsageSpendWidgetBody widget={widget} />;
+  }
+
   if (widget.type === 'kpi') {
     const color = toneColor(widget.tone);
     return (
@@ -469,7 +624,7 @@ export function DashboardView({
     e.preventDefault();
     const title = wTitle.trim();
     if (!title) return;
-    let widget: DashboardWidgetInput;
+    let widget: ExtendedDashboardWidgetInput;
 
     if (wType === 'kpi') {
       widget = {
@@ -479,6 +634,13 @@ export function DashboardView({
         value: wValue.trim() || '0',
         delta: wDelta.trim() || undefined,
         tone: wTone,
+        subtitle: wSubtitle.trim() || undefined,
+      };
+    } else if ((wType as string) === 'usage_spend') {
+      widget = {
+        type: 'usage_spend',
+        title,
+        span: wSpan,
         subtitle: wSubtitle.trim() || undefined,
       };
     } else if (wType === 'bar_chart') {
@@ -529,7 +691,7 @@ export function DashboardView({
       widget = { type: 'markdown', title, span: wSpan, markdown: wMarkdown || '*Empty note.*' };
     }
 
-    await api.upsertDashboardWidget(dashboard.id, widget);
+    await api.upsertDashboardWidget(dashboard.id, widget as DashboardWidgetInput);
     setAddingWidget(false);
     setWTitle('');
     await loadDashboard();
@@ -729,6 +891,7 @@ export function DashboardView({
                   style={{ backgroundColor: 'var(--bg-input)', borderColor: 'var(--border-subtle)', color: 'var(--text-primary)' }}
                 >
                   <option value="kpi">KPI Card</option>
+                  <option value="usage_spend">Usage &amp; Spend</option>
                   <option value="bar_chart">Bar Chart</option>
                   <option value="line_chart">Line Chart</option>
                   <option value="table">Table</option>

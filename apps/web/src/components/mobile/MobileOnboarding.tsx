@@ -167,7 +167,7 @@ export function MobileOnboarding({ onPaired, onCancel, initialQrPayload }: Mobil
 
     const normalized = normalizeHostBaseUrl(hostUrl);
     if (!normalized) {
-      setError('Enter your host URL (for example http://192.168.1.42:4310 or https://my-pc.tailnet.ts.net).');
+      setError('Enter your host URL (for example http://192.168.1.42:4040 or https://my-pc.tailnet.ts.net).');
       return;
     }
 
@@ -595,7 +595,7 @@ export function MobileOnboarding({ onPaired, onCancel, initialQrPayload }: Mobil
                   required
                   value={hostUrl}
                   onChange={(e) => setHostUrl(e.target.value)}
-                  placeholder="http://192.168.1.42:4310"
+                  placeholder="http://192.168.1.42:4040"
                   className="w-full min-h-[48px] pl-9 pr-3 rounded-xl border font-mono-tech text-[13px] outline-none"
                   style={{
                     backgroundColor: 'var(--bg-input)',

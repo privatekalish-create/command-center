@@ -41,9 +41,23 @@ export const AppChangelogResponseSchema = z.object({
 });
 export type AppChangelogResponse = z.infer<typeof AppChangelogResponseSchema>;
 
-export const APP_VERSION = '0.24.1';
+export const APP_VERSION = '0.25.0';
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: '0.25.0',
+    date: '2026-12-29',
+    title: 'Tailscale-Free LAN QR Pairing & Managed Cloudflare Tunnel',
+    changes: {
+      added: [
+        '**Option 1 — Same-Wi-Fi LAN QR Pairing (`capacitor.config.ts`, `remoteAuth.ts`, `main.ts`, `preload.ts`, `MobilePairingCard.tsx`, `hostProfiles.ts`):** Switched Capacitor `server.androidScheme` to `http` (keeping `allowMixedContent: false` and private-LAN-only guards) so Android can pair over direct `http://192.168.x.x:4040` Wi-Fi without Tailscale. Added Private Network Access CORS headers, expanded virtual-adapter filtering and `<= 5` QR URL capping (`MAX_PAIRING_QR_BYTES = 650`), raced candidate probes with a ~200ms LAN grace window, stopped overriding saved `config.json` `port` unless `CC_PORT` is set, added Windows Defender Firewall status + Public/Private NIC detection with one-click UAC rule creation, and gated loopback-only or `restartRequired` QR codes.',
+        '**Option 2 — Managed Cloudflare Tunnel (`cloudflareTunnelController.ts`, `config.ts`, `index.ts`, `api.ts`, `types.ts`, `MobilePairingCard.tsx`):** Added a managed `cloudflared` controller supporting zero-account Quick Tunnels (`https://*.trycloudflare.com`) and Named Tunnels (custom `https://` hostname with Vault-encrypted token `cc_cloudflare_tunnel_token`). Enforces fail-closed HTTP `400` when Remote Auth is disabled, stops on Remote Auth disable or daemon shutdown, injects active tunnel HTTPS URLs into QR pairing candidates, and adds setup/status/privacy controls in `MobilePairingCard.tsx`.',
+      ],
+      fixed: [
+        '**Mobile Onboarding Port Placeholder (`MobileOnboarding.tsx`):** Updated stale `4310` placeholder port to `4040`.',
+      ],
+    },
+  },
   {
     version: '0.24.1',
     date: '2026-12-29',

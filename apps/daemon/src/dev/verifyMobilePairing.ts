@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   AuthStatusResponse,
+  CloudflareTunnelStatus,
   PairDeviceResponse,
   PairedDeviceRecord,
   PairingSessionPayload,
@@ -13,7 +14,17 @@ import type {
   RemoteAccessSettings,
 } from '@command-center/shared';
 import { createDaemonApp } from '../index.js';
-import { isVirtualAdapterName, parseTailscaleDnsUrl } from '../routes/api.js';
+import {
+  capPairingCandidateUrls,
+  isVirtualAdapterName,
+  MAX_PAIRING_CANDIDATE_URLS,
+  parseTailscaleDnsUrl,
+} from '../routes/api.js';
+import {
+  CLOUDFLARE_TUNNEL_VAULT_HANDLE,
+  extractTryCloudflareUrl,
+  normalizeNamedTunnelHostname,
+} from '../network/cloudflareTunnelController.js';
 
 interface TestResult {
   name: string;
@@ -435,83 +446,132 @@ async function main(): Promise<void> {
       assert.equal(missingRes.status, 404);
     });
 
-    // 11. CORS preflight & SSE /api/events headers
-    await runCheck('CORS preflight & SSE /api/events permit https://localhost and capacitor://localhost', async () => {
-      for (const origin of ['https://localhost', 'capacitor://localhost', 'ionic://localhost']) {
-        const preflight = await fetch(`${baseUrl}/api/agents`, {
+    // 11. CORS preflight (including Private Network Access) & SSE /api/events headers
+    await runCheck(
+      'CORS preflight (with PNA header) & SSE /api/events permit http://localhost, https://localhost, capacitor://localhost',
+      async () => {
+        for (const origin of [
+          'http://localhost',
+          'https://localhost',
+          'capacitor://localhost',
+          'ionic://localhost',
+        ]) {
+          const preflight = await fetch(`${baseUrl}/api/agents`, {
+            method: 'OPTIONS',
+            headers: {
+              Origin: origin,
+              'Access-Control-Request-Method': 'GET',
+              'Access-Control-Request-Headers': 'Authorization, Content-Type',
+              'Access-Control-Request-Private-Network': 'true',
+            },
+          });
+          assert.ok(
+            preflight.status === 200 || preflight.status === 204,
+            `Preflight ${origin} status=${preflight.status}`,
+          );
+          assert.equal(
+            preflight.headers.get('access-control-allow-origin'),
+            origin,
+            `Preflight ACAO mismatch for ${origin}`,
+          );
+          assert.equal(
+            preflight.headers.get('access-control-allow-private-network'),
+            'true',
+            `Preflight ACAPN mismatch for ${origin}`,
+          );
+        }
+
+        const evilPreflight = await fetch(`${baseUrl}/api/agents`, {
           method: 'OPTIONS',
           headers: {
-            Origin: origin,
+            Origin: 'https://evil.example.com',
             'Access-Control-Request-Method': 'GET',
-            'Access-Control-Request-Headers': 'Authorization, Content-Type',
+            'Access-Control-Request-Private-Network': 'true',
           },
         });
-        assert.ok(preflight.status === 200 || preflight.status === 204, `Preflight ${origin} status=${preflight.status}`);
-        assert.equal(
-          preflight.headers.get('access-control-allow-origin'),
-          origin,
-          `Preflight ACAO mismatch for ${origin}`,
-        );
-      }
+        assert.equal(evilPreflight.headers.get('access-control-allow-origin'), null);
+        assert.equal(evilPreflight.headers.get('access-control-allow-private-network'), null);
 
-      const evilPreflight = await fetch(`${baseUrl}/api/agents`, {
-        method: 'OPTIONS',
-        headers: {
-          Origin: 'https://evil.example.com',
-          'Access-Control-Request-Method': 'GET',
-        },
-      });
-      assert.equal(evilPreflight.headers.get('access-control-allow-origin'), null);
+        for (const origin of ['http://localhost', 'https://localhost', 'capacitor://localhost']) {
+          const ac = new AbortController();
+          const sseRes = await fetch(`${baseUrl}/api/events?token=${encodeURIComponent(bearerToken)}`, {
+            headers: { Origin: origin, Accept: 'text/event-stream' },
+            signal: ac.signal,
+          });
+          assert.equal(sseRes.status, 200);
+          assert.equal(
+            sseRes.headers.get('access-control-allow-origin'),
+            origin,
+            `SSE ACAO mismatch for ${origin}`,
+          );
+          assert.equal(sseRes.headers.get('vary'), 'Origin', `SSE Vary mismatch for ${origin}`);
+          ac.abort();
+        }
 
-      for (const origin of ['https://localhost', 'capacitor://localhost']) {
-        const ac = new AbortController();
-        const sseRes = await fetch(`${baseUrl}/api/events?token=${encodeURIComponent(bearerToken)}`, {
-          headers: { Origin: origin, Accept: 'text/event-stream' },
-          signal: ac.signal,
+        const evilAc = new AbortController();
+        const evilSse = await fetch(`${baseUrl}/api/events?token=${encodeURIComponent(bearerToken)}`, {
+          headers: { Origin: 'https://evil.example.com', Accept: 'text/event-stream' },
+          signal: evilAc.signal,
         });
-        assert.equal(sseRes.status, 200);
-        assert.equal(
-          sseRes.headers.get('access-control-allow-origin'),
-          origin,
-          `SSE ACAO mismatch for ${origin}`,
+        assert.equal(evilSse.status, 200);
+        assert.equal(evilSse.headers.get('access-control-allow-origin'), null);
+        evilAc.abort();
+      },
+    );
+
+    // 12. Virtual adapter filtering helper & QR candidate URL capping
+    await runCheck(
+      'isVirtualAdapterName filters expanded virtual/VPN adapters and capPairingCandidateUrls enforces <= 5 & QR size',
+      async () => {
+        const excluded = [
+          'vEthernet (WSL)',
+          'vEthernet (Default Switch)',
+          'Hyper-V Virtual Ethernet Adapter',
+          'podman0',
+          'docker0',
+          'Loopback Pseudo-Interface 1',
+          'VMware Network Adapter VMnet8',
+          'vboxnet0',
+          'virbr0',
+          'br-1234567890ab',
+          'vethabcdef',
+          'Bluetooth Network Connection',
+          'Local Area Connection* 10',
+          'Local Area Connection* 11',
+          'ZeroTier One [abc123def456]',
+          'WireGuard Tunnel',
+          'wg0',
+          'wg1',
+          'NordLynx',
+          'OpenVPN Data Channel Offload',
+          'TAP-Windows Adapter V9',
+          'tap0',
+          'Hamachi',
+          'Radmin VPN',
+        ];
+        for (const name of excluded) {
+          assert.equal(isVirtualAdapterName(name), true, `Expected virtual adapter to be excluded: ${name}`);
+        }
+        const kept = ['Wi-Fi', 'Ethernet', 'wlan0', 'eth0', 'Tailscale', 'Local Area Connection'];
+        for (const name of kept) {
+          assert.equal(isVirtualAdapterName(name), false, `Expected real adapter to be kept: ${name}`);
+        }
+
+        const manyUrls = Array.from({ length: 10 }, (_, idx) => `http://192.168.1.${10 + idx}:4040`);
+        const capped = capPairingCandidateUrls(manyUrls);
+        assert.equal(capped.length, MAX_PAIRING_CANDIDATE_URLS);
+        assert.ok(capped.length <= 5, 'Candidate URLs must be capped to <= 5');
+
+        assert.ok(
+          session1.urls.length <= MAX_PAIRING_CANDIDATE_URLS,
+          `Pairing session returned ${session1.urls.length} URLs (expected <= ${MAX_PAIRING_CANDIDATE_URLS})`,
         );
-        assert.equal(sseRes.headers.get('vary'), 'Origin', `SSE Vary mismatch for ${origin}`);
-        ac.abort();
-      }
-
-      const evilAc = new AbortController();
-      const evilSse = await fetch(`${baseUrl}/api/events?token=${encodeURIComponent(bearerToken)}`, {
-        headers: { Origin: 'https://evil.example.com', Accept: 'text/event-stream' },
-        signal: evilAc.signal,
-      });
-      assert.equal(evilSse.status, 200);
-      assert.equal(evilSse.headers.get('access-control-allow-origin'), null);
-      evilAc.abort();
-    });
-
-    // 12. Virtual adapter filtering helper
-    await runCheck('isVirtualAdapterName filters virtual adapters and keeps physical NICs', async () => {
-      const excluded = [
-        'vEthernet (WSL)',
-        'vEthernet (Default Switch)',
-        'Hyper-V Virtual Ethernet Adapter',
-        'podman0',
-        'docker0',
-        'Loopback Pseudo-Interface 1',
-        'VMware Network Adapter VMnet8',
-        'vboxnet0',
-        'virbr0',
-        'br-1234567890ab',
-        'vethabcdef',
-      ];
-      for (const name of excluded) {
-        assert.equal(isVirtualAdapterName(name), true, `Expected virtual adapter to be excluded: ${name}`);
-      }
-      const kept = ['Wi-Fi', 'Ethernet', 'wlan0', 'eth0', 'Tailscale'];
-      for (const name of kept) {
-        assert.equal(isVirtualAdapterName(name), false, `Expected real adapter to be kept: ${name}`);
-      }
-    });
+        assert.ok(
+          Buffer.byteLength(session1.qrPayload, 'utf8') <= 666,
+          `QR payload must fit within Version 20 666-byte limit (got ${Buffer.byteLength(session1.qrPayload, 'utf8')})`,
+        );
+      },
+    );
 
     // 13. Tailscale DNS URL parser helper
     await runCheck('parseTailscaleDnsUrl strips trailing dot, rejects offline, emits https URL', async () => {
@@ -620,6 +680,280 @@ async function main(): Promise<void> {
         fs.rmSync(lanTmpDir, { recursive: true, force: true });
       }
     });
+
+    // 15. Managed Cloudflare Tunnel controller (fail-closed auth, Quick/Named modes, Vault token, QR injection, clean shutdown)
+    await runCheck(
+      'Managed Cloudflare Tunnel enforces fail-closed auth, Vault token secrecy, QR injection, and clean shutdown',
+      async () => {
+        // Pure helper sanity checks
+        assert.equal(
+          extractTryCloudflareUrl('INF +--- https://bright-forest-42.trycloudflare.com ---+'),
+          'https://bright-forest-42.trycloudflare.com',
+        );
+        assert.equal(normalizeNamedTunnelHostname('cc.example.test'), 'https://cc.example.test');
+        assert.throws(() => normalizeNamedTunnelHostname('http://cc.example.test'));
+        assert.throws(() => normalizeNamedTunnelHostname('https://192.168.1.10'));
+        assert.throws(() => normalizeNamedTunnelHostname('https://cc.example.test/path'));
+
+        const cfTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-verify-cf-tunnel-'));
+        const pidFile = path.join(cfTmpDir, 'fake-cf.pid');
+        const fakeCloudflaredScript = path.join(cfTmpDir, 'fake-cloudflared.mjs');
+        fs.writeFileSync(
+          fakeCloudflaredScript,
+          [
+            "import fs from 'node:fs';",
+            'const args = process.argv.slice(2);',
+            "if (args.includes('--version')) {",
+            "  console.log('cloudflared version 2025.9.0 (built 2025-09-01)');",
+            '  process.exit(0);',
+            '}',
+            `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+            "if (args[0] === 'tunnel' && args[1] === '--url') {",
+            "  console.error('INF Your quick Tunnel has been created! Visit it at:');",
+            "  console.error('INF |  https://fast-owl-verify.trycloudflare.com  |');",
+            "  setInterval(() => {}, 1000);",
+            "} else if (args[0] === 'tunnel' && args[1] === 'run' && args[2] === '--token' && args[3]) {",
+            "  console.error('INF Registered tunnel connection connIndex=0');",
+            "  setInterval(() => {}, 1000);",
+            '} else {',
+            "  console.error('ERR invalid arguments');",
+            '  process.exit(2);',
+            '}',
+            "process.on('SIGTERM', () => process.exit(0));",
+            "process.on('SIGINT', () => process.exit(0));",
+          ].join('\n'),
+          'utf-8',
+        );
+
+        const cfHandle = await createDaemonApp({
+          dataDir: cfTmpDir,
+          host: '127.0.0.1',
+          port: 0,
+          healthCheckIntervalMs: 0,
+          serveWeb: false,
+          autoConnectMcp: false,
+          startScheduler: false,
+          logger: false,
+          cloudflareTunnel: {
+            binaryPath: process.execPath,
+            argsPrefix: [fakeCloudflaredScript],
+            quickStartTimeoutMs: 5000,
+            namedReadyFallbackMs: 800,
+          },
+        });
+
+        try {
+          // Status detects fake binary while remoteAuthEnabled is false
+          const initRes = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel`);
+          assert.equal(initRes.status, 200);
+          const initBody = (await initRes.json()) as { tunnel: CloudflareTunnelStatus };
+          assert.equal(initBody.tunnel.installed, true);
+          assert.equal(initBody.tunnel.version, '2025.9.0');
+          assert.equal(initBody.tunnel.state, 'stopped');
+          assert.equal(initBody.tunnel.remoteAuthEnabled, false);
+
+          // Fail-closed: MUST refuse Quick and Named tunnels with HTTP 400 when Remote Auth is OFF
+          const refuseQuick = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/start`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode: 'quick' }),
+          });
+          assert.equal(refuseQuick.status, 400);
+
+          const refuseNamed = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/start`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mode: 'named',
+              hostname: 'https://cc.example.test',
+              token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_fake_named_token_0001',
+            }),
+          });
+          assert.equal(refuseNamed.status, 400);
+
+          // Enable Remote Auth first
+          const enableAuth = await fetch(`${cfHandle.url}/api/settings/remote-access`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: true }),
+          });
+          assert.equal(enableAuth.status, 200);
+          const enableBody = (await enableAuth.json()) as {
+            settings: RemoteAccessSettings;
+            generatedToken: string | null;
+          };
+          assert.ok(enableBody.generatedToken);
+          const cfAuthHeaders = {
+            Authorization: `Bearer ${enableBody.generatedToken}`,
+            'Content-Type': 'application/json',
+          };
+
+          // Start Quick Tunnel -> parses trycloudflare URL & injects into pairing session URLs
+          const startQuick = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/start`, {
+            method: 'POST',
+            headers: cfAuthHeaders,
+            body: JSON.stringify({ mode: 'quick' }),
+          });
+          assert.equal(startQuick.status, 200);
+          const quickBody = (await startQuick.json()) as { tunnel: CloudflareTunnelStatus };
+          assert.equal(quickBody.tunnel.state, 'running');
+          assert.equal(quickBody.tunnel.mode, 'quick');
+          assert.equal(quickBody.tunnel.publicUrl, 'https://fast-owl-verify.trycloudflare.com');
+
+          const pairWithQuickRes = await fetch(`${cfHandle.url}/api/auth/pairing-sessions`, {
+            method: 'POST',
+            headers: cfAuthHeaders,
+            body: JSON.stringify({}),
+          });
+          assert.equal(pairWithQuickRes.status, 200);
+          const pairWithQuick = (await pairWithQuickRes.json()) as PairingSessionResponse;
+          assert.ok(
+            pairWithQuick.urls.includes('https://fast-owl-verify.trycloudflare.com'),
+            `Expected active Quick Tunnel URL in pairing URLs: ${JSON.stringify(pairWithQuick.urls)}`,
+          );
+          assert.ok(pairWithQuick.urls.length <= MAX_PAIRING_CANDIDATE_URLS);
+
+          // Active tunnel origin permitted in CORS preflight while running
+          const tunnelCors = await fetch(`${cfHandle.url}/api/agents`, {
+            method: 'OPTIONS',
+            headers: {
+              Origin: 'https://fast-owl-verify.trycloudflare.com',
+              'Access-Control-Request-Method': 'GET',
+            },
+          });
+          assert.equal(
+            tunnelCors.headers.get('access-control-allow-origin'),
+            'https://fast-owl-verify.trycloudflare.com',
+          );
+
+          // Stop Quick Tunnel -> removed from next pairing session & CORS
+          const stopQuick = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/stop`, {
+            method: 'POST',
+            headers: cfAuthHeaders,
+            body: JSON.stringify({}),
+          });
+          assert.equal(stopQuick.status, 200);
+          const stoppedBody = (await stopQuick.json()) as { tunnel: CloudflareTunnelStatus };
+          assert.equal(stoppedBody.tunnel.state, 'stopped');
+          assert.equal(stoppedBody.tunnel.publicUrl, null);
+
+          const tunnelCorsAfterStop = await fetch(`${cfHandle.url}/api/agents`, {
+            method: 'OPTIONS',
+            headers: {
+              Origin: 'https://fast-owl-verify.trycloudflare.com',
+              'Access-Control-Request-Method': 'GET',
+            },
+          });
+          assert.equal(tunnelCorsAfterStop.headers.get('access-control-allow-origin'), null);
+
+          // Named Tunnel -> stores token ONLY in encrypted Vault (never config.json, never agent-accessible, never returned)
+          const secretNamedToken = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_SUPER_SECRET_CF_TOKEN_987654';
+          const startNamed = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/start`, {
+            method: 'POST',
+            headers: cfAuthHeaders,
+            body: JSON.stringify({
+              mode: 'named',
+              hostname: 'cc.example.test',
+              token: secretNamedToken,
+            }),
+          });
+          assert.equal(startNamed.status, 200);
+          const namedRawText = await startNamed.text();
+          assert.equal(
+            namedRawText.includes(secretNamedToken),
+            false,
+            'Named tunnel response must NEVER contain raw tunnel token',
+          );
+          const namedBody = JSON.parse(namedRawText) as { tunnel: CloudflareTunnelStatus };
+          assert.equal(namedBody.tunnel.state, 'running');
+          assert.equal(namedBody.tunnel.mode, 'named');
+          assert.equal(namedBody.tunnel.publicUrl, 'https://cc.example.test');
+          assert.equal(namedBody.tunnel.namedHostname, 'https://cc.example.test');
+          assert.equal(namedBody.tunnel.hasStoredToken, true);
+
+          const rawConfigText = fs.readFileSync(cfHandle.config.configPath, 'utf-8');
+          assert.equal(
+            rawConfigText.includes(secretNamedToken),
+            false,
+            'config.json must NEVER contain plaintext Cloudflare Tunnel token',
+          );
+          assert.ok(
+            rawConfigText.includes('https://cc.example.test'),
+            'config.json should persist non-secret namedHostname',
+          );
+
+          // Vault entry must deny agent runtime resolution (allowedAgentIds: [])
+          assert.throws(
+            () => cfHandle.vaultService.resolveForRuntime(CLOUDFLARE_TUNNEL_VAULT_HANDLE, 'any-agent-id'),
+            /VAULT DENIED/,
+          );
+
+          const pairWithNamedRes = await fetch(`${cfHandle.url}/api/auth/pairing-sessions`, {
+            method: 'POST',
+            headers: cfAuthHeaders,
+            body: JSON.stringify({}),
+          });
+          assert.equal(pairWithNamedRes.status, 200);
+          const pairWithNamed = (await pairWithNamedRes.json()) as PairingSessionResponse;
+          assert.ok(
+            pairWithNamed.urls.includes('https://cc.example.test'),
+            `Expected Named Tunnel URL in pairing URLs: ${JSON.stringify(pairWithNamed.urls)}`,
+          );
+
+          // Fail-closed: disabling Remote Auth MUST immediately stop active Cloudflare Tunnel
+          const disableAuth = await fetch(`${cfHandle.url}/api/settings/remote-access`, {
+            method: 'POST',
+            headers: cfAuthHeaders,
+            body: JSON.stringify({ enabled: false }),
+          });
+          assert.equal(disableAuth.status, 200);
+
+          const afterDisableRes = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel`);
+          assert.equal(afterDisableRes.status, 200);
+          const afterDisable = (await afterDisableRes.json()) as { tunnel: CloudflareTunnelStatus };
+          assert.equal(afterDisable.tunnel.state, 'stopped');
+          assert.equal(afterDisable.tunnel.publicUrl, null);
+          assert.equal(afterDisable.tunnel.remoteAuthEnabled, false);
+
+          // Clean daemon shutdown while tunnel is running must not hang and must terminate child PID
+          const reEnable = await fetch(`${cfHandle.url}/api/settings/remote-access`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: true }),
+          });
+          const reEnableBody = (await reEnable.json()) as { generatedToken: string | null };
+          const reAuthHeaders = {
+            Authorization: `Bearer ${reEnableBody.generatedToken ?? enableBody.generatedToken}`,
+            'Content-Type': 'application/json',
+          };
+          const restartQuick = await fetch(`${cfHandle.url}/api/settings/cloudflare-tunnel/start`, {
+            method: 'POST',
+            headers: reAuthHeaders,
+            body: JSON.stringify({ mode: 'quick' }),
+          });
+          assert.equal(restartQuick.status, 200);
+          const childPid = Number(fs.readFileSync(pidFile, 'utf-8').trim());
+          assert.ok(Number.isInteger(childPid) && childPid > 0, `Expected valid child PID, got ${childPid}`);
+
+          const closeStart = origDateNow();
+          await cfHandle.close();
+          const closeElapsed = origDateNow() - closeStart;
+          assert.ok(closeElapsed < 3000, `Daemon close with active tunnel took too long (${closeElapsed}ms)`);
+
+          let childAlive = true;
+          try {
+            process.kill(childPid, 0);
+          } catch {
+            childAlive = false;
+          }
+          assert.equal(childAlive, false, `Expected cloudflared child PID ${childPid} to be terminated on daemon close`);
+          return `quick+named+vault+fail-closed+shutdown(${closeElapsed}ms)`;
+        } finally {
+          await cfHandle.close().catch(() => {});
+          fs.rmSync(cfTmpDir, { recursive: true, force: true });
+        }
+      },
+    );
 
     console.log(`\nALL ${results.length} MOBILE PAIRING CHECKS PASSED.`);
   } finally {

@@ -14,6 +14,7 @@ import type {
   BuiltInToolMetadata,
   ChangelogEntry,
   ChannelWithMembers,
+  CloudflareTunnelStatus,
   ComposioBrowserAuthSession,
   ComposioConnectedAccountRecord,
   ComposioConnectLinkResult,
@@ -86,6 +87,7 @@ import type {
   SharedTableRecord,
   SkillFile,
   SseEvent,
+  StartCloudflareTunnelInput,
   StartTeachInput,
   SubscriptionUsageSummary,
   SweepTablesInput,
@@ -109,6 +111,7 @@ import type {
   UpdateMemoryItemInput,
   UpdateProviderInput,
   UpdateRemoteAccessInput,
+  UpdateCloudflareTunnelConfigInput,
   UpdateRoutineInput,
   UpdateSharedTableInput,
   UpdateTaughtSkillWorkflowInput,
@@ -400,15 +403,21 @@ export const api = {
     baseUrl: string,
     token?: string,
     timeoutMs = 2500,
+    externalSignal?: AbortSignal,
   ): Promise<{ ok: boolean; latencyMs: number; status: AuthStatusResponse | null }> => {
     const normalized = normalizeHostBaseUrl(baseUrl);
     const check = isAllowedHostUrl(normalized);
     if (!check.ok) {
       return { ok: false, latencyMs: 0, status: null };
     }
+    if (externalSignal?.aborted) {
+      return { ok: false, latencyMs: 0, status: null };
+    }
     const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
     try {
       const headers: Record<string, string> = {};
       if (token?.trim()) {
@@ -434,7 +443,8 @@ export const api = {
       );
       return { ok: false, latencyMs: elapsed, status: null };
     } finally {
-      window.clearTimeout(timer);
+      globalThis.clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   },
   listPairedDevices: () =>
@@ -1042,6 +1052,25 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
+  getCloudflareTunnelStatus: (refresh = false) =>
+    apiFetch<{ tunnel: CloudflareTunnelStatus }>(
+      refresh ? '/api/settings/cloudflare-tunnel?refresh=true' : '/api/settings/cloudflare-tunnel',
+    ).then((r) => r.tunnel),
+  startCloudflareTunnel: (input: StartCloudflareTunnelInput) =>
+    apiFetch<{ tunnel: CloudflareTunnelStatus }>('/api/settings/cloudflare-tunnel/start', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.tunnel),
+  stopCloudflareTunnel: () =>
+    apiFetch<{ tunnel: CloudflareTunnelStatus }>('/api/settings/cloudflare-tunnel/stop', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }).then((r) => r.tunnel),
+  updateCloudflareTunnelConfig: (input: UpdateCloudflareTunnelConfigInput) =>
+    apiFetch<{ tunnel: CloudflareTunnelStatus }>('/api/settings/cloudflare-tunnel/config', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }).then((r) => r.tunnel),
 
   // Unified Global Settings, Backgrounds, Disk Usage & Backups
   getGlobalSettings: () =>

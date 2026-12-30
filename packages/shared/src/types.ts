@@ -2684,6 +2684,46 @@ export interface AuthStatusResponse {
 }
 
 // ============================================================================
+// Managed Cloudflare Tunnel (Off-LAN Mobile Pairing)
+// ============================================================================
+
+export const TunnelModeSchema = z.enum(['quick', 'named']);
+export type TunnelMode = z.infer<typeof TunnelModeSchema>;
+
+export const TunnelStateSchema = z.enum(['stopped', 'starting', 'running', 'error']);
+export type TunnelState = z.infer<typeof TunnelStateSchema>;
+
+export interface CloudflareTunnelStatus {
+  installed: boolean;
+  binaryPath: string | null;
+  version: string | null;
+  installHint: string;
+  state: TunnelState;
+  mode: TunnelMode | null;
+  publicUrl: string | null;
+  namedHostname: string | null;
+  hasStoredToken: boolean;
+  startedAt: string | null;
+  lastError: string | null;
+  remoteAuthEnabled: boolean;
+}
+
+export const StartCloudflareTunnelInputSchema = z.object({
+  mode: TunnelModeSchema,
+  hostname: z.string().trim().max(255).optional(),
+  token: z.string().trim().max(4096).optional(),
+});
+export type StartCloudflareTunnelInput = z.infer<typeof StartCloudflareTunnelInputSchema>;
+
+export const UpdateCloudflareTunnelConfigInputSchema = z.object({
+  hostname: z.string().trim().max(255).nullable().optional(),
+  token: z.string().trim().max(4096).nullable().optional(),
+});
+export type UpdateCloudflareTunnelConfigInput = z.infer<
+  typeof UpdateCloudflareTunnelConfigInputSchema
+>;
+
+// ============================================================================
 // Telemetry & SSE Events
 // ============================================================================
 

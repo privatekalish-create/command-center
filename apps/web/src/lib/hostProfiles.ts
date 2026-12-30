@@ -180,6 +180,7 @@ export async function probeCandidateUrls(
   urls: string[],
   token?: string,
   timeoutMs = 2500,
+  graceWindowMs = 200,
 ): Promise<HostProbeResult> {
   const deduped: string[] = [];
   for (const raw of urls) {
@@ -192,22 +193,68 @@ export async function probeCandidateUrls(
     return { bestUrl: null, latencyMs: null, status: null, results: [] };
   }
 
-  const settled = await Promise.all(
-    deduped.map(async (url) => {
-      const res = await api.probeHostStatus(url, token, timeoutMs);
-      return { url, ...res };
-    }),
-  );
+  const raceController = new AbortController();
+  const safeGraceMs = Math.max(0, Math.min(graceWindowMs, timeoutMs));
+  let graceTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  let lanGraceArmed = false;
+
+  const armGraceAbort = (delayMs: number, isLan: boolean) => {
+    if (deduped.length <= 1 || raceController.signal.aborted) return;
+    if (lanGraceArmed) return;
+    if (isLan) {
+      lanGraceArmed = true;
+      if (graceTimer !== null) {
+        globalThis.clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      graceTimer = globalThis.setTimeout(() => {
+        raceController.abort();
+      }, delayMs);
+    } else if (graceTimer === null) {
+      graceTimer = globalThis.setTimeout(() => {
+        raceController.abort();
+      }, delayMs);
+    }
+  };
+
+  let settled: Array<{
+    url: string;
+    ok: boolean;
+    latencyMs: number;
+    status: AuthStatusResponse | null;
+  }>;
+  try {
+    settled = await Promise.all(
+      deduped.map(async (url) => {
+        const res = await api.probeHostStatus(url, token, timeoutMs, raceController.signal);
+        if (res.ok && res.status) {
+          const lan = isPrivateLanUrl(url);
+          // Once a reachable LAN host responds, allow a short grace window (~200ms) for any
+          // faster peer LAN interface and abort slow/dead Tailscale or secondary NIC probes.
+          // If an HTTPS/Tailscale host responds first, allow a brief window (<=250ms) so a
+          // same-Wi-Fi LAN host can still win without stalling for the full 2.5s timeout on 5G.
+          const delay = lan ? safeGraceMs : Math.min(timeoutMs, Math.max(safeGraceMs, 250));
+          armGraceAbort(delay, lan);
+        }
+        return { url, ...res };
+      }),
+    );
+  } finally {
+    if (graceTimer !== null) {
+      globalThis.clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+  }
 
   const reachable = settled.filter((r) => r.ok && r.status);
   if (reachable.length === 0) {
     return { bestUrl: null, latencyMs: null, status: null, results: settled };
   }
 
-  // Prefer LAN on tie (within 25ms)
+  // Prefer LAN on tie (within 50ms) so Wi-Fi stays local even when a tunnel/Tailscale URL is present
   reachable.sort((a, b) => {
     const diff = a.latencyMs - b.latencyMs;
-    if (Math.abs(diff) <= 25) {
+    if (Math.abs(diff) <= 50) {
       const aLan = isPrivateLanUrl(a.url) ? 0 : 1;
       const bLan = isPrivateLanUrl(b.url) ? 0 : 1;
       if (aLan !== bLan) return aLan - bLan;
